@@ -9,6 +9,7 @@ pub struct TreeBudget {
     observations: u64 = 4096
     history: u64 = 64
     rows: u64 = 4096
+    log_bytes: u64 = 67_108_864
 }
 
 priv struct TreeWriter {
@@ -20,6 +21,7 @@ priv struct TreeWriter {
     points: Vec<Vec<u8>> = []
     ranges: Vec<TreeInterval> = []
     marks: Vec<TreeMark> = []
+    bytes: u64 = 0
 }
 
 priv linear struct TreeState {
@@ -28,6 +30,7 @@ priv linear struct TreeState {
     writers: Vec<TreeWriter> = []
     history: Vec<TreeCommit> = []
     oldest: u64 = 0
+    meter: TreeMeter = TreeMeter {}
 }
 
 /// One file owner shared by worker tasks. IDs are scoped to this open
@@ -44,7 +47,11 @@ pub fn TreeStore.attach(move tree: PageTree, budget: TreeBudget = TreeBudget {})
         budget.observations == 0 || budget.observations > 4096 ||
         budget.history == 0 || budget.history > 128 ||
         budget.rows == 0 || budget.rows > 4096 || !tree.journal.readers.is_empty() { fail .Usage }
-    let state = TreeState { tree: move tree, budget }
+    if budget.log_bytes < batch_length(2) || budget.log_bytes > LOG_LIMIT { fail .Usage }
+    if tree.journal.tip.end > budget.log_bytes { tree.checkpoint()? }
+    tree.journal.log_limit = budget.log_bytes
+    let initial = tree.journal.tip.end
+    let state = TreeState { tree: move tree, budget, meter: TreeMeter { peak_log: initial } }
     TreeStore { state: std.sync.Mutex.new<TreeState>(move state) }
 }
 
@@ -62,9 +69,10 @@ priv fn writer_index(state: TreeState, id: u64) -> u64 fails { sql.Error } {
 }
 
 priv fn begin_tree(mut state: TreeState) -> u64 fails { sql.Error } {
-    if state.writers.len() >= state.budget.snapshots { fail .Busy }
+    if state.writers.len() >= state.budget.snapshots { state.meter.refusals += 1; fail .Busy }
     let id = state.tree.pin()?
     state.writers.push(TreeWriter { id, owner: std.tasks.job_id(), base: state.tree.journal.sequence() })
+    state.meter.peak_snapshots = std.num.max(state.meter.peak_snapshots, state.writers.len())
     id
 }
 
@@ -83,7 +91,7 @@ pub fn TreeStore.snapshot(store: TreeStore, id: u64) -> (u64, u64) fails { sql.E
         |mut state: TreeState| -> Result<(u64, u64), sql.Error> { try snapshot_pair(state, id) })?
 }
 
-pub fn TreeStore.checkpoint(store: TreeStore) needs { std.sys.Fs } fails { sql.Error } {
+pub fn TreeStore.checkpoint(store: TreeStore) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     std.sync.Mutex.with<TreeState, Result<(), sql.Error>>(store.state,
-        |mut state: TreeState| -> Result<(), sql.Error> { try state.tree.checkpoint() })?
+        |mut state: TreeState| -> Result<(), sql.Error> { try timed_checkpoint(mut state) })?
 }

@@ -1,0 +1,85 @@
+namespace hemocortex
+
+test "S07 a pinned log stops growth at its configured ceiling and recovers space after release" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
+        let limit = batch_length(2)
+        let store = tree_fixture(.{ log_bytes: limit })?
+        defer TreeStore.close(move store)
+        let seed = store.begin()?
+        store.put(seed, [1], [11])?
+        let _ = store.commit(seed)?
+        assert store.resources().meter.auto_checkpoints == 1
+        let old = store.begin()?
+        store.checkpoint()?
+        let tx = store.begin()?
+        store.put(tx, [1], [22])?
+        let _ = store.commit(tx)?
+        for _ in 0..4 {
+            assert (try store.checkpoint()) is .Err(.Busy)
+            let blocked = store.begin()?
+            store.put(blocked, [1], [33])?
+            assert (try store.commit(blocked)) is .Err(.Busy)
+            assert store.get(old, [1])? == .Some([11])
+            let now = store.begin()?
+            assert store.get(now, [1])? == .Some([22])
+            store.rollback(now)?
+            let r = store.resources()
+            assert r.retained_log == limit && r.log_bytes == limit && r.meter.peak_log == limit
+            assert r.pinned_offsets == 2 && r.snapshots == 1
+        }
+        assert store.resources().meter.refusals == 8
+        store.rollback(old)?
+        assert store.resources().retained_log == 0
+        let next = store.begin()?
+        store.put(next, [1], [44])?
+        let _ = store.commit(next)?
+        let stats = store.resources()
+        assert stats.meter.commits == 3 && stats.meter.commit_syncs == 9
+        assert stats.meter.logged_bytes == 3 * limit && stats.meter.logical_bytes == 6
+        assert stats.meter.auto_checkpoints == 2 && stats.meter.checkpoints == 1
+        assert stats.meter.staged == 0 && stats.meter.peak_staged == 2
+        let view = store.begin()?
+        assert store.get(view, [1])? == .Some([44])
+        store.rollback(view)?
+    }
+}
+
+test "S07 a one-page cache evicts cleanly while rejected writes and range limits preserve staged bytes" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let budget = TreeBudget { snapshots: 2, writes: 2, observations: 2, rows: 3, history: 2 }
+        let store = tree_fixture(budget)?
+        defer TreeStore.close(move store)
+        for key in 1u64..10 {
+            let id = store.begin()?
+            store.put(id, [key.to_u8()], [1])?
+            let _ = store.commit(id)?
+        }
+        let a = store.begin()?
+        let b = store.begin()?
+        assert (try store.begin()) is .Err(.Busy)
+        store.put(a, [10], [1, 2])?
+        store.savepoint(a, .Save, "partial")?
+        store.put(a, [11], [3])?
+        store.put(b, [12], [4])?
+        assert store.resources().meter.staged == 7
+        assert (try store.put(a, [13], [5])) is .Err(.Busy)
+        store.savepoint(a, .Rollback, "partial")?
+        assert store.resources().meter.staged == 5
+        store.rollback(b)?
+        assert store.resources().meter.staged == 3
+        assert (try store.range(a, [], [], 4)) is .Err(.Busy)
+        let rows = store.range(a, [7], [], 3)?
+        assert rows.len() == 3 && rows[2].key == [9]
+        assert store.get(a, [1])? == .Some([1])
+        assert (try store.get(a, [2])) is .Err(.Busy)
+        let _ = store.commit(a)?
+        let r = store.resources()
+        assert r.budget.writes == 2 && r.meter.peak_snapshots == 2 && r.meter.peak_staged == 7
+        assert r.tree.evictions > 0 && r.cache_high == 1 && r.node_reads > 1
+        assert r.meter.refusals == 4 && r.meter.staged == 0 && r.retained_keys == 2
+        assert r.meter.peak_rows == 4 && r.tree.entries == 10
+        let ok = store.begin()?
+        assert store.get(ok, [10])? == .Some([1, 2]) && store.get(ok, [11])? is .None
+        store.rollback(ok)?
+    }
+}

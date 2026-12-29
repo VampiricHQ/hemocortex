@@ -14,6 +14,8 @@ The [ordered page tree](spec/ordered-tree.md) supports point lookups, range scan
 
 The experimental [page catalog](spec/catalog.md) stores typed rows, schema and index order in that tree. It currently materializes at most 4,095 chunks for a catalog snapshot. The default SQL provider still uses the logical journal described above.
 
+The first [storage baseline](bench/storage/README.md) contains the reproduction command, enforced limits, measured timings and write volume. It exercises the experimental page store independently of the web applications.
+
 ## Try a transaction
 
 On Linux x86-64 with Blood 0.0.24 and its native compiler, run from the repository root.

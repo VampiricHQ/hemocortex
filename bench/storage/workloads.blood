@@ -1,0 +1,108 @@
+namespace hc_storage
+
+priv fn key(n: u64) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_be(n)
+    bytes.into_vec()
+}
+
+priv fn seed(store: hemocortex.TreeStore) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    for batch in 0u64..64 {
+        let tx = store.begin()?
+        for slot in 0u64..16 {
+            let n = 16 * batch + slot
+            let id = key(n)
+            store.put(tx, id, id)?
+        }
+        let _ = store.commit(tx)?
+    }
+    store.checkpoint()?
+}
+
+priv fn read_fixed(store: hemocortex.TreeStore) needs { std.sys.Fs } fails { sql.Error } {
+    for batch in 0u64..64 {
+        let id = store.begin()?
+        for slot in 0u64..64 {
+            let lookup = key(((batch * 64 + slot) * 431) % 1024)
+            if store.get(id, lookup)? != .Some(lookup) { fail .Decode }
+        }
+        let _ = store.commit(id)?
+    }
+}
+
+priv fn read_ranges(store: hemocortex.TreeStore) needs { std.sys.Fs } fails { sql.Error } {
+    let tx = store.begin()?
+    for i in 0u64..128 {
+        let start = (i * 43) % 993
+        let rows = store.range(tx, key(start), key(start + 32), 32)?
+        if rows.len() != 32 { fail .Decode }
+        for j in 0u64..32 {
+            if rows[j].key != key(start + j) || rows[j].key != rows[j].value { fail .Decode }
+        }
+    }
+    store.rollback(tx)?
+}
+
+priv fn small_commits(store: hemocortex.TreeStore) -> Vec<u64>
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let times = Vec.new<u64>()
+    for n in 0u64..128 {
+        let tx = store.begin()?
+        store.put(tx, key(n), key(2048 + n))?
+        let start = std.sys.Clock.now()
+        let _ = store.commit(tx)?
+        times.push(std.sys.Clock.now() - start)
+    }
+    times.sort()
+    move times
+}
+
+priv fn contender(store: hemocortex.TreeStore, n: u64, side: u64,
+    ready: std.sync.Channel<bool>, go: std.sync.Channel<bool>) -> bool needs { std.sys.Fs } fails { sql.Error } {
+    let id = store.begin()?
+    store.put(id, key(n), key(side))?
+    let _ = ready.send(true)
+    if !(go.recv_timeout(5_000_000_000) is .Ok(true)) { fail .Timeout }
+    match try store.commit(id) {
+        .Ok(_) => true,
+        .Err(.Busy) => false,
+        .Err(reason) => fail reason,
+    }
+}
+
+priv fn competing(store: hemocortex.TreeStore) needs { std.sys.Fs, std.tasks.Tasks } fails { sql.Error } {
+    let ready = std.sync.Channel.new<bool>(2)
+    defer ready.release()
+    let go = std.sync.Channel.new<bool>(2)
+    defer go.release()
+    for n in 128u64..160 {
+        scope {
+            let a = fork { try contender(store, n, 1, ready, go) }
+            let b = fork { try contender(store, n, 2, ready, go) }
+            let first = ready.recv_timeout(5_000_000_000)
+            let second = ready.recv_timeout(5_000_000_000)
+            let _ = go.send(true)
+            let _ = go.send(true)
+            let left = std.tasks.Task.join_ok(move a)
+            let right = std.tasks.Task.join_ok(move b)
+            if !(first is .Ok(true) && second is .Ok(true)) { fail .Timeout }
+            if left? == right? { fail .Internal }
+        }
+    }
+}
+
+priv fn pressure(store: hemocortex.TreeStore) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let reader = store.begin()?
+    store.checkpoint()?
+    for n in 0u64..8 {
+        let tx = store.begin()?
+        store.put(tx, key(0), key(4096 + n))?
+        let _ = store.commit(tx)?
+        if !((try store.checkpoint()) is .Err(.Busy)) { fail .Internal }
+        if store.get(reader, key(0))? != .Some(key(2048)) { fail .Decode }
+    }
+    if store.resources().retained_log == 0 { fail .Internal }
+    store.rollback(reader)?
+    store.checkpoint()?
+    if store.resources().retained_log != 0 { fail .Internal }
+}

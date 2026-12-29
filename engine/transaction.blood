@@ -5,7 +5,10 @@ priv fn read_tree(mut state: TreeState, id: u64, key: [u8])
     let i = writer_index(state, id)?
     if state.tree.journal.poisoned { fail .Connection }
     if key.is_empty() || key.len() > KEY_MAX { fail .Usage }
-    record_point(mut state.writers[i], key, state.budget.observations)?
+    if (try record_point(mut state.writers[i], key, state.budget.observations)) is .Err(e) {
+        state.meter.refusals += 1
+        fail e
+    }
     let n = state.writers[i].writes.len()
     while n > 0 {
         n -= 1
@@ -40,7 +43,10 @@ priv fn range_tree(mut state: TreeState, id: u64, start: [u8], end: [u8], limit:
     let i = writer_index(state, id)?
     if start.len() > KEY_MAX || end.len() > KEY_MAX { fail .Usage }
     if limit > state.budget.rows ||
-        state.writers[i].points.len() + state.writers[i].ranges.len() >= state.budget.observations { fail .Busy }
+        state.writers[i].points.len() + state.writers[i].ranges.len() >= state.budget.observations {
+        state.meter.refusals += 1
+        fail .Busy
+    }
     state.writers[i].ranges.push(TreeInterval { start: start.to_vec(), end: end.to_vec() })
     let token = if state.tree.journal.sequence() == state.writers[i].base { 0u64 } else { id }
     let meta = view_meta(state.tree, token)?
@@ -52,6 +58,7 @@ priv fn range_tree(mut state: TreeState, id: u64, start: [u8], end: [u8], limit:
     if meta.root != 0 {
         walk_range(mut state.tree, token, meta, meta.root, meta.height - 1, start, end, take, mut rows)?
     }
+    state.meter.peak_rows = std.num.max(state.meter.peak_rows, rows.len())
     for edit in state.writers[i].writes {
         match edit {
             .Put { key, value } => {
@@ -59,6 +66,7 @@ priv fn range_tree(mut state: TreeState, id: u64, start: [u8], end: [u8], limit:
                 let at = overlay_slot(rows, key)
                 if at < rows.len() && rows[at].key == key { rows[at].value = value.clone() }
                 else { rows.insert(at, TreeEntry { key: key.clone(), value: value.clone() }) ?? fail .Internal }
+                state.meter.peak_rows = std.num.max(state.meter.peak_rows, rows.len())
             },
             .Delete(key) => {
                 if !covers(start, end, key) { continue }
@@ -81,8 +89,9 @@ priv fn put_tree(mut state: TreeState, id: u64, key: [u8], value: [u8]) fails { 
     let i = writer_index(state, id)?
     if state.tree.journal.poisoned { fail .Connection }
     if key.is_empty() || key.len() > KEY_MAX || value.len() > VALUE_MAX { fail .Usage }
-    if state.writers[i].writes.len() >= state.budget.writes { fail .Busy }
+    if state.writers[i].writes.len() >= state.budget.writes { state.meter.refusals += 1; fail .Busy }
     state.writers[i].writes.push(.Put { key: key.to_vec(), value: value.to_vec() })
+    charge_edit(mut state, i, key.len() + value.len())
 }
 
 pub fn TreeStore.put(store: TreeStore, id: u64, key: [u8], value: [u8]) fails { sql.Error } {
@@ -92,9 +101,10 @@ pub fn TreeStore.put(store: TreeStore, id: u64, key: [u8], value: [u8]) fails { 
 
 priv fn delete_tree(mut state: TreeState, id: u64, key: [u8]) needs { std.sys.Fs } fails { sql.Error } {
     let i = writer_index(state, id)?
-    if state.writers[i].writes.len() >= state.budget.writes { fail .Busy }
+    if state.writers[i].writes.len() >= state.budget.writes { state.meter.refusals += 1; fail .Busy }
     if read_tree(mut state, id, key)? is .None { fail .NotFound }
     state.writers[i].writes.push(.Delete(key.to_vec()))
+    charge_edit(mut state, i, key.len())
 }
 
 pub fn TreeStore.delete(store: TreeStore, id: u64, key: [u8]) needs { std.sys.Fs } fails { sql.Error } {
@@ -106,7 +116,7 @@ priv fn event_tree(mut state: TreeState, id: u64, name: str) fails { sql.Error }
     let i = writer_index(state, id)?
     if state.tree.journal.poisoned { fail .Connection }
     if name.is_empty() || name.len() > 128 { fail .Usage }
-    if state.writers[i].events.len() >= state.budget.writes { fail .Busy }
+    if state.writers[i].events.len() >= state.budget.writes { state.meter.refusals += 1; fail .Busy }
     state.writers[i].events.push(name.clone())
 }
 
@@ -120,13 +130,23 @@ priv fn finish_tree(mut state: TreeState, id: u64, commit: bool)
     -> Vec<str> needs { std.sys.Fs } fails { sql.Error } {
     let i = writer_index(state, id)?
     let tx = state.writers.swap_remove(i) ?? fail sql.Error.Transaction
+    state.meter.staged -= tx.bytes
     // The only cleanup that can fail happens before publication. Releasing
     // this pin under the mutex also permits immediate safe page reuse.
     state.tree.release(id)?
     if !commit { return [] }
-    validate_tree(state, tx)?
+    if (try validate_tree(state, tx)) is .Err(e) {
+        if e == .Busy { state.meter.conflicts += 1 }
+        fail e
+    }
     if !tx.writes.is_empty() {
-        state.tree.apply(tx.writes)?
+        let before = state.tree.journal.tip.end
+        let old = state.tree.journal.generation()
+        if (try state.tree.apply(tx.writes)) is .Err(e) {
+            if e == .Busy { state.meter.refusals += 1 }
+            fail e
+        }
+        charge_commit(mut state, before, old, tx.bytes)
         remember_tree(mut state, tx)
     }
     move tx.events

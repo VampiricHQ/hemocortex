@@ -77,6 +77,7 @@ For code changes, check unfamiliar APIs with `blood show`. In each affected Bloo
 - [x] S04 [Crash matrix](spec/failure-matrix.md) covers 400 seed and cut combinations, seven native termination schedules, repeated interruptions and an early-acknowledgement negative control.
 - [x] S05 [Ordered pages](spec/ordered-tree.md) passed reference, eviction, snapshot, structural corruption and interrupted split and reuse tests.
 - [x] S06 [Concurrent transactions](spec/isolation.md) passed five barrier schedules, savepoint rollback, stale history, task ownership and 624 interrupted two-writer checks.
+- [x] S07 [Storage pressure and baseline](bench/storage/README.md) verified bounded admission and log rollover, then reopened 1,024 keys after a one-core run under a 512 MiB memory ceiling.
 - [x] Q01 [Typed SQL trees](engine/sql_parser.blood) are built before writer reservation. The [language specification](spec/sql.md) and [parser tests](engine/sql_parser_tests.blood) cover scripts, limits, dialect boundaries and typed bindings.
 - [x] Q02 [Page catalog](spec/catalog.md) stores typed records, schema, index order and identity counters together. Binding, rollback, checkpoint, reopen and corruption tests pass.
 - [x] N01 [Session contract](spec/protocol.md) covers ownership, read-only access, savepoints, explicit unknown outcomes and closure. [Parity tests](server/session_tests.blood) use the codec, recording transport and actual dispatcher.

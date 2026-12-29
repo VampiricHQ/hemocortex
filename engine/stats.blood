@@ -1,0 +1,92 @@
+namespace hemocortex
+
+/// Cumulative counters for a TreeStore attachment. Byte counts refer to
+/// key and value payloads or to journal frames, never an RSS estimate.
+pub struct TreeMeter {
+    peak_snapshots: u64 = 0
+    staged: u64 = 0
+    peak_staged: u64 = 0
+    peak_rows: u64 = 0
+    peak_log: u64 = 0
+    refusals: u64 = 0
+    conflicts: u64 = 0
+    commits: u64 = 0
+    logical_bytes: u64 = 0
+    logged_bytes: u64 = 0
+    commit_syncs: u64 = 0
+    checkpoints: u64 = 0
+    auto_checkpoints: u64 = 0
+    checkpoint_ns: u64 = 0
+    last_checkpoint_ns: u64 = 0
+}
+
+pub struct TreeResources {
+    budget: TreeBudget
+    tree: TreeStats
+    meter: TreeMeter
+    cache_high: u64
+    node_reads: u64
+    snapshots: u64
+    pinned_offsets: u64
+    dirty_pages: u64
+    retained_keys: u64
+    log_bytes: u64
+    retained_log: u64
+}
+
+priv fn tree_resources(state: TreeState) -> TreeResources {
+    let offsets = 0u64
+    for pin in state.tree.journal.readers { offsets += pin.offsets.len() }
+    let keys = 0u64
+    for entry in state.history { keys += entry.keys.len() }
+    let old_bytes = if retained_base(state.tree.journal) { state.tree.journal.image.through.end } else { 0u64 }
+    TreeResources {
+        budget: state.budget, tree: state.tree.stats(), meter: state.meter.clone(),
+        cache_high: state.tree.cache_high, node_reads: state.tree.misses + state.tree.pinned_reads,
+        snapshots: state.writers.len(), pinned_offsets: offsets,
+        dirty_pages: state.tree.journal.offsets.len(), retained_keys: keys,
+        log_bytes: state.tree.journal.tip.end, retained_log: old_bytes,
+    }
+}
+
+pub fn TreeStore.resources(store: TreeStore) -> TreeResources {
+    std.sync.Mutex.with<TreeState, TreeResources>(store.state,
+        |mut state: TreeState| -> TreeResources { tree_resources(state) })
+}
+
+priv fn charge_edit(mut state: TreeState, i: u64, bytes: u64) {
+    state.writers[i].bytes += bytes
+    state.meter.staged += bytes
+    state.meter.peak_staged = std.num.max(state.meter.peak_staged, state.meter.staged)
+}
+
+priv fn charge_commit(mut state: TreeState, before: u64, old: u64, logical: u64) {
+    let after = state.tree.journal.tip.end
+    state.meter.peak_log = std.num.max(state.meter.peak_log, after)
+    if old == state.tree.journal.generation() {
+        state.meter.logged_bytes += after - before
+    } else {
+        state.meter.logged_bytes += after
+        state.meter.auto_checkpoints += 1
+    }
+    state.meter.commits += 1
+    state.meter.logical_bytes += logical
+    // One successful stable log sync and AtomicFile.commit_durable's
+    // stable manifest sync plus parent directory sync.
+    state.meter.commit_syncs += 3
+}
+
+priv fn timed_checkpoint(mut state: TreeState) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let before = state.tree.journal.generation()
+    let start = std.sys.Clock.now()
+    if (try state.tree.checkpoint()) is .Err(e) {
+        if e == .Busy { state.meter.refusals += 1 }
+        fail e
+    }
+    if before != state.tree.journal.generation() {
+        let elapsed = std.sys.Clock.now() - start
+        state.meter.checkpoints += 1
+        state.meter.last_checkpoint_ns = elapsed
+        state.meter.checkpoint_ns += elapsed
+    }
+}

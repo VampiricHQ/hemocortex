@@ -1,0 +1,54 @@
+namespace hc_storage
+
+priv fn measure(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { sql.Error, std.sys.IoError } {
+    let tree = hemocortex.PageTree.create(path, 17, 8)?
+    let store = hemocortex.TreeStore.attach(move tree, .{ snapshots: 4, writes: 16,
+        observations: 128, history: 8, rows: 32, log_bytes: 8_388_608 })?
+    defer hemocortex.TreeStore.close(move store)
+    seed(store)?
+    let seeded = store.resources()
+    let start = std.sys.Clock.now()
+    read_fixed(store)?
+    let points = std.sys.Clock.now()
+    read_ranges(store)?
+    let ranges = std.sys.Clock.now()
+    let times = small_commits(store)?
+    let writes = store.resources()
+    let before_race = std.sys.Clock.now()
+    competing(store)?
+    let raced = std.sys.Clock.now()
+    pressure(store)?
+    let r = store.resources()
+    let m = r.meter
+    if r.tree.entries != 1024 || r.tree.allocated <= r.tree.limit || r.cache_high > r.tree.limit ||
+        m.conflicts != 32 || m.refusals != 8 || m.commits != 232 || m.staged != 0 { fail .Internal }
+    std.sys.Stdio.write_out("keys=${r.tree.entries} pages=${r.tree.allocated} cache_limit=${r.tree.limit} peak_cache=${r.cache_high} peak_staged_bytes=${m.peak_staged} peak_result_rows=${m.peak_rows} peak_pins=${m.peak_snapshots} peak_log_bytes=${m.peak_log}\n")?
+    std.sys.Stdio.write_out("points=4096 point_ns=${points-start} ranges=128 range_ns=${ranges-points} node_loads=${r.node_reads} evictions=${r.tree.evictions}\n")?
+    std.sys.Stdio.write_out("small_commits=128 p50_ns=${times[63]} p95_ns=${times[121]} p99_ns=${times[126]} logical_bytes=${writes.meter.logical_bytes-seeded.meter.logical_bytes} log_bytes=${writes.meter.logged_bytes-seeded.meter.logged_bytes} commit_syncs=${writes.meter.commit_syncs-seeded.meter.commit_syncs}\n")?
+    std.sys.Stdio.write_out("races=32 race_ns=${raced-before_race} conflicts=${m.conflicts} refusals=${m.refusals} checkpoints=${m.checkpoints} checkpoint_ns=${m.checkpoint_ns} log_after=${r.log_bytes}\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { sql.Error, std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: hc_storage NEW_DIRECTORY")
+        return 2
+    }
+    provide { std.tasks.PoolTasks } { measure(args[0])? }
+    let reopened = hemocortex.PageTree.open(args[0], 17, 8)?
+    defer hemocortex.PageTree.close(move reopened)
+    if reopened.check()?.entries != 1024 { fail sql.Error.Decode }
+    for n in 0u64..1024 {
+        let value = reopened.get(key(n))? ?? fail sql.Error.NotFound
+        if n >= 128 && n < 160 {
+            if value != key(1) && value != key(2) { fail sql.Error.Decode }
+        } else {
+            let expect = if n == 0 { 4103u64 } else if n < 128 { 2048 + n } else { n }
+            if value != key(expect) { fail sql.Error.Decode }
+        }
+    }
+    std.sys.Stdio.write_out("reopened=1024 verified=true\n")?
+    0
+}
