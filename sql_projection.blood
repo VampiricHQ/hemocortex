@@ -1,0 +1,128 @@
+namespace hemocortex
+
+priv struct HcItem {
+    label: str,
+    expr: HcExpr = HcExpr {},
+    aggregate: str = "",
+    fallback: sql.Val = .Null,
+    distinct: bool = false,
+    star: bool = false,
+    qualifier: str = "",
+}
+
+priv fn hc_alias(mut p: HcParser, fallback: str) -> str fails { sql.Error } {
+    if hc_take(mut p, "as") { return hc_name(mut p)? }
+    let t = p.tokens[p.pos]
+    if t.kind == .Quoted { return hc_name(mut p)? }
+    if t.kind == .Word {
+        match t.text {
+            "from" | "where" | "order" | "group" | "limit" | "offset" | "inner" |
+            "left" | "right" | "full" | "outer" | "cross" | "join" | "on" | "having" |
+            "returning" | "set" | "values" | "for" | "union" | "asc" | "desc" |
+            "nulls" | "select" | "delete" | "update" | "insert" | "create" => {},
+            _ => return hc_name(mut p)?,
+        }
+    }
+    fallback.clone()
+}
+
+priv fn hc_item(mut p: HcParser, params: [sql.Val]) -> HcItem fails { sql.Error } {
+    if hc_take(mut p, "*") { return HcItem { label: "*", star: true } }
+    if p.pos + 2 < p.tokens.len() && p.tokens[p.pos + 1].kind == .Symbol &&
+       p.tokens[p.pos + 1].text == "." && p.tokens[p.pos + 2].kind == .Symbol &&
+       p.tokens[p.pos + 2].text == "*" {
+        let qualifier = hc_name(mut p)?
+        p.pos += 2
+        return HcItem { label: "*", star: true, qualifier }
+    }
+    let start = p.pos
+    let coalesce = hc_at(p, "coalesce") && p.tokens[p.pos + 1].kind == .Symbol &&
+                   p.tokens[p.pos + 1].text == "("
+    if coalesce { p.pos += 2 }
+    if (hc_at(p, "count") || hc_at(p, "max") || hc_at(p, "min") || hc_at(p, "sum")) &&
+        p.tokens[p.pos + 1].kind == .Symbol && p.tokens[p.pos + 1].text == "(" {
+        let aggregate = hc_name(mut p)?
+        hc_need(mut p, "(")?
+        let distinct = hc_take(mut p, "distinct")
+        let expr = if !distinct && aggregate == "count" && hc_take(mut p, "*") {
+            HcExpr {}
+        } else { hc_expr(mut p, params)? }
+        hc_need(mut p, ")")?
+        if coalesce {
+            hc_need(mut p, ",")?
+            let fallback = hc_literal(mut p, params)?
+            hc_need(mut p, ")")?
+            return HcItem { label: "coalesce", aggregate, expr, fallback, distinct }
+        }
+        return HcItem { label: aggregate.clone(), aggregate, expr, distinct }
+    }
+    p.pos = start
+    let expr = hc_expr(mut p, params)?
+    let label = if expr.steps.len() == 1 && expr.steps[0] is .Field { name, .. } {
+        name.clone()
+    } else { "?column?" }
+    HcItem { label, expr }
+}
+
+priv fn hc_items(mut p: HcParser, params: [sql.Val]) -> Vec<HcItem> fails { sql.Error } {
+    let items = Vec.new<HcItem>()
+    loop {
+        if items.len() >= 1024 { fail .Usage }
+        let item = hc_item(mut p, params)?
+        if !item.star { item.label = hc_alias(mut p, item.label)? }
+        items.push(move item)
+        if !hc_take(mut p, ",") { break }
+    }
+    items
+}
+
+priv fn hc_expand(move items: Vec<HcItem>, fields: [HcField]) -> Vec<HcItem> fails { sql.Error } {
+    let out = Vec.new<HcItem>()
+    for item in move items {
+        if item.star {
+            let start = out.len()
+            for i in 0u64..fields.len() {
+                if item.qualifier.is_empty() || item.qualifier == fields[i].source {
+                    out.push(HcItem { label: fields[i].name.clone(), expr: HcExpr { steps: [.Slot(i)] } })
+                }
+            }
+            if out.len() == start { fail .NotFound }
+        } else {
+            hc_bind(mut item.expr, fields)?
+            out.push(move item)
+        }
+        if out.len() > 1024 { fail .Usage }
+    }
+    out
+}
+
+priv fn hc_columns(items: [HcItem]) -> Vec<str> {
+    let columns = Vec.new<str>()
+    for item in items { columns.push(item.label.clone()) }
+    columns
+}
+
+priv fn hc_returning(mut p: HcParser, params: [sql.Val], fields: [HcField], kind: sql.BatchKind) -> Vec<HcItem> fails { sql.Error } {
+    let returning = hc_take(mut p, "returning")
+    if returning != (kind == .Returning) { fail .Usage }
+    let items = Vec.new<HcItem>()
+    if returning {
+        items = hc_expand(hc_items(mut p, params)?, fields)?
+        for item in items {
+            if !item.aggregate.is_empty() { fail .Usage }
+        }
+    }
+    hc_end(mut p)?
+    items
+}
+
+priv fn hc_emit(mut output: sql.Rows, items: [HcItem], row: sql.Record, mut bytes: u64) fails { sql.Error } {
+    if items.is_empty() { return }
+    let vals = Vec.new<sql.Val>()
+    for item in items {
+        let value = hc_eval(item.expr, row)?
+        hc_charge(mut bytes, value)?
+        vals.push(move value)
+    }
+    output.items.push(sql.Record { vals })
+}

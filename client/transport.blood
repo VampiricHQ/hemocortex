@@ -1,0 +1,202 @@
+namespace hc_client
+
+pub struct Identity {
+    pub version: str,
+    pub pid: u32
+}
+
+priv linear struct Session {
+    fd: std.os.Fd,
+    next: u64 = 1,
+    broken: bool = false,
+    last: u64 = 0,
+    active: Option<u64> = .None
+}
+
+priv fn wait_for(fd: std.os.Fd, interest: std.sys.InterestFlag, deadline: u64)
+    needs { std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let p = std.sys.Poll.open() ?? fail sql.Error.Connection
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    std.sys.Poll.register_fd(mut p, fd.borrow(), .{ raw: 1 }, std.sys.Interest.of(interest)) ?? fail sql.Error.Connection
+    let events = Vec.new<std.sys.PollEvent>()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail .Timeout }
+        let n = std.sys.Poll.wait(mut p, mut events, .Some(deadline - now)) ?? fail sql.Error.Connection
+        if n > 0 { return }
+    }
+}
+
+priv fn exchange(fd: std.os.Fd, request: std.bytes.Bytes, id: u64) -> wire.Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    let sent: u64 = 0
+    while sent < request.len() {
+        if std.sys.Clock.now() >= deadline { fail .Timeout }
+        match try std.sys.Net.send_from(fd, request, sent) {
+            .Ok(0) => fail .Connection,
+            .Ok(n) => sent += n,
+            .Err(e) if e.kind is .WouldBlock => wait_for(fd, .Writable, deadline)?,
+            .Err(_) => fail .Connection
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    let goal = wire.HEADER
+    while buf.len() < goal {
+        if std.sys.Clock.now() >= deadline { fail .Timeout }
+        let remaining = goal - buf.len()
+        match try std.sys.Net.recv_upto(fd, mut buf, remaining) {
+            .Ok(0) => fail .Connection,
+            .Ok(_) => {
+                if buf.len() == wire.HEADER { goal = wire.frame_size(buf)? }
+            },
+            .Err(e) if e.kind is .WouldBlock => wait_for(fd, .Readable, deadline)?,
+            .Err(_) => fail .Connection
+        }
+    }
+    wire.decode_reply(buf, id)?
+}
+
+// No retries or reconnection. A reply lost after sending COMMIT has an
+// unknown result. Return Connection even on a timeout so sql.tx_retry stops.
+priv fn call(mut session: Session, frame: std.bytes.Bytes, committing: bool) -> wire.Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    if session.broken { fail .Connection }
+    let id = session.next
+    session.next += 1
+    session.last = std.sys.Clock.now()
+    match try exchange(session.fd, frame, id) {
+        .Ok(.Error(e)) => fail e,
+        .Ok(reply) => reply,
+        .Err(e) => {
+            session.broken = true
+            std.sys.Net.shutdown_write(session.fd) ?? ()
+            if committing { fail .Connection }
+            fail e
+        }
+    }
+}
+
+priv fn open_socket(port: u16) -> Session needs { std.sys.Net } fails { sql.Error } {
+    let timeout = std.os.Timespec { sec: 3, nsec: 0 }
+    let fd = std.sys.Net.connect(wire.loopback(port), .Some(timeout)) ?? fail sql.Error.Connection
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) ?? fail sql.Error.Connection
+    Session { fd: move fd }
+}
+
+priv fn greet(mut session: Session) -> Identity needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let frame = wire.request(session.next, .Hello)?
+    let .Hello { version, pid } = call(mut session, frame, false)? else { fail .Decode }
+    Identity { version, pid }
+}
+
+priv fn dispose(move session: Session) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !session.broken {
+        if (try wire.request(session.next, .Close)) is .Ok(frame) {
+            let _ = call(mut session, frame, false) ?? wire.Reply.Done
+        }
+    }
+    let Session { fd, .. } = move session
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Read the version and owner PID from a fresh, handshaken session.
+pub fn identity(port: u16) -> Identity needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let session = open_socket(port)?
+    defer dispose(move session)
+    greet(mut session)?
+}
+
+/// One session. Never reconnect inside a transaction or replay an operation.
+pub linear struct Connection {
+    port: u16
+    lock: std.sync.Mutex<Session>
+}
+
+pub fn Connection.open(port: u16) -> Connection needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let session = open_socket(port)?
+    errdefer dispose(move session)
+    let _ = greet(mut session)?
+    Connection { port, lock: std.sync.Mutex.new(move session) }
+}
+
+pub fn Connection.close(move conn: Connection) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Connection { lock, .. } = move conn
+    dispose(std.sync.Mutex.into_inner(move lock))
+}
+
+// Renew an idle, healthy session before the server's idle timeout. An I/O
+// failure always requires explicit reconciliation and a new connection.
+priv fn refresh(mut session: Session, port: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    if session.broken { fail .Connection }
+    if session.active is .Some(_) || std.sys.Clock.now() - session.last < 30_000_000_000 { return }
+    let replacement = open_socket(port)?
+    errdefer dispose(move replacement)
+    let _ = greet(mut replacement)?
+    let old = std.mem.replace(mut session, move replacement)
+    dispose(move old)
+}
+
+priv fn command(conn: Connection, cmd: wire.Command) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let result: Result<(), sql.Error> = conn.lock.with { mut session => try {
+        if cmd is .Script(_) { refresh(mut session, conn.port)? }
+        let frame = wire.request(session.next, cmd)?
+        let .Done = call(mut session, frame, cmd is .Commit(_) | .Script(_))? else { fail sql.Error.Decode }
+        if cmd is .Commit(_) | .Rollback(_) { session.active = .None }
+    } }
+    result?
+}
+
+pub fn Connection.run(conn: Connection, tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val])
+    -> sql.BatchOut needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let result: Result<sql.BatchOut, sql.Error> = conn.lock.with { mut session => try {
+        if tx == .Auto { refresh(mut session, conn.port)? }
+        let frame = wire.run_frame(session.next, tx, kind, s, params)?
+        let .Output(value) = call(mut session, frame, tx == .Auto && kind != .Query)? else { fail sql.Error.Decode }
+        value
+    } }
+    result?
+}
+
+pub fn Connection.exec_script(conn: Connection, s: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    if s.len() > wire.MAX_BODY { fail .Usage }
+    command(conn, .Script(s.clone()))?
+}
+
+pub fn Connection.begin(conn: Connection, mode: sql.TxMode) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let result: Result<u64, sql.Error> = conn.lock.with { mut session => try {
+        refresh(mut session, conn.port)?
+        let frame = wire.request(session.next, .Begin(mode))?
+        let .Began(tx) = call(mut session, frame, false)? else { fail sql.Error.Decode }
+        session.active = .Some(tx)
+        tx
+    } }
+    result?
+}
+
+pub fn Connection.commit(conn: Connection, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    command(conn, .Commit(id))?
+}
+
+pub fn Connection.rollback(conn: Connection, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    command(conn, .Rollback(id))?
+}
+
+pub fn Connection.save(conn: Connection, id: u64, op: sql.SavepointOp, seq: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    command(conn, .Savepoint { tx: id, op, seq })?
+}
+
+pub layer Open(port: u16): sql.Db needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let conn: Connection = Connection.open(port)?
+    defer Connection.close(move conn)
+    fn dialect() -> sql.Dialect { .Postgres }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64)
+        -> sql.BatchOut fails { sql.Error } { conn.run(tx, kind, s, params)? }
+    fn exec_script(s: str) fails { sql.Error } { conn.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { conn.begin(mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { conn.commit(tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { conn.rollback(tx_id)? }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { conn.save(tx_id, op, seq)? }
+}

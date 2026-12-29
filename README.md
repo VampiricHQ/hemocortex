@@ -6,7 +6,31 @@ An experimental relational database written in Blood. The goal is to run the sam
 
 ## Current status
 
-This is an early development tree. The first storage tests cover exclusive ownership, framed binary records, stable sync, torn appends and checksum failures. Work on the query engine and server is in progress. Use temporary fictional data. There is no stable file format, production release or measured performance advantage.
+The native library and loopback server share one SQL parser, catalog, transaction manager and durable journal. Queries use in-memory scans. Keys and unique indexes enforce constraints, but indexes do not accelerate lookups yet. Writes copy snapshots and serialize publication. Restart replays the entire logical journal. There is no stable file format, production release or measured speed advantage. Use disposable fictional data.
+
+## Try a transaction
+
+On Linux x86-64 with Blood 0.0.24 and its native compiler, run from the repository root.
+
+```sh
+mkdir -p tmp
+blood build hc_example.main --release -o tmp/hc_example
+blood build hc_server.main --release -o tmp/hc_server
+tmp/hc_example --version
+tmp/hc_server --version
+tmp/hc_example tmp/demo.hcx init
+tmp/hc_example tmp/demo.hcx reply
+tmp/hc_example tmp/demo.hcx reply
+tmp/hc_example tmp/demo.hcx read
+```
+
+The [embedded program](examples/main.blood) opens and closes the database on each invocation. On a fresh database the first like yields `likes=1 matches=0`. Sol’s reply and its retry both yield `likes=2 matches=1`. A composite primary key protects the pair across restarts. Keep the journal and its `.head` file together.
+
+Start the [server](server/README.md) on the same closed store with `tmp/hc_server tmp/demo.hcx 0`. It prints the loopback port once recovery succeeds. Use a trusted machine. Any local client with access to that port can run SQL. Stop it with Ctrl+C before opening the database directly again.
+
+Both `hemocortex.Open(path)` and `hc_client.Open(port)` provide Blood’s `sql.Db`. The client only depends on Blood’s SQL interfaces. The engine uses the Postgres dialect setting for placeholder generation. It implements a subset of SQL and a separate binary protocol. See [SQL examples](sql_engine_tests.blood), [transaction tests](contracts_tests.blood), [fault injection](crash_tests.blood) and [process tests](server/process_tests.blood).
+
+Each transaction has a private catalog snapshot. A conflicting writer receives `Busy` and must roll back. Read-only transactions reject writes. Use savepoints for partial rollback. A lost commit confirmation requires a fresh connection and a lookup by a durable application key. See [outcomes](spec/outcomes.md).
 
 ## Check the project
 

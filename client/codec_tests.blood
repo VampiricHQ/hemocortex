@@ -1,0 +1,50 @@
+namespace hc_client.wire
+
+test "typed parameters and rows preserve tags, order and integer precision" {
+    let values: Vec<sql.Val> = [
+        .Null, .Bool(true), .Bool(false), .Int(-9_007_199_254_740_993), .Real(-1.125),
+        .Text("Ren's $$1; lumière"), .Bytes([0, 10, 255]),
+        .Ext { dialect: .Postgres, tag: 40, binary: true, bytes: [1, 0] }
+    ]
+    let frame = run_frame(2, .In(9), .Returning, "INSERT ... RETURNING id", values.view_of())?
+    let .Run { tx, kind, statement, params } = decode_request(frame, 2)? else { fail sql.Error.Decode }
+    assert tx == .In(9) && kind == .Returning && statement == "INSERT ... RETURNING id"
+    assert params == values
+    let out = Reply.Output(.Rows { rows: .{
+        columns: ["a", "b", "c", "d", "e", "f", "g", "h"],
+        items: [.{ vals: move params }]
+    } })
+    assert decode_reply(reply(2, out)?, 2)? == out
+    let changes = Reply.Output(.Exec { changes: 9_007_199_254_740_993 })
+    assert decode_reply(reply(3, changes)?, 3)? == changes
+}
+
+test "all SQL errors survive transport including positions and migration versions" {
+    let errors: Vec<sql.Error> = [
+        .Connection, .Busy, .Timeout, .UniqueViolation, .ForeignKeyViolation, .Constraint,
+        .Syntax { at: 999 }, .NotFound, .Decode, .Transaction, .MigrationMismatch { version: -4 },
+        .Usage, .Internal
+    ]
+    for e in errors { assert decode_reply(reply(8, .Error(e))?, 8)? == .Error(e) }
+    assert !sql.is_retryable(.Connection)
+}
+
+test "reject version, wrong id, truncation, excess bytes and unbounded sizes" {
+    let hello = request(1, .Hello)?
+    for n in 0u64..hello.len() {
+        assert (try decode_request(hello.view_range(0, n), 1)) is .Err(_)
+    }
+    assert (try decode_request(hello, 2)) is .Err(.Decode)
+    hello.push_byte(0)
+    hello.put_u32_be(4, 10)
+    assert (try decode_request(hello, 1)) is .Err(.Decode)
+    hello.put_u32_be(4, 0xffff_ffff)
+    assert (try frame_size(hello)) is .Err(.Decode)
+    hello.put_u32_be(0, MAGIC + 1)
+    assert (try frame_size(hello)) is .Err(.Usage)
+    let large = std.bytes.Bytes.zeroed(MAX_BODY)
+    assert (try run_frame(1, .Auto, .Query, "", [.Bytes(large.into_vec())])) is .Err(.Usage)
+    let bad = reply(1, .Output(.Rows { rows: .{ columns: [], items: [] } }))?
+    bad.put_u32_be(17, 0xffff_ffff)
+    assert (try decode_reply(bad, 1)) is .Err(.Decode)
+}

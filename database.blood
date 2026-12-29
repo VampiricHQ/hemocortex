@@ -1,0 +1,163 @@
+namespace hemocortex
+
+priv struct Save {
+    token: u64
+    snapshot: Catalog
+    bytes: u64
+}
+
+priv struct Working {
+    id: u64
+    owner: u64
+    mode: sql.TxMode
+    base: u64
+    snapshot: Catalog
+    journal: std.bytes.Bytes
+    saves: Vec<Save> = []
+}
+
+priv struct Database {
+    path: str
+    visible: Catalog
+    position: Position
+    next_id: u64 = 1
+    active: Vec<Working> = []
+    poisoned: bool = false
+}
+
+priv fn recover(fd: std.os.Fd, path: str) -> std.sync.Mutex<Database> needs { std.sys.Fs } fails { sql.Error } {
+    let physical = std.sys.Fs.size(fd) ?? fail .Connection
+    let tip = committed_tip(path, physical)?
+    let end = tip.offset
+    let position = Position {}
+    let visible = empty_catalog()
+    while position.offset < end {
+        let .Some(data) = next_commit(fd, mut position, end)? else { break }
+        let cursor = std.bytes.Reader.new(data.view_of())
+        while !cursor.is_empty() {
+            let action = decode_mutation(mut cursor)?
+            let _ = evaluate(mut visible, action.kind, action.statement, action.params.view_of()) ?? fail .Decode
+        }
+    }
+    if position != tip { fail .Decode }
+    seal_recovery(fd, position, physical)?
+    std.sync.Mutex.new(Database { path: path.clone(), visible, position })
+}
+
+priv fn release_database(move state: std.sync.Mutex<Database>) {
+    let _ = std.sync.Mutex.into_inner<Database>(move state)
+}
+
+priv fn find_tx(db: Database, id: u64) -> u64 fails { sql.Error } {
+    for i in 0..db.active.len() {
+        if db.active[i].id == id && db.active[i].owner == std.tasks.job_id() { return i }
+    }
+    fail .Transaction
+}
+
+priv fn start_tx(mut db: Database, mode: sql.TxMode) -> u64 fails { sql.Error } {
+    if db.poisoned { fail .Connection }
+    if db.active.len() >= 32 || (mode == .Exclusive && !db.active.is_empty()) { fail .Busy }
+    for tx in db.active {
+        if tx.mode == .Exclusive || (mode == .Immediate && tx.mode == .Immediate) { fail .Busy }
+    }
+    let id = db.next_id
+    db.next_id += 1
+    db.active.push(Working { id, owner: std.tasks.job_id(), mode,
+        base: db.position.sequence, snapshot: db.visible.clone(), journal: std.bytes.Bytes.new() })
+    id
+}
+
+priv fn finish_tx(fd: std.os.Fd, mut db: Database, id: u64, commit: bool)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let i = find_tx(db, id)?
+    if !commit {
+        let _ = db.active.swap_remove(i) ?? fail .Transaction
+        return
+    }
+    if db.poisoned { fail .Connection }
+    if db.active[i].journal.is_empty() {
+        let _ = db.active.swap_remove(i) ?? fail .Transaction
+        return
+    }
+    // Conservative serializable validation. Even an unrelated intervening
+    // write makes this snapshot stale. Only a proven conflict is retryable.
+    if db.active[i].base != db.position.sequence { fail .Busy }
+    for other in db.active {
+        if other.id != id && other.mode == .Immediate { fail .Busy }
+    }
+    let result = try durable_commit(fd, db.path, db.position, db.active[i].journal.view_of())
+    match result {
+        .Ok(pos) => db.position = pos,
+        .Err(reason) => {
+            // Publication may have reached disk. Require reopen and
+            // reconciliation instead of retrying a possibly committed write.
+            db.poisoned = true
+            fail reason
+        },
+    }
+    let done = db.active.swap_remove(i) ?? fail .Internal
+    db.visible = move done.snapshot
+}
+
+priv fn stage(mut tx: Working, kind: sql.BatchKind, s: str, params: [sql.Val])
+    -> sql.BatchOut fails { sql.Error } {
+    if kind == .Query { return evaluate(mut tx.snapshot, kind, s, params)? }
+    if tx.mode == .ReadOnly { fail .Usage }
+    let data = encode_mutation(kind, s, params)?
+    if data.len() > MAX_BODY - tx.journal.len() { fail .Usage }
+    // The executor may touch several rows before a late constraint failure.
+    let candidate = tx.snapshot.clone()
+    let out = evaluate(mut candidate, kind, s, params)?
+    tx.snapshot = move candidate
+    tx.journal.push_bytes(data.view_of())
+    move out
+}
+
+priv fn run_statement(fd: std.os.Fd, mut db: Database, scope: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val])
+    -> sql.BatchOut needs { std.sys.Fs } fails { sql.Error } {
+    if db.poisoned { fail .Connection }
+    if scope is .In(id) {
+        let i = find_tx(db, id)?
+        return stage(mut db.active[i], kind, s, params)?
+    }
+    for other in db.active {
+        if other.mode == .Exclusive { fail .Busy }
+    }
+    if kind == .Query { return evaluate(mut db.visible, kind, s, params)? }
+    let id = start_tx(mut db, .Immediate)?
+    let n = db.active.len() - 1
+    errdefer { db.active.truncate(n) }
+    let out = stage(mut db.active[n], kind, s, params)?
+    finish_tx(fd, mut db, id, true)?
+    move out
+}
+
+priv fn savepoint(mut db: Database, id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+    if db.poisoned { fail .Connection }
+    let i = find_tx(db, id)?
+    if seq == 0 || db.active[i].mode == .ReadOnly { fail .Usage }
+    let count = db.active[i].saves.len()
+    if op is .Save {
+        if count >= 16 { fail .Usage }
+        let item = Save { token: seq, snapshot: db.active[i].snapshot.clone(), bytes: db.active[i].journal.len() }
+        db.active[i].saves.push(move item)
+        return
+    }
+    let k = count
+    while k > 0 {
+        k -= 1
+        if db.active[i].saves[k].token != seq { continue }
+        if op is .Rollback {
+            let copy = db.active[i].saves[k].snapshot.clone()
+            let size = db.active[i].saves[k].bytes
+            db.active[i].snapshot = move copy
+            db.active[i].journal.truncate(size)
+            db.active[i].saves.truncate(k + 1)
+        } else {
+            db.active[i].saves.truncate(k)
+        }
+        return
+    }
+    fail .Transaction
+}

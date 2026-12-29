@@ -68,6 +68,7 @@ priv fn initialize_file(fd: std.os.Fd, path: str, created: bool)
         fail .Connection
     }
     if created {
+        if std.sys.Fs.exists("$path.head") ?? fail sql.Error.Connection { fail .Decode }
         let header = std.bytes.Bytes.new()
         header.push_str(HEADER)
         std.sys.Fs.write_all(fd, header.view_of()) ?? fail .Connection
@@ -79,6 +80,7 @@ priv fn initialize_file(fd: std.os.Fd, path: str, created: bool)
     // Also sync the parent on a retry following an earlier sync failure.
     let parent = std.path.parent(path) ?? "."
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent)) ?? fail .Connection
+    if created { publish_tip(path, Position {})? }
 }
 
 priv fn acquire(path: str) -> std.os.Fd needs { std.sys.Fs } fails { sql.Error } {
@@ -153,4 +155,45 @@ priv fn append_commit(fd: std.os.Fd, pos: Position, payload: [u8])
     let _ = std.sys.Fs.write_at(fd, pos.offset + PREFIX + size, tail.view_of()) ?? fail .Connection
     std.sys.Fs.sync(fd, .Stable) ?? fail .Connection
     advanced(pos, size, checksum)
+}
+
+// A durable, atomically replaced boundary distinguishes an uncommitted
+// sector of zeroes after a crash from damage inside committed history.
+priv fn publish_tip(path: str, pos: Position) needs { std.sys.Fs } fails { sql.Error } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("HCXHEAD1")
+    bytes.push_u64_le(pos.offset)
+    bytes.push_u64_le(pos.sequence)
+    bytes.push_u32_le(pos.previous)
+    let crc = std.hash.crc32c(bytes.view_of())
+    bytes.push_u32_le(crc)
+    let file = std.sys.AtomicFile.create("$path.head", 384) ?? fail .Connection
+    if (try file.write_all(bytes.view_of())) is .Err(_) {
+        file.abort()
+        fail .Connection
+    }
+    file.commit_durable(.Stable) ?? fail .Connection
+}
+
+priv fn committed_tip(path: str, size: u64) -> Position needs { std.sys.Fs } fails { sql.Error } {
+    let fd = std.sys.Fs.open("$path.head", .ReadNonBlockNoFollow) ?? fail .Connection
+    defer close_file(move fd)
+    if (std.sys.Fs.size(fd) ?? fail sql.Error.Connection) != 32 { fail .Decode }
+    let bytes = read_block(fd, 0, 32)?
+    if (bytes.to_str_range(0, 8) ?? fail sql.Error.Decode) != "HCXHEAD1" ||
+        std.hash.crc32c(bytes.view_range(0, 28)) != std.bytes.load_u32_le(bytes.view_of(), 28) { fail .Decode }
+    let pos = Position {
+        offset: std.bytes.load_u64_le(bytes.view_of(), 8),
+        sequence: std.bytes.load_u64_le(bytes.view_of(), 16),
+        previous: std.bytes.load_u32_le(bytes.view_of(), 24),
+    }
+    if pos.offset < 16 || pos.offset > size { fail .Decode }
+    pos
+}
+
+priv fn durable_commit(fd: std.os.Fd, path: str, pos: Position, payload: [u8])
+    -> Position needs { std.sys.Fs } fails { sql.Error } {
+    let next = append_commit(fd, pos, payload)?
+    publish_tip(path, next)?
+    next
 }

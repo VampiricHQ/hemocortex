@@ -1,0 +1,144 @@
+namespace hc_client.wire
+
+// The byte limit also applies to fields. Count limits keep allocations for
+// short or zero-length values bounded independently of their encoded size.
+pub const MAX_BODY: u64 = 1_048_576
+priv const MAX_WIDTH: u64 = 1024
+priv const MAX_ROWS: u64 = 16384
+priv const MAX_CELLS: u64 = 65536
+
+priv fn check_size(out: std.bytes.Bytes, additional: u64) fails { sql.Error } {
+    if out.len() > MAX_BODY + 8 || additional > MAX_BODY + 8 - out.len() { fail .Usage }
+}
+
+priv fn put_bytes(mut out: std.bytes.Bytes, data: [u8]) fails { sql.Error } {
+    check_size(out, 4 + data.len())?
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(data)
+}
+
+priv fn read_bytes(mut r: std.bytes.Reader) -> [u8] fails { sql.Error } {
+    let n = r.u32_be() ?? fail sql.Error.Decode
+    r.take(n.to_u64()) ?? fail sql.Error.Decode
+}
+
+priv fn read_text(mut r: std.bytes.Reader) -> str fails { sql.Error } {
+    std.bytes.to_str(read_bytes(mut r)?) ?? fail sql.Error.Decode
+}
+
+priv fn read_blob(mut r: std.bytes.Reader) -> Vec<u8> fails { sql.Error } {
+    let data = read_bytes(mut r)?
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    out.push_bytes(data)
+    out.into_vec()
+}
+
+priv fn byte(mut r: std.bytes.Reader) -> u8 fails { sql.Error } {
+    r.u8() ?? fail sql.Error.Decode
+}
+
+priv fn number(mut r: std.bytes.Reader) -> u64 fails { sql.Error } {
+    r.u64_be() ?? fail sql.Error.Decode
+}
+
+priv fn count(mut r: std.bytes.Reader, limit: u64) -> u64 fails { sql.Error } {
+    let n = (r.u32_be() ?? fail sql.Error.Decode).to_u64()
+    if n > limit { fail .Decode }
+    n
+}
+
+priv fn put_value(mut out: std.bytes.Bytes, value: sql.Val) fails { sql.Error } {
+    match value {
+        .Null => out.push_byte(0),
+        .Bool(b) => out.push_byte(if b { 2 } else { 1 }),
+        .Int(i) => { out.push_byte(3); out.push_u64_be(i.cast_unsigned()) },
+        .Real(f) => { out.push_byte(4); out.push_u64_be(f.to_bits()) },
+        .Text(s) => { out.push_byte(5); put_bytes(mut out, s)? },
+        .Bytes(b) => { out.push_byte(6); put_bytes(mut out, b)? },
+        .Ext { dialect, tag, binary, bytes } => {
+            out.push_byte(7)
+            out.push_byte(match dialect { .Sqlite => 0, .Postgres => 1, .Mysql => 2, .Duckdb => 3 })
+            out.push_u32_be(tag)
+            out.push_byte(if binary { 1 } else { 0 })
+            put_bytes(mut out, bytes)?
+        }
+    }
+    check_size(out, 0)?
+}
+
+priv fn read_value(mut r: std.bytes.Reader) -> sql.Val fails { sql.Error } {
+    match byte(mut r)? {
+        0 => .Null,
+        1 => .Bool(false),
+        2 => .Bool(true),
+        3 => .Int(number(mut r)?.cast_signed()),
+        4 => .Real(std.f64.from_bits(number(mut r)?)),
+        5 => .Text(read_text(mut r)?),
+        6 => .Bytes(read_blob(mut r)?),
+        7 => {
+            let dialect: sql.Dialect = match byte(mut r)? {
+                0 => .Sqlite, 1 => .Postgres, 2 => .Mysql, 3 => .Duckdb, _ => fail .Decode
+            }
+            let tag = r.u32_be() ?? fail sql.Error.Decode
+            let binary = match byte(mut r)? { 0 => false, 1 => true, _ => fail .Decode }
+            .Ext { dialect, tag, binary, bytes: read_blob(mut r)? }
+        },
+        _ => fail .Decode
+    }
+}
+
+priv fn put_rows(mut out: std.bytes.Bytes, rows: sql.Rows) fails { sql.Error } {
+    let width = rows.columns.len()
+    let n = rows.items.len()
+    if width > MAX_WIDTH || n > MAX_ROWS || width * n > MAX_CELLS { fail .Usage }
+    out.push_u32_be(width.to_u32())
+    out.push_u32_be(n.to_u32())
+    for name in rows.columns { put_bytes(mut out, name)? }
+    for row in rows.items {
+        if row.vals.len() != width { fail .Internal }
+        for val in row.vals { put_value(mut out, val)? }
+    }
+}
+
+priv fn read_rows(mut r: std.bytes.Reader) -> sql.Rows fails { sql.Error } {
+    let width = count(mut r, MAX_WIDTH)?
+    let n = count(mut r, MAX_ROWS)?
+    if n * width > MAX_CELLS || width * (n + 4) > r.remaining() { fail .Decode }
+    let columns = Vec.with_capacity<str>(width)
+    for _ in 0u64..width { columns.push(read_text(mut r)?) }
+    let items = Vec.with_capacity<sql.Record>(n)
+    for _ in 0u64..n {
+        let vals = Vec.with_capacity<sql.Val>(width)
+        for _ in 0u64..width { vals.push(read_value(mut r)?) }
+        items.push(.{ vals })
+    }
+    sql.Rows { columns, items }
+}
+
+priv fn put_error(mut out: std.bytes.Bytes, error: sql.Error) {
+    match error {
+        .Connection => out.push_byte(0),
+        .Busy => out.push_byte(1),
+        .Timeout => out.push_byte(2),
+        .UniqueViolation => out.push_byte(3),
+        .ForeignKeyViolation => out.push_byte(4),
+        .Constraint => out.push_byte(5),
+        .Syntax { at } => { out.push_byte(6); out.push_u64_be(at) },
+        .NotFound => out.push_byte(7),
+        .Decode => out.push_byte(8),
+        .Transaction => out.push_byte(9),
+        .MigrationMismatch { version } => { out.push_byte(10); out.push_u64_be(version.cast_unsigned()) },
+        .Usage => out.push_byte(11),
+        .Internal => out.push_byte(12)
+    }
+}
+
+priv fn read_error(mut r: std.bytes.Reader) -> sql.Error fails { sql.Error } {
+    match byte(mut r)? {
+        0 => .Connection, 1 => .Busy, 2 => .Timeout, 3 => .UniqueViolation,
+        4 => .ForeignKeyViolation, 5 => .Constraint, 6 => .Syntax { at: number(mut r)? },
+        7 => .NotFound, 8 => .Decode, 9 => .Transaction,
+        10 => .MigrationMismatch { version: number(mut r)?.cast_signed() },
+        11 => .Usage, 12 => .Internal, _ => fail .Decode
+    }
+}

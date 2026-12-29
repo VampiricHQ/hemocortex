@@ -4,7 +4,7 @@
 
 Build one relational engine from scratch in Blood. The first public prototype must support both a library embedded in a Vampiric app and a standalone database server. Both must recover committed data after a crash. The first test of that promise is a pair of likes that creates exactly one match.
 
-**Planning draft.** All 49 engineering tasks are open. The local package is a generated starter. The task files describe future work, including proposed paths, technical choices, commands and thresholds. There are no Hemocortex performance results yet.
+**Development in progress.** The library, loopback server, client, application traces and crash simulator are executable. The 49 cards specify the release criteria. See [verified work](#verified-work) for the subset with evidence. There are no comparative performance results yet.
 
 ## What to prove first
 
@@ -35,7 +35,7 @@ Each row identifies an outcome to review. Use the individual task’s **Requires
 
 ## Ownership and handoff
 
-These are proposed public GitHub names under `maplepreneur`. Each app owns its data, tests and installation. The existing projects keep their current responsibilities.
+These are public GitHub projects under `maplepreneur`. Each app owns its data, tests and installation. The existing projects keep their current responsibilities.
 
 | Repository | Deliverable | First task |
 | --- | --- | --- |

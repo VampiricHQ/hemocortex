@@ -1,0 +1,289 @@
+namespace hemocortex
+
+priv fn hc_result(move output: sql.Rows, changes: i64) -> sql.BatchOut {
+    if output.columns.is_empty() { return .Exec { changes } }
+    .Rows { rows: move output }
+}
+
+priv fn hc_default(col: HcColumn) -> sql.Val fails { sql.Error } {
+    if col.identity {
+        if col.next_id == 0 { fail .Constraint }
+        return .Int(col.next_id)
+    }
+    if col.fallback is .Some(v) { return v.clone() }
+    .Null
+}
+
+priv fn hc_advance(mut col: HcColumn, v: sql.Val) {
+    if col.identity && col.next_id != 0 && v is .Int(n) && n >= col.next_id {
+        col.next_id = if n == std.i64.MAX { 0 } else { n + 1 }
+    }
+}
+
+priv struct HcConflict {
+    keys: Vec<Vec<u64>>,
+    updates: Vec<HcAssignment> = [],
+    predicate: HcExpr = HcExpr {},
+}
+
+priv fn hc_conflict(mut p: HcParser, params: [sql.Val], t: HcTable) -> HcConflict fails { sql.Error } {
+    hc_need(mut p, "conflict")?
+    let targeted = hc_at(p, "(")
+    let keys = Vec.new<Vec<u64>>()
+    if targeted {
+        let target = hc_names(mut p)?
+        if !t.keys.contains(target) { fail .Constraint }
+        keys.push(hc_slots(t, target)?)
+    } else {
+        for key in t.keys { keys.push(hc_slots(t, key)?) }
+    }
+    hc_need(mut p, "do")?
+    if hc_take(mut p, "nothing") { return HcConflict { keys } }
+    if !targeted { fail hc_syntax(p) }
+    hc_need(mut p, "update")?
+    let fields = hc_fields(t, t.name)
+    for col in t.columns {
+        fields.push(HcField { name: col.name.clone(), source: "excluded", qualified_only: true })
+    }
+    let updates = hc_assignments(mut p, params, t, fields)?
+    let predicate = hc_where(mut p, params, fields)?
+    HcConflict { keys, updates, predicate }
+}
+
+priv fn hc_conflicting_row(t: HcTable, row: sql.Record, conflict: HcConflict) -> Option<u64> {
+    for key in conflict.keys {
+        for i in 0u64..t.rows.len() {
+            if hc_same_key(row, key, t.rows[i], key) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn hc_build_row(mut t: HcTable, supplied: [Option<sql.Val>]) -> sql.Record fails { sql.Error } {
+    let vals = Vec.new<sql.Val>()
+    for i in 0u64..t.columns.len() {
+        let v = if supplied[i] is .Some(value) { value.clone() } else { hc_default(t.columns[i])? }
+        let checked = hc_value(t.columns[i], v)?
+        hc_advance(mut t.columns[i], checked)
+        vals.push(move checked)
+    }
+    sql.Record { vals }
+}
+
+priv fn hc_update_row(mut t: HcTable, updates: [HcAssignment], row: sql.Record, mut next: sql.Record) fails { sql.Error } {
+    // All assignments read the same pre-update row.
+    for update in updates {
+        let i = update.slot
+        let v = if update.expr.steps.is_empty() { hc_default(t.columns[i])? }
+                else { hc_eval(update.expr, row)? }
+        next.vals[i] = hc_value(t.columns[i], v)?
+        hc_advance(mut t.columns[i], next.vals[i])
+    }
+}
+
+priv fn hc_insert(mut db: Catalog, mut p: HcParser, params: [sql.Val], kind: sql.BatchKind) -> sql.BatchOut fails { sql.Error } {
+    hc_need(mut p, "into")?
+    let name = hc_name(mut p)?
+    let id = hc_table(db, name)?
+    let fields = hc_fields(db.tables[id], name)
+    let slots = Vec.new<u64>()
+    if hc_at(p, "(") {
+        slots = hc_slots(db.tables[id], hc_names(mut p)?)?
+    } else {
+        for i in 0u64..fields.len() { slots.push(i) }
+    }
+    let defaults = hc_take(mut p, "default")
+    hc_need(mut p, "values")?
+    let pending = Vec.new<Vec<Option<sql.Val>>>()
+    loop {
+        if (pending.len() + 1) * fields.len() > 524_288 { fail .Usage }
+        let supplied = Vec.filled<Option<sql.Val>>(fields.len(), .None)
+        if !defaults {
+            hc_need(mut p, "(")?
+            for j in 0u64..slots.len() {
+                if j != 0 { hc_need(mut p, ",")? }
+                if !hc_take(mut p, "default") {
+                    let expr = hc_bound_expr(mut p, params, [])?
+                    supplied[slots[j]] = .Some(hc_eval(expr, sql.Record { vals: [] })?)
+                }
+            }
+            hc_need(mut p, ")")?
+        }
+        pending.push(move supplied)
+        if defaults || !hc_take(mut p, ",") { break }
+    }
+    let conflict: Option<HcConflict> = if hc_take(mut p, "on") {
+        .Some(hc_conflict(mut p, params, db.tables[id])?)
+    } else { .None }
+    let items = hc_returning(mut p, params, fields, kind)?
+    let output = sql.Rows { columns: hc_columns(items), items: [] }
+    let changes = 0i64
+    let first = db.tables[id].rows.len()
+    let touched = Vec.new<u64>()
+    let bytes = 0u64
+    for values in move pending {
+        let row = hc_build_row(mut db.tables[id], values)?
+        hc_charge_row(mut bytes, row.vals)?
+        hc_check_row(db.tables[id], row)?
+        if conflict is .Some(rule) && hc_conflicting_row(db.tables[id], row, rule) is .Some(index) {
+            if rule.updates.is_empty() { continue }
+            let joined = db.tables[id].rows[index].clone()
+            for v in move row.vals { joined.vals.push(move v) }
+            if !hc_matches(rule.predicate, joined)? { continue }
+            if touched.contains(index) { fail .Constraint }
+            let next = db.tables[id].rows[index].clone()
+            hc_update_row(mut db.tables[id], rule.updates, joined, mut next)?
+            hc_check_row(db.tables[id], next)?
+            hc_charge_row(mut bytes, next.vals)?
+            hc_emit(mut output, items, next, mut bytes)?
+            db.tables[id].rows[index] = move next
+            touched.push(index)
+            first = 0
+        } else {
+            hc_emit(mut output, items, row, mut bytes)?
+            if conflict.is_some() { touched.push(db.tables[id].rows.len()) }
+            db.tables[id].rows.push(move row)
+        }
+        changes += 1
+    }
+    let t = db.tables[id]
+    hc_unique(t, first)?
+    if !t.refs.is_empty() || first == 0 { hc_references(db, name)? }
+    hc_result(move output, changes)
+}
+
+priv struct HcAssignment {
+    slot: u64,
+    expr: HcExpr,
+}
+
+priv fn hc_assignments(mut p: HcParser, params: [sql.Val], t: HcTable, fields: [HcField]) -> Vec<HcAssignment> fails { sql.Error } {
+    let assignments = Vec.new<HcAssignment>()
+    hc_need(mut p, "set")?
+    loop {
+        let slot = hc_column(t, hc_name(mut p)?)?
+        for other in assignments {
+            if other.slot == slot { fail .Constraint }
+        }
+        hc_need(mut p, "=")?
+        let expr = if hc_take(mut p, "default") { HcExpr {} } else { hc_bound_expr(mut p, params, fields)? }
+        assignments.push(HcAssignment { slot, expr })
+        if !hc_take(mut p, ",") { break }
+    }
+    assignments
+}
+
+priv struct Removed {
+    table: u64
+    rows: Vec<sql.Record>
+}
+
+// Process only references to rows actually removed by this statement.
+// A row leaves its table before entering the work list, even for cycles.
+priv fn hc_cascade(mut db: Catalog, root: u64, move removed: Vec<sql.Record>) fails { sql.Error } {
+    if removed.is_empty() { return }
+    let work = Vec.new<Removed>()
+    let changed = Vec.new<u64>()
+    work.push(Removed { table: root, rows: move removed })
+    while !work.is_empty() {
+        let batch = work.pop() ?? fail sql.Error.Internal
+        let parent = batch.table
+        if !changed.contains(parent) { changed.push(parent) }
+        for child in 0u64..db.tables.len() {
+            for k in 0u64..db.tables[child].refs.len() {
+                let fk = db.tables[child].refs[k]
+                if !fk.cascade || fk.parent != db.tables[parent].name { continue }
+                let left = hc_slots(db.tables[child], fk.local)?
+                let remote = if fk.remote.is_empty() { db.tables[parent].primary.clone() } else { fk.remote.clone() }
+                let right = hc_slots(db.tables[parent], remote)?
+                let rows = std.mem.take(mut db.tables[child].rows)
+                let gone = Vec.new<sql.Record>()
+                for row in move rows {
+                    let matched = for old in batch.rows {
+                        if hc_same_key(row, left, old, right) { break true }
+                    } else { false }
+                    if matched { gone.push(move row) } else { db.tables[child].rows.push(move row) }
+                }
+                if !gone.is_empty() { work.push(Removed { table: child, rows: move gone }) }
+            }
+        }
+    }
+    // A restricted edge anywhere in the affected graph aborts the statement.
+    for id in changed { hc_references(db, db.tables[id].name)? }
+}
+
+priv fn hc_change(mut db: Catalog, mut p: HcParser, params: [sql.Val], kind: sql.BatchKind, deleting: bool) -> sql.BatchOut fails { sql.Error } {
+    if deleting { hc_need(mut p, "from")? }
+    let name = hc_name(mut p)?
+    let id = hc_table(db, name)?
+    let fields = hc_fields(db.tables[id], hc_alias(mut p, name)?)
+    let updates = if deleting { Vec.new<HcAssignment>() }
+                  else { hc_assignments(mut p, params, db.tables[id], fields)? }
+    let predicate = hc_where(mut p, params, fields)?
+    let items = hc_returning(mut p, params, fields, kind)?
+    let output = sql.Rows { columns: hc_columns(items), items: [] }
+    let changes = 0i64
+    let kept = Vec.new<sql.Record>()
+    let bytes = 0u64
+    let removed = Vec.new<sql.Record>()
+    let old = std.mem.take(mut db.tables[id].rows)
+    for row in move old {
+        if !hc_matches(predicate, row)? {
+            kept.push(move row)
+            continue
+        }
+        changes += 1
+        if deleting {
+            hc_emit(mut output, items, row, mut bytes)?
+            removed.push(move row)
+            continue
+        }
+        let next = row.clone()
+        hc_update_row(mut db.tables[id], updates, row, mut next)?
+        hc_check_row(db.tables[id], next)?
+        hc_charge_row(mut bytes, next.vals)?
+        hc_emit(mut output, items, next, mut bytes)?
+        kept.push(move next)
+    }
+    db.tables[id].rows = move kept
+    if deleting { hc_cascade(mut db, id, move removed)? }
+    else {
+        hc_unique(db.tables[id], 0)?
+        hc_references(db, name)?
+    }
+    hc_result(move output, changes)
+}
+
+/// Execute one statement against the caller's working snapshot. The caller
+/// discards that snapshot on any error. Query never enters a write path.
+pub fn evaluate(mut db: Catalog, kind: sql.BatchKind, statement: str, params: [sql.Val]) -> sql.BatchOut fails { sql.Error } {
+    for v in params {
+        if v is .Ext { .. } { fail .Usage }
+        if v is .Real(n) && !n.is_finite() { fail .Constraint }
+    }
+    let p = hc_lex(statement, params.len())?
+    if p.tokens[p.pos].kind == .End { fail hc_syntax(p) }
+    let bind_bytes = 0u64
+    for token in p.tokens {
+        if token.kind == .Bind { hc_charge(mut bind_bytes, params[token.slot])? }
+    }
+    if hc_take(mut p, "select") {
+        if kind != .Query { fail .Usage }
+        return hc_select(db, mut p, params)?
+    }
+    if kind == .Query { fail .Usage }
+    if hc_take(mut p, "create") {
+        if kind != .Exec || !params.is_empty() { fail .Usage }
+        hc_create(mut db, mut p)?
+        return .Exec { changes: 0 }
+    }
+    if hc_take(mut p, "alter") {
+        if kind != .Exec || !params.is_empty() { fail .Usage }
+        hc_add_column(mut db, mut p)?
+        return .Exec { changes: 0 }
+    }
+    if hc_take(mut p, "insert") { return hc_insert(mut db, mut p, params, kind)? }
+    if hc_take(mut p, "update") { return hc_change(mut db, mut p, params, kind, false)? }
+    if hc_take(mut p, "delete") { return hc_change(mut db, mut p, params, kind, true)? }
+    fail hc_syntax(p)
+}

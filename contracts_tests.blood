@@ -1,0 +1,110 @@
+namespace hemocortex
+
+// These checks use the public sql.Db surface. Use the same checks after
+// reopening so that replay cannot silently change the committed result.
+priv fn create_people() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+        CREATE TABLE likes (id INTEGER PRIMARY KEY, person_id INTEGER NOT NULL REFERENCES people(id));
+        INSERT INTO people (id, name) VALUES (11, 'Mira');
+        INSERT INTO people (id, name) VALUES (22, 'Sol')")?
+}
+
+test "bound values survive reopening and rejected statements change nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("people.hcx")?
+        let title = "Ren's $$1; lumière"
+        provide { Open(path) } {
+            create_people()?
+            assert sql"INSERT INTO people (id, name) VALUES (33, $title)".exec()? == 1
+            assert (try sql"INSERT INTO people (id, name) VALUES (44, $title)".exec()) is .Err(.UniqueViolation)
+            assert (try sql"INSERT INTO likes (id, person_id) VALUES (1, 99)".exec()) is .Err(.ForeignKeyViolation)
+            assert (try sql.exec_script("DELETE FROM people WHERE id=22; INSERT INTO people (id, name) VALUES (11, 'X')")) is .Err(_)
+        }
+        provide { Open(path) } {
+            assert sql"SELECT COUNT(*) FROM people".scalar<i64>()? == 3
+            assert sql"SELECT name FROM people WHERE id=33".scalar<str>()? == title
+            assert sql"SELECT COUNT(*) FROM likes".scalar<i64>()? == 0
+        }
+    }
+}
+
+test "an old snapshot does not see a concurrent commit or overwrite it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("concurrent.hcx")?
+        provide { Open(path) } {
+            create_people()?
+            let a = sql.Db.begin(.Deferred)?
+            let b = sql.Db.begin(.Deferred)?
+            let _ = sql.Db.run(.In(a), .Exec, "INSERT INTO likes (id, person_id) VALUES (1,11)", [], 0)?
+            let _ = sql.Db.run(.In(b), .Exec, "INSERT INTO likes (id, person_id) VALUES (2,22)", [], 0)?
+            assert sql"SELECT COUNT(*) FROM likes".scalar<i64>()? == 0
+            sql.Db.commit(a)?
+            let .Rows { rows } = sql.Db.run(.In(b), .Query, "SELECT COUNT(*) FROM likes", [], 0)? else { fail sql.Error.Internal }
+            assert rows.items[0].vals[0] == .Int(1)
+            assert (try sql.Db.commit(b)) is .Err(.Busy)
+            sql.Db.rollback(b)?
+            assert sql"SELECT person_id FROM likes".scalar<i64>()? == 11
+        }
+    }
+}
+
+test "savepoint rollback restores rows and journal bytes, outer rollback removes a release" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("nested.hcx")?
+        provide { Open(path) } {
+            create_people()?
+            let a = sql.Db.begin(.Immediate)?
+            let _ = sql.Db.run(.In(a), .Exec, "INSERT INTO likes (id, person_id) VALUES (1,11)", [], 0)?
+            sql.Db.run_savepoint(a, .Save, 1)?
+            let _ = sql.Db.run(.In(a), .Exec, "INSERT INTO likes (id, person_id) VALUES (2,22)", [], 0)?
+            sql.Db.run_savepoint(a, .Rollback, 1)?
+            sql.Db.run_savepoint(a, .Release, 1)?
+            sql.Db.commit(a)?
+            let b = sql.Db.begin(.Immediate)?
+            sql.Db.run_savepoint(b, .Save, 2)?
+            let _ = sql.Db.run(.In(b), .Exec, "DELETE FROM likes", [], 0)?
+            sql.Db.run_savepoint(b, .Release, 2)?
+            sql.Db.rollback(b)?
+            let c = sql.Db.begin(.ReadOnly)?
+            assert (try sql.Db.run(.In(c), .Exec, "DELETE FROM likes", [], 0)) is .Err(.Usage)
+            sql.Db.commit(c)?
+        }
+        provide { Open(path) } {
+            assert sql"SELECT COUNT(*) FROM likes".scalar<i64>()? == 1
+            assert sql"SELECT person_id FROM likes".scalar<i64>()? == 11
+        }
+    }
+}
+
+test "cascading deletes handle composite and recursive references and roll back on restriction" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("boards.hcx")?
+        provide { Open(path) } {
+            sql.exec_script("CREATE TABLE boards (id INTEGER PRIMARY KEY);
+                CREATE TABLE replies (board INTEGER REFERENCES boards(id) ON DELETE CASCADE, id INTEGER, parent INTEGER,
+                    PRIMARY KEY (board,id), FOREIGN KEY (board,parent) REFERENCES replies(board,id) ON DELETE CASCADE);
+                CREATE TABLE pins (board INTEGER, reply INTEGER, FOREIGN KEY (board,reply) REFERENCES replies(board,id));
+                INSERT INTO boards VALUES (1), (2);
+                INSERT INTO replies VALUES (1,7,NULL), (1,8,7), (1,9,8), (2,7,NULL), (2,8,7);
+                INSERT INTO pins VALUES (1,9)")?
+            assert (try sql"DELETE FROM boards WHERE id=1".exec()) is .Err(.ForeignKeyViolation)
+            assert sql"SELECT COUNT(*) FROM replies".scalar<i64>()? == 5
+            assert sql"DELETE FROM pins".exec()? == 1
+            assert sql"DELETE FROM replies WHERE board=1 AND id=7".exec()? == 1
+            assert sql"SELECT COUNT(*) FROM replies".scalar<i64>()? == 2
+            assert sql"DELETE FROM boards WHERE id=2".exec()? == 1
+        }
+        provide { Open(path) } {
+            assert sql"SELECT COUNT(*) FROM replies".scalar<i64>()? == 0
+            assert sql"SELECT id FROM boards".scalar<i64>()? == 1
+        }
+    }
+}

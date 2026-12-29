@@ -1,0 +1,242 @@
+namespace hc_server
+
+priv fn ready(mut child: std.sys.IoChild) -> u16 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail std.sys.io(.TimedOut, "server readiness") }
+        let n = child.read_stdout_within(mut data, deadline - now)?
+        if n == 0 || data.len() > 512 { fail std.sys.io(.Invalid, "server readiness") }
+        if data.byte(data.len() - 1) == 10 { break }
+    }
+    let line = data.to_str() ?? fail std.sys.io(.Invalid, "server greeting")
+    let parts = std.text.split(line.trim(), " ")
+    if parts.len() != 4 || parts[0] != "READY" || parts[2] != hemocortex.version() || parts[3] != "${child.pid()}" {
+        fail std.sys.io(.Invalid, "server identity")
+    }
+    let endpoint = std.text.split(parts[1], ":")
+    if endpoint.len() != 2 || endpoint[0] != "127.0.0.1" { fail std.sys.io(.Invalid, "listener") }
+    std.num.parse_u16(endpoint[1]) ?? fail std.sys.io(.Invalid, "port")
+}
+
+priv fn count_entries() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM entries".scalar<i64>()?
+}
+
+priv fn insert_entry(tx: u64, id: i64) needs { sql.Db } fails { sql.Error } {
+    let out = sql.Db.run(.In(tx), .Exec, "INSERT INTO entries (id, label) VALUES ($$1, $$2)",
+        [.Int(id), .Text("Ren's $$1; lumière")], 0)?
+    if out != (.Exec { changes: 1 }) { fail .Internal }
+}
+
+priv fn verify_other_client(port: u16, owner: u64, before: i64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    provide { hc_client.Open(port) } {
+        if (try sql.Db.commit(owner)) != .Err(.Transaction) { fail .Internal }
+        if count_entries()? != before { fail .Internal }
+    }
+}
+
+test "release server shares durable commits, scopes handles and rolls back disconnected sessions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("transport.hcx")?
+        let exe = dir.join("hc_server")?
+        let build = std.sys.command("blood")
+        build.args = ["build", "hc_server.main", "--release", "--slot", "hc-loopback", "-o", exe.clone()]
+        build.timeout_ns = 180_000_000_000
+        let result = std.sys.Process.run_status(build)?
+        std.r#test.assert_eq(result.stderr, result.status, .Code(0))
+
+        let probe = std.sys.command(exe)
+        probe.args = ["--version"]
+        probe.timeout_ns = 3_000_000_000
+        assert std.sys.Process.run_status(probe)?.stdout == "hemocortex ${hemocortex.version()}\n"
+
+        let before = 0i64
+        provide { hemocortex.Open(path) } {
+            sql.exec_script("CREATE TABLE entries (id INTEGER PRIMARY KEY, label TEXT NOT NULL)")?
+            before = count_entries()?
+            assert before == 0
+            relational_trace()?
+            probe.args = [path.clone(), "0"]
+            let blocked = std.sys.Process.run_status(probe)?
+            assert blocked.status == .Code(1) && blocked.stdout.is_empty()
+        }
+
+        let cmd = std.sys.command(exe)
+        cmd.args = [path.clone(), "0"]
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer child.abort()
+        let port = ready(mut child)?
+        let identity = hc_client.identity(port)?
+        assert identity.pid == child.pid() && identity.version == hemocortex.version()
+        bad_version(port)?
+        fill_listener(port)?
+
+        // A peer blocked in its first header cannot block a second peer.
+        let slow = std.sys.Net.connect(hc_client.wire.loopback(port), .Some(.{ sec: 1, nsec: 0 }))?
+        defer std.sys.Net.close_quiet(move slow)
+        std.sys.Net.send(slow, b"H")?
+        provide { hc_client.Open(port) } {
+            assert sql.Db.dialect() == .Postgres
+            relational_trace()?
+            assert count_entries()? == before
+            let a = sql.Db.begin(.Immediate)?
+            assert (try sql.Db.begin(.Deferred)) is .Err(.Transaction)
+            insert_entry(a, 9_007_199_254_740_993)?
+            sql.Db.run_savepoint(a, .Save, 1)?
+            insert_entry(a, 2)?
+            sql.Db.run_savepoint(a, .Rollback, 1)?
+            sql.Db.run_savepoint(a, .Release, 1)?
+            verify_other_client(port, a, before)?
+            sql.Db.commit(a)?
+            assert (try sql.Db.commit(a)) is .Err(.Transaction)
+            assert count_entries()? == before + 1
+            let stale = sql.Db.begin(.Deferred)?
+            let _ = sql.Db.run(.In(stale), .Exec, "UPDATE entries SET label = $$1", [.Text("stale")], 0)?
+            competing_write(port)?
+            assert (try sql.Db.commit(stale)) is .Err(.Busy)
+            sql.Db.rollback(stale)?
+            assert sql"SELECT label FROM entries".scalar<str>()? == "winner"
+            let b = sql.Db.begin(.Immediate)?
+            insert_entry(b, 3)?
+            sql.Db.rollback(b)?
+            let c = sql.Db.begin(.ReadOnly)?
+            assert (try insert_entry(c, 4)) is .Err(.Usage)
+            sql.Db.rollback(c)?
+            let unfinished = sql.Db.begin(.Immediate)?
+            insert_entry(unfinished, 5)?
+        }
+        provide { hc_client.Open(port) } {
+            assert count_entries()? == before + 1
+            drop_session(port, false)?
+            assert count_entries()? == before + 1
+            drop_session(port, true)?
+            assert count_entries()? == before + 2
+            let id = sql.Db.begin(.Immediate)?
+            insert_entry(id, 6)?
+            std.sys.Process.kill(child.pid().to_u64(), std.os.SIGTERM)?
+            assert child.wait_within(3_000_000_000)? == .Some(.Code(0))
+            // No reply to COMMIT must never cause a replay.
+            assert (try sql.Db.commit(id)) is .Err(.Connection)
+        }
+        let restarted = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer restarted.abort()
+        let again = ready(mut restarted)?
+        provide { hc_client.Open(again) } {
+            assert count_entries()? == before + 2
+            let id = sql.Db.begin(.Immediate)?
+            insert_entry(id, 8)?
+            std.sys.Process.kill(restarted.pid().to_u64(), std.sys.SIGKILL)?
+            assert restarted.wait_within(3_000_000_000)? is .Some(.Signal { number: 9 })
+        }
+        provide { hemocortex.Open(path) } {
+            assert count_entries()? == before + 2
+        }
+    }
+}
+
+// A small raw client can deliberately drop a connection at a boundary where
+// a well-behaved provider would send Close or read the result.
+priv fn wait_bytes(fd: std.os.Fd, need: u64) needs { std.sys.Net, std.sys.Clock } fails { sql.Error } {
+    let started = std.sys.Clock.now()
+    while (std.sys.Net.readable(fd) ?? fail sql.Error.Connection) < need {
+        if std.sys.Clock.now() - started >= 2_000_000_000 { fail .Timeout }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn read_answer(fd: std.os.Fd, id: u64) -> hc_client.wire.Reply
+    needs { std.sys.Net, std.sys.Clock } fails { sql.Error } {
+    let buf = std.bytes.Bytes.new()
+    let target = hc_client.wire.HEADER
+    while buf.len() < target {
+        let n = target - buf.len()
+        wait_bytes(fd, n)?
+        if (std.sys.Net.recv_upto(fd, mut buf, n) ?? fail sql.Error.Connection) == 0 { fail .Connection }
+        if buf.len() == hc_client.wire.HEADER { target = hc_client.wire.frame_size(buf)? }
+    }
+    hc_client.wire.decode_reply(buf, id)?
+}
+
+priv fn drop_session(port: u16, commit: bool)
+    needs { std.sys.Net, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    let fd = std.sys.Net.connect(hc_client.wire.loopback(port), .Some(.{ sec: 1, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    let hello = hc_client.wire.request(1, .Hello)?
+    std.sys.Net.send(fd, hello.view_range(0, 3))?
+    std.sys.Net.send(fd, hello.view_range(3, hello.len()))?
+    if !(read_answer(fd, 1)? is .Hello { .. }) { fail sql.Error.Decode }
+    std.sys.Net.send(fd, hc_client.wire.request(2, .Begin(.Immediate))?)?
+    let .Began(id) = read_answer(fd, 2)? else { fail sql.Error.Transaction }
+    std.sys.Net.send(fd, hc_client.wire.run_frame(3, .In(id), .Exec,
+        "INSERT INTO entries (id, label) VALUES ($$1, $$2)", [.Int(7), .Text("lost reply")])?)?
+    if !(read_answer(fd, 3)? is .Output(.Exec { changes: 1 })) { fail sql.Error.Internal }
+    if commit {
+        std.sys.Net.send(fd, hc_client.wire.request(4, .Commit(id))?)?
+        // Drop before consuming even the first byte of the pending reply.
+        wait_bytes(fd, hc_client.wire.HEADER)?
+    }
+}
+
+priv fn bad_version(port: u16) needs { std.sys.Net, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    let fd = std.sys.Net.connect(hc_client.wire.loopback(port), .Some(.{ sec: 1, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    let first = hc_client.wire.request(1, .Hello)?
+    first.put_u32_be(0, hc_client.wire.MAGIC + 1)
+    std.sys.Net.send(fd, first.view_range(0, hc_client.wire.HEADER))?
+    if read_answer(fd, 1)? != .Error(.Usage) { fail sql.Error.Decode }
+}
+
+priv fn fill_listener(port: u16) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
+    let peers = Vec.new<std.os.Fd>()
+    defer { for fd in move peers { std.sys.Net.close_quiet(move fd) } }
+    let timeout = std.os.Timespec { sec: 1, nsec: 0 }
+    for _ in 0u64..LIMIT {
+        peers.push(std.sys.Net.connect(hc_client.wire.loopback(port), .Some(timeout))?)
+    }
+    let extra = std.sys.Net.connect(hc_client.wire.loopback(port), .Some(timeout))?
+    defer std.sys.Net.close_quiet(move extra)
+    if read_answer(extra, 1)? != .Error(.Busy) { fail sql.Error.Internal }
+}
+
+// Run exactly the same typed trace through both providers. Roll back the
+// schema too, so the second pass starts from the same committed catalog.
+priv fn relational_trace() needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    let id = sql.Db.begin(.Deferred)?
+    let tx = sql.TxScope.In(id)
+    let _ = sql.Db.run(tx, .Exec,
+        "CREATE TABLE notes (id BIGINT PRIMARY KEY, title TEXT UNIQUE, live BOOLEAN, body BYTEA, label TEXT)", [], 0)?
+    let _ = sql.Db.run(tx, .Exec,
+        "CREATE TABLE marks (id INTEGER PRIMARY KEY, note_id BIGINT REFERENCES notes(id))", [], 0)?
+    let key = 9_007_199_254_740_993i64
+    let args: Vec<sql.Val> = [.Int(key), .Text("O'Brien $$1 · snow; 終"), .Bool(true), .Bytes([0, 255]), .Null]
+    let insert = "INSERT INTO notes (id, title, live, body, label) VALUES ($$1, $$2, $$3, $$4, $$5)"
+    let .Rows { rows } = sql.Db.run(tx, .Returning, "$insert RETURNING id, title, live, body, label",
+        args.view_of(), 0)? else { fail sql.Error.Internal }
+    assert rows.columns == ["id", "title", "live", "body", "label"]
+    assert rows.items.len() == 1 && rows.items[0].vals == args
+    assert (try sql.Db.run(tx, .Exec, insert, args.view_of(), 0)) is .Err(.UniqueViolation)
+    let mark = "INSERT INTO marks (id, note_id) VALUES (1, $$1)"
+    assert (try sql.Db.run(tx, .Exec, mark, [.Int(42)], 0)) is .Err(.ForeignKeyViolation)
+    assert sql.Db.run(tx, .Exec, mark, [.Int(key)], 0)? == (.Exec { changes: 1 })
+    assert sql.Db.run(tx, .Exec, "UPDATE notes SET label = $$1 WHERE id = $$2",
+        [.Text("changed"), .Int(key)], 0)? == (.Exec { changes: 1 })
+    let lookup = "SELECT n.label, m.id FROM notes n JOIN marks m ON m.note_id = n.id WHERE n.id = $$1"
+    let .Rows { rows: joined } = sql.Db.run(tx, .Query, lookup, [.Int(key)], 0)? else { fail sql.Error.Internal }
+    assert joined.items.len() == 1 && joined.items[0].vals == [.Text("changed"), .Int(1)]
+    assert sql.Db.run(tx, .Exec, "DELETE FROM marks", [], 0)? == (.Exec { changes: 1 })
+    sql.Db.rollback(id)?
+}
+
+priv fn competing_write(port: u16) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { sql.Error } {
+    provide { hc_client.Open(port) } {
+        let id = sql.Db.begin(.Deferred)?
+        let _ = sql.Db.run(.In(id), .Exec, "UPDATE entries SET label = $$1", [.Text("winner")], 0)?
+        sql.Db.commit(id)?
+    }
+}

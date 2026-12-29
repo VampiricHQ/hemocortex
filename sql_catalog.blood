@@ -1,0 +1,364 @@
+namespace hemocortex
+
+/// An owned snapshot. All schema, identity counters and records clone together.
+pub struct Catalog {
+    tables: Vec<HcTable>,
+    indexes: Vec<HcIndex>,
+}
+
+// Store the definition even when queries use the reference scan path.
+priv struct HcIndex {
+    name: str,
+    table: str,
+    columns: Vec<str>,
+    unique: bool,
+}
+
+pub fn empty_catalog() -> Catalog { Catalog { tables: [], indexes: [] } }
+
+// Account for variable-sized payloads as well as the value slots. The
+// scan executor refuses an oversized intermediate instead of truncating it.
+priv fn hc_charge(mut bytes: u64, value: sql.Val) fails { sql.Error } {
+    let payload = match value {
+        .Text(s) => s.len(),
+        .Bytes(b) => b.len(),
+        _ => 0u64,
+    }
+    bytes += 64 + payload
+    if bytes > 32 * 1024 * 1024 { fail .Usage }
+}
+
+priv fn hc_charge_row(mut bytes: u64, vals: [sql.Val]) fails { sql.Error } {
+    for value in vals { hc_charge(mut bytes, value)? }
+}
+
+@derive(Copy, Eq)
+priv enum HcType { Integer, Text, Bool, Real, Bytes }
+
+priv struct HcColumn {
+    name: str,
+    kind: HcType,
+    required: bool = false,
+    identity: bool = false,
+    next_id: i64 = 1,
+    fallback: Option<sql.Val> = .None,
+    bit: bool = false,
+}
+
+priv struct HcReference {
+    local: Vec<str>,
+    parent: str,
+    remote: Vec<str>,
+    cascade: bool,
+}
+
+priv struct HcTable {
+    name: str,
+    columns: Vec<HcColumn> = [],
+    primary: Vec<str> = [],
+    keys: Vec<Vec<str>> = [],
+    refs: Vec<HcReference> = [],
+    checks: Vec<HcExpr> = [],
+    rows: Vec<sql.Record> = [],
+}
+
+priv fn hc_table(db: Catalog, name: str) -> u64 fails { sql.Error } {
+    for i in 0u64..db.tables.len() {
+        if db.tables[i].name == name { return i }
+    }
+    fail .NotFound
+}
+
+priv fn hc_column(t: HcTable, name: str) -> u64 fails { sql.Error } {
+    for i in 0u64..t.columns.len() {
+        if t.columns[i].name == name { return i }
+    }
+    fail .NotFound
+}
+
+priv fn hc_slots(t: HcTable, names: [str]) -> Vec<u64> fails { sql.Error } {
+    let slots = Vec.new<u64>()
+    for name in names { slots.push(hc_column(t, name)?) }
+    slots
+}
+
+priv fn hc_names(mut p: HcParser) -> Vec<str> fails { sql.Error } {
+    hc_need(mut p, "(")?
+    let names = Vec.new<str>()
+    loop {
+        let name = hc_name(mut p)?
+        if names.contains(name) { fail .Constraint }
+        names.push(move name)
+        if !hc_take(mut p, ",") { break }
+    }
+    hc_need(mut p, ")")?
+    names
+}
+
+priv fn hc_primary(mut t: HcTable, move names: Vec<str>) fails { sql.Error } {
+    if !t.primary.is_empty() { fail .Constraint }
+    t.primary = move names
+}
+
+priv fn hc_reference(mut p: HcParser, move local: Vec<str>) -> HcReference fails { sql.Error } {
+    let parent = hc_name(mut p)?
+    let remote = if hc_at(p, "(") { hc_names(mut p)? } else { Vec.new<str>() }
+    let cascade = false
+    if hc_take(mut p, "on") {
+        hc_need(mut p, "delete")?
+        cascade = hc_take(mut p, "cascade")
+        if !cascade && !hc_take(mut p, "restrict") {
+            hc_need(mut p, "no")?
+            hc_need(mut p, "action")?
+        }
+    }
+    HcReference { local, parent, remote, cascade }
+}
+
+priv fn hc_value(col: HcColumn, v: sql.Val) -> sql.Val fails { sql.Error } {
+    if v is .Null {
+        if col.required { fail .Constraint }
+        return .Null
+    }
+    if col.bit {
+        if v is .Bool(_) { return v.clone() }
+        if v is .Int(n) {
+            if n == 0 || n == 1 { return .Bool(n == 1) }
+        }
+        fail .Constraint
+    }
+    match (col.kind, v) {
+        (.Integer, .Int(_)) | (.Text, .Text(_)) | (.Bool, .Bool(_)) | (.Bytes, .Bytes(_)) => v.clone(),
+        (.Real, .Real(n)) if n.is_finite() => v.clone(),
+        (.Real, .Int(n)) => .Real(n.to_f64()),
+        _ => fail .Constraint,
+    }
+}
+
+priv fn hc_check_expr(mut p: HcParser) -> HcExpr fails { sql.Error } {
+    hc_need(mut p, "(")?
+    let expr = hc_expr(mut p, [])?
+    hc_need(mut p, ")")?
+    expr
+}
+
+priv fn hc_column_def(mut p: HcParser, mut t: HcTable) fails { sql.Error } {
+    if t.columns.len() >= 512 { fail .Usage }
+    let name = hc_name(mut p)?
+    if (try hc_column(t, name)) is .Ok(_) { fail .Constraint }
+    let ty = hc_name(mut p)?
+    let kind: HcType = match ty {
+        "integer" | "int" | "bigint" | "serial" | "bigserial" => .Integer,
+        "text" | "varchar" => .Text,
+        "bool" | "boolean" => .Bool,
+        "real" | "float" | "float8" => .Real,
+        "blob" | "bytea" => .Bytes,
+        _ => fail hc_syntax(p),
+    }
+    let col = HcColumn { name: name.clone(), kind, identity: ty == "serial" || ty == "bigserial" }
+    loop {
+        if hc_take(mut p, "primary") {
+            hc_need(mut p, "key")?
+            hc_primary(mut t, [name.clone()])?
+        } else if hc_take(mut p, "unique") {
+            t.keys.push([name.clone()])
+        } else if hc_take(mut p, "not") {
+            hc_need(mut p, "null")?
+            col.required = true
+        } else if hc_take(mut p, "null") {
+            if col.required { fail .Constraint }
+        } else if hc_take(mut p, "default") {
+            if col.fallback.is_some() || p.tokens[p.pos].kind == .Bind { fail .Constraint }
+            col.fallback = .Some(hc_literal(mut p, [])?)
+        } else if hc_take(mut p, "generated") {
+            hc_need(mut p, "by")?
+            hc_need(mut p, "default")?
+            hc_need(mut p, "as")?
+            hc_need(mut p, "identity")?
+            col.identity = true
+        } else if hc_take(mut p, "autoincrement") {
+            col.identity = true
+        } else if hc_take(mut p, "references") {
+            t.refs.push(hc_reference(mut p, [name.clone()])?)
+        } else if hc_take(mut p, "check") {
+            let check = hc_check_expr(mut p)?
+            // The adapter binds booleans to this INTEGER domain.
+            let boolean_domain: Vec<HcStep> = [
+                .Field { source: "", name: name.clone() }, .Literal(.Int(0)), .Literal(.Int(1)), .In(2),
+            ]
+            if kind == .Integer && check.steps == boolean_domain { col.bit = true }
+            else { t.checks.push(move check) }
+        } else { break }
+    }
+    if col.identity && (kind != .Integer || col.bit || col.fallback.is_some()) { fail .Constraint }
+    if col.identity { col.required = true }
+    if col.fallback is .Some(v) { let _ = hc_value(col, v)? }
+    t.columns.push(move col)
+}
+
+priv fn hc_table_def(mut p: HcParser) -> HcTable fails { sql.Error } {
+    let t = HcTable { name: hc_name(mut p)? }
+    hc_need(mut p, "(")?
+    loop {
+        if hc_take(mut p, "constraint") { let _ = hc_name(mut p)? }
+        if hc_take(mut p, "primary") {
+            hc_need(mut p, "key")?
+            hc_primary(mut t, hc_names(mut p)?)?
+        } else if hc_take(mut p, "unique") {
+            t.keys.push(hc_names(mut p)?)
+        } else if hc_take(mut p, "check") {
+            t.checks.push(hc_check_expr(mut p)?)
+        } else if hc_take(mut p, "foreign") {
+            hc_need(mut p, "key")?
+            let names = hc_names(mut p)?
+            hc_need(mut p, "references")?
+            t.refs.push(hc_reference(mut p, move names)?)
+        } else {
+            hc_column_def(mut p, mut t)?
+        }
+        if !hc_take(mut p, ",") { break }
+    }
+    hc_need(mut p, ")")?
+    if t.columns.is_empty() { fail .Constraint }
+    if !t.primary.is_empty() {
+        for i in hc_slots(t, t.primary)? {
+            t.columns[i].required = true
+            if t.primary.len() == 1 && t.columns[i].kind == .Integer &&
+               !t.columns[i].bit && t.columns[i].fallback.is_none() {
+                t.columns[i].identity = true
+            }
+        }
+        t.keys.push(t.primary.clone())
+    }
+    for key in t.keys { let _ = hc_slots(t, key)? }
+    hc_bind_checks(mut t)?
+    t
+}
+
+priv fn hc_bind_checks(mut t: HcTable) fails { sql.Error } {
+    let fields = hc_fields(t, t.name)
+    for check in mut t.checks { hc_bind(mut check, fields)? }
+}
+
+priv fn hc_check_row(t: HcTable, row: sql.Record) fails { sql.Error } {
+    for check in t.checks {
+        // SQL CHECK rejects false and permits unknown.
+        if hc_boolean(hc_eval(check, row)?)? == .Some(false) { fail .Constraint }
+    }
+}
+
+priv fn hc_same_key(a: sql.Record, left: [u64], b: sql.Record, right: [u64]) -> bool {
+    for k in 0u64..left.len() {
+        let v = a.vals[left[k]]
+        if v is .Null || v != b.vals[right[k]] { return false }
+    }
+    true
+}
+
+// A nullable composite foreign key uses MATCH SIMPLE. Checking the final
+// snapshot covers self-references, restricted deletes and changes of parent keys.
+priv fn hc_references(db: Catalog, changed: str) fails { sql.Error } {
+    for child in db.tables {
+        for fk in child.refs {
+            if child.name != changed && fk.parent != changed { continue }
+            let parent = db.tables[hc_table(db, fk.parent)?]
+            let remote = if fk.remote.is_empty() { parent.primary.clone() } else { fk.remote.clone() }
+            if remote.len() != fk.local.len() || !parent.keys.contains(remote) { fail .ForeignKeyViolation }
+            let left = hc_slots(child, fk.local)?
+            let right = hc_slots(parent, remote)?
+            for k in 0u64..left.len() {
+                let a = child.columns[left[k]]
+                let b = parent.columns[right[k]]
+                if a.kind != b.kind || a.bit != b.bit { fail .ForeignKeyViolation }
+            }
+            for row in child.rows {
+                let nullable = for slot in left {
+                    if row.vals[slot] is .Null { break true }
+                } else { false }
+                if nullable { continue }
+                for candidate in parent.rows {
+                    if hc_same_key(row, left, candidate, right) { break }
+                } else { fail .ForeignKeyViolation }
+            }
+        }
+    }
+}
+
+priv fn hc_unique(t: HcTable, first: u64) fails { sql.Error } {
+    for key in t.keys {
+        let slots = hc_slots(t, key)?
+        for i in first..t.rows.len() {
+            for j in 0u64..i {
+                if hc_same_key(t.rows[i], slots, t.rows[j], slots) { fail .UniqueViolation }
+            }
+        }
+    }
+}
+
+priv fn hc_create(mut db: Catalog, mut p: HcParser) fails { sql.Error } {
+    let unique = hc_take(mut p, "unique")
+    let index = hc_take(mut p, "index")
+    if !index {
+        if unique { fail hc_syntax(p) }
+        hc_need(mut p, "table")?
+    }
+    let optional = hc_take(mut p, "if")
+    if optional {
+        hc_need(mut p, "not")?
+        hc_need(mut p, "exists")?
+    }
+    if index {
+        let name = hc_name(mut p)?
+        hc_need(mut p, "on")?
+        let table = hc_name(mut p)?
+        let columns = hc_names(mut p)?
+        hc_end(mut p)?
+        for existing in db.indexes {
+            if existing.name == name {
+                if optional { return }
+                fail .Constraint
+            }
+        }
+        let id = hc_table(db, table)?
+        let _ = hc_slots(db.tables[id], columns)?
+        if unique {
+            db.tables[id].keys.push(columns.clone())
+            hc_unique(db.tables[id], 0)?
+        }
+        db.indexes.push(HcIndex { name, table, columns, unique })
+        return
+    }
+    let t = hc_table_def(mut p)?
+    hc_end(mut p)?
+    if (try hc_table(db, t.name)) is .Ok(_) {
+        if optional { return }
+        fail .Constraint
+    }
+    let changed = t.name.clone()
+    db.tables.push(move t)
+    hc_references(db, changed)?
+}
+
+priv fn hc_add_column(mut db: Catalog, mut p: HcParser) fails { sql.Error } {
+    hc_need(mut p, "table")?
+    let name = hc_name(mut p)?
+    let id = hc_table(db, name)?
+    hc_need(mut p, "add")?
+    let _ = hc_take(mut p, "column")
+    let slot = db.tables[id].columns.len()
+    let primary_size = db.tables[id].primary.len()
+    hc_column_def(mut p, mut db.tables[id])?
+    hc_end(mut p)?
+    if db.tables[id].primary.len() != primary_size || db.tables[id].columns[slot].identity {
+        fail .Usage
+    }
+    hc_bind_checks(mut db.tables[id])?
+    if !db.tables[id].rows.is_empty() {
+        let col = db.tables[id].columns[slot]
+        let value = hc_value(col, hc_default(col)?)?
+        for row in mut db.tables[id].rows { row.vals.push(value.clone()) }
+        for row in db.tables[id].rows { hc_check_row(db.tables[id], row)? }
+        hc_unique(db.tables[id], 0)?
+    }
+    hc_references(db, name)?
+}

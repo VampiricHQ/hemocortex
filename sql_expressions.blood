@@ -1,0 +1,317 @@
+namespace hemocortex
+
+priv struct HcField { source: str, name: str, qualified_only: bool = false }
+
+priv fn hc_fields(t: HcTable, source: str) -> Vec<HcField> {
+    let fields = Vec.new<HcField>()
+    for c in t.columns {
+        fields.push(HcField { source: source.clone(), name: c.name.clone() })
+    }
+    fields
+}
+
+priv fn hc_resolve(fields: [HcField], source: str, name: str) -> u64 fails { sql.Error } {
+    let slot = fields.len()
+    for i in 0u64..fields.len() {
+        if source.is_empty() && fields[i].qualified_only { continue }
+        if fields[i].name == name && (source.is_empty() || fields[i].source == source) {
+            if slot != fields.len() { fail .Usage }
+            slot = i
+        }
+    }
+    if slot == fields.len() { fail .NotFound }
+    slot
+}
+
+// A postfix program keeps evaluation iterative. Column names are resolved
+// once against the input schema, including on an empty table.
+@derive(Eq)
+priv enum HcStep {
+    Literal(sql.Val),
+    Field { source: str, name: str },
+    Slot(u64),
+    Unary(str),
+    Binary(str),
+    Between,
+    In(u64),
+}
+
+priv struct HcExpr { steps: Vec<HcStep> = [] }
+
+priv fn hc_bind(mut expr: HcExpr, fields: [HcField]) fails { sql.Error } {
+    for i in 0u64..expr.steps.len() {
+        if expr.steps[i] is .Field { source, name } {
+            let slot = hc_resolve(fields, source, name)?
+            expr.steps[i] = .Slot(slot)
+        }
+    }
+}
+
+priv fn hc_precedence(p: HcParser) -> u64 {
+    let t = p.tokens[p.pos]
+    if t.kind != .Word && t.kind != .Symbol { return 0 }
+    match t.text {
+        "or" => 1,
+        "and" => 2,
+        "=" | "!=" | "<>" | "<" | "<=" | ">" | ">=" | "is" | "in" | "like" | "not" | "between" => 4,
+        "+" | "-" => 5,
+        "*" | "/" => 6,
+        _ => 0,
+    }
+}
+
+priv fn hc_parse_expr(mut p: HcParser, params: [sql.Val], mut expr: HcExpr, min_prec: u64, depth: u64) fails { sql.Error } {
+    if depth > 64 { fail hc_syntax(p) }
+    if hc_take(mut p, "(") {
+        hc_parse_expr(mut p, params, mut expr, 1, depth + 1)?
+        hc_need(mut p, ")")?
+    } else if hc_take(mut p, "not") {
+        hc_parse_expr(mut p, params, mut expr, 3, depth + 1)?
+        expr.steps.push(.Unary("not"))
+    } else if hc_at(p, "length") && p.tokens[p.pos + 1].kind == .Symbol &&
+              p.tokens[p.pos + 1].text == "(" {
+        p.pos += 2
+        hc_parse_expr(mut p, params, mut expr, 1, depth + 1)?
+        hc_need(mut p, ")")?
+        expr.steps.push(.Unary("length"))
+    } else if hc_at(p, "coalesce") && p.tokens[p.pos + 1].kind == .Symbol &&
+              p.tokens[p.pos + 1].text == "(" {
+        p.pos += 2
+        hc_parse_expr(mut p, params, mut expr, 1, depth + 1)?
+        loop {
+            if !hc_take(mut p, ",") { break }
+            hc_parse_expr(mut p, params, mut expr, 1, depth + 1)?
+            expr.steps.push(.Binary("coalesce"))
+        }
+        hc_need(mut p, ")")?
+    } else if hc_at(p, "null") || hc_at(p, "true") || hc_at(p, "false") ||
+              hc_at(p, "-") || p.tokens[p.pos].kind is .Bind | .String | .Number {
+        expr.steps.push(.Literal(hc_literal(mut p, params)?))
+    } else {
+        let name = hc_name(mut p)?
+        if hc_take(mut p, ".") {
+            expr.steps.push(.Field { source: move name, name: hc_name(mut p)? })
+        } else {
+            expr.steps.push(.Field { source: "", name })
+        }
+    }
+    loop {
+        let prec = hc_precedence(p)
+        if prec < min_prec { break }
+        let negate = hc_take(mut p, "not")
+        if negate && !hc_at(p, "in") && !hc_at(p, "like") && !hc_at(p, "between") { fail hc_syntax(p) }
+        if hc_take(mut p, "is") {
+            let invert = hc_take(mut p, "not")
+            hc_need(mut p, "null")?
+            expr.steps.push(.Unary(if invert { "notnull" } else { "isnull" }))
+        } else if hc_take(mut p, "between") {
+            hc_parse_expr(mut p, params, mut expr, prec + 1, depth + 1)?
+            hc_need(mut p, "and")?
+            hc_parse_expr(mut p, params, mut expr, prec + 1, depth + 1)?
+            expr.steps.push(.Between)
+        } else if hc_take(mut p, "in") {
+            hc_need(mut p, "(")?
+            let n = 0u64
+            loop {
+                hc_parse_expr(mut p, params, mut expr, 1, depth + 1)?
+                n += 1
+                if !hc_take(mut p, ",") { break }
+            }
+            hc_need(mut p, ")")?
+            expr.steps.push(.In(n))
+        } else {
+            let op = p.tokens[p.pos].text.clone()
+            p.pos += 1
+            hc_parse_expr(mut p, params, mut expr, prec + 1, depth + 1)?
+            expr.steps.push(.Binary(move op))
+        }
+        if negate { expr.steps.push(.Unary("not")) }
+    }
+}
+
+priv fn hc_expr(mut p: HcParser, params: [sql.Val]) -> HcExpr fails { sql.Error } {
+    let expr = HcExpr {}
+    hc_parse_expr(mut p, params, mut expr, 1, 0)?
+    expr
+}
+
+priv fn hc_bound_expr(mut p: HcParser, params: [sql.Val], fields: [HcField]) -> HcExpr fails { sql.Error } {
+    let expr = hc_expr(mut p, params)?
+    hc_bind(mut expr, fields)?
+    expr
+}
+
+priv fn hc_where(mut p: HcParser, params: [sql.Val], fields: [HcField]) -> HcExpr fails { sql.Error } {
+    if hc_take(mut p, "where") { return hc_bound_expr(mut p, params, fields)? }
+    HcExpr {}
+}
+
+// Comparing through f64 alone would conflate adjacent integers above 2^53.
+priv fn hc_int_real(n: i64, f: f64) -> Ordering {
+    if f >= std.i64.MAX.to_f64() { return .Less }
+    if f < std.i64.MIN.to_f64() { return .Greater }
+    let whole = f.to_i64()
+    if n != whole { return n.cmp(whole) }
+    if f == whole.to_f64() { return .Equal }
+    if f > whole.to_f64() { return .Less }
+    .Greater
+}
+
+priv fn hc_compare(a: sql.Val, b: sql.Val) -> Ordering fails { sql.Error } {
+    match (a, b) {
+        (.Int(x), .Int(y)) => x.cmp(y),
+        (.Int(x), .Real(y)) => hc_int_real(x, y),
+        (.Real(x), .Int(y)) => match hc_int_real(y, x) {
+            .Greater => .Less,
+            .Equal => .Equal,
+            .Less => .Greater,
+        },
+        (.Text(x), .Text(y)) => std.text.cmp(x, y),
+        (.Bytes(x), .Bytes(y)) => std.bytes.cmp(x, y),
+        (.Bool(x), .Bool(y)) => if x == y { .Equal } else if x { .Greater } else { .Less },
+        (.Real(x), .Real(y)) => if x == y { .Equal } else if x < y { .Less } else { .Greater },
+        _ => fail .Constraint,
+    }
+}
+
+priv fn hc_like(s: str, pattern: str) -> bool {
+    let i = 0u64
+    let j = 0u64
+    let star = pattern.len()
+    let resume = 0u64
+    loop {
+        if i == s.len() { break }
+        if j < pattern.len() && pattern.byte(j) == 37 {
+            star = j
+            j += 1
+            resume = i
+        } else if j < pattern.len() && pattern.byte(j) == 95 {
+            j += 1
+            i += 1
+            loop {
+                if s.is_char_boundary(i) { break }
+                i += 1
+            }
+        } else if j < pattern.len() && s.byte(i) == pattern.byte(j) {
+            i += 1
+            j += 1
+        } else if star != pattern.len() && resume < s.len() {
+            resume += 1
+            loop {
+                if s.is_char_boundary(resume) { break }
+                resume += 1
+            }
+            i = resume
+            j = star + 1
+        } else { return false }
+    }
+    loop {
+        if j == pattern.len() || pattern.byte(j) != 37 { break }
+        j += 1
+    }
+    j == pattern.len()
+}
+
+priv fn hc_boolean(v: sql.Val) -> Option<bool> fails { sql.Error } {
+    match v {
+        .Bool(b) => .Some(b),
+        .Null => .None,
+        _ => fail .Constraint,
+    }
+}
+
+priv fn hc_binary(a: sql.Val, op: str, b: sql.Val) -> sql.Val fails { sql.Error } {
+    if op == "coalesce" {
+        if a is .Null { return b.clone() }
+        return a.clone()
+    }
+    if op == "and" || op == "or" {
+        let x = hc_boolean(a)?
+        let y = hc_boolean(b)?
+        let short = op == "or"
+        if x == .Some(short) || y == .Some(short) { return .Bool(short) }
+        if x.is_none() || y.is_none() { return .Null }
+        return .Bool(!short)
+    }
+    if a is .Null || b is .Null { return .Null }
+    if op == "like" {
+        let .Text(s) = a else { fail .Constraint }
+        let .Text(pattern) = b else { fail .Constraint }
+        return .Bool(hc_like(s, pattern))
+    }
+    if op == "+" || op == "-" || op == "*" || op == "/" {
+        let .Int(x) = a else { fail .Constraint }
+        let .Int(y) = b else { fail .Constraint }
+        let n: i64 = match op {
+            "+" => x.checked_add(y) ?? fail sql.Error.Constraint,
+            "-" => x.checked_sub(y) ?? fail sql.Error.Constraint,
+            "*" => x.checked_mul(y) ?? fail sql.Error.Constraint,
+            _ => x.checked_div(y) ?? fail sql.Error.Constraint,
+        }
+        return .Int(n)
+    }
+    let cmp = hc_compare(a, b)?
+    let result = match op {
+        "=" => cmp is .Equal,
+        "!=" | "<>" => !(cmp is .Equal),
+        ">" => cmp is .Greater,
+        "<" => cmp is .Less,
+        ">=" => !(cmp is .Less),
+        "<=" => !(cmp is .Greater),
+        _ => fail .Internal,
+    }
+    .Bool(result)
+}
+
+priv fn hc_eval(expr: HcExpr, row: sql.Record) -> sql.Val fails { sql.Error } {
+    let stack = Vec.new<sql.Val>()
+    for step in expr.steps {
+        match step {
+            .Literal(v) => stack.push(v.clone()),
+            .Field { .. } => fail .Internal,
+            .Slot(i) => stack.push(row.vals[i].clone()),
+            .Unary(op) => {
+                let a = stack.pop() ?? fail sql.Error.Internal
+                if op == "length" {
+                    stack.push(match a {
+                        .Null => .Null,
+                        .Text(s) => .Int(std.text.char_count(s).to_i64()),
+                        .Bytes(b) => .Int(b.len().to_i64()),
+                        _ => fail sql.Error.Usage,
+                    })
+                } else if op == "not" {
+                    if hc_boolean(a)? is .Some(b) { stack.push(.Bool(!b)) }
+                    else { stack.push(.Null) }
+                } else {
+                    stack.push(.Bool((a is .Null) == (op == "isnull")))
+                }
+            },
+            .Binary(op) => {
+                let b = stack.pop() ?? fail sql.Error.Internal
+                let a = stack.pop() ?? fail sql.Error.Internal
+                stack.push(hc_binary(a, op, b)?)
+            },
+            .Between => {
+                let high = stack.pop() ?? fail sql.Error.Internal
+                let low = stack.pop() ?? fail sql.Error.Internal
+                let a = stack.pop() ?? fail sql.Error.Internal
+                stack.push(hc_binary(hc_binary(a, ">=", low)?, "and", hc_binary(a, "<=", high)?)?)
+            },
+            .In(n) => {
+                let index = stack.len() - n - 1
+                let result = sql.Val.Bool(false)
+                for i in index + 1..stack.len() {
+                    result = hc_binary(result, "or", hc_binary(stack[index], "=", stack[i])?)?
+                }
+                for i in 0u64..=n { let _ = stack.pop() ?? fail sql.Error.Internal }
+                stack.push(move result)
+            },
+        }
+    }
+    stack.pop() ?? fail sql.Error.Internal
+}
+
+priv fn hc_matches(expr: HcExpr, row: sql.Record) -> bool fails { sql.Error } {
+    if expr.steps.is_empty() { return true }
+    hc_boolean(hc_eval(expr, row)?)? == .Some(true)
+}

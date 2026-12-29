@@ -1,0 +1,200 @@
+namespace hemocortex
+
+@derive(Copy, Eq)
+priv enum HcTokenKind { Word, Quoted, Number, String, Bind, Symbol, End }
+
+priv struct HcToken {
+    kind: HcTokenKind,
+    text: str,
+    at: u64,
+    slot: u64 = 0,
+}
+
+// Always ends in an unconsumable sentinel. Offsets are UTF-8 byte offsets.
+priv struct HcParser {
+    tokens: Vec<HcToken>,
+    pos: u64 = 0,
+}
+
+priv fn hc_word_byte(c: u8) -> bool {
+    std.text.is_ascii_alpha(c) || c == 95 || c >= 128
+}
+
+priv fn hc_quote(s: str, start: u64) -> (u64, str) fails { sql.Error } {
+    let quote = s.byte(start)
+    let i = start + 1
+    let part = i
+    let value = ""
+    loop {
+        if i == s.len() { fail .Syntax { at: start } }
+        if s.byte(i) != quote {
+            i += 1
+            continue
+        }
+        value.push(s[part..i])
+        i += 1
+        if i == s.len() || s.byte(i) != quote { break }
+        value.push(s[start..start + 1])
+        i += 1
+        part = i
+    }
+    (i, move value)
+}
+
+priv fn hc_digits(s: str, start: u64) -> u64 {
+    let i = start
+    loop {
+        if i == s.len() || !std.text.is_ascii_digit(s.byte(i)) { break }
+        i += 1
+    }
+    i
+}
+
+priv fn hc_lex(s: str, arity: u64) -> HcParser fails { sql.Error } {
+    if s.len() > 1_048_576 || arity > 65_535 { fail .Usage }
+    let tokens = Vec.new<HcToken>()
+    let i = 0u64
+    let binds = 0u64
+    let numbered = false
+    let positional = false
+    loop {
+        if i == s.len() { break }
+        if tokens.len() >= 65_536 { fail .Usage }
+        let at = i
+        let c = s.byte(i)
+        i += 1
+        if std.text.is_ascii_space(c) { continue }
+        if c == 45 && i < s.len() && s.byte(i) == 45 {
+            loop {
+                if i == s.len() || s.byte(i) == 10 { break }
+                i += 1
+            }
+            continue
+        }
+        if c == 47 && i < s.len() && s.byte(i) == 42 {
+            i += 1
+            let depth = 1u64
+            loop {
+                if i + 1 >= s.len() { fail .Syntax { at } }
+                if s.byte(i) == 42 && s.byte(i + 1) == 47 {
+                    i += 2
+                    depth -= 1
+                    if depth == 0 { break }
+                } else if s.byte(i) == 47 && s.byte(i + 1) == 42 {
+                    i += 2
+                    depth += 1
+                } else {
+                    i += 1
+                }
+            }
+            continue
+        }
+        if c == 39 || c == 34 {
+            let (next, text) = hc_quote(s, at)?
+            if c == 34 && text.is_empty() { fail .Syntax { at } }
+            let kind: HcTokenKind = if c == 39 { .String } else { .Quoted }
+            tokens.push(HcToken { kind, text, at })
+            i = next
+            continue
+        }
+        if hc_word_byte(c) {
+            loop {
+                if i == s.len() { break }
+                let b = s.byte(i)
+                if !hc_word_byte(b) && !std.text.is_ascii_digit(b) && b != 36 { break }
+                i += 1
+            }
+            let word = s[at..i].clone()
+            tokens.push(HcToken { kind: .Word, text: std.text.ascii_lower_str(word), at })
+            continue
+        }
+        if std.text.is_ascii_digit(c) {
+            i = hc_digits(s, i)
+            if i < s.len() && s.byte(i) == 46 { i = hc_digits(s, i + 1) }
+            if i < s.len() && hc_word_byte(s.byte(i)) { fail .Syntax { at: i } }
+            tokens.push(HcToken { kind: .Number, text: s[at..i].clone(), at })
+            continue
+        }
+        if c == 36 || c == 63 {
+            let n = binds + 1
+            if c == 36 {
+                numbered = true
+                i = hc_digits(s, i)
+                n = std.num.parse_u64(s[at + 1..i]) ?? fail sql.Error.Syntax { at }
+            } else {
+                positional = true
+            }
+            if n == 0 || n > arity || (numbered && positional) { fail .Usage }
+            if n > binds { binds = n }
+            tokens.push(HcToken { kind: .Bind, text: "", at, slot: n - 1 })
+            continue
+        }
+        if !",();.*+-/=<>!".contains(s[at..i]) { fail .Syntax { at } }
+        if i < s.len() && ((s.byte(i) == 61 && (c == 60 || c == 62 || c == 33)) ||
+                           (c == 60 && s.byte(i) == 62)) { i += 1 }
+        tokens.push(HcToken { kind: .Symbol, text: s[at..i].clone(), at })
+    }
+    if binds != arity { fail .Usage }
+    tokens.push(HcToken { kind: .End, text: "", at: i })
+    HcParser { tokens }
+}
+
+priv fn hc_syntax(p: HcParser) -> sql.Error { .Syntax { at: p.tokens[p.pos].at } }
+
+priv fn hc_at(p: HcParser, word: str) -> bool {
+    let t = p.tokens[p.pos]
+    (t.kind == .Word || t.kind == .Symbol) && t.text == word
+}
+
+priv fn hc_take(mut p: HcParser, word: str) -> bool {
+    if !hc_at(p, word) { return false }
+    p.pos += 1
+    true
+}
+
+priv fn hc_need(mut p: HcParser, word: str) fails { sql.Error } {
+    if !hc_take(mut p, word) { fail hc_syntax(p) }
+}
+
+priv fn hc_end(mut p: HcParser) fails { sql.Error } {
+    let _ = hc_take(mut p, ";")
+    if p.tokens[p.pos].kind != .End { fail hc_syntax(p) }
+}
+
+priv fn hc_name(mut p: HcParser) -> str fails { sql.Error } {
+    let t = p.tokens[p.pos]
+    if t.kind != .Word && t.kind != .Quoted { fail hc_syntax(p) }
+    p.pos += 1
+    t.text.clone()
+}
+
+priv fn hc_literal(mut p: HcParser, params: [sql.Val]) -> sql.Val fails { sql.Error } {
+    if hc_take(mut p, "null") { return .Null }
+    if hc_take(mut p, "true") { return .Bool(true) }
+    if hc_take(mut p, "false") { return .Bool(false) }
+    let negative = hc_take(mut p, "-")
+    let t = p.tokens[p.pos]
+    if negative && t.kind != .Number { fail hc_syntax(p) }
+    if t.kind == .Number {
+        p.pos += 1
+        let s = if negative { "-" } else { "" }
+        s.push(t.text)
+        if s.contains(".") {
+            let f = std.num.parse_f64(s) ?? fail sql.Error.Syntax { at: t.at }
+            if !f.is_finite() { fail .Constraint }
+            return .Real(f)
+        }
+        let v = std.num.parse_i64(s) ?? fail sql.Error.Syntax { at: t.at }
+        return .Int(v)
+    }
+    if t.kind == .String {
+        p.pos += 1
+        return .Text(t.text.clone())
+    }
+    if t.kind == .Bind {
+        if t.slot >= params.len() { fail .Usage }
+        p.pos += 1
+        return params[t.slot].clone()
+    }
+    fail hc_syntax(p)
+}

@@ -1,0 +1,345 @@
+namespace hemocortex
+
+// F03 fixture v1. The names below are logical request keys in spec/workloads.md.
+// This file deliberately uses no parser, storage, driver, clock or network.
+priv const V1_EPOCH: i64 = 1_735_689_600
+
+@derive(Copy, Eq)
+priv enum V1Request { Vote, SecondVote, Accept, Remove, MiraLike, SolLike, Send, Intrude }
+
+@derive(Copy, Eq)
+priv enum V1Event { ScoreChanged, Accepted, Removed, Matched, Message }
+
+@derive(Copy, Eq)
+priv enum V1Outcome { Rejected, RolledBack, Committed, Unknown }
+
+@derive(Copy, Eq)
+priv enum V1Finish { Ack, Abort, LostBeforeCommit, LostAfterCommit }
+
+@derive(Copy, Eq)
+priv enum V1Friendship { Pending, Accepted, Removed }
+
+@derive(Copy, Eq)
+priv struct V1Receipt {
+    key: V1Request
+    at: i64
+    event: Option<V1Event>
+}
+
+@derive(Eq)
+priv struct V1Board {
+    version: i64 = 1
+    members: Vec<(i64, str, i64)>
+    stories: Vec<(i64, i64)>                      // story, author
+    votes: Vec<(i64, i64)> = []                   // member, story
+    post: (i64, i64, str)
+    ren_friend: bool = true
+    sol_friend: V1Friendship = .Pending
+    likes: Vec<(i64, i64)> = []                   // actor, target
+    pairs: Vec<(i64, i64)> = []                   // low, high
+    messages: Vec<(i64, i64, str)> = []           // message, author, body in (11,22)
+    receipts: Vec<V1Receipt> = []
+}
+
+priv fn v1_seed() -> V1Board {
+    V1Board {
+        members: [(11, "Mira", 31), (22, "Sol", 29), (33, "Ren", 34)],
+        stories: [(7, 33), (42, 11)],
+        post: (42, 11, "Meet at moonrise"),
+    }
+}
+
+@derive(Eq)
+priv struct V1Model {
+    board: V1Board = v1_seed()
+    unknown: Option<V1Request> = .None
+    notifications: Vec<V1Event> = []
+}
+
+priv fn v1_time(key: V1Request) -> i64 {
+    let offset: i64 = match key {
+        .Vote => 1, .SecondVote => 2, .Accept => 3, .Remove => 4,
+        .MiraLike | .SolLike => 5, .Send => 6, .Intrude => 7,
+    }
+    V1_EPOCH + offset
+}
+
+priv fn v1_access(board: V1Board, actor: i64) -> bool {
+    board.pairs.contains((11, 22)) && (actor == 11 || actor == 22)
+}
+
+// Stage an entire action on a private copy. None rejects the request.
+// A receipt without an event is a successful action with no public change.
+priv fn v1_stage(mut b: V1Board, key: V1Request) -> Option<V1Receipt> {
+    let event: Option<V1Event> = .None
+    match key {
+        .Vote | .SecondVote => {
+            if !b.votes.contains((22, 42)) {
+                b.votes.push((22, 42))
+                event = .Some(.ScoreChanged)
+            }
+        },
+        .Accept => {
+            if b.sol_friend != .Pending { return .None }
+            b.sol_friend = .Accepted
+            event = .Some(.Accepted)
+        },
+        .Remove => {
+            if b.sol_friend != .Accepted { return .None }
+            b.sol_friend = .Removed
+            event = .Some(.Removed)
+        },
+        .MiraLike | .SolLike => {
+            let edge = if key == .MiraLike { (11i64, 22i64) } else { (22i64, 11i64) }
+            if !b.likes.contains(edge) { b.likes.push(edge) }
+            if b.likes.contains((edge.1, edge.0)) && !b.pairs.contains((11, 22)) {
+                b.pairs.push((11, 22))
+                event = .Some(.Matched)
+            }
+        },
+        .Send | .Intrude => {
+            let actor: i64 = if key == .Send { 11 } else { 33 }
+            if !v1_access(b, actor) { return .None }
+            b.messages.push((1, actor, "Hi <Mira>"))
+            event = .Some(.Message)
+        },
+    }
+    .Some(V1Receipt { key, at: v1_time(key), event })
+}
+
+priv fn v1_submit(mut m: V1Model, key: V1Request, finish: V1Finish) -> V1Outcome {
+    if m.unknown is .Some(_) { return .Unknown }
+    for receipt in m.board.receipts {
+        if receipt.key == key { return .Committed }
+    }
+    let next = m.board.clone()
+    let .Some(receipt) = v1_stage(mut next, key) else { return .Rejected }
+    if finish == .Abort { return .RolledBack }
+    if finish != .LostBeforeCommit {
+        next.receipts.push(receipt)
+        m.board = move next
+    }
+    if finish != .Ack {
+        m.unknown = .Some(key)
+        return .Unknown
+    }
+    if receipt.event is .Some(event) { m.notifications.push(event) }
+    .Committed
+}
+
+// Only after the original writer is gone and authoritative recovery has
+// completed can absence of the action prove that a retry is safe.
+priv fn v1_reconcile(mut m: V1Model) -> V1Outcome {
+    let .Some(key) = m.unknown else { return .Rejected }
+    m.unknown = .None
+    for receipt in m.board.receipts {
+        if receipt.key == key {
+            if receipt.event is .Some(event) { m.notifications.push(event) }
+            return .Committed
+        }
+    }
+    .RolledBack
+}
+
+@derive(Copy, Eq)
+priv enum V1Fault { TieBreak, Ranking, VoteCount, WithdrawnPost, PostAccess, MatchCount, LikeSet, Conversation }
+
+priv fn v1_score(b: V1Board, story: i64) -> u64 {
+    let count = 0u64
+    for vote in b.votes {
+        if vote.1 == story { count += 1 }
+    }
+    count
+}
+
+priv fn v1_story(b: V1Board, id: i64) -> Option<(i64, u64)> {
+    for story in b.stories {
+        if story.0 == id { return .Some((story.1, v1_score(b, id))) }
+    }
+    .None
+}
+
+priv fn v1_pages(b: V1Board) -> Vec<i64> {
+    let a = b.stories[0].0
+    let z = b.stories[1].0
+    let first = v1_score(b, a)
+    let second = v1_score(b, z)
+    if first > second || (first == second && a < z) { [a, z] } else { [z, a] }
+}
+
+priv fn v1_check_rank(b: V1Board, pages: Vec<i64>, voted: bool) -> Option<V1Fault> {
+    if v1_story(b, 7) != .Some((33, 0)) { return .Some(.VoteCount) }
+    if !voted {
+        if !b.votes.is_empty() || v1_story(b, 42) != .Some((11, 0)) { return .Some(.VoteCount) }
+        if pages != [7, 42] { return .Some(.TieBreak) }
+    } else {
+        if b.votes != [(22, 42)] || v1_story(b, 42) != .Some((11, 1)) { return .Some(.VoteCount) }
+        if pages != [42, 7] { return .Some(.Ranking) }
+    }
+    .None
+}
+
+@derive(Eq)
+priv struct V1PostRead {
+    feed: Vec<i64> = []
+    count: u64 = 0
+    status: i64 = 404
+    body: Option<str> = .None
+}
+
+priv fn v1_read(b: V1Board, actor: i64) -> V1PostRead {
+    if actor == b.post.1 || (actor == 33 && b.ren_friend) || (actor == 22 && b.sol_friend == .Accepted) {
+        return V1PostRead { feed: [b.post.0], count: 1, status: 200, body: .Some(b.post.2.clone()) }
+    }
+    V1PostRead {}
+}
+
+priv fn v1_check_post(read: V1PostRead, allowed: bool) -> Option<V1Fault> {
+    if allowed {
+        if read.feed != [42] || read.count != 1 || read.status != 200 || read.body != .Some("Meet at moonrise") {
+            return .Some(.PostAccess)
+        }
+    } else if !read.feed.is_empty() || read.count != 0 || read.status != 404 || read.body != .None {
+        return .Some(.WithdrawnPost)
+    }
+    .None
+}
+
+priv fn v1_conversation(b: V1Board, actor: i64) -> Option<Vec<(i64, i64, str)>> {
+    if !v1_access(b, actor) { return .None }
+    .Some(b.messages.clone())
+}
+
+priv fn v1_check_pair(b: V1Board) -> Option<V1Fault> {
+    if b.likes.len() != 2 || !b.likes.contains((11, 22)) || !b.likes.contains((22, 11)) { return .Some(.LikeSet) }
+    if b.pairs != [(11, 22)] { return .Some(.MatchCount) }
+    if v1_conversation(b, 11) != .Some(b.messages.clone()) ||
+       v1_conversation(b, 22) != .Some(b.messages.clone()) ||
+       v1_conversation(b, 33) != .None { return .Some(.Conversation) }
+    .None
+}
+
+priv fn v1_feed_checks(m: V1Model, sol: bool) needs { std.r#test.Asserts } {
+    assert v1_check_post(v1_read(m.board, 11), true) == .None
+    assert v1_check_post(v1_read(m.board, 22), sol) == .None
+    assert v1_check_post(v1_read(m.board, 33), true) == .None
+}
+
+// Both members submit before either sees a response. Enumerate the two
+// legal serializations rather than relying on a particular task scheduler.
+priv fn v1_trace(sol_first: bool) -> V1Model needs { std.r#test.Asserts } {
+    let m = V1Model {}
+    assert m.board.version == 1
+    assert m.board.members == [(11, "Mira", 31), (22, "Sol", 29), (33, "Ren", 34)]
+    assert m.board.stories == [(7, 33), (42, 11)]
+    assert v1_check_rank(m.board, v1_pages(m.board), false) == .None
+    assert v1_submit(mut m, .Vote, .Ack) == .Committed
+    assert v1_submit(mut m, .Vote, .Ack) == .Committed
+    assert m.board.receipts.len() == 1 && m.board.receipts[0].at == 1_735_689_601
+    assert v1_submit(mut m, .SecondVote, .Ack) == .Committed
+    assert v1_check_rank(m.board, v1_pages(m.board), true) == .None
+    assert m.notifications == [.ScoreChanged]
+
+    v1_feed_checks(m, false)
+    assert v1_submit(mut m, .Accept, .Ack) == .Committed
+    v1_feed_checks(m, true)
+    let warm = m.clone()
+    assert v1_submit(mut m, .Remove, .Abort) == .RolledBack
+    assert m == warm
+    v1_feed_checks(m, true)
+    assert v1_submit(mut m, .Remove, .Ack) == .Committed
+    assert v1_submit(mut m, .Remove, .Ack) == .Committed
+    assert m.board.sol_friend == .Removed && m.board.ren_friend
+    v1_feed_checks(m, false)
+    assert m.notifications == [.ScoreChanged, .Accepted, .Removed]
+
+    assert m.board.likes.is_empty() && m.board.pairs.is_empty()
+    let first = if sol_first { V1Request.SolLike } else { V1Request.MiraLike }
+    let second = if sol_first { V1Request.MiraLike } else { V1Request.SolLike }
+    assert v1_submit(mut m, first, .Ack) == .Committed
+    assert m.board.likes.len() == 1 && m.board.pairs.is_empty() && m.notifications.len() == 3
+    assert !v1_access(m.board, 11) && !v1_access(m.board, 22)
+    assert v1_submit(mut m, second, .Ack) == .Committed
+    assert v1_check_pair(m.board) == .None
+    assert m.board.receipts[4].at == 1_735_689_605 && m.board.receipts[5].at == 1_735_689_605
+    let paired = m.clone()
+    assert v1_submit(mut m, .MiraLike, .Ack) == .Committed
+    assert v1_submit(mut m, .SolLike, .Ack) == .Committed
+    assert m == paired
+    assert v1_submit(mut m, .Send, .Ack) == .Committed
+    assert v1_submit(mut m, .Send, .Ack) == .Committed
+    assert m.board.messages == [(1, 11, "Hi <Mira>")]
+    assert v1_check_pair(m.board) == .None
+    let sent = m.clone()
+    assert v1_submit(mut m, .Intrude, .Ack) == .Rejected
+    assert m == sent
+    assert m.board.receipts.len() == 7
+    assert m.notifications == [.ScoreChanged, .Accepted, .Removed, .Matched, .Message]
+    m
+}
+
+test "F03 fixture v1 repeats all three traces for both orders of simultaneous likes" {
+    for sol_first in [false, true] {
+        let run = v1_trace(sol_first)
+        assert run == v1_trace(sol_first)
+    }
+}
+
+test "F03 recovery starts with a committed like and resolves both missing-reply outcomes before retry" {
+    let start = V1Model {}
+    assert v1_submit(mut start, .MiraLike, .Ack) == .Committed
+    assert start.board.likes == [(11, 22)] && start.board.pairs.is_empty() && start.notifications.is_empty()
+    let m = start.clone()
+    assert v1_submit(mut m, .SolLike, .Abort) == .RolledBack
+    assert m == start
+    let success = start.clone()
+    assert v1_submit(mut success, .SolLike, .Ack) == .Committed
+    assert v1_check_pair(success.board) == .None && success.notifications == [.Matched]
+    for lost in [V1Finish.LostBeforeCommit, V1Finish.LostAfterCommit] {
+        let copy = start.clone()
+        assert v1_submit(mut copy, .SolLike, lost) == .Unknown
+        assert copy.unknown == .Some(.SolLike) && copy.notifications.is_empty()
+        let blocked = copy.clone()
+        assert v1_submit(mut copy, .SolLike, .Ack) == .Unknown
+        assert copy == blocked
+        if lost == .LostAfterCommit {
+            assert copy.board == success.board
+            assert v1_reconcile(mut copy) == .Committed
+        } else {
+            assert copy.board == start.board
+            assert v1_reconcile(mut copy) == .RolledBack
+            assert copy == start
+        }
+        assert v1_submit(mut copy, .SolLike, .Ack) == .Committed
+        assert copy == success
+    }
+}
+
+test "F03 negative fixture identifies a doubled match" {
+    let bad = v1_trace(false)
+    bad.board.pairs.push((11, 22))
+    assert v1_check_pair(bad.board) == .Some(.MatchCount)
+}
+
+test "F03 negative fixture identifies a reversed tie break" {
+    let b = v1_seed()
+    b.stories.reverse()
+    let pages = v1_pages(b)
+    assert v1_check_rank(b, pages, false) == .None
+    pages.reverse()
+    assert v1_check_rank(b, pages, false) == .Some(.TieBreak)
+}
+
+test "F03 negative fixture identifies a withdrawn post in a feed or direct lookup" {
+    let m = V1Model {}
+    assert v1_submit(mut m, .Accept, .Ack) == .Committed
+    let stale = v1_read(m.board, 22)
+    assert v1_submit(mut m, .Remove, .Ack) == .Committed
+    let fresh = v1_read(m.board, 22)
+    assert v1_check_post(fresh, false) == .None
+    assert v1_check_post(stale, false) == .Some(.WithdrawnPost)
+    assert v1_check_post(V1PostRead { feed: [42] }, false) == .Some(.WithdrawnPost)
+    assert v1_check_post(V1PostRead { count: 1 }, false) == .Some(.WithdrawnPost)
+    fresh.status = 200
+    assert v1_check_post(fresh, false) == .Some(.WithdrawnPost)
+}

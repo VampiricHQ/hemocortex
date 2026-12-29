@@ -1,0 +1,171 @@
+namespace hc_client.wire
+
+// HC, protocol 1, body length, then the connection-local request number.
+// All integers and IEEE-754 bit patterns are in network byte order.
+pub const MAGIC: u32 = 0x4843_0001
+pub const HEADER: u64 = 8
+
+pub fn loopback(port: u16) -> std.sys.SocketAddr {
+    .V4 { ip: std.sys.Ipv4Addr.from_bits(0x7f00_0001), port }
+}
+
+pub enum Command {
+    Hello,
+    Close,
+    Begin(sql.TxMode),
+    Commit(u64),
+    Rollback(u64),
+    Savepoint { tx: u64, op: sql.SavepointOp, seq: u64 },
+    Script(str),
+    Run { tx: sql.TxScope, kind: sql.BatchKind, statement: str, params: Vec<sql.Val> }
+}
+
+@derive(Eq, Show)
+pub enum Reply {
+    Hello { version: str, pid: u32 },
+    Done,
+    Began(u64),
+    Output(sql.BatchOut),
+    Error(sql.Error)
+}
+
+pub fn frame_size(header: [u8]) -> u64 fails { sql.Error } {
+    let r = std.bytes.Reader.new(header)
+    if (r.u32_be() ?? fail sql.Error.Decode) != MAGIC { fail .Usage }
+    let n = count(mut r, MAX_BODY)?
+    if n < 9 { fail .Decode }
+    HEADER + n
+}
+
+priv fn start(id: u64, tag: u8) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_u32_be(MAGIC)
+    b.push_u32_be(0)
+    b.push_u64_be(id)
+    b.push_byte(tag)
+    b
+}
+
+priv fn finish(move b: std.bytes.Bytes) -> std.bytes.Bytes {
+    let n = b.len() - HEADER
+    b.put_u32_be(4, n.to_u32())
+    b
+}
+
+pub fn run_frame(id: u64, tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val]) -> std.bytes.Bytes fails { sql.Error } {
+    if params.len() > MAX_WIDTH { fail .Usage }
+    let b = start(id, 7)
+    match tx {
+        .Auto => b.push_byte(0),
+        .In(handle) => { b.push_byte(1); b.push_u64_be(handle) }
+    }
+    b.push_byte(match kind { .Exec => 0, .Query => 1, .Returning => 2 })
+    put_bytes(mut b, s)?
+    check_size(b, 4)?
+    b.push_u32_be(params.len().to_u32())
+    for v in params { put_value(mut b, v)? }
+    finish(move b)
+}
+
+pub fn request(id: u64, cmd: Command) -> std.bytes.Bytes fails { sql.Error } {
+    let b = match cmd {
+        .Hello => start(id, 0),
+        .Close => start(id, 1),
+        .Begin(mode) => {
+            let out = start(id, 2)
+            out.push_byte(match mode { .Deferred => 0, .Immediate => 1, .Exclusive => 2, .ReadOnly => 3 })
+            out
+        },
+        .Commit(tx) => { let out = start(id, 3); out.push_u64_be(tx); out },
+        .Rollback(tx) => { let out = start(id, 4); out.push_u64_be(tx); out },
+        .Savepoint { tx, op, seq } => {
+            let out = start(id, 5)
+            out.push_u64_be(tx)
+            out.push_byte(match op { .Save => 0, .Release => 1, .Rollback => 2 })
+            out.push_u64_be(seq)
+            out
+        },
+        .Script(s) => { let out = start(id, 6); put_bytes(mut out, s)?; out },
+        .Run { tx, kind, statement, params } => return run_frame(id, tx, kind, statement, params.view_of())?
+    }
+    finish(move b)
+}
+
+pub fn decode_request(frame: [u8], expected: u64) -> Command fails { sql.Error } {
+    if frame_size(frame)? != frame.len() { fail .Decode }
+    let r = std.bytes.Reader.new(frame[HEADER..])
+    if number(mut r)? != expected { fail .Decode }
+    let cmd: Command = match byte(mut r)? {
+        0 => .Hello,
+        1 => .Close,
+        2 => .Begin(match byte(mut r)? {
+            0 => .Deferred, 1 => .Immediate, 2 => .Exclusive, 3 => .ReadOnly, _ => fail .Decode
+        }),
+        3 => .Commit(number(mut r)?),
+        4 => .Rollback(number(mut r)?),
+        5 => {
+            let tx = number(mut r)?
+            let op: sql.SavepointOp = match byte(mut r)? {
+                0 => .Save, 1 => .Release, 2 => .Rollback, _ => fail .Decode
+            }
+            .Savepoint { tx, op, seq: number(mut r)? }
+        },
+        6 => .Script(read_text(mut r)?),
+        7 => {
+            let tx: sql.TxScope = match byte(mut r)? {
+                0 => .Auto, 1 => .In(number(mut r)?), _ => fail .Decode
+            }
+            let kind: sql.BatchKind = match byte(mut r)? {
+                0 => .Exec, 1 => .Query, 2 => .Returning, _ => fail .Decode
+            }
+            let statement = read_text(mut r)?
+            let n = count(mut r, MAX_WIDTH)?
+            if n > r.remaining() { fail .Decode }
+            let params = Vec.with_capacity<sql.Val>(n)
+            for _ in 0u64..n { params.push(read_value(mut r)?) }
+            .Run { tx, kind, statement, params }
+        },
+        _ => fail .Decode
+    }
+    if r.remaining() != 0 { fail .Decode }
+    cmd
+}
+
+pub fn reply(id: u64, result: Reply) -> std.bytes.Bytes fails { sql.Error } {
+    let b = match result {
+        .Hello { version, pid } => {
+            let out = start(id, 0)
+            out.push_u32_be(pid)
+            put_bytes(mut out, version)?
+            out
+        },
+        .Done => start(id, 1),
+        .Began(tx) => { let out = start(id, 2); out.push_u64_be(tx); out },
+        .Output(.Exec { changes }) => { let out = start(id, 3); out.push_u64_be(changes.cast_unsigned()); out },
+        .Output(.Rows { rows }) => { let out = start(id, 4); put_rows(mut out, rows)?; out },
+        .Error(e) => { let out = start(id, 5); put_error(mut out, e); out }
+    }
+    finish(move b)
+}
+
+pub fn decode_reply(frame: [u8], expected: u64) -> Reply fails { sql.Error } {
+    if frame_size(frame)? != frame.len() { fail .Decode }
+    let r = std.bytes.Reader.new(frame[HEADER..])
+    let id = number(mut r)?
+    let answer: Reply = match byte(mut r)? {
+        0 => {
+            let pid = r.u32_be() ?? fail sql.Error.Decode
+            .Hello { version: read_text(mut r)?, pid }
+        },
+        1 => .Done,
+        2 => .Began(number(mut r)?),
+        3 => .Output(.Exec { changes: number(mut r)?.cast_signed() }),
+        4 => .Output(.Rows { rows: read_rows(mut r)? }),
+        5 => .Error(read_error(mut r)?),
+        _ => fail .Decode
+    }
+    // An admission or version rejection precedes the first request.
+    if id != expected && !(id == 0 && expected == 1 && answer is .Error(_)) { fail .Decode }
+    if r.remaining() != 0 { fail .Decode }
+    answer
+}

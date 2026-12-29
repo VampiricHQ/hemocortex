@@ -1,0 +1,117 @@
+namespace hemocortex
+
+priv fn script(fd: std.os.Fd, mut db: Database, text: str) needs { std.sys.Fs } fails { sql.Error } {
+    let id = start_tx(mut db, .Immediate)?
+    let n = db.active.len() - 1
+    errdefer { db.active.truncate(n) }
+    let start = 0u64
+    let i = 0u64
+    let quote = 0u8
+    while i < text.len() {
+        let ch = text.byte(i)
+        if quote != 0 {
+            if ch == quote {
+                if i+1 < text.len() && text.byte(i+1) == quote { i += 1 }
+                else { quote = 0 }
+            }
+        } else if ch == 39 || ch == 34 {
+            quote = ch
+        } else if ch == 59 {
+            let line = text[start..i].trim()
+            if !line.is_empty() { let _ = stage(mut db.active[n], .Exec, line, [])? }
+            start = i+1
+        } else if i+1 < text.len() && ((ch == 45 && text.byte(i+1) == 45) || (ch == 47 && text.byte(i+1) == 42)) {
+            // Do not split comments into executable text.
+            fail .Usage
+        }
+        i += 1
+    }
+    if quote != 0 { fail .Syntax { at: start } }
+    let last = text[start..text.len()].trim()
+    if !last.is_empty() { let _ = stage(mut db.active[n], .Exec, last, [])? }
+    finish_tx(fd, mut db, id, true)?
+}
+
+priv fn end_session(fd: std.os.Fd, state: std.sync.Mutex<Database>, id: u64, commit: bool)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let result = std.sync.Mutex.with<Database, Result<(), sql.Error>>(state, |mut db: Database| -> Result<(), sql.Error> {
+        try finish_tx(fd, mut db, id, commit)
+    })
+    if result is .Err(reason) { fail reason }
+}
+
+/// Exclusive file owner. Share the same store between local workers.
+/// Each transaction belongs to the task which began it.
+pub linear struct Store {
+    fd: std.os.Fd
+    state: std.sync.Mutex<Database>
+}
+
+pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { sql.Error } {
+    let fd = acquire(path)?
+    errdefer close_file(move fd)
+    let state = recover(fd, path)?
+    Store { fd: move fd, state: move state }
+}
+
+pub fn Store.close(move store: Store) needs { std.sys.Fs } {
+    let Store { fd, state } = move store
+    release_database(move state)
+    close_file(move fd)
+}
+
+pub fn Store.run(store: Store, tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val])
+    -> sql.BatchOut needs { std.sys.Fs } fails { sql.Error } {
+    let result = std.sync.Mutex.with<Database, Result<sql.BatchOut, sql.Error>>(
+        store.state, |mut db: Database| -> Result<sql.BatchOut, sql.Error> {
+            try run_statement(store.fd, mut db, tx, kind, s, params)
+        })
+    result?
+}
+
+pub fn Store.exec_script(store: Store, s: str) needs { std.sys.Fs } fails { sql.Error } {
+    let result = std.sync.Mutex.with<Database, Result<(), sql.Error>>(
+        store.state, |mut db: Database| -> Result<(), sql.Error> {
+            try script(store.fd, mut db, s)
+        })
+    result?
+}
+
+pub fn Store.begin(store: Store, mode: sql.TxMode) -> u64 fails { sql.Error } {
+    let result = std.sync.Mutex.with<Database, Result<u64, sql.Error>>(
+        store.state, |mut db: Database| -> Result<u64, sql.Error> {
+            try start_tx(mut db, mode)
+        })
+    result?
+}
+
+pub fn Store.commit(store: Store, id: u64) needs { std.sys.Fs } fails { sql.Error } {
+    end_session(store.fd, store.state, id, true)?
+}
+
+pub fn Store.rollback(store: Store, id: u64) needs { std.sys.Fs } fails { sql.Error } {
+    end_session(store.fd, store.state, id, false)?
+}
+
+pub fn Store.save(store: Store, id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+    let result = std.sync.Mutex.with<Database, Result<(), sql.Error>>(
+        store.state, |mut db: Database| -> Result<(), sql.Error> {
+            try savepoint(mut db, id, op, seq)
+        })
+    result?
+}
+
+/// Expose the store as a Blood SQL provider for the duration of this scope.
+pub layer Open(path: str): sql.Db needs { std.sys.Fs } fails { sql.Error } {
+    let store: Store = Store.open(path)?
+    defer Store.close(move store)
+
+    fn dialect() -> sql.Dialect { .Postgres }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64)
+        -> sql.BatchOut fails { sql.Error } { store.run(tx, kind, s, params)? }
+    fn exec_script(s: str) fails { sql.Error } { store.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { store.begin(mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { store.commit(tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { store.rollback(tx_id)? }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { store.save(tx_id, op, seq)? }
+}

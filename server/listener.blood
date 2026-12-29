@@ -1,0 +1,86 @@
+namespace hc_server
+
+priv const LIMIT: u64 = 32
+
+priv fn admit(listener: std.os.Fd, mut peers: Vec<Peer>, mut poll: std.sys.Poller, token: std.sys.Token)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = try { std.sys.Net.accept_nonblocking(listener)? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return,
+        e => fail e
+    }
+    if peers.len() >= LIMIT {
+        defer std.sys.Net.close_quiet(move fd)
+        if (try hc_client.wire.reply(0, .Error(.Busy))) is .Ok(buf) {
+            // Admission cannot wait behind a full queue. Close even if the
+            // kernel could not take the entire small rejection frame.
+            std.sys.Net.send(fd, buf) ?? ()
+        }
+        return
+    }
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), token, std.sys.Interest.of(.Readable))?
+    peers.push(Peer { fd: move fd, token, deadline: std.sys.Clock.now() + IO_NS })
+}
+
+priv fn drain(move peers: Vec<Peer>, mut poll: std.sys.Poller)
+    needs { std.sys.Net, std.sys.Poll, sql.Db } {
+    for peer in move peers { disconnect(move peer, mut poll) }
+}
+
+priv fn expired(peer: Peer, now: u64) -> bool {
+    now >= peer.deadline || (peer.state.active is .Some(_) && now >= peer.state.expires)
+}
+
+priv fn pump(mut peer: Peer, mut poll: std.sys.Poller, event: std.sys.PollEvent)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, sql.Db } fails { sql.Error } {
+    if event.error || expired(peer, std.sys.Clock.now()) { fail .Connection }
+    if peer.sending { write_frame(mut peer, mut poll)? }
+    else { read_frame(mut peer, mut poll)? }
+}
+
+/// Serve one already recovered, exclusively owned database. The listener
+/// multiplexes bounded sessions. Engine calls themselves run serially.
+pub fn serve(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio, sql.Db }
+    fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { let _ = try std.sys.Signals.close(move signals) }
+    let listener = std.sys.Net.listen(hc_client.wire.loopback(port), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), .{ raw: 0 }, std.sys.Interest.of(.Readable))?
+    let peers = Vec.new<Peer>()
+    defer drain(move peers, mut poll)
+    let events = Vec.new<std.sys.PollEvent>()
+    let bound = std.sys.Net.local_port(listener)?
+    std.sys.Stdio.write_out("READY 127.0.0.1:$bound ${hemocortex.version()} ${std.sys.Process.pid()}\n")?
+    let next: u64 = 1
+    loop {
+        if std.sys.Signals.try_recv(signals)? is .Some(_) { return }
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(100_000_000))?
+        for event in events {
+            if event.token.raw == 0 {
+                admit(listener, mut peers, mut poll, .{ raw: next })?
+                next += 1
+                continue
+            }
+            for i in 0u64..peers.len() {
+                if peers[i].token != event.token { continue }
+                if (try pump(mut peers[i], mut poll, event)) is .Err(_) {
+                    if (try peers.swap_remove(i)) is .Ok(peer) { disconnect(move peer, mut poll) }
+                }
+                break
+            }
+        }
+        let now = std.sys.Clock.now()
+        let i = peers.len()
+        while i > 0 {
+            i -= 1
+            if expired(peers[i], now) {
+                if (try peers.swap_remove(i)) is .Ok(peer) { disconnect(move peer, mut poll) }
+            }
+        }
+    }
+}
