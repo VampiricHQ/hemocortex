@@ -106,36 +106,67 @@ priv fn page_mark(db: PageSessions, id: u64, op: sql.SavepointOp, seq: u64) fail
     db.store.savepoint(id, op, "sp_$seq")?
 }
 
-/// Open a page-backed SQL provider. Creating a store requires an explicit
-/// flag, a fresh directory and a nonzero application-chosen file identity.
+/// Owned page-backed SQL entry point for adapters that choose a backend
+/// at startup. The same operations implement the Paged provider below.
+pub struct PageDatabase {
+    state: std.sync.Mutex<PageSessions>
+}
+
+pub fn PageDatabase.open(path: str, identity: u64, create: bool = false)
+    -> PageDatabase needs { std.sys.Fs } fails { sql.Error } {
+    PageDatabase { state: open_paged(path, identity, create)? }
+}
+
+pub fn PageDatabase.close(move db: PageDatabase) needs { std.sys.Fs } {
+    let PageDatabase { state } = move db
+    close_paged(move state)
+}
+
+pub fn PageDatabase.begin(db: PageDatabase, mode: sql.TxMode) -> u64 fails { sql.Error } {
+    let result = db.state.with { mut state => try page_begin(mut state, mode) }
+    result?
+}
+
+pub fn PageDatabase.run(db: PageDatabase, tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val])
+    -> sql.BatchOut needs { std.sys.Fs } fails { sql.Error } {
+    let result = db.state.with { mut state => try page_run(mut state, tx, kind, s, params) }
+    result?
+}
+
+pub fn PageDatabase.exec_script(db: PageDatabase, s: str) needs { std.sys.Fs } fails { sql.Error } {
+    let result = db.state.with { mut state => try page_script(mut state, s) }
+    result?
+}
+
+pub fn PageDatabase.commit(db: PageDatabase, tx_id: u64) needs { std.sys.Fs } fails { sql.Error } {
+    let result = db.state.with { mut state => try page_end(mut state, tx_id, true) }
+    result?
+}
+
+pub fn PageDatabase.rollback(db: PageDatabase, tx_id: u64) needs { std.sys.Fs } fails { sql.Error } {
+    let result = db.state.with { mut state => try page_end(mut state, tx_id, false) }
+    result?
+}
+
+pub fn PageDatabase.save(db: PageDatabase, tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+    let result = db.state.with { mut state => try page_mark(state, tx_id, op, seq) }
+    result?
+}
+
+/// Creating a store requires an explicit flag, a fresh directory and a
+/// nonzero application-chosen file identity.
 pub layer Paged(path: str, identity: u64, create: bool): sql.Db
     needs { std.sys.Fs } fails { sql.Error } {
-    let db: std.sync.Mutex<PageSessions> = open_paged(path, identity, create)?
-    defer close_paged(move db)
+    let db: PageDatabase = PageDatabase.open(path, identity, create)?
+    defer PageDatabase.close(move db)
     fn dialect() -> sql.Dialect { .Postgres }
-    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
-        let result = db.with { mut state => try page_begin(mut state, mode) }
-        result?
-    }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { db.begin(mode)? }
     fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64)
-        -> sql.BatchOut fails { sql.Error } {
-        let result = db.with { mut state => try page_run(mut state, tx, kind, s, params) }
-        result?
-    }
-    fn exec_script(s: str) fails { sql.Error } {
-        let result = db.with { mut state => try page_script(mut state, s) }
-        result?
-    }
-    fn commit(tx_id: u64) fails { sql.Error } {
-        let result = db.with { mut state => try page_end(mut state, tx_id, true) }
-        result?
-    }
-    fn rollback(tx_id: u64) fails { sql.Error } {
-        let result = db.with { mut state => try page_end(mut state, tx_id, false) }
-        result?
-    }
+        -> sql.BatchOut fails { sql.Error } { db.run(tx, kind, s, params)? }
+    fn exec_script(s: str) fails { sql.Error } { db.exec_script(s)? }
+    fn commit(tx_id: u64) fails { sql.Error } { db.commit(tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { db.rollback(tx_id)? }
     fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
-        let result = db.with { mut state => try page_mark(state, tx_id, op, seq) }
-        result?
+        db.save(tx_id, op, seq)?
     }
 }

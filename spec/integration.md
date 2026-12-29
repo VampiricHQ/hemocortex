@@ -1,5 +1,13 @@
 # Cross-project checks
 
+## Private sandbox verification
+
+[Nightwire 546db54](https://github.com/maplepreneur/nightwire/blob/546db54fc169ab94bf478dd2bca1cef8d542e3c1/test/sandbox_tests.blood), [Coven 4abf26a](https://github.com/maplepreneur/coven/blob/4abf26af5a3aa02e488724a133d1679c692b186e/test/sandbox_tests.blood) and [Fangmates c4ca984](https://github.com/maplepreneur/fangmates/blob/c4ca984aff86558cdae9241ce901a7e38a474d82/test/sandbox_tests.blood) passed 32, 33 and 41 native tests respectively from clean public checkouts. Both live SQL fixtures were enabled. No tests were skipped. The separate twelve release HTTP and restart cases passed again.
+
+The six new sandbox tests use SQLite and embedded Hemocortex. They keep the same fictional identities and record IDs in two independent browser sessions, replay forms across sessions, follow direct links, reopen twice and check stored rows. Separate votes on story 7, access to post 42 and messages with matching retry keys stay scoped to the intended visitor. These tests exercise HTTP handlers and persisted state. They do not simulate touch input or a rendered browser.
+
+Sharing is off by default. The local opt-in flags are `NIGHTWIRE_SHARED=1`, `COVEN_SHARED=1` and `FANGMATES_SHARED=1`. Do not expose a shared instance publicly while moderation and quotas are still pending.
+
 ## Five working app configurations
 
 Clean release builds used [Hemocortex e4fe600](https://github.com/maplepreneur/hemocortex/tree/e4fe600bb4f5ba5352139a03119ab190c109e952) and [vamp_hemocortex f175c3f](https://github.com/maplepreneur/vamp_hemocortex/tree/f175c3fa4f2c3822078fd2b5d78f9cb93a18f634). Both Hemocortex modes here use the logical journal. All 100 uncached native tests passed with both PostgreSQL 18.6 and MySQL 8.4.13 enabled. No provider test skipped.

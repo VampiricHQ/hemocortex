@@ -90,6 +90,7 @@ For code changes, check unfamiliar APIs with `blood show`. In each affected Bloo
 - [x] A03 [Coven](spec/integration.md#concurrent-application-checks) checks independent readers before and after rollback, removal and restart.
 - [x] A04 [Fangmates](spec/integration.md#concurrent-application-checks) checks reciprocal likes, match creation, message retries and access control. Swipes preview a choice and require explicit confirmation.
 - [x] A05 [Application SQL providers](spec/integration.md#five-working-app-configurations) passed all 100 native tests from the public checkouts with PostgreSQL and MySQL enabled, including interrupted MySQL migrations.
+- [x] D01 [Private sandbox verification](spec/integration.md#private-sandbox-verification) covers independent visitors, colliding record IDs, direct links, reload, persisted state and cross-session forms in all three apps.
 - [x] B01 [Protocol v3](spec/benchmark-v3/protocol.json) fixes the workloads and comparison rules. The Blood generator in the Vampiric website working tree reproduced all [20 digests](spec/benchmark-v3/inputs.sha256) including the 54-case matrix. These are inputs only.
 
 ## What counts as a win
