@@ -38,6 +38,14 @@ One exploratory Linux x86-64 release run on Btrfs used the command above on a sh
 
 The small-commit timer surrounds validation, staging the changed pages and durable publication. It does not isolate the kernel’s sync latency. Each confirmed commit entails one stable log sync and the manifest replacement’s file and parent-directory sync. The journal wrote 1,540.5 bytes per logical byte for this path. Each update rewrote six 4 KiB pages plus the 72-byte frame overhead. The next experiment should avoid logging unchanged ancestors before considering group commit. Preserve the existing flush order and repeat crash sweeps for any optimization.
 
+## Follow-up on unchanged ancestors
+
+The initial observation above used [68eaef3](https://github.com/maplepreneur/hemocortex/tree/68eaef3), before the replacement optimization. A replacement now stages only the leaf and the format-required root header. Splits, inserts and deletions still propagate changed high keys. The [replacement tests](../../engine/replacement_tests.blood) include mixed batches and 1,504 simulated interruption cases around single and multiple replacements with recovery and checkpointing.
+
+The follow-up repeated the same release workload and resource limits on Btrfs. The 128 small commits still published 2,048 logical bytes with 384 required syncs. They logged 1,057,792 bytes, down 2,097,152 bytes (66.47%). Each replacement now logs 8,264 bytes, or 516.5 times the 16-byte logical operation. All 1,024 records verified after reopening.
+
+Small-commit p50, p95 and p99 were 2,487,569, 3,817,722 and 4,137,993 ns. Range reads took 64,857,446 ns, the writer races took 110,202,580 ns, and three checkpoints took 40,994,139 ns. Those last three durations increased. These single runs on a shared host establish the frame-size change only. No application speedup follows from them.
+
 ## Admission and counters
 
 `TreeStore.resources()` reports the configured transaction budget, cache occupancy and limit, active snapshots, pinned directory entries, retained history keys, dirty offsets, current and retained log lengths and cumulative [counters](../../engine/stats.blood). This workload sets 4 snapshots, 16 edits per transaction, 128 observations, 8 history entries, 32 returned rows and 8 MiB per log. The general default is 64 MiB per log, configurable from one two-page batch through the format limit. A single oversized batch fails before append. The active log is checkpointed before it would exceed the limit. A reader can retain a second generation and temporarily block that rollover.

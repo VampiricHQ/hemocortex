@@ -28,8 +28,10 @@ priv fn flush_node(mut tree: PageTree, mut edit: TreeEdit, id: u64, move node: T
     [left_key, right_key]
 }
 
+// None means the existing child link and high key remain valid. Some([])
+// means the child was retired and the parent must remove its link.
 priv fn change_node(mut tree: PageTree, mut edit: TreeEdit, id: u64, level: u64,
-    key: [u8], value: [u8], remove: bool) -> Vec<BranchEntry>
+    key: [u8], value: [u8], remove: bool) -> Option<Vec<BranchEntry>>
     needs { std.sys.Fs } fails { sql.Error } {
     let bytes = edited_page(mut tree, edit, id)?
     let node = parse_node(bytes, edit.meta, level)?
@@ -42,6 +44,10 @@ priv fn change_node(mut tree: PageTree, mut edit: TreeEdit, id: u64, level: u64,
             edit.meta.count -= 1
         } else if present {
             node.entries[slot].value = value.to_vec()
+            // Values live only on leaves. Keep earlier staged ancestor edits
+            // intact if a previous mutation in this batch changed the shape.
+            stage_node(mut edit, id, encode_node(node, edit.meta)?)?
+            return .None
         } else {
             let new_entry = BranchEntry { key: key.to_vec(), value: value.to_vec() }
             node.entries.insert(slot, move new_entry) ?? fail .Internal
@@ -53,14 +59,15 @@ priv fn change_node(mut tree: PageTree, mut edit: TreeEdit, id: u64, level: u64,
             slot -= 1
         }
         let child = node.entries[slot].child
-        let updates = change_node(mut tree, mut edit, child, level - 1, key, value, remove)?
+        let .Some(updates) = change_node(mut tree, mut edit, child, level - 1, key, value, remove)?
+            else { return .None }
         let _ = node.entries.remove(slot) ?? fail sql.Error.Internal
         for item in move updates {
             node.entries.insert(slot, move item) ?? fail .Internal
             slot += 1
         }
     }
-    flush_node(mut tree, mut edit, id, move node)?
+    .Some(flush_node(mut tree, mut edit, id, move node)?)
 }
 
 priv fn edit_key(mut tree: PageTree, mut edit: TreeEdit, key: [u8], value: [u8], remove: bool)
@@ -78,7 +85,7 @@ priv fn edit_key(mut tree: PageTree, mut edit: TreeEdit, key: [u8], value: [u8],
     }
     let root = edit.meta.root
     let level = edit.meta.height - 1
-    let updates = change_node(mut tree, mut edit, root, level, key, value, remove)?
+    let .Some(updates) = change_node(mut tree, mut edit, root, level, key, value, remove)? else { return }
     if updates.is_empty() {
         edit.meta.root = 0
         edit.meta.height = 0

@@ -1,0 +1,169 @@
+namespace hemocortex
+
+priv fn update_word(n: u64) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_be(n)
+    bytes.into_vec()
+}
+
+test "S07 a point replacement logs only the header and one leaf at any depth" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        {
+            let tree = PageTree.create("replacement", 72, 8, 3)?
+            let store = TreeStore.attach(move tree)?
+            defer TreeStore.close(move store)
+            let seed = store.begin()?
+            for i in 0u64..32 { store.put(seed, update_word(i), update_word(i))? }
+            let _ = store.commit(seed)?
+            store.checkpoint()?
+            let initial = store.resources()
+            assert initial.tree.height >= 3 && initial.log_bytes == 0
+            let reader = store.begin()?
+            for key in [1u64, 8, 31] {
+                let id = update_word(key)
+                let before = store.resources()
+                let writer = store.begin()?
+                store.put(writer, id, update_word(key + 100))?
+                let _ = store.commit(writer)?
+                let after = store.resources()
+                let written = after.meter.logged_bytes - before.meter.logged_bytes
+                let prior = 72 + 4096 * (before.tree.height + 1)
+                assert after.meter.logical_bytes - before.meter.logical_bytes == 16
+                assert after.meter.commit_syncs - before.meter.commit_syncs == 3
+                assert after.log_bytes - before.log_bytes == written
+                assert after.tree.height == initial.tree.height && after.tree.allocated == initial.tree.allocated
+                std.sys.Stdio.write_out("S07 key=$key height=${before.tree.height} logical=16 ancestor_path=$prior journal=$written syncs=3\n")?
+                std.r#test.assert_eq("replacement frame bytes", written, 72u64 + 2 * 4096)
+                assert written < prior
+                assert store.get(reader, id)? == .Some(id)
+            }
+            store.rollback(reader)?
+        }
+        let tree = PageTree.open("replacement", 72, 1)?
+        defer PageTree.close(move tree)
+        assert tree.check()?.entries == 32
+        for i in 0u64..32 {
+            let expected = if i == 1 || i == 8 || i == 31 { i + 100 } else { i }
+            assert tree.get(update_word(i))? == .Some(update_word(expected))
+        }
+    }
+}
+
+priv fn replacement_seed(path: str, first: u8, end: u8) needs { std.sys.Fs } fails { sql.Error } {
+    let tree = PageTree.create(path, 73, 1, 3)?
+    defer PageTree.close(move tree)
+    let changes = Vec.new<TreeMutation>()
+    for k in first..end { changes.push(.Put { key: [k], value: [k] }) }
+    tree.apply(changes)?
+    tree.checkpoint()?
+}
+
+test "S07 replacements before and after splits and deletes preserve the staged branch and pinned reader" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        replacement_seed("mixed", 1, 8)?
+        {
+            let tree = PageTree.open("mixed", 73, 1)?
+            defer PageTree.close(move tree)
+            let reader = tree.pin()?
+            assert tree.stats().height == 2
+            // Replace the rightmost high key, split its leaf and the full
+            // parent, then update a key in the new subtree.
+            tree.apply([
+                .Put { key: [7], value: [77] }, .Put { key: [8], value: [8] },
+                .Put { key: [5], value: [55] }
+            ])?
+            assert tree.stats().height == 3 && tree.check()?.leaves == 4
+            assert tree.get([7])? == .Some([77]) && tree.get([5])? == .Some([55])
+            tree.apply([
+                .Put { key: [1], value: [11] }, .Delete([2]), .Delete([1]),
+                .Put { key: [3], value: [33] }, .Delete([8]), .Put { key: [7], value: [87] }
+            ])?
+            assert tree.check()?.free == 1
+            let before = tree.stats().sequence
+            assert (try tree.apply([.Put { key: [3], value: [99] }, .Delete([99])])) == .Err(.NotFound)
+            assert tree.stats().sequence == before && tree.get([3])? == .Some([33])
+            for k in 1u8..8 { assert tree.get([k], reader)? == .Some([k]) }
+            assert tree.get([8], reader)? is .None
+            tree.release(reader)?
+        }
+        let tree = PageTree.open("mixed", 73, 1)?
+        defer PageTree.close(move tree)
+        assert tree.check()?.entries == 5
+        let rows = tree.range([], [], 9)?
+        let expected: Vec<u8> = [33, 4, 55, 6, 87]
+        assert rows.len() == expected.len()
+        for i in 0..rows.len() { assert rows[i].key == [i.to_u8() + 3] && rows[i].value == [expected[i]] }
+    }
+}
+
+// The last key is a high key at every level. The other three changes hit
+// two more leaves. No branch entry may be rewritten in either case.
+priv fn recover_replacements(multi: bool) -> (bool, u64) needs { std.sys.Fs } fails { sql.Error } {
+    let tree = PageTree.open("replace-cut", 73, 8)?
+    defer PageTree.close(move tree)
+    let checked = tree.check()?
+    let stats = tree.stats()
+    if checked.entries != 8 || checked.free != 0 || stats.height != 3 { fail .Decode }
+    let updated = stats.sequence == 3
+    if !updated && stats.sequence != 2 { fail .Decode }
+    let generation = stats.generation
+    if generation != 2 && !(multi && updated && generation == 3) { fail .Decode }
+    let pages = if multi { 4u64 } else { 2u64 }
+    let expected_log = if updated && generation == 2 { batch_length(pages) } else { 0u64 }
+    if tree.journal.tip.end != expected_log { fail .Decode }
+    let rows = tree.range([], [], 9)?
+    if rows.len() != 8 { fail .Decode }
+    for i in 0..rows.len() {
+        let k = i.to_u8()
+        let touched = k == 7 || (multi && (k == 0 || k == 1 || k == 3))
+        let expected = if updated && touched { k + 100 } else { k }
+        if rows[i].key != [k] || rows[i].value != [expected] || tree.get([k])? != .Some([expected]) { fail .Decode }
+    }
+    (updated, generation)
+}
+
+priv layer ReplacementCuts(multi: bool): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    let ack: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn setup() fails { std.sys.IoError } {
+        ack.store(0, .SeqCst)
+        replacement_seed("replace-cut", 0, 8) ?? fail std.sys.io(.Invalid, "seed")
+    }
+    fn run() fails { std.sys.IoError } {
+        let tree = PageTree.open("replace-cut", 73, 1) ?? fail std.sys.io(.Invalid, "open")
+        defer PageTree.close(move tree)
+        if multi {
+            tree.apply([
+                .Put { key: [0], value: [100] }, .Put { key: [1], value: [101] },
+                .Put { key: [3], value: [103] }, .Put { key: [7], value: [107] }
+            ]) ?? fail std.sys.io(.Invalid, "batch")
+        } else { tree.put([7], [107]) ?? fail std.sys.io(.Invalid, "point") }
+        ack.store(1, .SeqCst)
+        if multi {
+            tree.checkpoint() ?? fail std.sys.io(.Invalid, "checkpoint")
+            ack.store(2, .SeqCst)
+        }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let first = recover_replacements(multi) ?? return false
+        let (updated, generation) = first
+        let confirmed = ack.load(.SeqCst)
+        if confirmed >= 1 && !updated { return false }
+        if confirmed == 2 && generation != 3 { return false }
+        (recover_replacements(multi) ?? return false) == first
+    }
+}
+
+@timeout(ms: 120_000)
+test "S07 replacement cuts preserve acknowledged updates and never split a batch" {
+    for multi in [false, true] {
+        provide { std.sim.SimDisk(), std.sys.SimFs, ReplacementCuts(multi), std.sys.SystemStdio } {
+            let sweep = std.sim.sim_fs_cut_sweep()?
+            let name = if multi { "three leaves and checkpoint" } else { "one leaf" }
+            std.sys.Stdio.write_out("S07 $name ${sweep.checks()} checks across ${sweep.edges()} edges\n")?
+            assert sweep.baseline() && sweep.edges() >= (if multi { 15 } else { 4 })
+            assert sweep.checks() == (2 * sweep.edges() + 1) * 16
+            std.r#test.assert_eq("first failed $name cut", sweep.first_bad(), (0u64, false))
+            assert sweep.passed()
+        }
+    }
+}
