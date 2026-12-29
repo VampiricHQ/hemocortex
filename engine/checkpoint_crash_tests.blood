@@ -1,0 +1,150 @@
+namespace hemocortex
+
+priv fn make_suffix() needs { std.sys.Fs } fails { sql.Error } {
+    let store = PageJournal.create("cp", 17)?
+    defer PageJournal.close(move store)
+    first_revision(mut store)?
+    store.checkpoint()?
+    second_revision(mut store)?
+}
+
+priv fn checkpoint_suffix() needs { std.sys.Fs } fails { sql.Error } {
+    let store = PageJournal.open("cp", 17)?
+    defer PageJournal.close(move store)
+    store.checkpoint()?
+}
+
+priv fn check_after_checkpoint() -> u64 needs { std.sys.Fs } fails { sql.Error } {
+    let store = PageJournal.open("cp", 17)?
+    defer PageJournal.close(move store)
+    if !check_revision(store, 2)? { fail .Decode }
+    let generation = store.generation()
+    if generation == 2 {
+        if store.offsets.len() != 3 || store.image.through.sequence != 1 { fail .Decode }
+    } else if generation == 3 {
+        if !store.offsets.is_empty() || store.image.through.sequence != 2 { fail .Decode }
+    } else { fail .Decode }
+    generation
+}
+
+priv layer CheckpointCuts: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    let acknowledged: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn setup() fails { std.sys.IoError } {
+        acknowledged.store(false, .SeqCst)
+        make_suffix() ?? fail std.sys.io(.Other { code: 91 }, "cp")
+    }
+    fn run() fails { std.sys.IoError } {
+        checkpoint_suffix() ?? fail std.sys.io(.Other { code: 91 }, "cp")
+        acknowledged.store(true, .SeqCst)
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let generation = check_after_checkpoint() ?? return false
+        if acknowledged.load(.SeqCst) && generation != 3 { return false }
+        (check_after_checkpoint() ?? return false) == generation
+    }
+}
+
+test "S03 every interrupted checkpoint, manifest change and cleanup preserves the published pair" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, CheckpointCuts, std.sys.SystemStdio } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        std.sys.Stdio.write_out("checkpoint: ${sweep.checks()} recoveries across ${sweep.edges()} edges\n")?
+        assert sweep.edges() >= 15 && sweep.checks() == (2 * sweep.edges() + 1) * 16
+        std.r#test.assert_eq("first checkpoint failure", sweep.first_bad(), (0u64, false))
+        assert sweep.passed()
+    }
+}
+
+test "S03 a full disk during the new generation leaves the old checkpoint and suffix usable" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        make_suffix()?
+        let manifest = std.sys.Fs.read("cp/commit.hch")?
+        let image = std.sys.Fs.read("cp/base-b.hcp")?
+        let suffix = std.sys.Fs.read("cp/log-b.hcw")?
+        let used = manifest.len() + image.len() + suffix.len() + PAGE_SIZE + 16
+        std.sim.Disk.faults(.{space: used + 2 * PAGE_SIZE, eio_at: 0})
+        let attempt = try checkpoint_suffix()
+        std.sim.Disk.faults(.{space: 0, eio_at: 0})
+        assert attempt is .Err(.Connection)
+        assert std.sys.Fs.read("cp/base-a.hcp")?.len() == 2 * PAGE_SIZE
+        assert std.sys.Fs.read("cp/commit.hch")? == manifest
+        assert std.sys.Fs.read("cp/base-b.hcp")? == image
+        assert std.sys.Fs.read("cp/log-b.hcw")? == suffix
+        std.sim.Disk.crash(3)
+        assert check_after_checkpoint()? == 2 && check_after_checkpoint()? == 2
+        checkpoint_suffix()?
+        assert check_after_checkpoint()? == 3
+    }
+}
+
+priv fn reject_bad_checkpoint() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let manifest = std.sys.Fs.read("cp/commit.hch")?
+    let image = std.sys.Fs.read("cp/base-b.hcp")?
+    let suffix = std.sys.Fs.read("cp/log-b.hcw")?
+    for _ in 0..2 {
+        let rejected = match try PageJournal.open("cp", 17) {
+            .Ok(store) => { PageJournal.close(move store); false },
+            .Err(reason) => reason == .Decode,
+        }
+        assert rejected
+        assert std.sys.Fs.read("cp/commit.hch")? == manifest
+        assert std.sys.Fs.read("cp/base-b.hcp")? == image
+        assert std.sys.Fs.read("cp/log-b.hcw")? == suffix
+        assert std.sys.Fs.exists("cp/base-a.hcp")?
+        assert std.sys.Fs.exists("cp/log.hcw")?
+    }
+}
+
+test "S03 refuse a wrong root, damaged image or log even with an earlier complete generation on disk" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        {
+            let store = PageJournal.create("cp", 17)?
+            defer PageJournal.close(move store)
+            first_revision(mut store)?
+            let _ = store.pin()?
+            store.checkpoint()?
+            second_revision(mut store)?
+        }
+        let manifest = std.sys.Fs.read("cp/commit.hch")?
+        let image = std.sys.Fs.read("cp/base-b.hcp")?
+        let suffix = std.sys.Fs.read("cp/log-b.hcw")?
+        // A complete first generation remains under the old reader's pin.
+        // Also leave a newer-looking orphan and ensure it never gets selected.
+        let old_log = std.sys.Fs.read("cp/log.hcw")?
+        assert old_log.len() == batch_length(3)
+        std.sys.Fs.write("cp/base-a.hcp", image)?
+        std.sys.Fs.rename("cp/base-b.hcp", "cp/missing")?
+        let refused = match try PageJournal.open("cp", 17) {
+            .Ok(store) => { PageJournal.close(move store); false },
+            .Err(reason) => reason == .Connection,
+        }
+        assert refused && std.sys.Fs.read("cp/log.hcw")? == old_log
+        std.sys.Fs.rename("cp/missing", "cp/base-b.hcp")?
+        for at in [0u64, 8, 16, 24, 32, 40, 48, 52, 56, 64, 72, 80, 88, 92] {
+            let wrong = manifest.clone()
+            wrong[at] = wrong[at] ^ 1u8
+            std.sys.Fs.write("cp/commit.hch", wrong)?
+            reject_bad_checkpoint()?
+        }
+        std.sys.Fs.write("cp/commit.hch", manifest)?
+        let (base, tip) = page_manifest("cp", 17)?
+        let invalid = base
+        invalid.through.root = 99
+        publish_page_tip("cp", 17, invalid, tip)?
+        reject_bad_checkpoint()?
+        publish_page_tip("cp", 17, base, tip)?
+        let damaged = image.clone()
+        damaged[PAGE_SIZE + 40] = damaged[PAGE_SIZE + 40] ^ 1u8
+        std.sys.Fs.write("cp/base-b.hcp", damaged)?
+        reject_bad_checkpoint()?
+        std.sys.Fs.write("cp/base-b.hcp", image)?
+        let broken = suffix.clone()
+        broken[0] = 0
+        std.sys.Fs.write("cp/log-b.hcw", broken)?
+        reject_bad_checkpoint()?
+        std.sys.Fs.write("cp/log-b.hcw", suffix)?
+        assert std.sys.Fs.read("cp/log.hcw")? == old_log
+        assert check_after_checkpoint()? == 2
+        assert !std.sys.Fs.exists("cp/base-a.hcp")? && !std.sys.Fs.exists("cp/log.hcw")?
+    }
+}

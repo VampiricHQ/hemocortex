@@ -1,0 +1,150 @@
+namespace hemocortex
+
+priv fn first_revision(mut store: PageJournal) needs { std.sys.Fs } fails { sql.Error } {
+    let batch = PageBatch.new()
+    batch.put(42, b"Mira")?
+    batch.put(268435455, b"far")?
+    batch.put(7, b"first root")?
+    store.commit(batch, 7)?
+}
+
+priv fn second_revision(mut store: PageJournal) needs { std.sys.Fs } fails { sql.Error } {
+    let batch = PageBatch.new()
+    batch.put(1, b"lower")?
+    batch.put(42, b"Sol")?
+    batch.put(9, b"match")?
+    store.commit(batch, 9)?
+}
+
+priv fn has_page(store: PageJournal, number: u64, body: [u8]) -> bool
+    needs { std.sys.Fs } fails { sql.Error } {
+    let payload = store.read(number)? ?? return false
+    payload.view_of() == body
+}
+
+priv fn check_revision(store: PageJournal, expected: u64) -> bool
+    needs { std.sys.Fs } fails { sql.Error } {
+    if store.sequence() != expected || !has_page(store, 7, b"first root")? ||
+        !has_page(store, 268435455, b"far")? || store.read(5)? is .Some(_) { return false }
+    if expected == 1 {
+        return store.root() == 7 && has_page(store, 42, b"Mira")? && store.read(9)? is .None
+    }
+    store.root() == 9 && has_page(store, 1, b"lower")? &&
+        has_page(store, 9, b"match")? && has_page(store, 42, b"Sol")?
+}
+
+test "S03 checkpoint streams sparse pages, replays a suffix and preserves a pinned pre-commit reader" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("pair")?
+        {
+            let store = PageJournal.create(path, 17)?
+            defer PageJournal.close(move store)
+            store.checkpoint()?
+            assert store.generation() == 1
+            first_revision(mut store)?
+            let old = store.pin()?
+            store.checkpoint()?
+            assert store.generation() == 2 && check_revision(store, 1)?
+            assert std.sys.Fs.read("$path/base-b.hcp")?.len() == 4 * PAGE_SIZE
+            assert std.sys.Fs.read("$path/log-b.hcw")?.is_empty()
+            second_revision(mut store)?
+            assert check_revision(store, 2)?
+            assert store.pinned_root(old)? == 7 && store.read_pinned(old, 9)? is .None
+            let before = store.read_pinned(old, 42)? ?? fail sql.Error.Decode
+            assert before.view_of() == b"Mira"
+            assert (try store.checkpoint()) is .Err(.Busy)
+            assert std.sys.Fs.exists("$path/log.hcw")?
+            store.release(old)?
+            assert !std.sys.Fs.exists("$path/log.hcw")?
+            assert (try store.read_pinned(old, 42)) is .Err(.Transaction)
+        }
+        for _ in 0..2 {
+            let reopened = PageJournal.open(path, 17)?
+            defer PageJournal.close(move reopened)
+            assert reopened.generation() == 2 && check_revision(reopened, 2)?
+            assert reopened.offsets.len() == 3
+        }
+        {
+            let store = PageJournal.open(path, 17)?
+            defer PageJournal.close(move store)
+            let backup = store.pin()?
+            store.checkpoint()?
+            assert store.generation() == 3 && check_revision(store, 2)?
+            assert std.sys.Fs.read("$path/base-a.hcp")?.len() == 6 * PAGE_SIZE
+            let from_base = store.read_pinned(backup, 7)? ?? fail sql.Error.Decode
+            let from_tail = store.read_pinned(backup, 42)? ?? fail sql.Error.Decode
+            assert from_base.view_of() == b"first root" && from_tail.view_of() == b"Sol"
+            assert std.sys.Fs.exists("$path/base-b.hcp")? && std.sys.Fs.exists("$path/log-b.hcw")?
+            store.release(backup)?
+            assert !std.sys.Fs.exists("$path/base-b.hcp")? && !std.sys.Fs.exists("$path/log-b.hcw")?
+        }
+        let reopened = PageJournal.open(path, 17)?
+        defer PageJournal.close(move reopened)
+        assert reopened.offsets.len() == 0 && reopened.generation() == 3 && check_revision(reopened, 2)?
+    }
+}
+
+test "S03 repeated checkpoints retain old images and log versions until the last reader exits" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let store = PageJournal.create("reader", 17)?
+        defer PageJournal.close(move store)
+        first_revision(mut store)?
+        store.checkpoint()?
+        let first = store.pin()?
+        second_revision(mut store)?
+        let second = store.pin()?
+        store.checkpoint()?
+        let value = store.read_pinned(first, 42)? ?? fail sql.Error.Decode
+        assert value.view_of() == b"Mira"
+        store.release(first)?
+        assert std.sys.Fs.exists("reader/base-b.hcp")?
+        let next = store.read_pinned(second, 42)? ?? fail sql.Error.Decode
+        assert next.view_of() == b"Sol"
+        store.release(second)?
+        assert !std.sys.Fs.exists("reader/base-b.hcp")?
+        for n in 3u64..10 {
+            let batch = PageBatch.new()
+            batch.put(2, [n.to_u8()])?
+            store.commit(batch, 2)?
+            store.checkpoint()?
+            assert has_page(store, 2, [n.to_u8()])?
+            assert has_page(store, 7, b"first root")?
+            assert store.sequence() == n
+        }
+    }
+}
+
+@timeout(ms: 120_000)
+test "S03 bounded log directory compacts before admitting more keys, then reopens from base and suffix" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("many")?
+        {
+            let store = PageJournal.create(path, 17)?
+            defer PageJournal.close(move store)
+            for n in 0u64..DIRTY_PAGE_LIMIT / BATCH_PAGE_LIMIT {
+                let batch = PageBatch.new()
+                for i in 1u64..BATCH_PAGE_LIMIT + 1 {
+                    batch.put(n * BATCH_PAGE_LIMIT + i, [n.to_u8(), i.to_u8()])?
+                }
+                store.commit(batch, n * BATCH_PAGE_LIMIT + 1)?
+            }
+            assert store.offsets.len() == DIRTY_PAGE_LIMIT
+            let last = PageBatch.new()
+            last.put(DIRTY_PAGE_LIMIT + 1, b"last")?
+            store.commit(last, DIRTY_PAGE_LIMIT + 1)?
+            assert store.offsets.len() == 1 && store.image.count == DIRTY_PAGE_LIMIT
+            assert store.generation() == 2
+        }
+        let store = PageJournal.open(path, 17)?
+        defer PageJournal.close(move store)
+        assert store.root() == DIRTY_PAGE_LIMIT + 1 && store.offsets.len() == 1
+        assert has_page(store, 1, [0u8, 1])?
+        assert has_page(store, 2049, [32u8, 1])?
+        assert has_page(store, 4096, [63u8, 64])?
+        assert has_page(store, DIRTY_PAGE_LIMIT + 1, b"last")?
+    }
+}

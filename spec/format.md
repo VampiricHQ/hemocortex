@@ -58,3 +58,42 @@ tmp/hc_example --hold-pages tmp/first-generation 42
 ```
 
 Run `blood test --engine native engine/page_tests.blood engine/file_tests.blood engine/page_process_tests.blood`. The tests check independent byte fixtures, a full page, invalid metadata with recomputed checksums, truncated files, failed writes and syncs, simulated interruptions during creation and a live process killed while holding the lock.
+
+## Checkpoint generations
+
+The [page journal](wal.md) starts in generation one with an empty header in `data.hcp` and a log in `log.hcw`. The header and `owner.lock` remain in place throughout the store’s lifetime. The first [checkpoint](../engine/checkpoint.blood) writes a sorted page image in `base-b.hcp` and opens a new empty `log-b.hcw`. Later checkpoints alternate between that pair and `base-a.hcp` plus `log.hcw`.
+
+The owner selects the last committed sequence, root, checksum and end offset. It streams the previous image in page-number order, merging the newest image of every changed page. Each number occurs once. All allocated page numbers remain live until a future allocator supports freeing pages. Sparse addresses take only one slot per actual page. The first page is the header, followed by complete 4 KiB pages in ascending order. The engine syncs the image and checks its length, checksums, ordering and root before syncing the new log and its directory.
+
+The [manifest](../engine/manifest.blood) is the only authority for selecting a generation. Publication replaces `commit.hch` by atomic rename after a stable sync, then syncs its parent. An ambiguous publication error requires closing and reopening. A partial or newer-looking file never substitutes for an invalid active image.
+
+### Manifest version 2
+
+The first checkpoint replaces the 56-byte generation-one boundary with a 96-byte record. All numbers use little-endian byte order.
+
+| Offset | Bytes | Meaning |
+| ---: | ---: | --- |
+| 0 | 8 | ASCII `HCXTIP02` |
+| 8 | 8 | Store identity |
+| 16 | 8 | Active generation |
+| 24 | 8 | Committed end in the active log |
+| 32 | 8 | Last committed sequence |
+| 40 | 8 | Last committed root |
+| 48 | 4 | Last committed frame checksum |
+| 52 | 4 | Checksum of the frame that ended the preceding log |
+| 56 | 8 | Sequence included in the checkpoint |
+| 64 | 8 | Root included in the checkpoint |
+| 72 | 8 | Exact byte boundary in the preceding log |
+| 80 | 8 | Number of data pages, excluding the header |
+| 88 | 4 | CRC32C of the first 4,092 bytes of each image page, including the header, in file order |
+| 92 | 4 | CRC32C of bytes 0 through 91 of this manifest |
+
+On reopen, [replay](../engine/replay.blood) validates the selected image and starts the active log at byte zero using the checkpoint’s sequence, root and preceding checksum. Validation must reproduce every current boundary field. Only then may recovery discard an unpublished suffix and collect the other file pair. Interrupted cleanup is safe to repeat. The next write continues the same sequence.
+
+### Memory and reader lifetime
+
+The suffix directory stores up to 4,096 distinct page offsets. A write that might exceed this bound checkpoints first. A legacy experimental log that already exceeds the limit returns `Busy` during open. The checkpoint streams page contents and sorts at most 4,096 keys. The single owner serializes publication and checkpoint building. An empty suffix needs no work. Base lookups use binary search on disk.
+
+`pin()` registers a reader or backup with the current root and a bounded copy of the suffix directory. Use `pinned_root` and `read_pinned` on that same open owner, then `release` the token. A reader can span writes and one checkpoint. The engine retains the old files while anyone needs them. A checkpoint that would reuse them returns `Busy`. Each owner supports 32 pins. Closing the owner ends all reads. No external process may read or copy live storage files independently.
+
+The [checkpoint tests](../engine/checkpoint_tests.blood) exercise sparse addresses, old readers, multiple generations and automatic compaction at 4,096 pages. The [failure tests](../engine/checkpoint_crash_tests.blood) verified 784 simulated recoveries across 24 mutation points, including interrupted cleanup and repeated open. A separate full-disk case failed after two pages of the new image, preserved the previous image and suffix, then succeeded after space was restored.

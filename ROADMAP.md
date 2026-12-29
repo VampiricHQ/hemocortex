@@ -73,6 +73,7 @@ For code changes, check unfamiliar APIs with `blood show`. In each affected Bloo
 - [x] F04 [Lifecycle tests](server/process_tests.blood) run a release binary with an ephemeral loopback listener. They check ownership failure, a wrong wire version, identity, disconnect, graceful stop, forced exit and restart.
 - [x] S01 [Page files](spec/format.md#experimental-page-store) validate identity, generation, size and integrity under one stable lock. [File tests](engine/file_tests.blood) cover interrupted creation and rejected opens. A [process test](engine/page_process_tests.blood) kills the owner and reacquires the same files.
 - [x] S02 [Multi-page publication](spec/wal.md) commits a reciprocal like and match together. [Recovery tests](engine/wal_crash_tests.blood) check both published and unpublished appends at every byte. The page API remains separate from the SQL engine.
+- [x] S03 [Checkpoint generations](spec/format.md#checkpoint-generations) preserve pinned views and replay only the selected suffix. [Fault tests](engine/checkpoint_crash_tests.blood) cover interrupted publication, cleanup, rejected manifests and a full disk.
 
 ## What counts as a win
 

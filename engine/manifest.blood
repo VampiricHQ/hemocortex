@@ -1,0 +1,95 @@
+namespace hemocortex
+
+// The checkpoint is immutable while its suffix grows. through.end is the
+// exact byte boundary in the preceding log, not an offset in the new one.
+@derive(Copy, Eq)
+priv struct PageBase {
+    generation: u64 = 1
+    through: PageTip = PageTip {}
+    count: u64 = 0
+    checksum: u32 = 0
+}
+
+priv const MANIFEST_BYTES: u64 = 96
+
+priv fn log_name(dir: str, generation: u64) -> str {
+    if generation % 2 == 1 { "$dir/log.hcw" } else { "$dir/log-b.hcw" }
+}
+
+priv fn image_name(dir: str, generation: u64) -> str {
+    if generation == 1 { return "$dir/data.hcp" }
+    if generation % 2 == 1 { "$dir/base-a.hcp" } else { "$dir/base-b.hcp" }
+}
+
+priv fn replay_start(base: PageBase) -> PageTip {
+    PageTip { sequence: base.through.sequence, root: base.through.root, checksum: base.through.checksum }
+}
+
+priv fn tip_bytes(identity: u64, base: PageBase, tip: PageTip) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.with_capacity(MANIFEST_BYTES)
+    data.push_str(if base.generation == 1 { "HCXTIP01" } else { "HCXTIP02" })
+    data.push_u64_le(identity)
+    data.push_u64_le(base.generation)
+    data.push_u64_le(tip.end)
+    data.push_u64_le(tip.sequence)
+    data.push_u64_le(tip.root)
+    data.push_u32_le(tip.checksum)
+    if base.generation > 1 {
+        data.push_u32_le(base.through.checksum)
+        data.push_u64_le(base.through.sequence)
+        data.push_u64_le(base.through.root)
+        data.push_u64_le(base.through.end)
+        data.push_u64_le(base.count)
+        data.push_u32_le(base.checksum)
+    }
+    let sum = std.hash.crc32c(data.view_of())
+    data.push_u32_le(sum)
+    move data
+}
+
+priv fn publish_page_tip(path: str, identity: u64, base: PageBase, tip: PageTip)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let bytes = tip_bytes(identity, base, tip)
+    let next = std.sys.AtomicFile.create("$path/commit.hch", 384) ?? fail .Connection
+    if (try next.write_all(bytes.view_of())) is .Err(_) {
+        next.abort()
+        fail .Connection
+    }
+    next.commit_durable(.Stable) ?? fail .Connection
+}
+
+priv fn page_manifest(path: str, identity: u64) -> (PageBase, PageTip)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let fd = std.sys.Fs.open("$path/commit.hch", .ReadNonBlockNoFollow) ?? fail .Connection
+    defer close_file(move fd)
+    let size = std.sys.Fs.size(fd) ?? fail .Connection
+    if size != PAGE_TIP_BYTES && size != MANIFEST_BYTES { fail .Decode }
+    let data = read_block(fd, 0, size)?
+    let tip = PageTip {
+        end: std.bytes.load_u64_le(data.view_of(), 24),
+        sequence: std.bytes.load_u64_le(data.view_of(), 32),
+        root: std.bytes.load_u64_le(data.view_of(), 40),
+        checksum: std.bytes.load_u32_le(data.view_of(), 48),
+    }
+    let base = PageBase {}
+    if size == MANIFEST_BYTES {
+        base.generation = std.bytes.load_u64_le(data.view_of(), 16)
+        base.through = PageTip {
+            checksum: std.bytes.load_u32_le(data.view_of(), 52),
+            sequence: std.bytes.load_u64_le(data.view_of(), 56),
+            root: std.bytes.load_u64_le(data.view_of(), 64),
+            end: std.bytes.load_u64_le(data.view_of(), 72),
+        }
+        base.count = std.bytes.load_u64_le(data.view_of(), 80)
+        base.checksum = std.bytes.load_u32_le(data.view_of(), 88)
+        if base.generation < 2 || base.count == 0 || base.count >= PAGE_COUNT_LIMIT ||
+            base.through.sequence == 0 || base.through.sequence > tip.sequence ||
+            base.through.sequence < base.generation - 1 || base.through.root == 0 ||
+            base.through.root >= PAGE_COUNT_LIMIT || base.through.end < batch_length(1) ||
+            base.through.end > LOG_LIMIT { fail .Decode }
+    }
+    let canonical = tip_bytes(identity, base, tip)
+    if tip.end > LOG_LIMIT || canonical.len() != size ||
+        !matching_start(data.view_of(), canonical.view_of()) { fail .Decode }
+    (base, tip)
+}

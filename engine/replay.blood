@@ -1,0 +1,130 @@
+namespace hemocortex
+
+// Keep the change directory small even if the checkpoint contains many
+// more pages. Each snapshot keeps its own bounded directory of old offsets.
+priv const DIRTY_PAGE_LIMIT: u64 = 4096
+priv const PAGE_READER_LIMIT: u64 = 32
+
+priv struct PinnedPages {
+    token: u64
+    base: PageBase
+    tip: PageTip
+    offsets: Map<u64, u64>
+}
+
+priv fn read_image_page(file: std.os.Fd, ordinal: u64, identity: u64, generation: u64)
+    -> (u64, std.bytes.Bytes) needs { std.sys.Fs } fails { sql.Error } {
+    let page = read_block(file, page_offset(ordinal)?, PAGE_SIZE)?
+    let number = std.bytes.load_u64_le(page.view_of(), 16)
+    if (number == 0) != (ordinal == 0) { fail .Decode }
+    let _ = decode_page(page.view_of(), identity, number, generation)?
+    (number, move page)
+}
+
+priv fn verify_image(file: std.os.Fd, identity: u64, base: PageBase)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let size = std.sys.Fs.size(file) ?? fail .Connection
+    if size != (base.count + 1) * PAGE_SIZE { fail .Decode }
+    let last = 0u64
+    let checksum = 0u32
+    let found = false
+    for ordinal in 0u64..base.count + 1 {
+        let (number, page) = read_image_page(file, ordinal, identity, base.generation)?
+        if ordinal > 0 && number <= last { fail .Decode }
+        last = number
+        if number == base.through.root { found = true }
+        checksum = std.hash.crc32c_from(checksum, page.view_range(0, PAGE_CRC_AT))
+    }
+    if !found || checksum != base.checksum { fail .Decode }
+}
+
+priv fn lookup_page(image: std.os.Fd, log: std.os.Fd, identity: u64, base: PageBase,
+    offsets: Map<u64, u64>, number: u64) -> Option<std.bytes.Bytes>
+    needs { std.sys.Fs } fails { sql.Error } {
+    if number == 0 || number >= PAGE_COUNT_LIMIT { fail .Usage }
+    if (try offsets.get(number)) is .Ok(at) {
+        let page = read_block(log, at, PAGE_SIZE)?
+        return .Some(decode_page(page.view_of(), identity, number, base.generation)?)
+    }
+    let lo = 1u64
+    let hi = base.count + 1
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let (id, page) = read_image_page(image, mid, identity, base.generation)?
+        if id == number { return .Some(decode_page(page.view_of(), identity, number, base.generation)?) }
+        if id < number { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn replay_pages(log: std.os.Fd, identity: u64, base: PageBase, tip: PageTip)
+    -> Map<u64, u64> needs { std.sys.Fs } fails { sql.Error } {
+    let current = replay_start(base)
+    let offsets = Map.new<u64, u64>()
+    while current.end < tip.end {
+        let remaining = tip.end - current.end
+        if remaining < BATCH_HEADER_BYTES || current.sequence == std.u64.MAX { fail .Decode }
+        let header = read_block(log, current.end, BATCH_HEADER_BYTES)?
+        let length = batch_size(header.view_of())?
+        if length > remaining { fail .Decode }
+        let bytes = read_block(log, current.end, length)?
+        let batch = decode_batch(bytes.view_of(), identity, base.generation,
+            current.sequence + 1, current.checksum)?
+        index_batch(mut offsets, batch, current.end)
+        if offsets.len() > DIRTY_PAGE_LIMIT { fail .Busy }
+        current = after_batch(current, batch, length)
+    }
+    if current != tip { fail .Decode }
+    move offsets
+}
+
+/// Pin a committed view for a reader or a streaming backup. Handles belong
+/// to this open journal and are no longer valid after release or close.
+pub fn PageJournal.pin(mut store: PageJournal) -> u64 fails { sql.Error } {
+    if store.poisoned { fail .Connection }
+    if store.readers.len() >= PAGE_READER_LIMIT || store.serial == std.u64.MAX { fail .Busy }
+    store.serial += 1
+    store.readers.push(PinnedPages { token: store.serial, base: store.image, tip: store.tip,
+        offsets: store.offsets.clone() })
+    store.serial
+}
+
+priv fn view_index(store: PageJournal, token: u64) -> u64 fails { sql.Error } {
+    for i in 0..store.readers.len() {
+        if store.readers[i].token == token { return i }
+    }
+    fail .Transaction
+}
+
+pub fn PageJournal.pinned_root(store: PageJournal, token: u64) -> u64 fails { sql.Error } {
+    if store.poisoned { fail .Connection }
+    let i = view_index(store, token)?
+    store.readers[i].tip.root
+}
+
+pub fn PageJournal.read_pinned(store: PageJournal, token: u64, number: u64)
+    -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { sql.Error } {
+    if store.poisoned { fail .Connection }
+    let i = view_index(store, token)?
+    let gen = store.readers[i].base.generation
+    if gen == store.image.generation {
+        return lookup_page(store.base.data, store.log, store.identity, store.image,
+            store.readers[i].offsets, number)?
+    }
+    let image = std.sys.Fs.open(image_name(store.path, gen), .ReadNonBlockNoFollow) ?? fail .Connection
+    defer close_file(move image)
+    let log = std.sys.Fs.open(log_name(store.path, gen), .ReadNonBlockNoFollow) ?? fail .Connection
+    defer close_file(move log)
+    lookup_page(image, log, store.identity, store.readers[i].base,
+        store.readers[i].offsets, number)?
+}
+
+pub fn PageJournal.release(mut store: PageJournal, token: u64)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let i = view_index(store, token)?
+    let old = store.readers[i].base.generation != store.image.generation
+    let _ = store.readers.swap_remove(i) ?? fail .Transaction
+    if old && !store.poisoned && !retained_base(store) {
+        clean_inactive(store.path, store.image.generation)?
+    }
+}

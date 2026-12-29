@@ -10,55 +10,11 @@ priv struct PageTip {
     checksum: u32 = 0
 }
 
-priv const BASE_GENERATION: u64 = 1
 priv const LOG_LIMIT: u64 = PAGE_COUNT_LIMIT * PAGE_SIZE
 priv const PAGE_TIP_BYTES: u64 = 56
 
-priv fn tip_bytes(identity: u64, tip: PageTip) -> std.bytes.Bytes {
-    let data = std.bytes.Bytes.with_capacity(PAGE_TIP_BYTES)
-    data.push_str("HCXTIP01")
-    data.push_u64_le(identity)
-    data.push_u64_le(BASE_GENERATION)
-    data.push_u64_le(tip.end)
-    data.push_u64_le(tip.sequence)
-    data.push_u64_le(tip.root)
-    data.push_u32_le(tip.checksum)
-    let sum = std.hash.crc32c(data.view_of())
-    data.push_u32_le(sum)
-    move data
-}
-
-priv fn publish_page_tip(path: str, identity: u64, tip: PageTip)
-    needs { std.sys.Fs } fails { sql.Error } {
-    let bytes = tip_bytes(identity, tip)
-    let next = std.sys.AtomicFile.create("$path/commit.hch", 384) ?? fail .Connection
-    if (try next.write_all(bytes.view_of())) is .Err(_) {
-        next.abort()
-        fail .Connection
-    }
-    next.commit_durable(.Stable) ?? fail .Connection
-}
-
-priv fn page_tip(path: str, identity: u64, physical: u64) -> PageTip
-    needs { std.sys.Fs } fails { sql.Error } {
-    let fd = std.sys.Fs.open("$path/commit.hch", .ReadNonBlockNoFollow) ?? fail .Connection
-    defer close_file(move fd)
-    if (std.sys.Fs.size(fd) ?? fail sql.Error.Connection) != PAGE_TIP_BYTES { fail .Decode }
-    let data = read_block(fd, 0, PAGE_TIP_BYTES)?
-    let tip = PageTip {
-        end: std.bytes.load_u64_le(data.view_of(), 24),
-        sequence: std.bytes.load_u64_le(data.view_of(), 32),
-        root: std.bytes.load_u64_le(data.view_of(), 40),
-        checksum: std.bytes.load_u32_le(data.view_of(), 48),
-    }
-    let canonical = tip_bytes(identity, tip)
-    if tip.end > physical || tip.end > LOG_LIMIT ||
-        !matching_start(data.view_of(), canonical.view_of()) { fail .Decode }
-    tip
-}
-
 /// Experimental physical page log. A single owner publishes a batch in one
-/// operation, retaining only the latest log offset of each page in memory.
+/// operation, retaining only recent page offsets in memory.
 pub linear struct PageJournal {
     base: PageFile
     log: std.os.Fd
@@ -67,6 +23,9 @@ pub linear struct PageJournal {
     tip: PageTip
     offsets: Map<u64, u64>
     poisoned: bool = false
+    image: PageBase = PageBase {}
+    readers: Vec<PinnedPages> = []
+    serial: u64 = 0
 }
 
 pub fn PageJournal.create(path: str, identity: u64) -> PageJournal
@@ -77,7 +36,7 @@ pub fn PageJournal.create(path: str, identity: u64) -> PageJournal
     errdefer close_file(move log)
     std.sys.Fs.sync(log, .Stable) ?? fail .Connection
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path)) ?? fail .Connection
-    publish_page_tip(path, identity, PageTip {})?
+    publish_page_tip(path, identity, PageBase {}, PageTip {})?
     PageJournal { base: move base, log: move log, path: path.clone(), identity,
         tip: PageTip {}, offsets: Map.new<u64, u64>() }
 }
@@ -97,33 +56,26 @@ pub fn PageJournal.open(path: str, identity: u64) -> PageJournal
     needs { std.sys.Fs } fails { sql.Error } {
     let base = PageFile.open(path, identity)?
     errdefer PageFile.close(move base)
-    let log = std.sys.Fs.open("$path/log.hcw", .ReadWriteNoFollow) ?? fail .Connection
+    let (image, tip) = page_manifest(path, identity)?
+    if image.generation > 1 {
+        let file = std.sys.Fs.open(image_name(path, image.generation), .ReadNonBlockNoFollow) ?? fail .Connection
+        close_file(std.mem.replace(mut base.data, move file))
+        verify_image(base.data, identity, image)?
+    }
+    let log = std.sys.Fs.open(log_name(path, image.generation), .ReadWriteNoFollow) ?? fail .Connection
     errdefer close_file(move log)
     let physical = std.sys.Fs.size(log) ?? fail .Connection
-    let tip = page_tip(path, identity, physical)?
-    let current = PageTip {}
-    let offsets = Map.new<u64, u64>()
-    while current.end < tip.end {
-        let remaining = tip.end - current.end
-        if remaining < BATCH_HEADER_BYTES { fail .Decode }
-        let header = read_block(log, current.end, BATCH_HEADER_BYTES)?
-        let length = batch_size(header.view_of())?
-        if length > remaining { fail .Decode }
-        let bytes = read_block(log, current.end, length)?
-        let batch = decode_batch(bytes.view_of(), identity, BASE_GENERATION,
-            current.sequence + 1, current.checksum)?
-        index_batch(mut offsets, batch, current.end)
-        current = after_batch(current, batch, length)
-    }
-    if current != tip { fail .Decode }
-    // Sync a possibly ambiguous boundary before discarding an uncommitted suffix.
+    if tip.end > physical { fail .Decode }
+    let offsets = replay_pages(log, identity, image, tip)?
+    // Only the validated manifest decides which files can be discarded.
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path)) ?? fail .Connection
     if physical > tip.end {
         std.sys.Fs.truncate(log, tip.end) ?? fail .Connection
         std.sys.Fs.sync(log, .Stable) ?? fail .Connection
     }
+    clean_inactive(path, image.generation)?
     PageJournal { base: move base, log: move log, path: path.clone(), identity,
-        tip, offsets: move offsets }
+        tip, offsets: move offsets, image }
 }
 
 pub fn PageJournal.close(move store: PageJournal) needs { std.sys.Fs } {
@@ -138,10 +90,7 @@ pub fn PageJournal.root(store: PageJournal) -> u64 { store.tip.root }
 pub fn PageJournal.read(store: PageJournal, number: u64) -> Option<std.bytes.Bytes>
     needs { std.sys.Fs } fails { sql.Error } {
     if store.poisoned { fail .Connection }
-    if number == 0 || number >= PAGE_COUNT_LIMIT { fail .Usage }
-    let at = store.offsets.get(number) ?? return .None
-    let page = read_block(store.log, at, PAGE_SIZE)?
-    .Some(decode_page(page.view_of(), store.identity, number, BASE_GENERATION)?)
+    lookup_page(store.base.data, store.log, store.identity, store.image, store.offsets, number)?
 }
 
 /// Once publication starts, an I/O error leaves the outcome unknown.
@@ -149,17 +98,22 @@ pub fn PageJournal.read(store: PageJournal, number: u64) -> Option<std.bytes.Byt
 pub fn PageJournal.commit(mut store: PageJournal, batch: PageBatch, root: u64)
     needs { std.sys.Fs } fails { sql.Error } {
     if store.poisoned { fail .Connection }
+    if store.tip.sequence == std.u64.MAX { fail .Busy }
+    if store.offsets.len() + batch.pages.len() > DIRTY_PAGE_LIMIT ||
+        batch_length(batch.pages.len()) > LOG_LIMIT - store.tip.end {
+        store.checkpoint()?
+    }
     let current = store.tip
-    let bytes = encode_batch(batch, store.identity, BASE_GENERATION,
+    let bytes = encode_batch(batch, store.identity, store.image.generation,
         current.sequence + 1, current.checksum, root)?
     if bytes.len() > LOG_LIMIT - current.end { fail .Usage }
-    let decoded = decode_batch(bytes.view_of(), store.identity, BASE_GENERATION,
+    let decoded = decode_batch(bytes.view_of(), store.identity, store.image.generation,
         current.sequence + 1, current.checksum)?
     let next = after_batch(current, decoded, bytes.len())
     store.poisoned = true
     write_exact_at(store.log, current.end, bytes.view_of())?
     std.sys.Fs.sync(store.log, .Stable) ?? fail .Connection
-    publish_page_tip(store.path, store.identity, next)?
+    publish_page_tip(store.path, store.identity, store.image, next)?
     index_batch(mut store.offsets, decoded, current.end)
     store.tip = next
     store.poisoned = false

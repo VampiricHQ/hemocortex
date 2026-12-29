@@ -1,0 +1,92 @@
+namespace hemocortex
+
+priv fn retained_base(store: PageJournal) -> bool {
+    for reader in store.readers {
+        if reader.base.generation != store.image.generation { return true }
+    }
+    false
+}
+
+// Only these two fixed inactive filenames are collectible. No directory
+// scan, timestamps, temporary names or guessed generation numbers.
+priv fn clean_inactive(path: str, active: u64) needs { std.sys.Fs } fails { sql.Error } {
+    let other = if active % 2 == 0 { 3u64 } else { 2u64 }
+    let changed = false
+    for file in [image_name(path, other), log_name(path, other)] {
+        if std.sys.Fs.exists(file) ?? fail sql.Error.Connection {
+            std.sys.Fs.remove(file) ?? fail .Connection
+            changed = true
+        }
+    }
+    if changed { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path)) ?? fail .Connection }
+}
+
+priv fn emit_image(file: std.os.Fd, identity: u64, base: PageBase, ordinal: u64,
+    number: u64, body: [u8]) -> u32 needs { std.sys.Fs } fails { sql.Error } {
+    let page = encode_page(identity, number, base.generation, body)?
+    write_exact_at(file, page_offset(ordinal)?, page.view_of())?
+    std.hash.crc32c_from(base.checksum, page.view_range(0, PAGE_CRC_AT))
+}
+
+// The base is sorted by page number, independent of gaps in the address
+// space. Merge a bounded set of dirty keys, discarding shadowed images.
+priv fn compact_pages(store: PageJournal, output: std.os.Fd) -> PageBase
+    needs { std.sys.Fs } fails { sql.Error } {
+    let next = PageBase { generation: store.image.generation + 1, through: store.tip }
+    next.checksum = emit_image(output, store.identity, next, 0, 0, [])?
+    let keys = store.offsets.keys()
+    keys.sort()
+    let dirty = 0u64
+    let ordinal = 1u64
+    while ordinal <= store.image.count || dirty < keys.len() {
+        let old_number = PAGE_COUNT_LIMIT
+        let old_body = std.bytes.Bytes.new()
+        if ordinal <= store.image.count {
+            let (number, page) = read_image_page(store.base.data, ordinal, store.identity, store.image.generation)?
+            old_number = number
+            old_body = decode_page(page.view_of(), store.identity, number, store.image.generation)?
+        }
+        let new_number = if dirty < keys.len() { keys[dirty] } else { PAGE_COUNT_LIMIT }
+        next.count += 1
+        if new_number <= old_number {
+            let payload = store.read(new_number)? ?? fail sql.Error.Decode
+            next.checksum = emit_image(output, store.identity, next, next.count, new_number, payload.view_of())?
+            dirty += 1
+        } else {
+            next.checksum = emit_image(output, store.identity, next, next.count, old_number, old_body.view_of())?
+        }
+        if old_number <= new_number { ordinal += 1 }
+    }
+    next
+}
+
+// No application mutation can interleave with this single-owner transition.
+// Commits after publication start at byte zero of the next generation's log.
+pub fn PageJournal.checkpoint(mut store: PageJournal) needs { std.sys.Fs } fails { sql.Error } {
+    if store.poisoned { fail .Connection }
+    if store.tip.end == 0 { return }
+    if retained_base(store) || store.image.generation == std.u64.MAX { fail .Busy }
+    clean_inactive(store.path, store.image.generation)?
+    let generation = store.image.generation + 1
+    let image = std.sys.Fs.open(image_name(store.path, generation), .ReadWriteCreateNew) ?? fail .Connection
+    defer close_file(move image)
+    let base = compact_pages(store, image)?
+    std.sys.Fs.sync(image, .Stable) ?? fail .Connection
+    verify_image(image, store.identity, base)?
+    let log = std.sys.Fs.open(log_name(store.path, generation), .ReadWriteCreateNew) ?? fail .Connection
+    defer close_file(move log)
+    std.sys.Fs.sync(log, .Stable) ?? fail .Connection
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(store.path)) ?? fail .Connection
+    let next = replay_start(base)
+    store.poisoned = true
+    publish_page_tip(store.path, store.identity, base, next)?
+    std.mem.swap(mut store.base.data, mut image)
+    std.mem.swap(mut store.log, mut log)
+    store.image = base
+    store.tip = next
+    store.offsets = Map.new<u64,u64>()
+    store.poisoned = false
+    if !retained_base(store) { clean_inactive(store.path, generation)? }
+}
+
+pub fn PageJournal.generation(store: PageJournal) -> u64 { store.image.generation }

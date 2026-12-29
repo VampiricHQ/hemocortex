@@ -1,6 +1,6 @@
 # Committing a batch of pages
 
-The [page journal](../engine/wal.blood) is an experimental storage API for [S02](../roadmap/02-storage.md#s02-make-one-multi-page-transaction-durable). It adds two files to the [page store](format.md#experimental-page-store). It has its own entry point. The SQL library, server and example apps still use [the logical journal](format.md).
+The [page journal](../engine/wal.blood) is an experimental storage API for [S02](../roadmap/02-storage.md#s02-make-one-multi-page-transaction-durable) and [checkpoint generations](format.md#checkpoint-generations). The SQL library, server and example apps still use [the logical journal](format.md).
 
 ## Try the recovery example
 
@@ -11,8 +11,10 @@ mkdir -p tmp
 blood build hc_example.main --release -o tmp/hc_example
 tmp/hc_example --create-pages tmp/first-pair 42
 tmp/hc_example --read-pages tmp/first-pair 42
+tmp/hc_example --checkpoint-pages tmp/first-pair 42
 tmp/hc_example --reply-pages tmp/first-pair 42
 tmp/hc_example --reply-pages tmp/first-pair 42
+tmp/hc_example --checkpoint-pages tmp/first-pair 42
 tmp/hc_example --read-pages tmp/first-pair 42
 ```
 
@@ -37,7 +39,7 @@ Integers are unsigned little-endian values. The [batch codec](../engine/batch.bl
 | ---: | ---: | --- |
 | 0 | 8 | ASCII `HCXBATCH` |
 | 8 | 8 | Database identity |
-| 16 | 8 | Base generation, currently 1 |
+| 16 | 8 | Base generation, starting at 1 |
 | 24 | 8 | Sequence starting at 1 |
 | 32 | 8 | New root page number |
 | 40 | 4 | Previous frame checksum or zero for the first |
@@ -53,11 +55,11 @@ Compute the frame CRC32C over the first 52 header bytes, the first 4,092 bytes o
 
 ## Recovery
 
-The 56-byte boundary holds ASCII `HCXTIP01`, five 64-bit fields for identity, base generation, committed end, sequence and root, the final 32-bit frame checksum and a CRC32C over the first 52 bytes. The empty boundary uses zero for the last four fields before the CRC.
+The initial 56-byte boundary holds ASCII `HCXTIP01`, five 64-bit fields for identity, base generation, committed end, sequence and root, the final 32-bit frame checksum and a CRC32C over the first 52 bytes. The empty boundary uses zero for the last four fields before the CRC. [Manifest version 2](format.md#manifest-version-2) also records the baseline for replay after the first checkpoint.
 
 Validate the boundary, then walk every committed frame in order and reconstruct the latest offset of each numbered page. Require the exact expected identity, generation, sequence and previous checksum. The final computed position, sequence, root and checksum must match the boundary. Preserve the files on a validation error. Once validation succeeds, discard any unpublished suffix and sync the truncation. A complete frame beyond the boundary is still unpublished.
 
-This design checks accidental damage. Restoring a consistent older copy of every file can also roll back its boundary. Keep the directory private. Recovery still traverses the whole committed log and the offset index grows with the number of distinct pages. Bounded caching, checkpoints and integration with the SQL catalog remain open.
+This design checks accidental damage. Restoring a consistent older copy of every file can also roll back its boundary. Keep the directory private. Recovery validates the complete checkpoint and traverses its committed suffix. A bounded page cache and integration with the SQL catalog remain open.
 
 ## Evidence
 
