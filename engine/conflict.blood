@@ -1,0 +1,61 @@
+namespace hemocortex
+
+priv struct TreeInterval {
+    start: Vec<u8>
+    end: Vec<u8>
+}
+
+priv struct TreeCommit {
+    sequence: u64
+    keys: Vec<Vec<u8>> = []
+}
+
+priv fn covers(start: [u8], end: [u8], key: [u8]) -> bool {
+    std.bytes.cmp(start, key) != .Greater && (end.is_empty() || std.bytes.cmp(key, end) == .Less)
+}
+
+priv fn record_point(mut tx: TreeWriter, key: [u8], max: u64) fails { sql.Error } {
+    for prior in tx.points { if prior.view_of() == key { return } }
+    if tx.points.len() + tx.ranges.len() >= max { fail .Busy }
+    tx.points.push(key.to_vec())
+}
+
+priv fn affected(tx: TreeWriter, key: [u8]) -> bool {
+    for point in tx.points { if point.view_of() == key { return true } }
+    for span in tx.ranges { if covers(span.start, span.end, key) { return true } }
+    for change in tx.writes {
+        match change {
+            .Put { key: written, .. } => if written.view_of() == key { return true },
+            .Delete(removed) => if removed.view_of() == key { return true },
+        }
+    }
+    false
+}
+
+priv fn validate_tree(state: TreeState, tx: TreeWriter) fails { sql.Error } {
+    if state.tree.journal.poisoned { fail .Connection }
+    if tx.writes.is_empty() && tx.events.is_empty() { return }
+    // No gaps may be inferred to be safe, even when the current value
+    // compares equal. A key could have been changed and changed back.
+    if state.tree.journal.sequence() - tx.base > state.history.len() { fail .Busy }
+    for entry in state.history {
+        if entry.sequence <= tx.base { continue }
+        for key in entry.keys { if affected(tx, key) { fail .Busy } }
+    }
+}
+
+priv fn remember_tree(mut state: TreeState, tx: TreeWriter) {
+    let entry = TreeCommit { sequence: state.tree.journal.sequence() }
+    for change in tx.writes {
+        match change {
+            .Put { key, .. } => entry.keys.push(key.clone()),
+            .Delete(key) => entry.keys.push(key.clone()),
+        }
+    }
+    if state.history.len() < state.budget.history {
+        state.history.push(move entry)
+    } else {
+        state.history[state.oldest] = move entry
+        state.oldest = (state.oldest + 1) % state.budget.history
+    }
+}

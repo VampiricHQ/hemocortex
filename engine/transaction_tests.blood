@@ -1,0 +1,164 @@
+namespace hemocortex
+
+priv fn tree_fixture(budget: TreeBudget = TreeBudget {})
+    -> TreeStore needs { std.sys.Fs } fails { sql.Error } {
+    let tree = PageTree.create("isolation", 73, 1, 3)?
+    TreeStore.attach(move tree, budget)?
+}
+
+test "S06 an old reader survives a root split and a checkpoint while new readers see the latest range" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let store = tree_fixture()?
+        defer TreeStore.close(move store)
+        let seed = store.begin()?
+        for key in [1u8, 3, 5] { store.put(seed, [key], [key])? }
+        assert store.commit(seed)?.is_empty()
+        let old = store.begin()?
+        assert store.snapshot(old)? == (2u64, 73u64)
+        let change = store.begin()?
+        store.put(change, [3], [33])?
+        store.put(change, [4], [44])?
+        assert store.get(old, [4])? is .None
+        assert store.get(change, [4])? == .Some([44])
+        let _ = store.commit(change)?
+        store.checkpoint()?
+        assert store.get(old, [3])? == .Some([3])
+        assert store.range(old, [], [], 10)?.len() == 3
+        let now = store.begin()?
+        assert store.snapshot(now)? == (3u64, 73u64)
+        let rows = store.range(now, [3], [5], 10)?
+        assert rows.len() == 2 && rows[0].value == [33] && rows[1].key == [4]
+        store.delete(now, [1])?
+        store.delete(now, [3])?
+        store.put(now, [4], [45])?
+        store.put(now, [2], [22])?
+        let limited = store.range(now, [], [], 3)?
+        assert limited.len() == 3 && limited[0].key == [2] && limited[1].value == [45] && limited[2].key == [5]
+        assert store.get(now, [3])? is .None
+        store.rollback(now)?
+        let _ = store.commit(old)?
+        assert (try store.get(old, [1])) is .Err(.Transaction)
+        store.checkpoint()?
+    }
+}
+
+test "S06 named savepoints restore writes and notices, retain observations and never publish an inner release" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let store = tree_fixture()?
+        defer TreeStore.close(move store)
+        let tx = store.begin()?
+        store.put(tx, [1], [11])?
+        store.notify(tx, "first")?
+        store.savepoint(tx, .Save, "pair")?
+        store.put(tx, [2], [22])?
+        store.notify(tx, "second")?
+        store.savepoint(tx, .Save, "pair")?
+        store.delete(tx, [1])?
+        store.savepoint(tx, .Rollback, "pair")?
+        assert store.get(tx, [1])? == .Some([11])
+        assert store.get(tx, [2])? == .Some([22])
+        store.savepoint(tx, .Release, "pair")?
+        store.savepoint(tx, .Save, "nested")?
+        store.savepoint(tx, .Rollback, "pair")?
+        assert (try store.savepoint(tx, .Release, "nested")) is .Err(.Transaction)
+        assert store.get(tx, [2])? is .None
+        store.savepoint(tx, .Release, "pair")?
+        let other = store.begin()?
+        assert store.range(other, [], [], 8)?.is_empty()
+        store.rollback(other)?
+        assert store.commit(tx)? == ["first"]
+
+        let outer = store.begin()?
+        store.savepoint(outer, .Save, "inner")?
+        store.put(outer, [1], [33])?
+        store.notify(outer, "discard")?
+        store.savepoint(outer, .Release, "inner")?
+        store.rollback(outer)?
+        let after = store.begin()?
+        assert store.get(after, [1])? == .Some([11])
+        store.savepoint(after, .Save, "read")?
+        assert store.get(after, [3])? is .None
+        store.savepoint(after, .Rollback, "read")?
+        let winner = store.begin()?
+        store.put(winner, [3], [44])?
+        let _ = store.commit(winner)?
+        store.put(after, [5], [55])?
+        assert (try store.commit(after)) is .Err(.Busy)
+        assert (try store.commit(after)) is .Err(.Transaction)
+    }
+}
+
+test "S06 range endpoints, absent keys, reference checks and blind overwrites cover intervening commits" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let store = tree_fixture()?
+        defer TreeStore.close(move store)
+        let edge = store.begin()?
+        assert store.range(edge, [1], [3], 1)?.is_empty()
+        let outside = store.begin()?
+        store.put(outside, [3], [33])?
+        let _ = store.commit(outside)?
+        store.put(edge, [2], [22])?
+        let _ = store.commit(edge)?
+
+        let span = store.begin()?
+        assert store.range(span, [1], [5], 1)?[0].key == [2]
+        store.put(span, [6], [1])?
+        let child = store.begin()?
+        assert store.get(child, [3])? == .Some([33])
+        store.put(child, [7], [3])?
+        let blind = store.begin()?
+        store.put(blind, [3], [44])?
+        let remove = store.begin()?
+        store.delete(remove, [3])?
+        let _ = store.commit(remove)?
+        assert (try store.commit(child)) is .Err(.Busy)
+        assert (try store.commit(blind)) is .Err(.Busy)
+        assert (try store.commit(span)) is .Err(.Busy)
+
+        let absent = store.begin()?
+        assert (try store.delete(absent, [4])) is .Err(.NotFound)
+        store.notify(absent, "absent")?
+        let add = store.begin()?
+        store.put(add, [4], [1])?
+        let _ = store.commit(add)?
+        let undo = store.begin()?
+        store.delete(undo, [4])?
+        let _ = store.commit(undo)?
+        assert (try store.commit(absent)) is .Err(.Busy)
+        let check = store.begin()?
+        let rows = store.range(check, [], [], 10)?
+        assert rows.len() == 1 && rows[0].key == [2]
+        store.rollback(check)?
+    }
+}
+
+test "S06 a stale writer fails closed after history wraps while its old reader still sees a stable snapshot" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let store = tree_fixture(.{ history: 2, snapshots: 3 })?
+        defer TreeStore.close(move store)
+        let old = store.begin()?
+        let too_old = store.begin()?
+        store.put(too_old, [5], [5])?
+        for key in [1u8, 2, 3] {
+            let tx = store.begin()?
+            assert (try store.begin()) is .Err(.Busy)
+            store.put(tx, [key], [key])?
+            let _ = store.commit(tx)?
+        }
+        assert store.range(old, [], [], 8)?.is_empty()
+        assert (try store.commit(too_old)) is .Err(.Busy)
+        let _ = store.commit(old)?
+        let covered = store.begin()?
+        store.put(covered, [6], [6])?
+        for key in [7u8, 8] {
+            let tx = store.begin()?
+            store.put(tx, [key], [key])?
+            let _ = store.commit(tx)?
+        }
+        let _ = store.commit(covered)?
+        let view = store.begin()?
+        assert store.range(view, [], [], 9)?.len() == 6
+        assert store.get(view, [5])? is .None
+        store.rollback(view)?
+    }
+}

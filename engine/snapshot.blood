@@ -1,0 +1,89 @@
+namespace hemocortex
+
+/// A budget applies to one open tree. Each active owner gets its own
+/// write and observation limits. Values above the hard limits are refused.
+@derive(Copy)
+pub struct TreeBudget {
+    snapshots: u64 = 32
+    writes: u64 = 1024
+    observations: u64 = 4096
+    history: u64 = 64
+    rows: u64 = 4096
+}
+
+priv struct TreeWriter {
+    id: u64
+    owner: u64
+    base: u64
+    writes: Vec<TreeMutation> = []
+    events: Vec<str> = []
+    points: Vec<Vec<u8>> = []
+    ranges: Vec<TreeInterval> = []
+    marks: Vec<TreeMark> = []
+}
+
+priv linear struct TreeState {
+    tree: PageTree
+    budget: TreeBudget
+    writers: Vec<TreeWriter> = []
+    history: Vec<TreeCommit> = []
+    oldest: u64 = 0
+}
+
+/// One file owner shared by worker tasks. IDs are scoped to this open
+/// store and the job that began the transaction.
+pub struct TreeStore {
+    state: std.sync.Mutex<TreeState>
+}
+
+pub fn TreeStore.attach(move tree: PageTree, budget: TreeBudget = TreeBudget {})
+    -> TreeStore needs { std.sys.Fs } fails { sql.Error } {
+    errdefer PageTree.close(move tree)
+    if budget.snapshots == 0 || budget.snapshots > PAGE_READER_LIMIT ||
+        budget.writes == 0 || budget.writes > 1024 ||
+        budget.observations == 0 || budget.observations > 4096 ||
+        budget.history == 0 || budget.history > 128 ||
+        budget.rows == 0 || budget.rows > 4096 || !tree.journal.readers.is_empty() { fail .Usage }
+    let state = TreeState { tree: move tree, budget }
+    TreeStore { state: std.sync.Mutex.new<TreeState>(move state) }
+}
+
+pub fn TreeStore.close(move store: TreeStore) needs { std.sys.Fs } {
+    let TreeStore { state } = move store
+    let TreeState { tree, .. } = std.sync.Mutex.into_inner<TreeState>(move state)
+    PageTree.close(move tree)
+}
+
+priv fn writer_index(state: TreeState, id: u64) -> u64 fails { sql.Error } {
+    for i in 0..state.writers.len() {
+        if state.writers[i].id == id && state.writers[i].owner == std.tasks.job_id() { return i }
+    }
+    fail .Transaction
+}
+
+priv fn begin_tree(mut state: TreeState) -> u64 fails { sql.Error } {
+    if state.writers.len() >= state.budget.snapshots { fail .Busy }
+    let id = state.tree.pin()?
+    state.writers.push(TreeWriter { id, owner: std.tasks.job_id(), base: state.tree.journal.sequence() })
+    id
+}
+
+pub fn TreeStore.begin(store: TreeStore) -> u64 fails { sql.Error } {
+    std.sync.Mutex.with<TreeState, Result<u64, sql.Error>>(store.state,
+        |mut state: TreeState| -> Result<u64, sql.Error> { try begin_tree(mut state) })?
+}
+
+priv fn snapshot_pair(state: TreeState, id: u64) -> (u64, u64) fails { sql.Error } {
+    let i = writer_index(state, id)?
+    (state.writers[i].base, state.tree.journal.identity)
+}
+
+pub fn TreeStore.snapshot(store: TreeStore, id: u64) -> (u64, u64) fails { sql.Error } {
+    std.sync.Mutex.with<TreeState, Result<(u64, u64), sql.Error>>(store.state,
+        |mut state: TreeState| -> Result<(u64, u64), sql.Error> { try snapshot_pair(state, id) })?
+}
+
+pub fn TreeStore.checkpoint(store: TreeStore) needs { std.sys.Fs } fails { sql.Error } {
+    std.sync.Mutex.with<TreeState, Result<(), sql.Error>>(store.state,
+        |mut state: TreeState| -> Result<(), sql.Error> { try state.tree.checkpoint() })?
+}

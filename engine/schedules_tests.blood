@@ -1,0 +1,123 @@
+namespace hemocortex
+
+@derive(Copy, Eq)
+priv enum TreeRace { Separate, Counter, Phantom, Unique, Pair }
+
+priv fn like_member(store: TreeStore, id: u64, member: u8)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let peer: u8 = 33 - member
+    if store.get(id, [member, peer])? is .Some(_) { return }
+    store.put(id, [member, peer], [1])?
+    if store.get(id, [peer, member])? is .Some(_) {
+        if store.get(id, [42, 11, 22])? is .Some(_) { fail .UniqueViolation }
+        store.put(id, [42, 11, 22], [1])?
+        store.notify(id, "Matched")?
+    }
+}
+
+priv fn race_writer(store: TreeStore, race: TreeRace, who: u8, ready: std.sync.Channel<u64>,
+    go: std.sync.Channel<bool>) -> Vec<str> needs { std.sys.Fs } fails { sql.Error } {
+    let id = store.begin()?
+    match race {
+        .Separate => store.put(id, [who], [who])?,
+        .Counter => {
+            let old = store.get(id, [1])? ?? fail sql.Error.NotFound
+            store.put(id, [1], [old[0] + 1])?
+        },
+        .Phantom => {
+            if !store.range(id, [10], [30], 1)?.is_empty() { fail .Constraint }
+            store.put(id, [who], [1])?
+        },
+        .Unique => {
+            if store.get(id, [99, 42])? is .Some(_) { fail .UniqueViolation }
+            store.put(id, [99, 42], [who])?
+            store.put(id, [who], [42])?
+        },
+        .Pair => like_member(store, id, who)?,
+    }
+    let _ = ready.send(id)
+    if !(go.recv_timeout(5_000_000_000) is .Ok(true)) { fail .Timeout }
+    store.commit(id)?
+}
+
+priv fn run_tree_race(store: TreeStore, race: TreeRace)
+    needs { std.sys.Fs, std.tasks.Tasks, std.r#test.Asserts } fails { sql.Error } {
+    let ready = std.sync.Channel.new<u64>(2)
+    defer ready.release()
+    let go = std.sync.Channel.new<bool>(2)
+    defer go.release()
+    scope {
+        let a = fork { try race_writer(store, race, 11, ready, go) }
+        let b = fork { try race_writer(store, race, 22, ready, go) }
+        let first = ready.recv_timeout(5_000_000_000)
+        let second = ready.recv_timeout(5_000_000_000)
+        if first is .Ok(id) {
+            assert (try store.get(id, [1])) is .Err(.Transaction)
+            assert (try store.put(id, [1], [88])) is .Err(.Transaction)
+            assert (try store.commit(id)) is .Err(.Transaction)
+            assert (try store.rollback(id)) is .Err(.Transaction)
+        }
+        let _ = go.send(true)
+        let _ = go.send(true)
+        let left = std.tasks.Task.join_ok(move a)
+        let right = std.tasks.Task.join_ok(move b)
+        assert first is .Ok(_) && second is .Ok(_)
+        if race == .Separate { assert left is .Ok(_) && right is .Ok(_) }
+        else {
+            assert (left is .Ok(_) && right is .Err(.Busy)) || (right is .Ok(_) && left is .Err(.Busy))
+        }
+        if race == .Pair {
+            // Explicitly rebuild the losing decision on the latest snapshot.
+            let retry = store.begin()?
+            like_member(store, retry, if left is .Err(_) { 11 } else { 22 })?
+            assert store.commit(retry)? == ["Matched"]
+            let replay = store.begin()?
+            like_member(store, replay, 11)?
+            like_member(store, replay, 22)?
+            assert store.commit(replay)?.is_empty()
+        }
+    }
+}
+
+test "S06 two workers race disjoint edits, increments, phantoms, unique votes and reciprocal likes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let n = 0u64
+        for race in [TreeRace.Separate, .Counter, .Phantom, .Unique, .Pair] {
+            n += 1
+            let path = dir.join("race-$n")?
+            {
+                let tree = PageTree.create(path, 71, 1, 3)?
+                let store = TreeStore.attach(move tree)?
+                defer TreeStore.close(move store)
+                if race == .Counter {
+                    let initial = store.begin()?
+                    store.put(initial, [1], [1])?
+                    let _ = store.commit(initial)?
+                }
+                run_tree_race(store, race)?
+                store.checkpoint()?
+            }
+            let tree = PageTree.open(path, 71, 1)?
+            defer PageTree.close(move tree)
+            let count = tree.check()?.entries
+            match race {
+                .Separate => {
+                    assert count == 2 && tree.get([11])? == .Some([11]) && tree.get([22])? == .Some([22])
+                },
+                .Counter => assert count == 1 && tree.get([1])? == .Some([2]),
+                .Phantom => assert count == 1 && tree.range([10], [30], 2)?.len() == 1,
+                .Unique => {
+                    let winner = tree.get([99, 42])? ?? fail sql.Error.NotFound
+                    assert count == 2 && (winner == [11] || winner == [22])
+                    assert tree.get(winner)? == .Some([42])
+                },
+                .Pair => {
+                    assert count == 3 && tree.get([11, 22])? == .Some([1]) && tree.get([22, 11])? == .Some([1])
+                    assert tree.get([42, 11, 22])? == .Some([1])
+                },
+            }
+        }
+    }
+}

@@ -1,0 +1,81 @@
+namespace hemocortex
+
+priv fn pending_pair() -> TreeStore needs { std.sys.Fs } fails { sql.Error } {
+    let tree = PageTree.open("two-pending", 93, 1)?
+    TreeStore.attach(move tree)?
+}
+
+priv fn put_pair(store: TreeStore, n: u8) -> u64 fails { sql.Error } {
+    let tx = store.begin()?
+    store.put(tx, [n], [n + 10])?
+    store.put(tx, [n + 1], [n + 11])?
+    store.notify(tx, "published")?
+    tx
+}
+
+priv fn count_published_pairs() -> u64 needs { std.sys.Fs } fails { sql.Error } {
+    let tree = PageTree.open("two-pending", 93, 1)?
+    defer PageTree.close(move tree)
+    let count = tree.check()?.entries
+    if count > 4 || count % 2 != 0 || tree.stats().sequence != 1 + count / 2 { fail .Decode }
+    let rows = tree.range([], [], 5)?
+    if rows.len() != count { fail .Decode }
+    for i in 0..count {
+        if rows[i].key != [(i + 1).to_u8()] || rows[i].value != [(i + 11).to_u8()] { fail .Decode }
+    }
+    count / 2
+}
+
+priv service PendingCounts {
+    fn outcomes() -> (u64, u64, u64, u64)
+}
+
+priv layer PendingCuts: std.sim.CutSweepTarget, PendingCounts needs { std.sys.Fs } {
+    let replies: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let neither: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let one: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let both: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let lost: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn outcomes() -> (u64, u64, u64, u64) {
+        (neither.load(.SeqCst), one.load(.SeqCst), both.load(.SeqCst), lost.load(.SeqCst))
+    }
+    fn setup() fails { std.sys.IoError } {
+        replies.store(0, .SeqCst)
+        let tree = PageTree.create("two-pending", 93, 1, 3) ?? fail std.sys.io(.Invalid, "tree")
+        PageTree.close(move tree)
+    }
+    fn run() fails { std.sys.IoError } {
+        let store = pending_pair() ?? fail std.sys.io(.Invalid, "attach")
+        defer TreeStore.close(move store)
+        let a = put_pair(store, 1) ?? fail std.sys.io(.Invalid, "prepare A")
+        let b = put_pair(store, 3) ?? fail std.sys.io(.Invalid, "prepare B")
+        let notice = store.commit(a) ?? fail std.sys.io(.Invalid, "commit A")
+        replies.store(1, .SeqCst)
+        if notice != ["published"] { fail std.sys.io(.Invalid, "first notification") }
+        let next = store.commit(b) ?? fail std.sys.io(.Invalid, "commit B")
+        replies.store(2, .SeqCst)
+        if next != ["published"] { fail std.sys.io(.Invalid, "second notification") }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let ack = replies.load(.SeqCst)
+        let visible = count_published_pairs() ?? return false
+        if visible < ack || visible > ack + 1 || (count_published_pairs() ?? return false) != visible { return false }
+        if visible == 0 { let _ = neither.fetch_add(1, .SeqCst) }
+        else if visible == 1 { let _ = one.fetch_add(1, .SeqCst) }
+        else { let _ = both.fetch_add(1, .SeqCst) }
+        if visible > ack { let _ = lost.fetch_add(1, .SeqCst) }
+        true
+    }
+}
+
+@timeout(ms: 120_000)
+test "S06 power cuts with two pending writers recover only complete prefixes and every acknowledged record" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, PendingCuts, std.sys.SystemStdio } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.passed() && sweep.edges() >= 8
+        let (none, one, both, lost) = PendingCounts.outcomes()
+        assert none > 0 && one > 0 && both > 0 && lost > 0
+        assert none + one + both == sweep.checks() && sweep.checks() == (2 * sweep.edges() + 1) * 16
+        std.sys.Stdio.write_out("S06 ${sweep.checks()} checks across ${sweep.edges()} edges, $none neither, $one first, $both both, $lost lost replies\n")?
+    }
+}

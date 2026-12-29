@@ -1,0 +1,146 @@
+namespace hemocortex
+
+priv fn read_tree(mut state: TreeState, id: u64, key: [u8])
+    -> Option<Vec<u8>> needs { std.sys.Fs } fails { sql.Error } {
+    let i = writer_index(state, id)?
+    if state.tree.journal.poisoned { fail .Connection }
+    if key.is_empty() || key.len() > KEY_MAX { fail .Usage }
+    record_point(mut state.writers[i], key, state.budget.observations)?
+    let n = state.writers[i].writes.len()
+    while n > 0 {
+        n -= 1
+        match state.writers[i].writes[n] {
+            .Put { key: written, value } => if written.view_of() == key { return .Some(value.clone()) },
+            .Delete(removed) => if removed.view_of() == key { return .None },
+        }
+    }
+    // The committed cache is also valid for pins at the current tip.
+    let token = if state.tree.journal.sequence() == state.writers[i].base { 0u64 } else { id }
+    state.tree.get(key, token)?
+}
+
+pub fn TreeStore.get(store: TreeStore, id: u64, key: [u8])
+    -> Option<Vec<u8>> needs { std.sys.Fs } fails { sql.Error } {
+    std.sync.Mutex.with<TreeState, Result<Option<Vec<u8>>, sql.Error>>(store.state,
+        |mut state: TreeState| -> Result<Option<Vec<u8>>, sql.Error> { try read_tree(mut state, id, key) })?
+}
+
+priv fn overlay_slot(rows: [TreeEntry], key: [u8]) -> u64 {
+    let lo = 0u64
+    let hi = rows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if std.bytes.cmp(rows[mid].key, key) == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn range_tree(mut state: TreeState, id: u64, start: [u8], end: [u8], limit: u64)
+    -> Vec<TreeEntry> needs { std.sys.Fs } fails { sql.Error } {
+    let i = writer_index(state, id)?
+    if start.len() > KEY_MAX || end.len() > KEY_MAX { fail .Usage }
+    if limit > state.budget.rows ||
+        state.writers[i].points.len() + state.writers[i].ranges.len() >= state.budget.observations { fail .Busy }
+    state.writers[i].ranges.push(TreeInterval { start: start.to_vec(), end: end.to_vec() })
+    let token = if state.tree.journal.sequence() == state.writers[i].base { 0u64 } else { id }
+    let meta = view_meta(state.tree, token)?
+    let rows = Vec.new<TreeEntry>()
+    if limit == 0 { return [] }
+    // Read enough extra candidates to fill a limited page even if every
+    // staged delete removes a different row from the front of the range.
+    let take = limit + state.writers[i].writes.len()
+    if meta.root != 0 {
+        walk_range(mut state.tree, token, meta, meta.root, meta.height - 1, start, end, take, mut rows)?
+    }
+    for edit in state.writers[i].writes {
+        match edit {
+            .Put { key, value } => {
+                if !covers(start, end, key) { continue }
+                let at = overlay_slot(rows, key)
+                if at < rows.len() && rows[at].key == key { rows[at].value = value.clone() }
+                else { rows.insert(at, TreeEntry { key: key.clone(), value: value.clone() }) ?? fail .Internal }
+            },
+            .Delete(key) => {
+                if !covers(start, end, key) { continue }
+                let at = overlay_slot(rows, key)
+                if at < rows.len() && rows[at].key == key { let _ = rows.remove(at) ?? fail sql.Error.Internal }
+            },
+        }
+    }
+    if rows.len() > limit { rows.truncate(limit) }
+    move rows
+}
+
+pub fn TreeStore.range(store: TreeStore, id: u64, start: [u8], end: [u8], limit: u64)
+    -> Vec<TreeEntry> needs { std.sys.Fs } fails { sql.Error } {
+    std.sync.Mutex.with<TreeState, Result<Vec<TreeEntry>, sql.Error>>(store.state,
+        |mut state: TreeState| -> Result<Vec<TreeEntry>, sql.Error> { try range_tree(mut state, id, start, end, limit) })?
+}
+
+priv fn put_tree(mut state: TreeState, id: u64, key: [u8], value: [u8]) fails { sql.Error } {
+    let i = writer_index(state, id)?
+    if state.tree.journal.poisoned { fail .Connection }
+    if key.is_empty() || key.len() > KEY_MAX || value.len() > VALUE_MAX { fail .Usage }
+    if state.writers[i].writes.len() >= state.budget.writes { fail .Busy }
+    state.writers[i].writes.push(.Put { key: key.to_vec(), value: value.to_vec() })
+}
+
+pub fn TreeStore.put(store: TreeStore, id: u64, key: [u8], value: [u8]) fails { sql.Error } {
+    std.sync.Mutex.with<TreeState, Result<(), sql.Error>>(store.state,
+        |mut state: TreeState| -> Result<(), sql.Error> { try put_tree(mut state, id, key, value) })?
+}
+
+priv fn delete_tree(mut state: TreeState, id: u64, key: [u8]) needs { std.sys.Fs } fails { sql.Error } {
+    let i = writer_index(state, id)?
+    if state.writers[i].writes.len() >= state.budget.writes { fail .Busy }
+    if read_tree(mut state, id, key)? is .None { fail .NotFound }
+    state.writers[i].writes.push(.Delete(key.to_vec()))
+}
+
+pub fn TreeStore.delete(store: TreeStore, id: u64, key: [u8]) needs { std.sys.Fs } fails { sql.Error } {
+    std.sync.Mutex.with<TreeState, Result<(), sql.Error>>(store.state,
+        |mut state: TreeState| -> Result<(), sql.Error> { try delete_tree(mut state, id, key) })?
+}
+
+priv fn event_tree(mut state: TreeState, id: u64, name: str) fails { sql.Error } {
+    let i = writer_index(state, id)?
+    if state.tree.journal.poisoned { fail .Connection }
+    if name.is_empty() || name.len() > 128 { fail .Usage }
+    if state.writers[i].events.len() >= state.budget.writes { fail .Busy }
+    state.writers[i].events.push(name.clone())
+}
+
+/// Queue an in-process notice. For durable delivery store an outbox key too.
+pub fn TreeStore.notify(store: TreeStore, id: u64, name: str) fails { sql.Error } {
+    std.sync.Mutex.with<TreeState, Result<(), sql.Error>>(store.state,
+        |mut state: TreeState| -> Result<(), sql.Error> { try event_tree(mut state, id, name) })?
+}
+
+priv fn finish_tree(mut state: TreeState, id: u64, commit: bool)
+    -> Vec<str> needs { std.sys.Fs } fails { sql.Error } {
+    let i = writer_index(state, id)?
+    let tx = state.writers.swap_remove(i) ?? fail sql.Error.Transaction
+    // The only cleanup that can fail happens before publication. Releasing
+    // this pin under the mutex also permits immediate safe page reuse.
+    state.tree.release(id)?
+    if !commit { return [] }
+    validate_tree(state, tx)?
+    if !tx.writes.is_empty() {
+        state.tree.apply(tx.writes)?
+        remember_tree(mut state, tx)
+    }
+    move tx.events
+}
+
+/// Consumes the caller's transaction even on conflict. Only a confirmed
+/// commit returns the notices. A lost confirmation requires reconciliation.
+pub fn TreeStore.commit(store: TreeStore, id: u64)
+    -> Vec<str> needs { std.sys.Fs } fails { sql.Error } {
+    std.sync.Mutex.with<TreeState, Result<Vec<str>, sql.Error>>(store.state,
+        |mut state: TreeState| -> Result<Vec<str>, sql.Error> { try finish_tree(mut state, id, true) })?
+}
+
+pub fn TreeStore.rollback(store: TreeStore, id: u64) needs { std.sys.Fs } fails { sql.Error } {
+    let _ = std.sync.Mutex.with<TreeState, Result<Vec<str>, sql.Error>>(store.state,
+        |mut state: TreeState| -> Result<Vec<str>, sql.Error> { try finish_tree(mut state, id, false) })?
+}
