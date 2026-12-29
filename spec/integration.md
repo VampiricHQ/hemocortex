@@ -1,5 +1,13 @@
 # Cross-project checks
 
+## Application fixtures
+
+The independent [Nightwire](https://github.com/maplepreneur/nightwire/blob/b816a3fd6d0e6ce6aa1557a1630af27fdf854990/test/a01_tests.blood), [Coven](https://github.com/maplepreneur/coven/blob/088b569d4a9bbb6c949915c28e99655ce08db551/test/a01_tests.blood) and [Fangmates](https://github.com/maplepreneur/fangmates/blob/3e39ef6aab991f1974bb59924188efe4e5750071/test/a01_tests.blood) checkouts passed `blood check --frozen`, `blood lint` and `BLOOD_NO_VERDICT_CACHE=1 blood test --engine native -k A01`. Each app uses its own SQLite file, two visitors and the [version 1 seed](workloads.md). The tests run the actual HTTP handler in process, parse forms, submit the selected controls, follow redirects and independently check persisted rows.
+
+Each run prepared twice, rejected a wrong expected member ID, reopened the file and reset disposable data. Two independent runs compared ordered outcomes. Coven’s preparation previously left the reserved cast empty. Its idempotent seed now installs exactly the three members while preserving the published migration checksums.
+
+All 86 application tests passed with the disposable PostgreSQL fixture enabled. The release executables passed all twelve HTTP and restart cases again. The PostgreSQL votes, replies, friendships, posts, matches and message counts matched the earlier verification below.
+
 ## Four configurations per app
 
 The following revisions passed frozen dependency checks, lint and native tests with Blood 0.0.24 on Linux x86-64. Each app was built from its own public checkout. The apps pin the indexed SQL engine and extension below. The later experimental page store is independent of these checks.

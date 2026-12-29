@@ -1,0 +1,81 @@
+namespace hc_cut_child
+
+// Parent and child use anonymous pipes. The child never handles a PID or
+// sends a signal. A missing parent cannot leave it waiting indefinitely.
+priv fn stop_at(name: str, target: str) needs { std.sys.Stdio, std.sys.Clock } {
+    if name != target { return }
+    std.sys.Stdio.write_out("STOP $name\n") ?? return
+    std.sys.Clock.sleep(std.time.seconds(30))
+}
+
+priv fn observe(phase: hemocortex.PagePhase, target: str) needs { std.sys.Stdio, std.sys.Clock } {
+    let name = match phase {
+        .BeforeAppend => "before",
+        .DuringAppend => "append",
+        .LogSynced => "sync",
+        .ManifestSynced => "published",
+        .CheckpointSynced => "image",
+        .CheckpointPublished => "switch",
+        .Replaying => "replay",
+        .TailTrimmed => "truncate",
+    }
+    stop_at(name, target)
+}
+
+priv fn inspect(store: hemocortex.PageJournal) needs { std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, sql.Error } {
+    let original = store.read(1)? ?? fail sql.Error.Decode
+    if original.view_of() != b"Mira" { fail sql.Error.Decode }
+    let reply = store.read(2)?
+    let pair = store.read(3)?
+    if store.sequence() == 1 && store.root() == 1 && reply is .None && pair is .None {
+        std.sys.Stdio.write_out("OLD sequence=1 root=1 likes=1 pairs=0\n")?
+        return
+    }
+    let .Some(value) = reply else { fail sql.Error.Decode }
+    let .Some(match_value) = pair else { fail sql.Error.Decode }
+    if store.sequence() != 2 || store.root() != 3 || value.view_of() != b"Sol" ||
+        match_value.view_of() != b"Matched" { fail sql.Error.Decode }
+    std.sys.Stdio.write_out("NEW sequence=2 root=3 likes=2 pairs=1\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { sql.Error, std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() != 3 { return 2 }
+    let op = args[0]
+    let path = args[1]
+    let target = args[2]
+    if op == "seed" {
+        let store = hemocortex.PageJournal.create(path, 42)?
+        defer hemocortex.PageJournal.close(move store)
+        let first = hemocortex.PageBatch.new()
+        first.put(1, b"Mira")?
+        store.commit(first, 1)?
+        std.sys.Stdio.write_out("ACK 1\n")?
+        return 0
+    }
+    let store = hemocortex.PageJournal.open_observed(path, 42, |p: hemocortex.PagePhase| {
+        observe(p, target)
+    })?
+    defer hemocortex.PageJournal.close(move store)
+    if op == "read" {
+        inspect(store)?
+        return 0
+    }
+    if op != "commit" || store.sequence() != 1 { return 2 }
+    let batch = hemocortex.PageBatch.new()
+    batch.put(2, b"Sol")?
+    batch.put(3, b"Matched")?
+    store.commit_observed(batch, 3, 4152, |p: hemocortex.PagePhase| {
+        observe(p, target)
+    })?
+    std.sys.Stdio.write_out("ACK 2\n")?
+    stop_at("reply", target)
+    if target == "image" || target == "switch" {
+        store.checkpoint_observed(|p: hemocortex.PagePhase| {
+            observe(p, target)
+        })?
+    }
+    0
+}

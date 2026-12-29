@@ -13,6 +13,14 @@ priv struct PageTip {
 priv const LOG_LIMIT: u64 = PAGE_COUNT_LIMIT * PAGE_SIZE
 priv const PAGE_TIP_BYTES: u64 = 56
 
+/// Diagnostics for a caller that needs evidence of the last completed I/O
+/// phase. Observers execute synchronously and must not reenter the owner.
+@derive(Copy, Eq)
+pub enum PagePhase {
+    BeforeAppend, DuringAppend, LogSynced, ManifestSynced,
+    CheckpointSynced, CheckpointPublished, Replaying, TailTrimmed
+}
+
 /// Experimental physical page log. A single owner publishes a batch in one
 /// operation, retaining only recent page offsets in memory.
 pub linear struct PageJournal {
@@ -54,6 +62,11 @@ priv fn after_batch(current: PageTip, batch: DecodedBatch, length: u64) -> PageT
 
 pub fn PageJournal.open(path: str, identity: u64) -> PageJournal
     needs { std.sys.Fs } fails { sql.Error } {
+    PageJournal.open_observed(path, identity, |_phase: PagePhase| {})?
+}
+
+pub fn PageJournal.open_observed(path: str, identity: u64, observe: |PagePhase| -> () from { observe }) -> PageJournal
+    needs { std.sys.Fs } fails { sql.Error } {
     let base = PageFile.open(path, identity)?
     errdefer PageFile.close(move base)
     let (image, tip) = page_manifest(path, identity)?
@@ -66,11 +79,12 @@ pub fn PageJournal.open(path: str, identity: u64) -> PageJournal
     errdefer close_file(move log)
     let physical = std.sys.Fs.size(log) ?? fail .Connection
     if tip.end > physical { fail .Decode }
-    let offsets = replay_pages(log, identity, image, tip)?
+    let offsets = replay_pages(log, identity, image, tip, observe)?
     // Only the validated manifest decides which files can be discarded.
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path)) ?? fail .Connection
     if physical > tip.end {
         std.sys.Fs.truncate(log, tip.end) ?? fail .Connection
+        observe(.TailTrimmed)
         std.sys.Fs.sync(log, .Stable) ?? fail .Connection
     }
     clean_inactive(path, image.generation)?
@@ -97,7 +111,16 @@ pub fn PageJournal.read(store: PageJournal, number: u64) -> Option<std.bytes.Byt
 /// Discard this handle, reopen and reconcile by application key.
 pub fn PageJournal.commit(mut store: PageJournal, batch: PageBatch, root: u64)
     needs { std.sys.Fs } fails { sql.Error } {
+    store.commit_observed(batch, root, std.u64.MAX, |_phase: PagePhase| {})?
+}
+
+/// Bound each positional write to a positive byte count. The normal path
+/// uses a single write. The crash harness can stop between two chunks.
+pub fn PageJournal.commit_observed(mut store: PageJournal, batch: PageBatch, root: u64, chunk_size: u64,
+    observe: |PagePhase| -> () from { observe })
+    needs { std.sys.Fs } fails { sql.Error } {
     if store.poisoned { fail .Connection }
+    if chunk_size == 0 { fail .Usage }
     if store.tip.sequence == std.u64.MAX { fail .Busy }
     if store.offsets.len() + batch.pages.len() > DIRTY_PAGE_LIMIT ||
         batch_length(batch.pages.len()) > LOG_LIMIT - store.tip.end {
@@ -111,9 +134,18 @@ pub fn PageJournal.commit(mut store: PageJournal, batch: PageBatch, root: u64)
         current.sequence + 1, current.checksum)?
     let next = after_batch(current, decoded, bytes.len())
     store.poisoned = true
-    write_exact_at(store.log, current.end, bytes.view_of())?
+    observe(.BeforeAppend)
+    let offset = 0u64
+    while offset < bytes.len() {
+        let end = offset + std.num.min(bytes.len() - offset, chunk_size)
+        write_exact_at(store.log, current.end + offset, bytes.view_range(offset, end))?
+        offset = end
+        if offset < bytes.len() { observe(.DuringAppend) }
+    }
     std.sys.Fs.sync(store.log, .Stable) ?? fail .Connection
+    observe(.LogSynced)
     publish_page_tip(store.path, store.identity, store.image, next)?
+    observe(.ManifestSynced)
     index_batch(mut store.offsets, decoded, current.end)
     store.tip = next
     store.poisoned = false

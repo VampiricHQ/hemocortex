@@ -1,0 +1,70 @@
+namespace hemocortex
+
+// Every recovery is checked against the logical page contents in
+// recovered_page_pair. Report the recovered root for each individual seed
+// so a failing schedule can be replayed without a timing assumption.
+priv fn cut_row(at: u64, before: bool, edges: u64)
+    needs { std.sys.Fs, std.sim.Disk, std.sys.Stdio, std.r#test.Asserts }
+    fails { std.sys.IoError, sql.Error } {
+    let roots = ""
+    let last_ack = 0u64
+    for seed in 0u64..std.sim.CUT_CRASH_SEEDS {
+        let _ = std.sim.Disk.run(.Reset)?
+        seed_wal_like()?
+        let _ = std.sim.Disk.run(.Cut { at, before })?
+        let commit = try commit_wal_match()
+        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail sql.Error.Internal }
+        assert hit == (at != 0)
+        let ack = if commit is .Ok(_) { 2u64 } else { 1u64 }
+        if at == 0 { assert ack == 2 } else { assert ack == 1 }
+        last_ack = ack
+        let _ = std.sim.Disk.run(.CutCrash { seed })?
+        let actual = recovered_page_pair()?
+        std.r#test.assert_eq("second open after cut=$at before=$before seed=$seed", recovered_page_pair()?, actual)
+        assert actual >= ack && actual <= 2
+        if at == edges && !before { assert actual == 2 }
+        roots.push(if actual == 1 { "1" } else { "2" })
+    }
+    std.sys.Stdio.write_out("edge=$at before=$before ack=$last_ack roots=$roots\n")?
+}
+
+test "S04 record every logical root and last acknowledgement across simulated crashes" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.SystemStdio } {
+        seed_wal_like()?
+        let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+        commit_wal_match()?
+        let .Cut { edges, .. } = std.sim.Disk.run(.CutState)? else { fail sql.Error.Internal }
+        assert edges >= 5 && std.sim.CUT_CRASH_SEEDS == 16
+        cut_row(0, false, edges)?
+        for at in 1u64..edges+1 {
+            cut_row(at, true, edges)?
+            cut_row(at, false, edges)?
+        }
+    }
+}
+
+// Deliberately broken owner: send success before attempting the second
+// transaction. A test that accepts its history cannot certify the real owner.
+priv layer EarlyPageReply: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    let reported: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn setup() fails { std.sys.IoError } {
+        reported.store(false, .SeqCst)
+        seed_wal_like() ?? fail std.sys.io(.Other { code: 91 }, "pair")
+    }
+    fn run() fails { std.sys.IoError } {
+        reported.store(true, .SeqCst)
+        commit_wal_match() ?? fail std.sys.io(.Other { code: 91 }, "pair")
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let root = recovered_page_pair() ?? return false
+        !reported.load(.SeqCst) || root == 2
+    }
+}
+
+test "S04 the smallest power-loss cut exposes a broken owner that acknowledges too early" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, EarlyPageReply } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && !sweep.passed()
+        assert sweep.first_bad() == (1u64, true)
+    }
+}

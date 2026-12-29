@@ -1,0 +1,87 @@
+namespace hemocortex
+
+priv const ONE_LIKE: str = "OLD sequence=1 root=1 likes=1 pairs=0\n"
+priv const ONE_MATCH: str = "NEW sequence=2 root=3 likes=2 pairs=1\n"
+
+priv fn fresh_child(executable: str, op: str, path: str) -> str
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(executable)
+    cmd.args = [op.clone(), path.clone(), "none"]
+    cmd.timeout_ns = 5_000_000_000
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status != .Code(0) { fail std.sys.io(.Invalid, result.stderr) }
+    result.stdout.clone()
+}
+
+// The status pipe is local to this spawned process. No PID can come from an
+// argument, file or child output. Reap it before any attempt to reopen.
+priv fn stop_child(executable: str, op: str, path: str, phase: str) -> bool
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = std.sys.command(executable)
+    cmd.args = [op.clone(), path.clone(), phase.clone()]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    defer child.abort()
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    let data = std.bytes.Bytes.new()
+    let acknowledged = false
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail std.sys.io(.TimedOut, phase) }
+        let n = child.read_stdout_within(mut data, deadline - now)?
+        if n == 0 || data.len() > 128 { fail std.sys.io(.Invalid, phase) }
+        let text = data.to_str() ?? fail std.sys.io(.Invalid, phase)
+        if text == "STOP $phase\n" { break }
+        if text == "ACK 2\nSTOP $phase\n" { acknowledged = true; break }
+    }
+    std.sys.Process.kill(child.pid().to_u64(), std.sys.SIGKILL) ?? fail std.sys.io(.Invalid, phase)
+    let result = child.wait_within(3_000_000_000)? ?? fail std.sys.io(.TimedOut, phase)
+    if !(result is .Signal { number: 9 }) { fail std.sys.io(.Invalid, phase) }
+    acknowledged
+}
+
+priv fn allowed_crash_result(phase: str, ack: u64, observation: str) -> bool {
+    if ack == 2 && observation != ONE_MATCH { return false }
+    if ack != 1 && ack != 2 { return false }
+    match phase {
+        "before" | "append" | "sync" => observation == ONE_LIKE,
+        "published" | "reply" | "image" | "switch" => observation == ONE_MATCH,
+        _ => false,
+    }
+}
+
+@timeout(ms: 240_000)
+test "S04 real file owners die during append, sync, commit, checkpoint and a second recovery" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let exe = dir.join("hc_cut_child")?
+        let build = std.sys.command("blood")
+        build.args = ["build", "hc_cut_child.main", "--frozen", "--release", "--slot", "hc-cut-child", "-o", exe.clone()]
+        build.timeout_ns = 180_000_000_000
+        let result = std.sys.Process.run_status(build)?
+        std.r#test.assert_eq(result.stderr, result.status, .Code(0))
+        for phase in ["before", "append", "sync", "published", "reply", "image", "switch"] {
+            let path = dir.join(phase)?
+            assert fresh_child(exe, "seed", path)? == "ACK 1\n"
+            let confirmed = stop_child(exe, "commit", path, phase)?
+            assert confirmed == (phase == "reply" || phase == "image" || phase == "switch")
+            let ack = if confirmed { 2u64 } else { 1u64 }
+            // Kill a second owner before replay has completed. A newly
+            // published checkpoint with an empty suffix has no replay edge.
+            let again = if phase == "append" || phase == "sync" { "truncate" }
+                else if phase == "switch" { "none" } else { "replay" }
+            if again != "none" { assert !stop_child(exe, "read", path, again)? }
+            let first = fresh_child(exe, "read", path)?
+            let second = fresh_child(exe, "read", path)?
+            assert allowed_crash_result(phase, ack, first) && second == first
+            std.sys.Stdio.write_out("phase=$phase second=$again ack=$ack $first")?
+        }
+    }
+}
+
+test "S04 a false early acknowledgement and a partial pair both fail the process oracle" {
+    assert allowed_crash_result("append", 1, ONE_LIKE)
+    assert !allowed_crash_result("append", 2, ONE_LIKE)
+    assert !allowed_crash_result("published", 1, "NEW sequence=2 root=3 likes=2 pairs=0\n")
+    assert !allowed_crash_result("reply", 2, ONE_LIKE)
+}
