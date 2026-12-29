@@ -1,0 +1,100 @@
+namespace hemocortex
+
+// Format 1 records deterministic mutations and their typed bindings. Never
+// substitute values into statement text, including during crash recovery.
+priv struct Mutation {
+    kind: sql.BatchKind
+    statement: str
+    params: Vec<sql.Val>
+}
+
+priv fn put_text(mut out: std.bytes.Bytes, s: str) fails { sql.Error } {
+    if s.len() > MAX_BODY { fail .Usage }
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn encode_mutation(kind: sql.BatchKind, statement: str, params: [sql.Val])
+    -> std.bytes.Bytes fails { sql.Error } {
+    if kind == .Query || params.len() > 65535 || statement.is_empty() { fail .Usage }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(if kind == .Returning { 2u8 } else { 1u8 })
+    put_text(mut out, statement)?
+    out.push_u16_le(params.len().to_u16())
+    for val in params {
+        match val {
+            .Null => out.push_byte(0),
+            .Bool(false) => out.push_byte(1),
+            .Bool(true) => out.push_byte(2),
+            .Int(x) => { out.push_byte(3); out.push_u64_le(x.to_u64()) },
+            .Real(x) => { out.push_byte(4); out.push_u64_le(x.to_bits()) },
+            .Text(s) => { out.push_byte(5); put_text(mut out, s)? },
+            .Bytes(v) => {
+                if v.len() > MAX_BODY { fail .Usage }
+                out.push_byte(6)
+                out.push_u32_le(v.len().to_u32())
+                out.push_bytes(v.view_of())
+            },
+            .Ext { .. } => fail .Usage,
+        }
+        if out.len() > MAX_BODY { fail .Usage }
+    }
+    if out.len() > MAX_BODY { fail .Usage }
+    move out
+}
+
+priv fn take_field(mut cursor: std.bytes.Reader) -> std.bytes.Bytes fails { sql.Error } {
+    let size = cursor.u32_le() ?? fail sql.Error.Decode
+    let slice = cursor.take(size.to_u64()) ?? fail sql.Error.Decode
+    let value = std.bytes.Bytes.new()
+    value.push_bytes(slice)
+    move value
+}
+
+priv fn take_text(mut cursor: std.bytes.Reader) -> str fails { sql.Error } {
+    let bytes = take_field(mut cursor)?
+    std.bytes.Bytes.into_str(move bytes) ?? fail .Decode
+}
+
+priv fn decode_mutation(mut cursor: std.bytes.Reader) -> Mutation fails { sql.Error } {
+    let kind: sql.BatchKind = match cursor.u8() ?? fail sql.Error.Decode {
+        1 => .Exec,
+        2 => .Returning,
+        _ => fail .Decode,
+    }
+    let statement = take_text(mut cursor)?
+    if statement.is_empty() { fail .Decode }
+    let count = cursor.u16_le() ?? fail sql.Error.Decode
+    let params: Vec<sql.Val> = []
+    for _ in 0u64..count.to_u64() {
+        let val: sql.Val = match cursor.u8() ?? fail sql.Error.Decode {
+            0 => .Null,
+            1 => .Bool(false),
+            2 => .Bool(true),
+            3 => .Int(cursor.i64_le() ?? fail sql.Error.Decode),
+            4 => .Real(std.f64.from_bits(cursor.u64_le() ?? fail sql.Error.Decode)),
+            5 => .Text(take_text(mut cursor)?),
+            6 => {
+                let bytes = take_field(mut cursor)?
+                .Bytes(std.bytes.Bytes.into_vec(move bytes))
+            },
+            _ => fail .Decode,
+        }
+        params.push(move val)
+    }
+    Mutation { kind, statement, params }
+}
+
+test "logical records preserve types, nulls and binary values independently of SQL" {
+    let args: Vec<sql.Val> = [.Int(-42), .Int(4294967299), .Real(-0.25),
+        .Text("Midnight's $$1; café\0"), .Bytes([0, 255]), .Null, .Bool(true), .Bool(false)]
+    let data = encode_mutation(.Returning, "INSERT", args.view_of())?
+    let reader = std.bytes.Reader.new(data.view_of())
+    let decoded = decode_mutation(mut reader)?
+    assert decoded.kind == .Returning && decoded.statement == "INSERT"
+    assert decoded.params == args && reader.is_empty()
+    for i in 0..data.len() {
+        let cut = std.bytes.Reader.new(data.view_range(0, i))
+        assert (try decode_mutation(mut cut)) is .Err(.Decode)
+    }
+}

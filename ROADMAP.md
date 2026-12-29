@@ -1,0 +1,78 @@
+# Hemocortex engineering roadmap
+
+[Planning brief](PLAN.md) · [First task](roadmap/01-foundation.md#f01-pin-the-workspace-and-build-both-entry-points) · [Prototype criteria](roadmap/08-releases.md#r01-release-the-opt-in-prototype-with-reproducible-evidence) · [Default decision](roadmap/08-releases.md#r04-decide-whether-new-vampiric-apps-should-default-to-hemocortex)
+
+Build one relational engine from scratch in Blood. The first public prototype must support both a library embedded in a Vampiric app and a standalone database server. Both must recover committed data after a crash. The first test of that promise is a pair of likes that creates exactly one match.
+
+**Planning draft.** All 49 engineering tasks are open. The local package is a generated starter. The task files describe future work, including proposed paths, technical choices, commands and thresholds. There are no Hemocortex performance results yet.
+
+## What to prove first
+
+Take one transaction through both builds before investing in the full SQL surface. Mira likes Sol. When Sol likes Mira back, the second like and the match must commit together. Lose the confirmation, restart the database and retry. The app must find exactly one match. Start with two page changes, then repeat through SQL, HTTP and the browser.
+
+The shortest path to the first cross-process proof is **F01 → F03 + F04 + S01 → S02 + N01 → N02**. Tasks joined by a plus can proceed in parallel. F02 can establish the independent public projects alongside this path. [S04](roadmap/02-storage.md#s04-sweep-crash-points-and-repeat-recovery) and [N04](roadmap/04-delivery.md#n04-repeat-crash-and-concurrency-tests-on-release-binaries) add the recovery evidence required for release.
+
+## Milestones
+
+Each row identifies an outcome to review. Use the individual task’s **Requires** list for exact dependencies. The numbered milestones can overlap.
+
+| Milestone | Review when | What must be observable |
+| --- | --- | --- |
+| 1. Build the two entry points | [F01–F04](roadmap/01-foundation.md) | A clean consumer links the library, a second process answers a version probe and the examples share deterministic expectations. |
+| 2. Commit across both modes | [N02](roadmap/04-delivery.md#n02-prove-one-durable-operation-across-a-process-boundary) | The embedded host and server can take turns opening the same files and reconcile a missing reply. |
+| 3. Recover relational state | [S01–S07](roadmap/02-storage.md), [Q01–Q06](roadmap/03-relational.md), [N04](roadmap/04-delivery.md#n04-repeat-crash-and-concurrency-tests-on-release-binaries) | Schema, indexes and rows agree after rollback, concurrent writes, checkpoint interruption and a second crash during recovery. |
+| 4. Run the public prototype | [V01–V05](roadmap/04-delivery.md#v01-map-bloods-sql-interface-to-hemocortex), [A01–A07](roadmap/05-applications.md), [R01](roadmap/08-releases.md#r01-release-the-opt-in-prototype-with-reproducible-evidence) | A clean checkout runs each app through six configurations. All 18 journeys pass. Both Hemocortex modes remain opt-in. |
+| 5. Open the live examples | [D01–D06](roadmap/06-live-demos.md), [R02](roadmap/08-releases.md#r02-prove-restore-capacity-and-upgrade-behavior) | A visitor can switch between a private sandbox and shared play, reconnect and reset without affecting someone else’s private state. Restore and rollback have been rehearsed. |
+| 6. Publish the comparison | [B01–B06](roadmap/07-benchmarks.md) | Readers can trace vampiric.dev’s charts to verified public measurements for 54 app, database and hardware combinations, including failed attempts. |
+| 7. Decide on adoption | [R03–R04](roadmap/08-releases.md#r03-improve-measured-bottlenecks-without-weakening-guarantees) | A reviewer can reproduce every comparison with SQLite and PostgreSQL and identify exactly which criteria passed or failed. |
+
+## Work that can proceed in parallel
+
+- **Engine and server.** After F01, design the page format and the process lifecycle separately. Share the transaction vocabulary in F03. Join the paths at N02. Continue the SQL parser while the storage team tests faults.
+- **Applications.** After A01, each app can develop its first complete workflow on SQLite while the other provider implementations take shape. A07 runs the very same actions on all six configurations.
+- **Demos and experiments.** Start designing benchmark traces after F03. Build private and shared app experiences after A02–A04. Timed trials use separate, isolated instances. No public visitor traffic enters the measurements.
+- **Release.** R01 covers 34 tasks including its prerequisites. Live rollout and the scored benchmark campaign have separate paths after R01. Both feed the later adoption review.
+
+## Ownership and handoff
+
+These are proposed public GitHub names under `maplepreneur`. Each app owns its data, tests and installation. The existing projects keep their current responsibilities.
+
+| Repository | Deliverable | First task |
+| --- | --- | --- |
+| `hemocortex` | Engine, on-disk format, server, client, common contracts and recovery tools | F01 |
+| `vamp_hemocortex` | Optional Blood `sql.Db` extension with embedded and client providers | F02, V01 |
+| `nightwire` | Ranked stories, one vote per member and nested replies | A01, A02 |
+| `coven` | Friendship transitions and a visibility-aware feed | A01, A03 |
+| `fangmates` | Reciprocal likes, one match per pair and conversation access | A01, A04 |
+| [vampiric-web](https://github.com/maplepreneur/vampiric-web) | Generated boot, CLI, migrations, worker ownership and browser tests | V03 |
+| [vamp_mongodb](https://github.com/maplepreneur/vamp_mongodb) | Document queries, reusable clients and atomic application operations | A06 |
+| [vampiric.dev](https://github.com/maplepreneur/vampiric.dev) | Example tutorials, extension listing, live links and reproducible database reports | B01, D05 |
+
+Each task names files relative to its repository. Use the existing [MySQL extension](https://github.com/maplepreneur/vamp_mysql) with the migration path in A05. Keep new project code, generators, harnesses, tests and browser logic in Blood 0.0.24. Native dependencies used by reference connectors belong to their comparison builds. Use fictional public fixtures throughout.
+
+## How to run the plan
+
+The eight numbered Markdown chapters are the task source. Read a card, verify its prerequisites, reproduce the missing behavior, implement the smallest change and run the named checks. A handoff should include the task ID, affected repositories, exact revisions, command output, observed results and any unresolved limitations.
+
+With a sibling `vampiric-web` checkout, the following **read-only roadmap commands work today** from the Hemocortex root. The helper’s single-task prompt is specific to Vampiric Web. Read the linked Hemocortex chapter for the actual task instructions.
+
+```sh
+blood run ../vampiric-web/tools/roadmap/main.blood -- --check
+blood run ../vampiric-web/tools/roadmap/main.blood -- --next
+blood run ../vampiric-web/tools/roadmap/main.blood -- --path R01
+blood run ../vampiric-web/tools/roadmap/main.blood -- --path R04
+```
+
+For code changes, check unfamiliar APIs with `blood show`. In each affected Blood package or workspace run `blood check`, `blood lint` and `blood test`. Exercise native I/O and process tests with the native engine. For framework changes run from `framework/` and follow the existing template regeneration and smoke checks. A requested live test that silently skips cannot count as proof.
+
+## Verified work
+
+No engineering task has been accepted yet. After review, add one checked entry per completed task here, starting with the ID and linking the evidence. A task stays open until all prerequisites and its own verification pass. The roadmap helper reads this section without changing it.
+
+## What counts as a win
+
+Test the same user journeys with Hemocortex embedded, Hemocortex server, SQLite, PostgreSQL, MySQL and MongoDB. Count the app and its database together under **1 core / 512 MB**, **1 core / 1 GB** and **2 cores / 4 GB**. A machine that cannot finish a trial earns a published explanation.
+
+Changing the default requires outperforming **both SQLite and PostgreSQL across all three apps**. The proposed [scoring protocol](roadmap/07-benchmarks.md#b05-recalculate-every-result-from-public-evidence) evaluates each Hemocortex mode separately. That makes 36 direct comparisons. Higher sustained throughput, lower p95 latency and lower peak memory must coexist with equivalent durability and correct results. Review the numerical thresholds before capturing scored measurements.
+
+An experimental release can miss the speed target. A failed durability test blocks that release. Missing evidence, a tie or a missed performance target keeps the current default. R04 records the outcome for review and never migrates an existing app automatically.

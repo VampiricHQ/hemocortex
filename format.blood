@@ -1,0 +1,156 @@
+namespace hemocortex
+
+// Fixed-size prefix for an append-only transaction journal. All numbers are
+// little endian. The chain and payload checks are for accidental damage.
+priv const MAX_BODY: u64 = 16_777_216
+priv const PREFIX: u64 = 32
+priv const TRAILER: u64 = 16
+priv const HEADER: str = "HEMOCORTEX\0\x01WAL\n"
+
+@derive(Copy, Eq, Show)
+priv struct Position {
+    offset: u64 = 16
+    sequence: u64 = 0
+    previous: u32 = 0
+}
+
+priv fn prefix(position: Position, size: u64, checksum: u32) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.with_capacity(PREFIX)
+    bytes.push_str("HCX1")
+    bytes.push_u64_le(position.sequence + 1)
+    bytes.push_u64_le(size)
+    bytes.push_u32_le(position.previous)
+    bytes.push_u32_le(checksum)
+    let header_crc = std.hash.crc32c(bytes.view_of())
+    bytes.push_u32_le(header_crc)
+    move bytes
+}
+
+priv fn trailer(position: Position, checksum: u32) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.with_capacity(TRAILER)
+    bytes.push_str("DONE")
+    bytes.push_u64_le(position.sequence + 1)
+    bytes.push_u32_le(checksum)
+    move bytes
+}
+
+priv fn advanced(position: Position, size: u64, crc: u32) -> Position {
+    Position { offset: position.offset + PREFIX + size + TRAILER,
+        sequence: position.sequence + 1, previous: crc }
+}
+
+priv fn matching_start(input: [u8], expected: [u8]) -> bool {
+    if input.len() > expected.len() { return false }
+    for i in 0..input.len() {
+        if input[i] != expected[i] { return false }
+    }
+    true
+}
+
+priv fn check_prefix(bytes: [u8], pos: Position) -> (u64, u32) fails { sql.Error } {
+    if bytes.len() != PREFIX { fail .Decode }
+    let size = std.bytes.load_u64_le(bytes, 12)
+    let checksum = std.bytes.load_u32_le(bytes, 24)
+    if size == 0 || size > MAX_BODY { fail .Decode }
+    let expected = prefix(pos, size, checksum)
+    if !matching_start(bytes, expected.view_of()) { fail .Decode }
+    (size, checksum)
+}
+
+priv fn close_file(move fd: std.os.Fd) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn initialize_file(fd: std.os.Fd, path: str, created: bool)
+    needs { std.sys.Fs } fails { sql.Error } {
+    if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Err(reason) {
+        if reason.kind == .WouldBlock { fail .Busy }
+        fail .Connection
+    }
+    if created {
+        let header = std.bytes.Bytes.new()
+        header.push_str(HEADER)
+        std.sys.Fs.write_all(fd, header.view_of()) ?? fail .Connection
+        std.sys.Fs.sync(fd, .Stable) ?? fail .Connection
+    }
+    let buf = std.bytes.Bytes.new()
+    let n = std.sys.Fs.read_at(fd, 0, 16, mut buf) ?? fail .Connection
+    if n != 16 || (buf.to_str() ?? fail .Decode) != HEADER { fail .Decode }
+    // Also sync the parent on a retry following an earlier sync failure.
+    let parent = std.path.parent(path) ?? "."
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent)) ?? fail .Connection
+}
+
+priv fn acquire(path: str) -> std.os.Fd needs { std.sys.Fs } fails { sql.Error } {
+    if path.is_empty() || path.contains("\0") { fail .Usage }
+    let created = false
+    let fd = match try std.sys.Fs.open(path, .ReadWriteCreateNew) {
+        .Ok(file) => { created = true; move file },
+        .Err(reason) => {
+            if reason.kind != .Exists { fail .Connection }
+            std.sys.Fs.open(path, .ReadWriteNoFollow) ?? fail .Connection
+        },
+    }
+    if (try initialize_file(fd, path, created)) is .Err(reason) {
+        close_file(move fd)
+        fail reason
+    }
+    move fd
+}
+
+priv fn read_block(fd: std.os.Fd, at: u64, size: u64) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { sql.Error } {
+    let block = std.bytes.Bytes.with_capacity(size)
+    let n = std.sys.Fs.read_at(fd, at, size, mut block) ?? fail .Connection
+    if n != size { fail .Connection }
+    move block
+}
+
+// A torn final append is the only suffix that may be removed. Never
+// skip ahead looking for another frame when a complete frame is invalid.
+priv fn next_commit(fd: std.os.Fd, mut pos: Position, end: u64)
+    -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { sql.Error } {
+    if end < pos.offset { fail .Decode }
+    let remaining = end - pos.offset
+    if remaining == 0 { return .None }
+    if remaining < PREFIX {
+        let partial = read_block(fd, pos.offset, remaining)?
+        let known = prefix(pos, 0, 0)
+        let n = if remaining < 12 { remaining } else { 12u64 }
+        if !matching_start(partial.view_range(0, n), known.view_of()) { fail .Decode }
+        return .None
+    }
+    let header = read_block(fd, pos.offset, PREFIX)?
+    let (size, checksum) = check_prefix(header.view_of(), pos)?
+    if remaining < PREFIX + size { return .None }
+    let payload = read_block(fd, pos.offset + PREFIX, size)?
+    if std.hash.crc32c(payload.view_of()) != checksum { fail .Decode }
+    let tail_size = remaining - PREFIX - size
+    let n = if tail_size < TRAILER { tail_size } else { TRAILER }
+    let tail = read_block(fd, pos.offset + PREFIX + size, n)?
+    let expected = trailer(pos, checksum)
+    if !matching_start(tail.view_of(), expected.view_of()) { fail .Decode }
+    if n < TRAILER { return .None }
+    pos = advanced(pos, size, checksum)
+    .Some(move payload)
+}
+
+priv fn seal_recovery(fd: std.os.Fd, pos: Position, end: u64)
+    needs { std.sys.Fs } fails { sql.Error } {
+    if pos.offset < end { std.sys.Fs.truncate(fd, pos.offset) ?? fail .Connection }
+    std.sys.Fs.sync(fd, .Stable) ?? fail .Connection
+}
+
+priv fn append_commit(fd: std.os.Fd, pos: Position, payload: [u8])
+    -> Position needs { std.sys.Fs } fails { sql.Error } {
+    let size = payload.len()
+    if size == 0 || size > MAX_BODY { fail .Usage }
+    let checksum = std.hash.crc32c(payload)
+    let head = prefix(pos, size, checksum)
+    let tail = trailer(pos, checksum)
+    let _ = std.sys.Fs.write_at(fd, pos.offset, head.view_of()) ?? fail .Connection
+    let _ = std.sys.Fs.write_at(fd, pos.offset + PREFIX, payload) ?? fail .Connection
+    let _ = std.sys.Fs.write_at(fd, pos.offset + PREFIX + size, tail.view_of()) ?? fail .Connection
+    std.sys.Fs.sync(fd, .Stable) ?? fail .Connection
+    advanced(pos, size, checksum)
+}

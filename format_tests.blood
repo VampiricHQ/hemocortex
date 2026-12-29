@@ -1,0 +1,71 @@
+namespace hemocortex
+
+test "one writer owns a database and an existing empty file is not reinitialized" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("records.hcx")?
+        let fd = acquire(path)?
+        let size = try std.sys.Fs.size(fd)
+        let busy = match try acquire(path) {
+            .Ok(other) => { close_file(move other); false },
+            .Err(reason) => reason == .Busy,
+        }
+        close_file(move fd)
+        assert busy && size is .Ok(16)
+        let reopened = acquire(path)?
+        close_file(move reopened)
+        std.sys.Fs.write(path, [])?
+        let rejected = match try acquire(path) {
+            .Ok(other) => { close_file(move other); false },
+            .Err(reason) => reason == .Decode,
+        }
+        assert rejected && std.sys.Fs.read(path)?.is_empty()
+    }
+}
+
+priv fn test_end(fd: std.os.Fd, end: u64) -> Position needs { std.sys.Fs } fails { sql.Error } {
+    let pos = Position {}
+    while (next_commit(fd, mut pos, end)?) is .Some(_) { }
+    pos
+}
+
+test "all byte cuts in the last transaction preserve the previous commit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let fd = acquire(dir.join("cut.hcx")?)?
+        defer close_file(move fd)
+        let previous = append_commit(fd, Position {}, [1u8, 2, 3])?
+        let latest = append_commit(fd, previous, [9u8, 8, 7, 6])?
+        for end in previous.offset..latest.offset {
+            assert test_end(fd, end)? == previous
+        }
+        assert test_end(fd, latest.offset)? == latest
+        std.sys.Fs.truncate(fd, latest.offset - 1)?
+        let pos = test_end(fd, std.sys.Fs.size(fd)?)?
+        seal_recovery(fd, pos, latest.offset - 1)?
+        assert std.sys.Fs.size(fd)? == previous.offset
+        let replaced = append_commit(fd, pos, [42u8])?
+        assert test_end(fd, std.sys.Fs.size(fd)?)? == replaced
+    }
+}
+
+test "damaged frames fail closed without discarding the remaining history" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let fd = acquire(dir.join("corrupt.hcx")?)?
+        defer close_file(move fd)
+        let first = append_commit(fd, Position {}, [11u8, 22])?
+        let last = append_commit(fd, first, [33u8])?
+        let original = read_block(fd, 0, last.offset)?
+        for at in 16u64..last.offset {
+            let value = original.byte(at)
+            let _ = std.sys.Fs.write_at(fd, at, [value ^ 1u8])?
+            assert (try test_end(fd, last.offset)) is .Err(.Decode)
+            let _ = std.sys.Fs.write_at(fd, at, [value])?
+        }
+        assert test_end(fd, last.offset)? == last
+    }
+}
