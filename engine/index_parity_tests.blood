@@ -1,0 +1,96 @@
+namespace hemocortex
+
+// A permutation of 0..9999. Nine out of ten stories share a board,
+// scores repeat, and every 19th score is NULL.
+priv fn planner_fixture() -> Catalog fails { sql.Error } {
+    let db = empty_catalog()
+    let _ = hc_test_exec(mut db,
+        "CREATE TABLE posts (id BIGINT PRIMARY KEY, code BIGINT, board BIGINT, score BIGINT)", [])?
+    for batch in 0i64..40 {
+        let args = Vec.new<sql.Val>()
+        let s = "INSERT INTO posts VALUES "
+        for j in 0i64..250 {
+            let id = (batch * 250 + j) * 137 % 10000
+            if j > 0 { s.push(",") }
+            s.push("(?,?,?,?)")
+            args.push(.Int(id))
+            args.push(.Int(20000 - id))
+            args.push(.Int(if id % 10 == 0 { id % 97 + 2 } else { 1 }))
+            args.push(if id % 19 == 0 { .Null } else { .Int(id % 37) })
+        }
+        if hc_test_exec(mut db, s, args)? != 250 { fail .Internal }
+    }
+    let _ = hc_test_exec(mut db, "CREATE INDEX feed ON posts(board,score)", [])?
+    let _ = hc_test_exec(mut db, "CREATE TABLE picks (seq BIGINT, post BIGINT)", [])?
+    let _ = hc_test_exec(mut db, "INSERT INTO picks VALUES (1,1),(2,9999),(3,NULL),(4,10000),(5,1)", [])?
+    move db
+}
+
+priv fn compare_paths(db: Catalog, query: str, args: [sql.Val] = [])
+    -> InspectedRead needs { std.r#test.Asserts } fails { sql.Error } {
+    let reference = db.inspect(query, args, .Reference)?
+    let fast = db.inspect(query, args)?
+    assert reference.rows == fast.rows
+    assert reference.plan.top_n.is_none()
+    for source in reference.plan.sources { assert source.access == .Scan && source.index_steps == 0 }
+    move fast
+}
+
+@timeout(ms: 120_000)
+test "Q05 fixed skew of 10000 actual rows compares point, prefix, range, join and top-N with a scan" {
+    let db = planner_fixture()?
+    let by_code = "SELECT id FROM posts WHERE code = $$1"
+    let args: Vec<sql.Val> = [.Int(10001)]
+    let before = db.inspect(by_code, args)?
+    assert before.plan.rows_visited == 10000 && before.plan.sources[0].access == .Scan
+    let _ = hc_test_exec(mut db, "CREATE UNIQUE INDEX lookup ON posts(code)", [])?
+    let hit = compare_paths(db, by_code, args)?
+    assert hit.rows == before.rows && hit.rows.items == [.{ vals: [.Int(9999)] }]
+    assert hit.plan.sources[0].access == .UniquePoint && hit.plan.sources[0].index == .Some("lookup")
+    assert hit.plan.rows_visited == 1 && hit.plan.candidate_bytes == 8 && hit.plan.pages_read == .None
+    let steps = hit.plan.sources[0].index_steps
+    assert steps > 0 && steps <= 28
+    let pk = compare_paths(db, "SELECT code FROM posts WHERE 9999=id")?
+    assert pk.plan.sources[0].access == .PrimaryPoint && pk.plan.rows_visited == 1
+    assert pk.rows.items == [.{ vals: [.Int(10001)] }]
+    let miss = compare_paths(db, by_code, [.Int(10000)])?
+    assert miss.plan.rows_visited == 0 && miss.rows.items.is_empty()
+
+    let prefix = compare_paths(db, "SELECT COUNT(*) FROM posts WHERE board=1")?
+    assert prefix.plan.sources[0].index == .Some("feed") && prefix.plan.sources[0].access == .Prefix
+    assert prefix.plan.rows_visited == 9000 && prefix.rows.items == [.{ vals: [.Int(9000)] }]
+    let range = compare_paths(db, "SELECT id FROM posts WHERE board=1 AND 7<=score AND score<10")?
+    assert range.plan.sources[0].access == .Range && range.plan.sources[0].equality_columns == 1
+    assert range.plan.rows_visited == range.rows.items.len() && range.plan.rows_visited > 0
+    assert range.plan.rows_visited < prefix.plan.rows_visited
+    for condition in ["score BETWEEN 7 AND 9", "score>36", "score<=3", "score>10 AND score<2",
+                      "score>=NULL", "score=6", "score<10 AND score<5", "NULL=score"] {
+        let _ = compare_paths(db, "SELECT id FROM posts WHERE board=1 AND $condition")?
+    }
+    let top = "SELECT id, score FROM posts WHERE board=1 ORDER BY score DESC NULLS LAST LIMIT 7 OFFSET 3"
+    let page = compare_paths(db, top)?
+    let full = db.inspect(top, [], .Reference)?
+    assert page.plan.top_n == .Some(10) && page.rows.items.len() == 7
+    assert page.plan.projection_bytes == 2560 && full.plan.projection_bytes == 9000 * 256
+    let joined = compare_paths(db, "SELECT p.post, s.id FROM picks p LEFT JOIN posts s ON p.post=s.id ORDER BY p.seq")?
+    assert joined.plan.sources[1].access == .PrimaryPoint && joined.plan.sources[1].probes == 5
+    assert joined.plan.sources[1].visited == 3 && joined.rows.items.len() == 5
+    assert joined.rows.items[2].vals == [.Null, .Null] && joined.rows.items[3].vals == [.Int(10000), .Null]
+    provide { std.sys.SystemStdio } {
+        std.sys.Stdio.write_out("Q05 unique candidates=${hit.plan.rows_visited} scan=${before.plan.rows_visited} index_steps=$steps prefix=${prefix.plan.rows_visited} range=${range.plan.rows_visited} join_inner=${joined.plan.sources[1].visited} top_bytes=${page.plan.projection_bytes} full_bytes=${full.plan.projection_bytes}\n")?
+    }
+
+    assert hc_test_exec(mut db, "UPDATE posts SET code=8, board=1, score=8 WHERE id=9999", [])? == 1
+    assert compare_paths(db, by_code, args)?.rows.items.is_empty()
+    assert compare_paths(db, by_code, [.Int(8)])?.rows == hit.rows
+    let _ = compare_paths(db, top)?
+    assert hc_test_exec(mut db, "DELETE FROM posts WHERE id=9998", [])? == 1
+    let _ = compare_paths(db, "SELECT id FROM posts WHERE board=1 AND score BETWEEN 7 AND 9")?
+    assert compare_paths(db, by_code, [.Int(10002)])?.rows.items.is_empty()
+    // DROP INDEX is outside the grammar. Evict only the last physical
+    // order while keeping the catalog definition to test a missing path.
+    db.tables[0].orders.truncate(2)
+    let unavailable = compare_paths(db, by_code, [.Int(8)])?
+    assert unavailable.rows == hit.rows && unavailable.plan.sources[0].access == .Scan
+    assert unavailable.plan.rows_visited == 9999
+}

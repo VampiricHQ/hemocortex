@@ -10,7 +10,7 @@ let indexed = tx.read(query, [.Int(0)])?
 let scanned = tx.read(query, [.Int(0)], .Reference)?
 ```
 
-`Automatic` can use an ordered equality prefix for a single source or a join. The candidate list preserves input order and every candidate still runs the original predicate. An unsupported predicate or an oversized ordinal list falls back to a scan. `Reference` skips the candidate lookup entirely. It reads exactly the same source rows with the same bindings, leaving indexes and constraints intact. The two paths share expression, grouping and ordering semantics. This comparison detects incorrect candidate selection. Independent expected rows in the tests also check the shared evaluator.
+`Automatic` can seek an equality prefix and an optional range on the next column for a single source or a join. The candidate list preserves input order and every candidate still runs the original predicate. An unsupported predicate, an uncertain resource check or an oversized ordinal list falls back to a scan. `Reference` forces scans and a full sort with the same bindings, leaving indexes and constraints intact. The two paths share expression, grouping and ordering semantics. See the [plan inspection examples](../bench/queries/README.md) for access paths, bounded top-N sorting, candidate visits, page reads and logical memory charges.
 
 ## Observable semantics
 
@@ -34,7 +34,7 @@ The [executor](../engine/sql_reads.blood) returns `sql.Error.Usage` on resource 
 | `workspace_bytes` | 33,554,432 | Each intermediate join, retained grouping state, distinct aggregate set, expression operand budget, and projected rows with sort keys |
 | `result_bytes` | 33,554,432 | Returned names and selected rows after pagination |
 | Terms | 1,024 | Each projection, GROUP BY list and ORDER BY list |
-| Probes | 4,000,000 | Candidate row visits across sources |
+| Probes | 4,000,000 | Logical scan candidates across sources before index pruning |
 | Comparisons | 8,000,000 | Group lookup comparisons, with a separate shared allowance for DISTINCT rows and aggregate values |
 
 These are logical allocation charges. Each row costs 64 bytes plus 64 per value and the full text or binary payload. Each returned label costs 64 bytes plus its UTF-8 length. A group costs 64 bytes plus its retained key values and eight bytes per member ordinal. Sort keys add their value charges to the projected row workspace. The evaluator budgets repeated literal and column operands before copying them. Bound ORDER BY aliases retain an output position instead of expanding the expression repeatedly. Working sets can coexist, and allocator overhead and resident source data are outside these charges. The [wire protocol](protocol.md) imposes its own smaller encoded reply limits.

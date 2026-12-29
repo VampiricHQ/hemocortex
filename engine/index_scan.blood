@@ -1,0 +1,49 @@
+namespace hemocortex
+
+priv fn seek_value(expr: HcExpr, at: u64, outer: sql.Record) -> sql.Val fails { sql.Error } {
+    match expr.steps[at] {
+        .Literal(v) => v.clone(),
+        .Slot(i) if i < outer.vals.len() => outer.vals[i].clone(),
+        _ => fail .Internal,
+    }
+}
+
+priv fn read_candidates(t: HcTable, expr: HcExpr, outer: sql.Record, lookup: Option<IndexSeek>,
+    limits: ReadLimits, mut source: SourcePlan) -> Option<Vec<u64>> fails { sql.Error } {
+    source.probes += 1
+    let .Some(seek) = lookup else { return .None }
+    read_operands(expr, outer, limits.workspace_bytes)?
+    let order = t.orders[seek.order]
+    let key = Vec.new<sql.Val>()
+    for at in seek.equal {
+        let v = seek_value(expr, at, outer)?
+        if v is .Null { return .Some([]) }
+        key.push(move v)
+    }
+    let start = 0u64
+    if seek.lower is .Some(edge) {
+        let v = seek_value(expr, edge.at, outer)?
+        if v is .Null { return .Some([]) }
+        key.push(move v)
+        start = measured_bound(t.rows, order, key, !edge.inclusive, mut source.index_steps)?
+    } else if seek.upper.is_some() {
+        // NULL sorts first in an index, but NULL < value never matches.
+        key.push(.Null)
+        start = measured_bound(t.rows, order, key, true, mut source.index_steps)?
+    } else { start = measured_bound(t.rows, order, key, false, mut source.index_steps)? }
+    key.truncate(seek.equal.len())
+    let end = order.rows.len()
+    if seek.upper is .Some(edge) {
+        let v = seek_value(expr, edge.at, outer)?
+        if v is .Null { return .Some([]) }
+        key.push(move v)
+        end = measured_bound(t.rows, order, key, edge.inclusive, mut source.index_steps)?
+    } else if !key.is_empty() {
+        end = measured_bound(t.rows, order, key, true, mut source.index_steps)?
+    }
+    if start >= end { return .Some([]) }
+    let hits = order.rows[start..end].to_vec()
+    // The reference executor uses ordinal order, including ties and LIMIT.
+    if seek.equal.len() < order.slots.len() { hits.sort() }
+    .Some(move hits)
+}

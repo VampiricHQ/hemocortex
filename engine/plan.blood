@@ -1,0 +1,71 @@
+namespace hemocortex
+
+@derive(Copy, Eq)
+pub enum ReadAccess { Scan, PrimaryPoint, UniquePoint, Prefix, Range }
+
+/// One entry per FROM source in join order. A probe is a single pass or
+/// seek for one outer row. Visited counts candidates tested by the executor.
+pub struct SourcePlan {
+    pub table: str
+    pub access: ReadAccess = .Scan
+    pub index: Option<str> = .None
+    pub columns: Vec<str> = []
+    pub equality_columns: u64 = 0
+    pub probes: u64 = 0
+    pub visited: u64 = 0
+    pub index_steps: u64 = 0
+}
+
+/// Logical high-water marks of the separately bounded SQL stages. These
+/// omit the catalog snapshot, allocator overhead, and expression scratch.
+pub struct ReadPlan {
+    pub sources: Vec<SourcePlan> = []
+    pub rows_visited: u64 = 0
+    pub pages_read: Option<u64> = .None
+    pub candidate_bytes: u64 = 0
+    pub joined_bytes: u64 = 0
+    pub group_bytes: u64 = 0
+    pub projection_bytes: u64 = 0
+    pub top_n: Option<u64> = .None
+}
+
+pub struct InspectedRead {
+    pub rows: sql.Rows
+    pub plan: ReadPlan
+}
+
+/// Execute the same SELECT as evaluate. In-memory catalogs have no pager.
+pub fn Catalog.inspect(db: Catalog, statement: str, params: [sql.Val],
+    path: ReadPath = .Automatic, limits: ReadLimits = ReadLimits {}) -> InspectedRead fails { sql.Error } {
+    let .Select(raw) = hc_parse(.Query, statement, params)? else { fail sql.Error.Usage }
+    execute_read(db, hc_bind_select(db, move raw)?, path, limits)?
+}
+
+pub fn PageCatalog.inspect(tx: PageCatalog, binding: CatalogBinding,
+    path: ReadPath = .Automatic, limits: ReadLimits = ReadLimits {}) -> InspectedRead fails { sql.Error } {
+    validate_binding(tx, binding)?
+    execute_read(tx.db, binding.query.clone(), path, limits)?
+}
+
+// Sample the S07 counter under the same mutex as the S06 range observation.
+// An unrelated reader cannot contribute a page to this statement's delta.
+priv fn inspected_entries(mut state: TreeState, id: u64)
+    -> (Vec<TreeEntry>, u64) needs { std.sys.Fs } fails { sql.Error } {
+    let before = state.tree.misses + state.tree.pinned_reads
+    let entries = range_tree(mut state, id, CATALOG_START, CATALOG_END, CATALOG_CHUNK_LIMIT + 1)?
+    (move entries, state.tree.misses + state.tree.pinned_reads - before)
+}
+
+/// Includes the complete bounded page catalog load. A small SQL candidate
+/// set does not imply that only a few pages were needed to load the catalog.
+pub fn TreeStore.inspect(store: TreeStore, id: u64, statement: str, params: [sql.Val],
+    path: ReadPath = .Automatic, limits: ReadLimits = ReadLimits {})
+    -> InspectedRead needs { std.sys.Fs } fails { sql.Error } {
+    let (sequence, identity) = store.snapshot(id)?
+    let (entries, pages) = std.sync.Mutex.with<TreeState, Result<(Vec<TreeEntry>, u64), sql.Error>>(store.state,
+        |mut state: TreeState| -> Result<(Vec<TreeEntry>, u64), sql.Error> { try inspected_entries(mut state, id) })?
+    let tx = PageCatalog.from_entries(entries, sequence, identity)?
+    let result = tx.inspect(tx.bind(statement, params)?, path, limits)?
+    result.plan.pages_read = .Some(pages)
+    move result
+}

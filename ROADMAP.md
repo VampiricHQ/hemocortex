@@ -82,6 +82,7 @@ For code changes, check unfamiliar APIs with `blood show`. In each affected Bloo
 - [x] Q02 [Page catalog](spec/catalog.md) stores typed records, schema, index order and identity counters together. Binding, rollback, checkpoint, reopen and corruption tests pass.
 - [x] Q03 [Atomic constrained edits](spec/writes.md) cover failed batches, provisional results, competing votes and reciprocal decisions on disk.
 - [x] Q04 [Read execution](spec/reads.md) checks bounded indexed and reference scans, grouped counts, nulls, empty results, ranking and friendship visibility against explicit expected rows.
+- [x] Q05 [Plan inspection](bench/queries/README.md) compares a 10,000-row in-memory fixture against forced scans. The separate page-backed tests charge the complete catalog read and verify conflict tracking.
 - [x] N01 [Session contract](spec/protocol.md) covers ownership, read-only access, savepoints, explicit unknown outcomes and closure. [Parity tests](server/session_tests.blood) use the codec, recording transport and actual dispatcher.
 - [x] N02 [Two-process handoff](spec/protocol.md) opens the same page store from either process. [Integration tests](pair_probe/two_modes_tests.blood) recover a two-page operation after a lost reply and reconcile retries by operation ID.
 - [x] N03 [Page-backed SQL](server/README.md#experimental-page-backed-sql) runs through the embedded provider and a release server. [Mode tests](server/sql_modes_tests.blood) check admission, expiry, transaction isolation, result limits, interrupted connections and restart.

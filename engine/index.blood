@@ -24,9 +24,16 @@ priv fn hc_key_cmp(a: sql.Record, b: sql.Record, slots: [u64]) -> Ordering fails
 
 priv fn hc_bound(rows: [sql.Record], order: HcOrder, key: [sql.Val], upper: bool)
     -> u64 fails { sql.Error } {
+    let steps = 0u64
+    measured_bound(rows, order, key, upper, mut steps)?
+}
+
+priv fn measured_bound(rows: [sql.Record], order: HcOrder, key: [sql.Val], upper: bool, mut steps: u64)
+    -> u64 fails { sql.Error } {
     let low = 0u64
     let high = order.rows.len()
     while low < high {
+        steps += 1
         let mid = low + (high - low) / 2
         let record = rows[order.rows[mid]]
         let cmp: Ordering = .Equal
@@ -49,6 +56,14 @@ priv fn hc_span(rows: [sql.Record], order: HcOrder, key: [sql.Val])
 // Dense rewrites invalidate row ordinals. For append-only statements
 // insert into the old order, or sort once when loading a large batch.
 priv fn hc_refresh(mut table: HcTable, first: u64) fails { sql.Error } {
+    if first == 0 { table.max_row_bytes = 64 }
+    if !table.orders.is_empty() {
+        for i in first..table.rows.len() {
+            let bytes = 64u64
+            for value in table.rows[i].vals { bytes += read_value_bytes(value)? }
+            table.max_row_bytes = std.num.max(table.max_row_bytes, bytes)
+        }
+    }
     for order in mut table.orders {
         let rows = table.rows
         let slots = order.slots.clone()
@@ -98,69 +113,6 @@ priv fn hc_prepare_keys(mut t: HcTable) fails { sql.Error } {
         hc_ensure_order(mut t, slots, true)
     }
     hc_refresh(mut t, 0)?
-}
-
-// A seek is only a candidate filter. Always evaluate the original predicate.
-// Recognize equality terms joined exclusively by AND. OR, NOT, calculations
-// and NULL semantics remain on the general execution path.
-priv fn hc_probe_step(column: HcStep, value: HcStep, outer: sql.Record,
-    mut bound: Vec<Option<sql.Val>>) -> bool {
-    let .Slot(slot) = column else { return false }
-    let width = outer.vals.len()
-    if slot < width || slot >= width + bound.len() { return false }
-    let key = match value {
-        .Literal(v) => v.clone(),
-        .Slot(i) if i < width => outer.vals[i].clone(),
-        _ => return false,
-    }
-    bound[slot - width] = .Some(move key)
-    true
-}
-
-priv fn hc_candidates(table: HcTable, expr: HcExpr, outer: sql.Record)
-    -> Option<Vec<u64>> fails { sql.Error } {
-    if table.orders.is_empty() || expr.steps.len() < 3 { return .None }
-    let bound = Vec.filled<Option<sql.Val>>(table.columns.len(), .None)
-    let i = 0u64
-    let terms = 0u64
-    while i < expr.steps.len() {
-        if expr.steps[i] is .Binary("and") && terms > 1 {
-            terms -= 1
-            i += 1
-            continue
-        }
-        if i + 2 >= expr.steps.len() || !(expr.steps[i+2] is .Binary("=")) { return .None }
-        let a = expr.steps[i]
-        let b = expr.steps[i+1]
-        if !hc_probe_step(a, b, outer, mut bound) && !hc_probe_step(b, a, outer, mut bound) { return .None }
-        i += 3
-        terms += 1
-    }
-    if terms != 1 { return .None }
-    let best = 0u64
-    let prefix = 0u64
-    for k in 0u64..table.orders.len() {
-        let count = 0u64
-        for slot in table.orders[k].slots {
-            if bound[slot].is_none() { break }
-            count += 1
-        }
-        if count > prefix { best = k; prefix = count }
-    }
-    if prefix == 0 { return .None }
-    let order = table.orders[best]
-    let key = Vec.new<sql.Val>()
-    for j in 0u64..prefix {
-        if bound[order.slots[j]] is .Some(v) {
-            if v is .Null { return .Some([]) }
-            key.push(v.clone())
-        } else { fail .Internal }
-    }
-    let (start, end) = hc_span(table.rows, order, key)?
-    // Preserve scan order for a partially matched composite key.
-    let hits = order.rows[start..end].to_vec()
-    if prefix < order.slots.len() { hits.sort() }
-    .Some(move hits)
 }
 
 priv fn hc_has_parent(parent: HcTable, remote: [u64], child: sql.Record, local: [u64])

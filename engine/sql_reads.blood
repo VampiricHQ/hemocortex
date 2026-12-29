@@ -64,24 +64,41 @@ priv fn hc_bind_sources(db: Catalog, move raw: Vec<HcSource>, mut fields: Vec<Hc
 
 // Bound each intermediate join. On a single relation the filter can run
 // before copying any row. Outer joins always apply WHERE after null extension.
-priv fn hc_scan(db: Catalog, sources: [HcJoin], predicate: HcExpr, path: ReadPath, limits: ReadLimits)
-    -> Vec<sql.Record> fails { sql.Error } {
+priv fn hc_scan(db: Catalog, sources: [HcJoin], predicate: HcExpr, path: ReadPath,
+    limits: ReadLimits, mut plan: ReadPlan) -> Vec<sql.Record> fails { sql.Error } {
     let rows: Vec<sql.Record> = [sql.Record { vals: [] }]
-    let probes = 0u64
+    let outer = Vec.new<CatalogType>()
+    let left_max = 64u64
+    let logical_probes = 0u64
+    let single = sources.len() == 1
     for source in sources {
         let table = db.tables[source.table]
+        // Preserve the reference work ceiling and error order if a product
+        // would exceed it. Visited still records only actual candidates.
+        let oversized = !table.rows.is_empty() && rows.len() > (4_000_000 - logical_probes) / table.rows.len()
+        let lookup = if oversized { Option<IndexSeek>.None }
+                     else if single { choose_seek(table, predicate, outer, left_max, path, limits)? }
+                     else { choose_seek(table, source.predicate, outer, left_max, path, limits)? }
+        let stats = describe_source(db, table, lookup)
+        for column in table.columns { outer.push(catalog_kind(column)) }
         let joined = Vec.new<sql.Record>()
         let bytes = 0u64
+        left_max = 64
         for row in rows {
             let matched = false
-            let single = sources.len() == 1
-            let candidates = if single { read_candidates(table, predicate, row, path, limits)? }
-                             else { read_candidates(table, source.predicate, row, path, limits)? }
+            let candidates = if single { read_candidates(table, predicate, row, lookup, limits, mut stats)? }
+                             else { read_candidates(table, source.predicate, row, lookup, limits, mut stats)? }
             let left_bytes = read_row_bytes(row, limits)?
             let count = if candidates is .Some(hits) { hits.len() } else { table.rows.len() }
+            if candidates.is_some() {
+                plan.candidate_bytes = std.num.max(plan.candidate_bytes, 8 * count)
+                logical_probes += table.rows.len()
+            }
             for k in 0u64..count {
-                probes += 1
-                if probes > 4_000_000 { fail .Usage }
+                stats.visited += 1
+                plan.rows_visited += 1
+                if candidates.is_none() { logical_probes += 1 }
+                if logical_probes > 4_000_000 { fail .Usage }
                 let index = if candidates is .Some(hits) { hits[k] } else { k }
                 let other = table.rows[index]
                 if single {
@@ -100,6 +117,7 @@ priv fn hc_scan(db: Catalog, sources: [HcJoin], predicate: HcExpr, path: ReadPat
                     matched = true
                     if joined.len() >= limits.rows { fail .Usage }
                     read_reserve(mut bytes, pair_bytes, limits.workspace_bytes)?
+                    left_max = std.num.max(left_max, pair_bytes)
                     joined.push(move pair)
                 }
             }
@@ -107,11 +125,14 @@ priv fn hc_scan(db: Catalog, sources: [HcJoin], predicate: HcExpr, path: ReadPat
                 let size = left_bytes + 64 * table.columns.len()
                 if joined.len() >= limits.rows || size > limits.row_bytes { fail .Usage }
                 read_reserve(mut bytes, size, limits.workspace_bytes)?
+                left_max = std.num.max(left_max, size)
                 let pair = row.clone()
                 for c in table.columns { pair.vals.push(.Null) }
                 joined.push(move pair)
             }
         }
+        plan.joined_bytes = std.num.max(plan.joined_bytes, bytes)
+        plan.sources.push(move stats)
         rows = move joined
     }
     if sources.len() == 1 { return move rows }
@@ -193,10 +214,9 @@ priv struct HcGroup {
     indices: Vec<u64> = [],
 }
 
-priv fn hc_groups(rows: [sql.Record], by: [HcExpr], grouped: bool, limits: ReadLimits)
+priv fn hc_groups(rows: [sql.Record], by: [HcExpr], grouped: bool, limits: ReadLimits, mut bytes: u64)
     -> Vec<HcGroup> fails { sql.Error } {
     let groups = Vec.new<HcGroup>()
-    let bytes = 0u64
     let comparisons = 0u64
     if grouped && by.is_empty() {
         read_reserve(mut bytes, 64, limits.workspace_bytes)?
@@ -280,6 +300,8 @@ priv fn hc_check_group(item: HcItem, by: [HcExpr]) fails { sql.Error } {
 priv struct HcResultRow {
     row: sql.Record,
     keys: Vec<sql.Val>,
+    ordinal: u64,
+    charged: u64,
 }
 
 priv fn hc_sort_compare(a: HcResultRow, b: HcResultRow, sorts: [HcSort]) -> Ordering fails { sql.Error } {
@@ -294,7 +316,7 @@ priv fn hc_sort_compare(a: HcResultRow, b: HcResultRow, sorts: [HcSort]) -> Orde
         let cmp = if sorts[i].desc { hc_compare(y, x)? } else { hc_compare(x, y)? }
         if !(cmp is .Equal) { return cmp }
     }
-    .Equal
+    a.ordinal.cmp(b.ordinal)
 }
 
 @derive(Eq)
@@ -350,14 +372,24 @@ priv fn hc_bind_select(db: Catalog, move tree: HcSelect) -> HcQuery fails { sql.
 
 priv fn hc_select(db: Catalog, move query: HcQuery, path: ReadPath = .Automatic,
     limits: ReadLimits = ReadLimits {}) -> sql.BatchOut fails { sql.Error } {
+    let result = execute_read(db, move query, path, limits)?
+    .Rows { rows: move result.rows }
+}
+
+priv fn execute_read(db: Catalog, move query: HcQuery, path: ReadPath, limits: ReadLimits)
+    -> InspectedRead fails { sql.Error } {
     validate_read_limits(limits)?
     let HcQuery { distinct, items, sources, predicate, by, sorts, limit, offset, grouped } = move query
-    let rows = hc_scan(db, sources, predicate, path, limits)?
-    let groups = hc_groups(rows, by, grouped, limits)?
+    let plan = ReadPlan {}
+    let rows = hc_scan(db, sources, predicate, path, limits, mut plan)?
+    let groups = hc_groups(rows, by, grouped, limits, mut plan.group_bytes)?
+    plan.top_n = choose_top_n(path, sorts, items, distinct, limit, offset, groups.len())
     let results = Vec.new<HcResultRow>()
     let bytes = 0u64
+    let retained = 0u64
     let comparisons = 0u64
-    for group in groups {
+    for ordinal in 0u64..groups.len() {
+        let group = groups[ordinal]
         let vals = Vec.new<sql.Val>()
         let row_bytes = 64u64
         for item in items {
@@ -375,6 +407,9 @@ priv fn hc_select(db: Catalog, move query: HcQuery, path: ReadPath = .Automatic,
             if duplicate { continue }
         }
         if results.len() >= limits.rows { fail .Usage }
+        // Preserve Q04's admission limit on the entire projection, even
+        // when top-N retains only a small subset of those bytes.
+        let before = bytes
         read_reserve(mut bytes, row_bytes, limits.workspace_bytes)?
         let keys = Vec.new<sql.Val>()
         for sort in sorts {
@@ -387,9 +422,17 @@ priv fn hc_select(db: Catalog, move query: HcQuery, path: ReadPath = .Automatic,
                 keys.push(move key)
             }
         }
-        results.push(HcResultRow { row: sql.Record { vals }, keys })
+        let charged = bytes - before
+        let result = HcResultRow { row: sql.Record { vals }, keys, ordinal, charged }
+        if plan.top_n is .Some(n) {
+            retain_top_n(mut results, move result, sorts, n, mut retained)?
+        } else {
+            results.push(move result)
+            retained = bytes
+        }
+        plan.projection_bytes = std.num.max(plan.projection_bytes, retained)
     }
-    if !sorts.is_empty() {
+    if !sorts.is_empty() && plan.top_n.is_none() {
         results.sort_by(|a: HcResultRow, b: HcResultRow| -> Ordering { hc_sort_compare(a, b, sorts)? })?
     }
     let result_bytes = 0u64
@@ -405,5 +448,5 @@ priv fn hc_select(db: Catalog, move query: HcQuery, path: ReadPath = .Automatic,
         read_reserve(mut result_bytes, read_row_bytes(result.row, limits)?, limits.result_bytes)?
         output.items.push(move result.row)
     }
-    .Rows { rows: move output }
+    InspectedRead { rows: move output, plan: move plan }
 }

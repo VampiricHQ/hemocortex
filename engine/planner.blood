@@ -1,0 +1,177 @@
+namespace hemocortex
+
+// Refer to operands by their position in the original postfix predicate.
+// A join evaluates outer slots afresh on every probe of this same plan.
+@derive(Copy)
+priv struct SeekEdge { at: u64, inclusive: bool }
+
+@derive(Copy)
+priv struct SeekColumn {
+    equal: Option<u64> = .None
+    lower: Option<SeekEdge> = .None
+    upper: Option<SeekEdge> = .None
+}
+
+priv struct IndexSeek {
+    order: u64
+    equal: Vec<u64> = []
+    lower: Option<SeekEdge> = .None
+    upper: Option<SeekEdge> = .None
+}
+
+priv fn seek_term(expr: HcExpr, a: u64, b: u64, op: str, outer: [CatalogType],
+    t: HcTable, mut bounds: Vec<SeekColumn>) -> bool fails { sql.Error } {
+    let .Slot(slot) = expr.steps[a] else { return false }
+    if slot < outer.len() || slot >= outer.len() + t.columns.len() { return false }
+    let k = slot - outer.len()
+    let kind = match expr.steps[b] {
+        .Literal(v) => catalog_literal(v)?,
+        .Slot(i) if i < outer.len() => outer[i],
+        _ => return false,
+    }
+    // Legacy in-memory SQL can defer type errors until evaluating a row.
+    // Falling back for the whole predicate preserves those errors.
+    if (try comparable_types(catalog_kind(t.columns[k]), kind)) is .Err(_) { return false }
+    if op == "=" { bounds[k].equal = .Some(b); return true }
+    let edge = SeekEdge { at: b, inclusive: op == ">=" || op == "<=" }
+    if op == ">" || op == ">=" { bounds[k].lower = .Some(edge) }
+    else if op == "<" || op == "<=" { bounds[k].upper = .Some(edge) }
+    else { return false }
+    true
+}
+
+// Only ANDs of simple, total comparisons can prune candidates. The original
+// predicate, including any repeated or residual bounds, always runs again.
+priv fn seek_terms(expr: HcExpr, outer: [CatalogType], t: HcTable, mut bounds: Vec<SeekColumn>)
+    -> bool fails { sql.Error } {
+    let i = 0u64
+    let terms = 0u64
+    while i < expr.steps.len() {
+        if expr.steps[i] is .Binary("and") && terms > 1 {
+            terms -= 1
+            i += 1
+            continue
+        }
+        if i + 2 < expr.steps.len() && expr.steps[i+2] is .Binary(op) {
+            let reverse = match op {
+                "=" => "=", "<" => ">", "<=" => ">=", ">" => "<", ">=" => "<=",
+                _ => return false,
+            }
+            if !seek_term(expr, i, i+1, op, outer, t, mut bounds)? &&
+               !seek_term(expr, i+1, i, reverse, outer, t, mut bounds)? { return false }
+            i += 3
+        } else if i + 3 < expr.steps.len() && expr.steps[i+3] is .Between {
+            if !seek_term(expr, i, i+1, ">=", outer, t, mut bounds)? ||
+               !seek_term(expr, i, i+2, "<=", outer, t, mut bounds)? { return false }
+            i += 4
+        } else { return false }
+        terms += 1
+    }
+    terms == 1
+}
+
+// A scan checks every join pair and every predicate operand, even for a
+// non-match. Only skip those checks if a bound from index maintenance
+// proves they would fit. No table traversal is needed at lookup time.
+priv fn seek_fits(t: HcTable, expr: HcExpr, width: u64, left_max: u64, limits: ReadLimits)
+    -> bool fails { sql.Error } {
+    if width > 0 {
+        let pair = t.max_row_bytes + left_max - 64
+        if pair > limits.row_bytes || pair > limits.workspace_bytes { return false }
+    }
+    let remaining = limits.workspace_bytes
+    for step in expr.steps {
+        let cost = match step {
+            .Slot(i) => if i < width { left_max - 64 } else { t.max_row_bytes - 64 },
+            .Literal(v) => read_value_bytes(v)?,
+            _ => 0u64,
+        }
+        if cost > remaining { return false }
+        remaining -= cost
+    }
+    true
+}
+
+priv fn choose_seek(t: HcTable, expr: HcExpr, outer: [CatalogType], left_max: u64, path: ReadPath, limits: ReadLimits)
+    -> Option<IndexSeek> fails { sql.Error } {
+    if path == .Reference || t.orders.is_empty() || expr.steps.len() < 3 ||
+       t.rows.len() * 8 > limits.workspace_bytes { return .None }
+    let bounds = Vec.filled<SeekColumn>(t.columns.len(), SeekColumn {})
+    if !seek_terms(expr, outer, t, mut bounds)? { return .None }
+    if !seek_fits(t, expr, outer.len(), left_max, limits)? { return .None }
+    let best = IndexSeek { order: 0 }
+    let score = 0u64
+    for k in 0u64..t.orders.len() {
+        let order = t.orders[k]
+        let seek = IndexSeek { order: k }
+        for slot in order.slots {
+            if bounds[slot].equal is .Some(at) { seek.equal.push(at) }
+            else {
+                seek.lower = bounds[slot].lower
+                seek.upper = bounds[slot].upper
+                break
+            }
+        }
+        // A complete unique key wins. Otherwise maximize equality width,
+        // then a usable range on the following column. Break ties by DDL order.
+        if order.unique && seek.equal.len() == order.slots.len() { return .Some(move seek) }
+        let rank = 2 * seek.equal.len()
+        if seek.lower.is_some() || seek.upper.is_some() { rank += 1 }
+        if rank > score { score = rank; best = move seek }
+    }
+    if score == 0 { return .None }
+    .Some(move best)
+}
+
+priv fn describe_source(db: Catalog, t: HcTable, lookup: Option<IndexSeek>) -> SourcePlan {
+    let plan = SourcePlan { table: t.name.clone() }
+    let .Some(seek) = lookup else { return plan }
+    let order = t.orders[seek.order]
+    for slot in order.slots { plan.columns.push(t.columns[slot].name.clone()) }
+    plan.equality_columns = seek.equal.len()
+    if seek.lower.is_some() || seek.upper.is_some() { plan.access = .Range }
+    else if order.unique && seek.equal.len() == order.slots.len() {
+        plan.access = if plan.columns == t.primary { .PrimaryPoint } else { .UniquePoint }
+    } else { plan.access = .Prefix }
+    for index in db.indexes {
+        if index.table == t.name && index.columns == plan.columns && index.unique == order.unique {
+            plan.index = .Some(index.name.clone())
+            break
+        }
+    }
+    move plan
+}
+
+// Column sorts have a single comparable type. Keep DISTINCT and computed
+// sorts on Q04's path where retaining every row or comparison can matter.
+priv fn choose_top_n(path: ReadPath, sorts: [HcSort], items: [HcItem], distinct: bool,
+    limit: u64, offset: u64, groups: u64) -> Option<u64> {
+    if path == .Reference || sorts.is_empty() || distinct || limit == 0 ||
+       limit > 128 || offset > 128 - limit || groups <= 2 * (offset + limit) { return .None }
+    for sort in sorts {
+        if sort.output is .Some(slot) {
+            if !items[slot].aggregate.is_empty() || items[slot].expr.steps.len() != 1 ||
+               !(items[slot].expr.steps[0] is .Slot(_)) { return .None }
+        } else if !sort.item.aggregate.is_empty() || sort.item.expr.steps.len() != 1 ||
+                  !(sort.item.expr.steps[0] is .Slot(_)) { return .None }
+    }
+    .Some(offset + limit)
+}
+
+priv fn retain_top_n(mut results: Vec<HcResultRow>, move result: HcResultRow,
+    sorts: [HcSort], n: u64, mut bytes: u64) fails { sql.Error } {
+    let low = 0u64
+    let high = results.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if hc_sort_compare(result, results[mid], sorts)? == .Less { high = mid }
+        else { low = mid + 1 }
+    }
+    if low == n { return }
+    if results.len() == n {
+        let removed = results.pop() ?? fail sql.Error.Internal
+        bytes -= removed.charged
+    }
+    bytes += result.charged
+    results.insert(low, move result) ?? fail .Internal
+}

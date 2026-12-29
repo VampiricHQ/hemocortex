@@ -1,0 +1,104 @@
+namespace hemocortex
+
+test "Q05 a bound scan is invalidated on effective index DDL and rebinding sees the new order" {
+    let tx = PageCatalog.from_entries([], 1, 81)?
+    let _ = tx.run(.Exec, "CREATE TABLE notes(id BIGINT PRIMARY KEY, topic TEXT)", [])?
+    let _ = tx.run(.Exec, "INSERT INTO notes VALUES (1,'moon'),(2,'sky'),(3,NULL)", [])?
+    let query = "SELECT id FROM notes WHERE topic = 'sky'"
+    let old = tx.bind(query, [])?
+    let scan = tx.inspect(old)?
+    assert scan.plan.sources[0].access == .Scan && scan.plan.rows_visited == 3
+    let _ = tx.run(.Exec, "CREATE INDEX by_topic ON notes(topic)", [])?
+    assert (try tx.inspect(old)) is .Err(.Transaction)
+    let bound = tx.bind(query, [])?
+    let fresh = tx.inspect(bound)?
+    assert fresh.rows == scan.rows && fresh.plan.sources[0].index == .Some("by_topic")
+    assert fresh.plan.rows_visited == 1
+    let _ = tx.run(.Exec, "CREATE INDEX IF NOT EXISTS by_topic ON notes(topic)", [])?
+    let _ = tx.run(.Exec, "UPDATE notes SET topic='sky' WHERE id=1", [])?
+    assert tx.inspect(bound)?.plan.rows_visited == 2
+    let _ = tx.run(.Exec, "ALTER TABLE notes ADD COLUMN body TEXT", [])?
+    assert (try tx.inspect(bound)) is .Err(.Transaction)
+    assert tx.inspect(tx.bind(query, [])?)?.rows == tx.read(query, [], .Reference)?
+}
+
+test "Q05 page counters include the catalog and an indexed miss still conflicts with an insert" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.SystemStdio } {
+        let store = tree_fixture()?
+        defer TreeStore.close(move store)
+        let seed = store.begin()?
+        store.script(seed, "CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT);
+                            INSERT INTO notes VALUES (1,'day'), (3,'night'), (4,'dawn')")?
+        let _ = store.commit(seed)?
+        let id = store.begin()?
+        let query = "SELECT body FROM notes WHERE id = ?"
+        let before = store.resources().node_reads
+        let miss = store.inspect(id, query, [.Int(2)])?
+        let loaded = store.resources().node_reads - before
+        assert loaded > 0 && miss.plan.pages_read == .Some(loaded)
+        assert miss.plan.sources[0].access == .PrimaryPoint && miss.plan.rows_visited == 0
+        assert miss.rows.items.is_empty()
+        let writer = store.begin()?
+        let _ = store.run(writer, .Exec, "INSERT INTO notes VALUES (2,'moon')", [])?
+        let _ = store.commit(writer)?
+        // A disjoint, non-SQL write cannot create its own catalog observation.
+        // The failed commit depends on the preceding inspected read alone.
+        store.put(id, [1], [2])?
+        assert (try store.commit(id)) is .Err(.Busy)
+        let now = store.begin()?
+        assert store.get(now, [1])? == .None
+        let baseline = store.resources().node_reads
+        let hit = store.inspect(now, query, [.Int(2)])?
+        let middle = store.resources().node_reads
+        let scan = store.inspect(now, query, [.Int(2)], .Reference)?
+        let after = store.resources().node_reads
+        assert hit.plan.pages_read == .Some(middle - baseline) && scan.plan.pages_read == .Some(after - middle)
+        assert hit.rows == scan.rows && hit.rows.items == [.{ vals: [.Text("moon")] }]
+        assert hit.plan.rows_visited == 1 && scan.plan.rows_visited == 4
+        assert hit.plan.joined_bytes == 196 && hit.plan.group_bytes == 72 && hit.plan.projection_bytes == 132
+        std.sys.Stdio.write_out("Q05 catalog node reads miss=$loaded hit=${middle-baseline} scan=${after-middle}\n")?
+        store.rollback(now)?
+    }
+}
+
+test "Q05 scan fallback preserves null, error, ordering and workspace behavior" {
+    let db = empty_catalog()
+    let _ = hc_test_exec(mut db, "CREATE TABLE numbers(n INTEGER PRIMARY KEY, label TEXT)", [])?
+    let _ = hc_test_exec(mut db, "INSERT INTO numbers VALUES (5,'a'),(3,NULL),(1,'a'),(4,'b'),(2,'a')", [])?
+    for where_clause in ["n=2 OR n=4", "n+1=4", "n NOT IN (1,3)", "label IS NULL"] {
+        let read = compare_paths(db, "SELECT n FROM numbers WHERE $where_clause")?
+        assert read.plan.sources[0].access == .Scan
+    }
+    for condition in ["n<4", "2<n", "4>=n AND n>=2", "n BETWEEN 2 AND 4", "n<2.5", "n<=NULL"] {
+        let read = compare_paths(db, "SELECT n FROM numbers WHERE $condition")?
+        assert read.plan.sources[0].access == .Range
+    }
+    let top = "SELECT n, label FROM numbers ORDER BY label NULLS FIRST, n DESC LIMIT 1 OFFSET 1"
+    let tied = compare_paths(db, top)?
+    assert tied.plan.top_n == .Some(2) && tied.rows.items == [.{ vals: [.Int(5), .Text("a")] }]
+    let ordinary = compare_paths(db, "SELECT DISTINCT label FROM numbers ORDER BY label LIMIT 1")?
+    assert ordinary.plan.top_n == .None
+    for path in [ReadPath.Reference, ReadPath.Automatic] {
+        assert (try db.inspect("SELECT n FROM numbers WHERE n>9 AND label<7", [], path)) is .Err(.Constraint)
+        assert (try db.inspect("SELECT n FROM numbers WHERE n=4 AND 1/(n-5)>3", [], path)) is .Err(.Constraint)
+        assert (try db.inspect(top, [], path, .{ workspace_bytes: 1607 })) is .Err(.Usage)
+        assert db.inspect(top, [], path, .{ workspace_bytes: 1608 })?.rows == tied.rows
+    }
+}
+
+test "Q05 a seek never hides over-budget operands or oversized rejected join pairs" {
+    let db = empty_catalog()
+    let _ = hc_test_exec(mut db, "CREATE TABLE words (id INTEGER PRIMARY KEY, word TEXT UNIQUE)", [])?
+    let _ = hc_test_exec(mut db, "INSERT INTO words VALUES (1,'ok'),(2,?)", [.Text(std.text.repeat("a", 1000))])?
+    let _ = hc_test_exec(mut db, "CREATE TABLE refs (id INTEGER)", [])?
+    let _ = hc_test_exec(mut db, "INSERT INTO refs VALUES (1)", [])?
+    let point = "SELECT id FROM words WHERE word='ok'"
+    let join = "SELECT w.id FROM refs r JOIN words w ON w.id=r.id"
+    for path in [ReadPath.Reference, ReadPath.Automatic] {
+        assert (try db.inspect(point, [], path, .{ workspace_bytes: 512 })) is .Err(.Usage)
+        assert (try db.inspect(join, [], path, .{ row_bytes: 512 })) is .Err(.Usage)
+    }
+    let _ = hc_test_exec(mut db, "DELETE FROM words WHERE id=2", [])?
+    assert db.inspect(point, [], .Automatic, .{ workspace_bytes: 512 })?.plan.sources[0].access == .UniquePoint
+    assert db.inspect(join, [], .Automatic, .{ row_bytes: 512 })?.plan.sources[1].access == .PrimaryPoint
+}
