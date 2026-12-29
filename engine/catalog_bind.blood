@@ -1,0 +1,137 @@
+namespace hemocortex
+
+/// The parser has already substituted typed parameter leaves. A binding
+/// belongs to this exact ordered set of definitions, including staged DDL.
+pub struct CatalogBinding {
+    pub version: u64
+    pub columns: Vec<str>
+    pub types: Vec<CatalogType>
+    identity: u64
+    definitions: Vec<str>
+    query: HcQuery
+}
+
+priv fn catalog_literal(value: sql.Val) -> CatalogType fails { sql.Error } {
+    match value {
+        .Int(_) => .Integer, .Bool(_) => .Bool, .Real(_) => .Real,
+        .Text(_) => .Text, .Bytes(_) => .Bytes, .Null => .Null,
+        .Ext { .. } => fail .Usage
+    }
+}
+
+priv fn require_catalog_type(value: CatalogType, expected: CatalogType) fails { sql.Error } {
+    if value != .Null && value != expected { fail .Constraint }
+}
+
+priv fn comparable_types(a: CatalogType, b: CatalogType) fails { sql.Error } {
+    if a == b || a == .Null || b == .Null { return }
+    if (a == .Real && b == .Integer) || (b == .Real && a == .Integer) { return }
+    fail .Constraint
+}
+
+priv fn binary_catalog_type(a: CatalogType, op: str, b: CatalogType) -> CatalogType fails { sql.Error } {
+    match op {
+        "and" | "or" => {
+            require_catalog_type(a, .Bool)?
+            require_catalog_type(b, .Bool)?
+            .Bool
+        },
+        "+" | "-" | "*" | "/" => {
+            require_catalog_type(a, .Integer)?
+            require_catalog_type(b, .Integer)?
+            .Integer
+        },
+        "like" => {
+            require_catalog_type(a, .Text)?
+            require_catalog_type(b, .Text)?
+            .Bool
+        },
+        "coalesce" => {
+            if a == .Null { return b }
+            require_catalog_type(b, a)?
+            a
+        },
+        _ => { comparable_types(a, b)?; .Bool }
+    }
+}
+
+// Validate the postfix program without probing a data row. In particular,
+// mismatched parameters also fail on an empty relation and under LIMIT 0.
+priv fn expression_type(expr: HcExpr, fields: [CatalogType]) -> CatalogType fails { sql.Error } {
+    if expr.steps.is_empty() { return .Null }
+    let stack = Vec.new<CatalogType>()
+    for step in expr.steps {
+        let value: CatalogType = match step {
+            .Literal(v) => catalog_literal(v)?,
+            .Field { .. } => fail .NotFound,
+            .Slot(i) => {
+                if i >= fields.len() { fail .NotFound }
+                fields[i]
+            },
+            .Unary(op) => {
+                let a = stack.pop() ?? fail sql.Error.Internal
+                if op == "length" {
+                    if a != .Bytes && a != .Text && a != .Null { fail .Constraint }
+                    .Integer
+                } else {
+                    if op == "not" { require_catalog_type(a, .Bool)? }
+                    .Bool
+                }
+            },
+            .Binary(op) => {
+                let b = stack.pop() ?? fail sql.Error.Internal
+                let a = stack.pop() ?? fail sql.Error.Internal
+                binary_catalog_type(a, op, b)?
+            },
+            .In(_) | .Between => {
+                let n = if step is .In(count) { count } else { 2u64 }
+                if n >= stack.len() { fail .Internal }
+                let start = stack.len() - n - 1
+                for j in start + 1..stack.len() { comparable_types(stack[start], stack[j])? }
+                stack.truncate(start)
+                .Bool
+            }
+        }
+        stack.push(value)
+    }
+    if stack.len() != 1 { fail .Internal }
+    stack[0]
+}
+
+priv fn catalog_item_type(item: HcItem, fields: [CatalogType]) -> CatalogType fails { sql.Error } {
+    let value = expression_type(item.expr, fields)?
+    let result: CatalogType = match item.aggregate {
+        "count" => .Integer,
+        "sum" => { require_catalog_type(value, .Integer)?; .Integer },
+        _ => value
+    }
+    binary_catalog_type(result, "coalesce", catalog_literal(item.fallback)?)?
+}
+
+priv fn bind_catalog_tree(tx: PageCatalog, move tree: HcStatement) -> CatalogBinding fails { sql.Error } {
+    let .Select(raw) = move tree else { fail sql.Error.Usage }
+    let query = hc_bind_select(tx.db, move raw)?
+    let fields = Vec.new<CatalogType>()
+    for source in query.sources {
+        for col in tx.db.tables[source.table].columns { fields.push(catalog_kind(col)) }
+        require_catalog_type(expression_type(source.predicate, fields)?, .Bool)?
+    }
+    require_catalog_type(expression_type(query.predicate, fields)?, .Bool)?
+    for expr in query.by { let _ = expression_type(expr, fields)? }
+    for sort in query.sorts { let _ = catalog_item_type(sort.item, fields)? }
+    let types = Vec.new<CatalogType>()
+    for item in query.items { types.push(catalog_item_type(item, fields)?) }
+    CatalogBinding { version: tx.version(), columns: hc_columns(query.items), types,
+        identity: tx.identity, definitions: tx.definitions.clone(), query: move query }
+}
+
+pub fn PageCatalog.bind(tx: PageCatalog, statement: str, params: [sql.Val])
+    -> CatalogBinding fails { sql.Error } {
+    bind_catalog_tree(tx, hc_parse(.Query, statement, params)?)?
+}
+
+pub fn PageCatalog.query(tx: PageCatalog, binding: CatalogBinding) -> sql.BatchOut fails { sql.Error } {
+    if binding.identity != tx.identity || binding.version != tx.version() ||
+       binding.definitions != tx.definitions { fail .Transaction }
+    hc_select(tx.db, binding.query.clone())?
+}

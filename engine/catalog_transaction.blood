@@ -1,0 +1,59 @@
+namespace hemocortex
+
+/// Construct an owned schema and row snapshot from a complete ordered read
+/// of [CATALOG_START, CATALOG_END). Request 4096 entries to detect overflow.
+pub fn PageCatalog.from_entries(entries: [TreeEntry], sequence: u64, identity: u64)
+    -> PageCatalog fails { sql.Error } {
+    if sequence == 0 || identity == 0 || entries.len() > CATALOG_CHUNK_LIMIT { fail .Usage }
+    let tx = PageCatalog { db: empty_catalog(), sequence, identity, prior: [] }
+    if !entries.is_empty() {
+        load_catalog(mut tx, entries) ?? fail .Decode
+        tx.prior = entries.to_vec()
+    }
+    move tx
+}
+
+pub fn PageCatalog.begin(mut tree: PageTree) -> PageCatalog needs { std.sys.Fs } fails { sql.Error } {
+    let _ = tree.check()?
+    let entries = tree.range(CATALOG_START, CATALOG_END, CATALOG_CHUNK_LIMIT + 1)?
+    PageCatalog.from_entries(entries, tree.journal.sequence(), tree.journal.identity)?
+}
+
+/// Return only changed chunks in sorted key order. A transaction coordinator
+/// must protect the original catalog range read until it commits these edits.
+pub fn PageCatalog.changes(tx: PageCatalog) -> Vec<TreeMutation> fails { sql.Error } {
+    let after = catalog_entries(tx)?
+    let mutations = Vec.new<TreeMutation>()
+    let i = 0u64
+    for entry in move after {
+        while i < tx.prior.len() && std.bytes.cmp(tx.prior[i].key, entry.key) == .Less {
+            mutations.push(.Delete(tx.prior[i].key.clone()))
+            i += 1
+        }
+        if i < tx.prior.len() && tx.prior[i].key == entry.key {
+            i += 1
+            if tx.prior[i - 1].value == entry.value { continue }
+        }
+        mutations.push(.Put { key: move entry.key, value: move entry.value })
+    }
+    while i < tx.prior.len() {
+        mutations.push(.Delete(tx.prior[i].key.clone()))
+        i += 1
+    }
+    if mutations.len() > 1024 { fail .Usage }
+    mutations
+}
+
+/// Single-owner publication. A newer tree sequence invalidates the complete
+/// read snapshot. Never replay DDL or rebase a stale identity counter.
+pub fn PageCatalog.commit(move tx: PageCatalog, mut tree: PageTree)
+    needs { std.sys.Fs } fails { sql.Error } {
+    if tx.identity != tree.journal.identity { fail .Transaction }
+    if tx.sequence != tree.journal.sequence() { fail .Busy }
+    let changes = tx.changes()?
+    if !changes.is_empty() { tree.apply(changes)? }
+}
+
+/// The tree is untouched until commit. Discarding this private snapshot
+/// rolls back all staged definitions, identity counters and records.
+pub fn PageCatalog.rollback(move _tx: PageCatalog) {}

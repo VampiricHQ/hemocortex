@@ -1,0 +1,93 @@
+namespace hemocortex
+
+// Catalog blobs span consecutive PageTree entries. Bound both a single
+// logical record and the entire materialized catalog snapshot.
+priv const CATALOG_BLOB_MAX: u64 = 65_536
+priv const CATALOG_CHUNK_LIMIT: u64 = 4095
+
+priv fn record_value(mut bytes: std.bytes.Bytes, value: sql.Val) fails { sql.Error } {
+    match value {
+        .Int(n) => bytes.push_u64_le(n.cast_unsigned()),
+        .Real(f) if f.is_finite() => bytes.push_u64_le(f.to_bits()),
+        .Bool(flag) => bytes.push_byte(if flag { 1 } else { 0 }),
+        .Text(s) => {
+            if bytes.len() + 4 + s.len() > CATALOG_BLOB_MAX { fail .Usage }
+            put_text(mut bytes, s)?
+        },
+        .Bytes(v) => {
+            if bytes.len() + 4 + v.len() > CATALOG_BLOB_MAX { fail .Usage }
+            bytes.push_u32_le(v.len().to_u32())
+            bytes.push_bytes(v)
+        },
+        _ => fail .Constraint
+    }
+    if bytes.len() > CATALOG_BLOB_MAX { fail .Usage }
+}
+
+// Width may omit only trailing nulls from nullable ADD COLUMN operations.
+// The original bytes of a row survive such a change without any rewrite.
+priv fn encode_record(t: HcTable, minimum: u64, row: sql.Record) -> std.bytes.Bytes fails { sql.Error } {
+    let width = t.columns.len()
+    if row.vals.len() != width || minimum == 0 || minimum > width { fail .Constraint }
+    while width > minimum && row.vals[width - 1] is .Null {
+        if t.columns[width - 1].required { fail .Constraint }
+        width -= 1
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("HCR1")
+    out.push_u16_le(width.to_u16())
+    let bitmap = Vec.filled<u8>((width + 7) / 8, 0)
+    for i in 0u64..width {
+        if row.vals[i] is .Null {
+            if t.columns[i].required { fail .Constraint }
+            bitmap[i / 8] |= 1u8 << (i % 8).to_u8()
+        }
+    }
+    out.push_bytes(bitmap)
+    for i in 0u64..width {
+        if row.vals[i] is .Null { continue }
+        let value = hc_value(t.columns[i], row.vals[i])?
+        record_value(mut out, value)?
+    }
+    move out
+}
+
+priv fn decode_cell(mut r: std.bytes.Reader, column: HcColumn) -> sql.Val fails { sql.Error } {
+    if column.kind == .Bool || column.bit {
+        let tag = r.u8() ?? fail sql.Error.Decode
+        if tag > 1 { fail .Decode }
+        return .Bool(tag == 1)
+    }
+    match column.kind {
+        .Integer => .Int(r.i64_le() ?? fail sql.Error.Decode),
+        .Real => {
+            let f = std.f64.from_bits(r.u64_le() ?? fail sql.Error.Decode)
+            if !f.is_finite() { fail .Decode }
+            .Real(f)
+        },
+        .Text => .Text(take_text(mut r)?),
+        .Bytes => .Bytes(std.bytes.Bytes.into_vec(take_field(mut r)?)),
+        .Bool => fail .Decode
+    }
+}
+
+priv fn decode_record(t: HcTable, minimum: u64, data: [u8]) -> sql.Record fails { sql.Error } {
+    if data.len() < 7 || data.len() > CATALOG_BLOB_MAX || data[0..4] != b"HCR1" { fail .Decode }
+    let width = std.bytes.load_u16_le(data, 4).to_u64()
+    if minimum == 0 || width < minimum || width > t.columns.len() { fail .Decode }
+    let start = 6 + (width + 7) / 8
+    if start > data.len() { fail .Decode }
+    if width % 8 != 0 && (data[start - 1] >> (width % 8).to_u8()) != 0 { fail .Decode }
+    let input = std.bytes.Reader.new(data[start..])
+    let row = sql.Record { vals: [] }
+    for i in 0u64..t.columns.len() {
+        if i >= width || data[6 + i / 8] & (1u8 << (i % 8).to_u8()) != 0 {
+            if t.columns[i].required { fail .Decode }
+            row.vals.push(.Null)
+        } else {
+            row.vals.push(decode_cell(mut input, t.columns[i])?)
+        }
+    }
+    if !input.is_empty() { fail .Decode }
+    row
+}

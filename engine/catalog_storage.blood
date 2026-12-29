@@ -1,0 +1,185 @@
+namespace hemocortex
+
+// Reserve [HCC1,HCC2). Big-endian key components preserve numeric order.
+// Every blob starts with its total byte count and uses consecutive chunks.
+pub const CATALOG_START: str = "HCC1"
+pub const CATALOG_END: str = "HCC2"
+
+priv fn catalog_key(tag: u8, id: u64, row: u64, part: u64) -> Vec<u8> {
+    let key = std.bytes.Bytes.with_capacity(23)
+    key.push_str(CATALOG_START)
+    key.push_byte(tag)
+    key.push_u64_be(id)
+    key.push_u64_be(row)
+    key.push_u16_be(part.to_u16())
+    key.into_vec()
+}
+
+priv fn append_blob(mut entries: Vec<TreeEntry>, tag: u8, id: u64, row: u64, data: [u8]) fails { sql.Error } {
+    if data.is_empty() || data.len() > CATALOG_BLOB_MAX { fail .Usage }
+    let offset = 0u64
+    let part = 0u64
+    while offset < data.len() {
+        if entries.len() >= CATALOG_CHUNK_LIMIT { fail .Usage }
+        let chunk = std.bytes.Bytes.new()
+        if part == 0 { chunk.push_u32_le(data.len().to_u32()) }
+        let end = std.num.min(offset + VALUE_MAX - chunk.len(), data.len())
+        chunk.push_bytes(data[offset..end])
+        entries.push(TreeEntry { key: catalog_key(tag, id, row, part), value: chunk.into_vec() })
+        part += 1
+        offset = end
+    }
+}
+
+priv fn read_blob(entries: [TreeEntry], mut pos: u64, tag: u8, id: u64, row: u64)
+    -> std.bytes.Bytes fails { sql.Error } {
+    let out = std.bytes.Bytes.new()
+    let n = 0u64
+    let part = 0u64
+    loop {
+        if pos >= entries.len() || entries[pos].key != catalog_key(tag, id, row, part) { fail .Decode }
+        let chunk = entries[pos].value
+        let start = 0u64
+        if part == 0 {
+            if chunk.len() < 4 { fail .Decode }
+            n = std.bytes.load_u32_le(chunk, 0).to_u64()
+            if n == 0 || n > CATALOG_BLOB_MAX { fail .Decode }
+            start = 4
+        }
+        if chunk.len() != std.num.min(VALUE_MAX, start + n - out.len()) { fail .Decode }
+        out.push_bytes(chunk[start..])
+        pos += 1
+        if out.len() == n { return move out }
+        part += 1
+    }
+}
+
+priv fn catalog_header(tx: PageCatalog) -> std.bytes.Bytes {
+    let h = std.bytes.Bytes.new()
+    h.push_str("HCXCAT01")
+    h.push_u64_le(tx.version())
+    h.push_u64_le(tx.table_count())
+    h.push_u64_le(tx.index_count())
+    move h
+}
+
+priv fn column_code(col: HcColumn) -> u8 {
+    match col.kind {
+        .Integer => if col.bit { 6 } else { 1 },
+        .Text => 2, .Bool => 3, .Bytes => 4, .Real => 5
+    }
+}
+
+priv fn catalog_descriptor(t: HcTable, id: u64, minimum: u64, rows: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(id)
+    out.push_u64_le(table_root(id))
+    out.push_u64_le(rows)
+    out.push_u16_le(t.columns.len().to_u16())
+    out.push_u16_le(minimum.to_u16())
+    for i in 0..t.columns.len() {
+        let col = t.columns[i]
+        out.push_u64_le(catalog_column_id(id, i))
+        out.push_byte(column_code(col))
+        out.push_byte(if col.identity { 2 } else if col.required { 1 } else { 0 })
+        out.push_u64_le(col.next_id.cast_unsigned())
+    }
+    move out
+}
+
+priv fn restore_descriptor(mut t: HcTable, id: u64, minimum: u64, bytes: [u8]) -> u64 fails { sql.Error } {
+    if bytes.len() != 28 + 18 * t.columns.len() { fail .Decode }
+    let rows = std.bytes.load_u64_le(bytes, 16)
+    if rows > CATALOG_CHUNK_LIMIT { fail .Decode }
+    for i in 0..t.columns.len() {
+        let next = std.bytes.load_u64_le(bytes, 38 + i * 18).cast_signed()
+        if next < 0 || (!t.columns[i].identity && next != 1) { fail .Decode }
+        t.columns[i].next_id = next
+    }
+    if catalog_descriptor(t, id, minimum, rows).view_of() != bytes { fail .Decode }
+    rows
+}
+
+priv fn catalog_index_bytes(db: Catalog, id: u64) -> std.bytes.Bytes fails { sql.Error } {
+    let index = db.indexes[id - 1]
+    let table_id = hc_table(db, index.table)? + 1
+    let table = db.tables[table_id - 1]
+    let slots = hc_slots(table, index.columns)?
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(id)
+    out.push_u64_le(index_root(id))
+    out.push_u64_le(table_id)
+    out.push_byte(if index.unique { 1 } else { 0 })
+    out.push_u16_le(slots.len().to_u16())
+    for slot in slots { out.push_u64_le(catalog_column_id(table_id, slot)) }
+    for order in table.orders {
+        if order.slots != slots { continue }
+        out.push_u64_le(order.rows.len())
+        for ordinal in order.rows { out.push_u64_le(ordinal + 1) }
+        return move out
+    }
+    fail .Internal
+}
+
+priv fn catalog_entries(tx: PageCatalog) -> Vec<TreeEntry> fails { sql.Error } {
+    let list = Vec.new<TreeEntry>()
+    if tx.definitions.is_empty() { return list }
+    append_blob(mut list, 0, 0, 0, catalog_header(tx).view_of())?
+    for i in 0..tx.version() { append_blob(mut list, 1, i + 1, 0, tx.definitions[i])? }
+    for i in 0..tx.table_count() {
+        let table = tx.db.tables[i]
+        let descriptor = catalog_descriptor(table, i + 1, tx.original_widths[i], table.rows.len())
+        append_blob(mut list, 2, i + 1, 0, descriptor.view_of())?
+    }
+    for i in 0..tx.table_count() {
+        let table = tx.db.tables[i]
+        for j in 0..table.rows.len() {
+            let row = encode_record(table, tx.original_widths[i], table.rows[j])?
+            append_blob(mut list, 3, table_root(i + 1), j + 1, row.view_of())?
+        }
+    }
+    for i in 0..tx.index_count() {
+        let value = catalog_index_bytes(tx.db, i + 1)?
+        append_blob(mut list, 4, index_root(i + 1), 0, value.view_of())?
+    }
+    list
+}
+
+// Rows load only after every DDL statement has been validated. Rebuild
+// in-memory search orders and compare them to the durable named indexes.
+priv fn load_catalog(mut tx: PageCatalog, entries: [TreeEntry]) fails { sql.Error } {
+    let pos = 0u64
+    let h = read_blob(entries, mut pos, 0, 0, 0)?
+    if h.len() != 32 || h.view_range(0, 8) != b"HCXCAT01" { fail .Decode }
+    let count = std.bytes.load_u64_le(h.view_of(), 8)
+    if count == 0 || count > entries.len() { fail .Decode }
+    for i in 0..count {
+        let text = read_blob(entries, mut pos, 1, i + 1, 0)?.to_str() ?? fail sql.Error.Decode
+        catalog_ddl(mut tx, text, hc_parse(.Exec, text, [])?)?
+    }
+    if catalog_header(tx).view_of() != h.view_of() { fail .Decode }
+    let counts = Vec.new<u64>()
+    for i in 0..tx.table_count() {
+        let value = read_blob(entries, mut pos, 2, i + 1, 0)?
+        counts.push(restore_descriptor(mut tx.db.tables[i], i + 1, tx.original_widths[i], value.view_of())?)
+    }
+    for i in 0..tx.table_count() {
+        for j in 0..counts[i] {
+            let bytes = read_blob(entries, mut pos, 3, table_root(i + 1), j + 1)?
+            let row = decode_record(tx.db.tables[i], tx.original_widths[i], bytes.view_of())?
+            hc_check_row(tx.db.tables[i], row)?
+            for slot in 0..row.vals.len() {
+                let col = tx.db.tables[i].columns[slot]
+                if col.identity && col.next_id != 0 && row.vals[slot] is .Int(n) && n >= col.next_id { fail .Decode }
+            }
+            tx.db.tables[i].rows.push(move row)
+        }
+        hc_refresh(mut tx.db.tables[i], 0)?
+    }
+    for table in tx.db.tables { hc_references(tx.db, table.name)? }
+    for i in 0..tx.index_count() {
+        let index = read_blob(entries, mut pos, 4, index_root(i + 1), 0)?
+        if index.view_of() != catalog_index_bytes(tx.db, i + 1)?.view_of() { fail .Decode }
+    }
+    if pos != entries.len() { fail .Decode }
+}

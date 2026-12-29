@@ -1,0 +1,146 @@
+namespace hemocortex
+
+/// One bounded private snapshot. Committing publishes definitions, identity
+/// counters, rows and index order in a single tree mutation batch.
+pub struct PageCatalog {
+    db: Catalog
+    definitions: Vec<str> = []
+    original_widths: Vec<u64> = []
+    prior: Vec<TreeEntry>
+    sequence: u64
+    identity: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum CatalogType { Integer, Bool, Real, Text, Bytes, Null }
+
+@derive(Eq)
+pub struct CatalogColumn {
+    pub id: u64
+    pub name: str
+    pub kind: CatalogType
+    pub required: bool
+    pub identity: bool
+    pub next_id: i64
+    pub fallback: Option<sql.Val>
+}
+
+@derive(Eq)
+pub struct CatalogReference {
+    pub local: Vec<str>
+    pub parent: str
+    pub remote: Vec<str>
+    pub cascade: bool
+}
+
+@derive(Eq)
+pub struct CatalogTable {
+    pub id: u64
+    pub root: u64
+    pub name: str
+    pub columns: Vec<CatalogColumn>
+    pub primary: Vec<str>
+    pub unique: Vec<Vec<str>>
+    pub references: Vec<CatalogReference>
+    pub checks: u64
+    pub rows: u64
+}
+
+@derive(Eq)
+pub struct CatalogIndex {
+    pub id: u64
+    pub root: u64
+    pub name: str
+    pub table_id: u64
+    pub columns: Vec<str>
+    pub unique: bool
+}
+
+// Only append-only DDL is supported. IDs are one-based in their namespace.
+// Even and odd roots select disjoint key ranges in the shared PageTree.
+priv fn table_root(id: u64) -> u64 { id * 2 }
+priv fn index_root(id: u64) -> u64 { id * 2 + 1 }
+priv fn catalog_column_id(table: u64, slot: u64) -> u64 { (table << 32) | (slot + 1) }
+
+priv fn catalog_kind(col: HcColumn) -> CatalogType {
+    if col.bit { return .Bool }
+    match col.kind {
+        .Integer => .Integer, .Bool => .Bool, .Text => .Text, .Bytes => .Bytes, .Real => .Real
+    }
+}
+
+pub fn PageCatalog.version(tx: PageCatalog) -> u64 { tx.definitions.len() }
+pub fn PageCatalog.table_count(tx: PageCatalog) -> u64 { tx.db.tables.len() }
+pub fn PageCatalog.index_count(tx: PageCatalog) -> u64 { tx.db.indexes.len() }
+
+pub fn PageCatalog.table(tx: PageCatalog, name: str) -> CatalogTable fails { sql.Error } {
+    let i = hc_table(tx.db, name)?
+    let table = tx.db.tables[i]
+    let columns = Vec.new<CatalogColumn>()
+    for j in 0..table.columns.len() {
+        let c = table.columns[j]
+        columns.push(CatalogColumn { id: catalog_column_id(i + 1, j), name: c.name.clone(),
+            kind: catalog_kind(c), required: c.required, identity: c.identity,
+            next_id: c.next_id, fallback: c.fallback.clone() })
+    }
+    let references = Vec.new<CatalogReference>()
+    for fk in table.refs {
+        let remote = if fk.remote.is_empty() {
+            tx.db.tables[hc_table(tx.db, fk.parent)?].primary.clone()
+        } else { fk.remote.clone() }
+        references.push(CatalogReference { local: fk.local.clone(), parent: fk.parent.clone(),
+            remote: move remote, cascade: fk.cascade })
+    }
+    CatalogTable { id: i + 1, root: table_root(i + 1), name: table.name.clone(), columns,
+        primary: table.primary.clone(), unique: table.keys.clone(), references,
+        checks: table.checks.len(), rows: table.rows.len() }
+}
+
+pub fn PageCatalog.index(tx: PageCatalog, name: str) -> CatalogIndex fails { sql.Error } {
+    for i in 0..tx.db.indexes.len() {
+        let index = tx.db.indexes[i]
+        if index.name == name {
+            return CatalogIndex { id: i + 1, root: index_root(i + 1), name: index.name.clone(),
+                table_id: hc_table(tx.db, index.table)? + 1, columns: index.columns.clone(), unique: index.unique }
+        }
+    }
+    fail .NotFound
+}
+
+priv fn catalog_ddl(mut tx: PageCatalog, text: str, move statement: HcStatement) fails { sql.Error } {
+    if text.len() > CATALOG_BLOB_MAX || tx.version() >= CATALOG_CHUNK_LIMIT { fail .Usage }
+    let alter = statement is .AddColumn(_)
+    if statement is .AddColumn(t) {
+        // Only the nullable, null-extension change has a compatible old-row
+        // representation. Reject any change requiring a backfill.
+        let col = t.columns[0]
+        if col.required || col.fallback.is_some() || col.bit || !t.keys.is_empty() ||
+            !t.refs.is_empty() || !t.checks.is_empty() { fail .Usage }
+    } else if !(statement is .CreateTable { .. } | .CreateIndex { .. }) { fail .Usage }
+    let next = tx.db.clone()
+    let _ = hc_execute(mut next, move statement)?
+    if next.tables.len() > tx.table_count() {
+        tx.original_widths.push(next.tables[tx.table_count()].columns.len())
+    } else if !alter && next.indexes.len() == tx.index_count() {
+        // IF NOT EXISTS found the existing object. Keep its ID and version.
+        return
+    }
+    tx.db = move next
+    tx.definitions.push(text.clone())
+}
+
+/// Failed statements discard their private candidate, including identity
+/// increments. Returned rows and schema changes are provisional until commit.
+pub fn PageCatalog.run(mut tx: PageCatalog, kind: sql.BatchKind, statement: str, params: [sql.Val])
+    -> sql.BatchOut fails { sql.Error } {
+    let tree = hc_parse(kind, statement, params)?
+    if tree is .Select(_) { return tx.query(bind_catalog_tree(tx, move tree)?)? }
+    if tree is .CreateTable { .. } | .CreateIndex { .. } | .AddColumn(_) {
+        catalog_ddl(mut tx, statement, move tree)?
+        return .Exec { changes: 0 }
+    }
+    let candidate = tx.db.clone()
+    let output = hc_execute(mut candidate, move tree)?
+    tx.db = move candidate
+    move output
+}

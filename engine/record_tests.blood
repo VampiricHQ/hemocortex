@@ -1,0 +1,95 @@
+namespace hemocortex
+
+test "Q02 row bitmap spans bytes and malformed values do not decode" {
+    let tx = PageCatalog.from_entries([], 1, 43)?
+    let _ = tx.run(.Exec, "CREATE TABLE cells (i BIGINT NOT NULL, flag BOOLEAN, weight REAL,
+        label TEXT, raw BYTEA, empty TEXT, a BIGINT, b TEXT, c INTEGER)", [])?
+    let t = tx.db.tables[0]
+    let row = sql.Record { vals: [
+        .Int(std.i64.MIN), .Bool(true), .Real(-1.25), .Text("é"), .Bytes([0, 255, 0]),
+        .Null, .Null, .Null, .Null
+    ] }
+    let data = encode_record(t, 9, row)?
+    assert data.len() == 38 && data.view_range(0, 8) == b"HCR1\x09\x00\xe0\x01"
+    assert decode_record(t, 9, data.view_of())? == row
+    for n in 0..data.len() {
+        assert (try decode_record(t, 9, data.view_range(0, n))) == .Err(.Decode)
+    }
+    for at in [0u64, 4, 6, 7, 16, 26, 29, 33] {
+        let bad = data.view_of().to_vec()
+        bad[at] = 255
+        assert (try decode_record(t, 9, bad)) == .Err(.Decode)
+    }
+    data.put_u64_le(17, 0x7ff0_0000_0000_0000)
+    assert (try decode_record(t, 9, data.view_of())) == .Err(.Decode)
+    data.put_u64_le(17, (-1.25f64).to_bits())
+    data.push_byte(0)
+    assert (try decode_record(t, 9, data.view_of())) == .Err(.Decode)
+}
+
+test "Q02 record size and original width bound null extension" {
+    let tx = PageCatalog.from_entries([], 1, 43)?
+    let _ = tx.run(.Exec, "CREATE TABLE cells (raw BYTEA)", [])?
+    let t = tx.db.tables[0]
+    let full = sql.Record { vals: [.Bytes(Vec.filled<u8>(65_525, 17))] }
+    let data = encode_record(t, 1, full)?
+    assert data.len() == CATALOG_BLOB_MAX && decode_record(t, 1, data.view_of())? == full
+    let too_large = sql.Record { vals: [.Bytes(Vec.filled<u8>(65_526, 17))] }
+    assert (try encode_record(t, 1, too_large)) is .Err(.Usage)
+    let _ = tx.run(.Exec, "ALTER TABLE cells ADD label TEXT", [])?
+    let expanded = tx.db.tables[0]
+    assert (try decode_record(expanded, 2, data.view_of())) == .Err(.Decode)
+    let row = decode_record(expanded, 1, data.view_of())?
+    assert row.vals.len() == 2 && row.vals[0] == full.vals[0] && row.vals[1] == .Null
+    assert encode_record(expanded, 1, row)?.view_of() == data.view_of()
+}
+
+test "Q02 valid physical pages cannot hide malformed descriptors, indexes, missing chunks or orphan roots" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("damaged")?
+        {
+            let tree = PageTree.create(path, 99)?
+            defer PageTree.close(move tree)
+            let tx = PageCatalog.begin(mut tree)?
+            catalog_example(mut tx)?
+            catalog_sample_rows(mut tx)?
+            PageCatalog.commit(move tx, mut tree)?
+        }
+        let keys = [catalog_key(2, 2, 0, 0), catalog_key(4, 3, 0, 0),
+                    catalog_key(3, 4, 1, 1), catalog_key(4, 99, 0, 0)]
+        for i in 0..keys.len() {
+            let original: Option<Vec<u8>> = .None
+            {
+                let tree = PageTree.open(path, 99)?
+                defer PageTree.close(move tree)
+                let _ = PageCatalog.begin(mut tree)?
+                original = tree.get(keys[i])?
+                if i == 3 {
+                    assert original is .None
+                    tree.put(keys[i], [1, 0, 0, 0, 0])?
+                } else if i == 2 { tree.delete(keys[i])? }
+                else {
+                    let bad = (original ?? fail sql.Error.Internal).clone()
+                    let at = if i == 0 { 12u64 } else { bad.len() - 1 }
+                    bad[at] = bad[at] ^ 1u8
+                    tree.put(keys[i], bad)?
+                }
+            }
+            for _ in 0..2 {
+                let tree = PageTree.open(path, 99)?
+                defer PageTree.close(move tree)
+                let seq = tree.stats().sequence
+                assert tree.check()?.entries > 0
+                assert (try PageCatalog.begin(mut tree)) is .Err(.Decode)
+                assert tree.stats().sequence == seq
+            }
+            let tree = PageTree.open(path, 99)?
+            defer PageTree.close(move tree)
+            if original is .Some(value) { tree.put(keys[i], value)? }
+            else { tree.delete(keys[i])? }
+            assert PageCatalog.begin(mut tree)?.changes()?.is_empty()
+        }
+    }
+}

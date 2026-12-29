@@ -12,6 +12,8 @@ All three example apps passed [HTTP and restart checks](spec/integration.md) wit
 
 The [ordered page tree](spec/ordered-tree.md) supports point lookups, range scans, atomic batches, page reuse and an independent consistency check. [Concurrent transactions](spec/isolation.md) validate reads, ranges and staged edits before publication. The [crash tests](engine/tree_crash_tests.blood) cover root splits and retired-page reuse.
 
+The experimental [page catalog](spec/catalog.md) stores typed rows, schema and index order in that tree. It currently materializes at most 4,095 chunks for a catalog snapshot. The default SQL provider still uses the logical journal described above.
+
 ## Try a transaction
 
 On Linux x86-64 with Blood 0.0.24 and its native compiler, run from the repository root.
