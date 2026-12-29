@@ -35,7 +35,7 @@ blood test -k F03
 blood test --engine native -k F03
 ```
 
-[Five tests](../outcomes_tests.blood) repeat both commit orders, cover failure and recovery, and inject three independent errors. Each negative test passes only if the verifier reports its specific fault.
+[Five tests](../engine/outcomes_tests.blood) repeat both commit orders, cover failure and recovery, and inject three independent errors. Each negative test passes only if the verifier reports its specific fault.
 
 | Corruption | Required fault |
 | --- | --- |

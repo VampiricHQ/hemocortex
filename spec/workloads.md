@@ -1,6 +1,6 @@
 # Application fixtures v1
 
-[F03](../roadmap/01-foundation.md#f03-freeze-the-observable-examples-and-failure-rules) fixes three small correctness traces. The [Blood reference model](../outcomes_tests.blood) has no dependency on a database or running app. Copy the relevant records and actions into an independent test in each app. Compare observations using the [outcome rules](outcomes.md). The physical schema, local primary keys, session identifiers and URLs may vary.
+[F03](../roadmap/01-foundation.md#f03-freeze-the-observable-examples-and-failure-rules) fixes three small correctness traces. The [Blood reference model](../engine/outcomes_tests.blood) has no dependency on a database or running app. Copy the relevant records and actions into an independent test in each app. Compare observations using the [outcome rules](outcomes.md). The physical schema, local primary keys, session identifiers and URLs may vary.
 
 ## Seed 1
 

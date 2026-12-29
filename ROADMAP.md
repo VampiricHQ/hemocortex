@@ -67,7 +67,9 @@ For code changes, check unfamiliar APIs with `blood show`. In each affected Bloo
 
 ## Verified work
 
-No engineering task has been accepted yet. After review, add one checked entry per completed task here, starting with the ID and linking the evidence. A task stays open until all prerequisites and its own verification pass. The roadmap helper reads this section without changing it.
+- [x] F01 [Native consumer and server](README.md#try-a-transaction) built from a clean Linux x86-64 checkout of 1eda77f. Both printed the same version outside the source tree. All 35 release tests passed.
+- [x] F03 [Versioned traces](spec/workloads.md) and [outcome rules](spec/outcomes.md) are checked by [five independent tests](engine/outcomes_tests.blood), including three deliberate violations.
+- [x] F04 [Lifecycle tests](server/process_tests.blood) run a release binary with an ephemeral loopback listener. They check ownership failure, a wrong wire version, identity, disconnect, graceful stop, forced exit and restart.
 
 ## What counts as a win
 

@@ -28,7 +28,7 @@ The [embedded program](examples/main.blood) opens and closes the database on eac
 
 Start the [server](server/README.md) on the same closed store with `tmp/hc_server tmp/demo.hcx 0`. It prints the loopback port once recovery succeeds. Use a trusted machine. Any local client with access to that port can run SQL. Stop it with Ctrl+C before opening the database directly again.
 
-Both `hemocortex.Open(path)` and `hc_client.Open(port)` provide Blood’s `sql.Db`. The client only depends on Blood’s SQL interfaces. The engine uses the Postgres dialect setting for placeholder generation. It implements a subset of SQL and a separate binary protocol. See [SQL examples](sql_engine_tests.blood), [transaction tests](contracts_tests.blood), [fault injection](crash_tests.blood) and [process tests](server/process_tests.blood).
+Both `hemocortex.Open(path)` and `hc_client.Open(port)` provide Blood’s `sql.Db`. The client only depends on Blood’s SQL interfaces. The engine uses the Postgres dialect setting for placeholder generation. It implements a subset of SQL and a separate binary protocol. See [SQL examples](engine/sql_engine_tests.blood), [transaction tests](engine/contracts_tests.blood), [fault injection](engine/crash_tests.blood) and [process tests](server/process_tests.blood).
 
 Each transaction has a private catalog snapshot. A conflicting writer receives `Busy` and must roll back. Read-only transactions reject writes. Use savepoints for partial rollback. A lost commit confirmation requires a fresh connection and a lookup by a durable application key. See [outcomes](spec/outcomes.md).
 
