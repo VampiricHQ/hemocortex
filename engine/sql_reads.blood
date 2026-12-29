@@ -45,10 +45,14 @@ priv fn hc_sources(mut p: HcParser, params: [sql.Val]) -> Vec<HcSource> fails { 
 
 priv fn hc_bind_sources(db: Catalog, move raw: Vec<HcSource>, mut fields: Vec<HcField>) -> Vec<HcJoin> fails { sql.Error } {
     let sources = Vec.new<HcJoin>()
+    let bytes = 0u64
     for source in move raw {
         let table = hc_table(db, source.name)?
         for field in fields {
             if field.source == source.alias { fail .Usage }
+        }
+        for column in db.tables[table].columns {
+            read_reserve(mut bytes, 64 + column.name.len() + source.alias.len(), READ_STAGE_BYTES)?
         }
         let extra = hc_fields(db.tables[table], source.alias)
         for field in move extra { fields.push(move field) }
@@ -60,7 +64,8 @@ priv fn hc_bind_sources(db: Catalog, move raw: Vec<HcSource>, mut fields: Vec<Hc
 
 // Bound each intermediate join. On a single relation the filter can run
 // before copying any row. Outer joins always apply WHERE after null extension.
-priv fn hc_scan(db: Catalog, sources: [HcJoin], predicate: HcExpr) -> Vec<sql.Record> fails { sql.Error } {
+priv fn hc_scan(db: Catalog, sources: [HcJoin], predicate: HcExpr, path: ReadPath, limits: ReadLimits)
+    -> Vec<sql.Record> fails { sql.Error } {
     let rows: Vec<sql.Record> = [sql.Record { vals: [] }]
     let probes = 0u64
     for source in sources {
@@ -70,8 +75,9 @@ priv fn hc_scan(db: Catalog, sources: [HcJoin], predicate: HcExpr) -> Vec<sql.Re
         for row in rows {
             let matched = false
             let single = sources.len() == 1
-            let candidates = if single { hc_candidates(table, predicate, row)? }
-                             else { hc_candidates(table, source.predicate, row)? }
+            let candidates = if single { read_candidates(table, predicate, row, path, limits)? }
+                             else { read_candidates(table, source.predicate, row, path, limits)? }
+            let left_bytes = read_row_bytes(row, limits)?
             let count = if candidates is .Some(hits) { hits.len() } else { table.rows.len() }
             for k in 0u64..count {
                 probes += 1
@@ -79,27 +85,30 @@ priv fn hc_scan(db: Catalog, sources: [HcJoin], predicate: HcExpr) -> Vec<sql.Re
                 let index = if candidates is .Some(hits) { hits[k] } else { k }
                 let other = table.rows[index]
                 if single {
-                    if hc_matches(predicate, other)? {
-                        if joined.len() >= 100_000 { fail .Usage }
-                        hc_charge_row(mut bytes, other.vals)?
+                    if read_matches(predicate, other, limits)? {
+                        if joined.len() >= limits.rows { fail .Usage }
+                        read_reserve(mut bytes, read_row_bytes(other, limits)?, limits.workspace_bytes)?
                         joined.push(other.clone())
                     }
                     continue
                 }
+                let pair_bytes = left_bytes + read_row_bytes(other, limits)? - 64
+                if pair_bytes > limits.row_bytes || pair_bytes > limits.workspace_bytes { fail .Usage }
                 let pair = row.clone()
                 for v in other.vals { pair.vals.push(v.clone()) }
-                if hc_matches(source.predicate, pair)? {
+                if read_matches(source.predicate, pair, limits)? {
                     matched = true
-                    if joined.len() >= 100_000 { fail .Usage }
-                    hc_charge_row(mut bytes, pair.vals)?
+                    if joined.len() >= limits.rows { fail .Usage }
+                    read_reserve(mut bytes, pair_bytes, limits.workspace_bytes)?
                     joined.push(move pair)
                 }
             }
             if source.left && !matched {
+                let size = left_bytes + 64 * table.columns.len()
+                if joined.len() >= limits.rows || size > limits.row_bytes { fail .Usage }
+                read_reserve(mut bytes, size, limits.workspace_bytes)?
                 let pair = row.clone()
                 for c in table.columns { pair.vals.push(.Null) }
-                if joined.len() >= 100_000 { fail .Usage }
-                hc_charge_row(mut bytes, pair.vals)?
                 joined.push(move pair)
             }
         }
@@ -108,7 +117,7 @@ priv fn hc_scan(db: Catalog, sources: [HcJoin], predicate: HcExpr) -> Vec<sql.Re
     if sources.len() == 1 { return move rows }
     let filtered = Vec.new<sql.Record>()
     for row in move rows {
-        if hc_matches(predicate, row)? { filtered.push(move row) }
+        if read_matches(predicate, row, limits)? { filtered.push(move row) }
     }
     filtered
 }
@@ -116,6 +125,7 @@ priv fn hc_scan(db: Catalog, sources: [HcJoin], predicate: HcExpr) -> Vec<sql.Re
 @derive(Eq)
 priv struct HcSort {
     item: HcItem,
+    output: Option<u64> = .None,
     desc: bool,
     nulls_first: bool,
 }
@@ -125,6 +135,7 @@ priv fn hc_order(mut p: HcParser, params: [sql.Val]) -> Vec<HcSort> fails { sql.
     if !hc_take(mut p, "order") { return sorts }
     hc_need(mut p, "by")?
     loop {
+        if sorts.len() >= 1024 { fail .Usage }
         let item = hc_item(mut p, params)?
         if item.star { fail .Usage }
         let desc = hc_take(mut p, "desc")
@@ -161,7 +172,12 @@ priv fn hc_order_index(item: HcItem, items: [HcItem]) -> Option<u64> fails { sql
 
 priv fn hc_bind_order(mut sorts: Vec<HcSort>, fields: [HcField], items: [HcItem]) fails { sql.Error } {
     for sort in mut sorts {
-        if hc_order_index(sort.item, items)? is .Some(i) { sort.item = items[i].clone() }
+        if hc_order_index(sort.item, items)? is .Some(i) {
+            // Resolve once. Expanding the selected item per reference could
+            // multiply a large bound expression by the ORDER BY width.
+            sort.output = .Some(i)
+            sort.item = HcItem { label: "" }
+        }
         else { hc_bind(mut sort.item.expr, fields)? }
     }
 }
@@ -177,20 +193,27 @@ priv struct HcGroup {
     indices: Vec<u64> = [],
 }
 
-priv fn hc_groups(rows: [sql.Record], by: [HcExpr], grouped: bool) -> Vec<HcGroup> fails { sql.Error } {
+priv fn hc_groups(rows: [sql.Record], by: [HcExpr], grouped: bool, limits: ReadLimits)
+    -> Vec<HcGroup> fails { sql.Error } {
     let groups = Vec.new<HcGroup>()
     let bytes = 0u64
     let comparisons = 0u64
-    if grouped && by.is_empty() { groups.push(HcGroup {}) }
+    if grouped && by.is_empty() {
+        read_reserve(mut bytes, 64, limits.workspace_bytes)?
+        groups.push(HcGroup {})
+    }
     for i in 0u64..rows.len() {
+        read_reserve(mut bytes, 8, limits.workspace_bytes)?
         if !grouped {
+            read_reserve(mut bytes, 64, limits.workspace_bytes)?
             groups.push(HcGroup { indices: [i] })
             continue
         }
         let key = Vec.new<sql.Val>()
+        let key_bytes = 64u64
         for expr in by {
-            let value = hc_eval(expr, rows[i])?
-            hc_charge(mut bytes, value)?
+            let value = read_eval(expr, rows[i], limits)?
+            read_reserve(mut key_bytes, read_value_bytes(value)?, limits.workspace_bytes)?
             key.push(move value)
         }
         let slot = for j in 0u64..groups.len() {
@@ -198,31 +221,34 @@ priv fn hc_groups(rows: [sql.Record], by: [HcExpr], grouped: bool) -> Vec<HcGrou
             if comparisons > 8_000_000 { fail .Usage }
             if groups[j].key == key { break j }
         } else { groups.len() }
-        if slot == groups.len() { groups.push(HcGroup { key }) }
+        if slot == groups.len() {
+            read_reserve(mut bytes, key_bytes, limits.workspace_bytes)?
+            groups.push(HcGroup { key })
+        }
         groups[slot].indices.push(i)
     }
     groups
 }
 
-priv fn hc_group_value(item: HcItem, rows: [sql.Record], group: HcGroup) -> sql.Val fails { sql.Error } {
+priv fn hc_group_value(item: HcItem, rows: [sql.Record], group: HcGroup, limits: ReadLimits,
+    mut comparisons: u64) -> sql.Val fails { sql.Error } {
     if item.aggregate.is_empty() {
-        if group.indices.is_empty() { return hc_eval(item.expr, sql.Record { vals: [] })? }
-        return hc_eval(item.expr, rows[group.indices[0]])?
+        if group.indices.is_empty() { return read_eval(item.expr, sql.Record { vals: [] }, limits)? }
+        return read_eval(item.expr, rows[group.indices[0]], limits)?
     }
     if item.expr.steps.is_empty() { return .Int(group.indices.len().to_i64()) }
     let total = sql.Val.Null
     let count = 0i64
     let seen = Vec.new<sql.Val>()
     let bytes = 0u64
-    let comparisons = 0u64
     for i in group.indices {
-        let v = hc_eval(item.expr, rows[i])?
+        let v = read_eval(item.expr, rows[i], limits)?
         if v is .Null { continue }
         if item.distinct {
             comparisons += seen.len()
             if comparisons > 8_000_000 { fail .Usage }
             if seen.contains(v) { continue }
-            hc_charge(mut bytes, v)?
+            read_reserve(mut bytes, read_value_bytes(v)?, limits.workspace_bytes)?
             seen.push(v.clone())
         }
         count += 1
@@ -292,6 +318,7 @@ priv fn hc_parse_select(mut p: HcParser, params: [sql.Val]) -> HcSelect fails { 
     if hc_take(mut p, "group") {
         hc_need(mut p, "by")?
         loop {
+            if by.len() >= 1024 { fail .Usage }
             by.push(hc_expr(mut p, params)?)
             if !hc_take(mut p, ",") { break }
         }
@@ -306,6 +333,7 @@ priv fn hc_bind_select(db: Catalog, move tree: HcSelect) -> HcQuery fails { sql.
     let HcSelect { distinct, items: raw, sources: names, predicate, by, sorts, limit, offset } = move tree
     let fields = Vec.new<HcField>()
     let sources = hc_bind_sources(db, move names, mut fields)?
+    read_projection_labels(raw, fields)?
     let items = hc_expand(move raw, fields)?
     hc_bind(mut predicate, fields)?
     for expr in mut by { hc_bind(mut expr, fields)? }
@@ -320,18 +348,22 @@ priv fn hc_bind_select(db: Catalog, move tree: HcSelect) -> HcQuery fails { sql.
     HcQuery { distinct, items, sources, predicate, by, sorts, limit, offset, grouped }
 }
 
-priv fn hc_select(db: Catalog, move query: HcQuery) -> sql.BatchOut fails { sql.Error } {
+priv fn hc_select(db: Catalog, move query: HcQuery, path: ReadPath = .Automatic,
+    limits: ReadLimits = ReadLimits {}) -> sql.BatchOut fails { sql.Error } {
+    validate_read_limits(limits)?
     let HcQuery { distinct, items, sources, predicate, by, sorts, limit, offset, grouped } = move query
-    let rows = hc_scan(db, sources, predicate)?
-    let groups = hc_groups(rows, by, grouped)?
+    let rows = hc_scan(db, sources, predicate, path, limits)?
+    let groups = hc_groups(rows, by, grouped, limits)?
     let results = Vec.new<HcResultRow>()
     let bytes = 0u64
     let comparisons = 0u64
     for group in groups {
         let vals = Vec.new<sql.Val>()
+        let row_bytes = 64u64
         for item in items {
-            let v = hc_group_value(item, rows, group)?
-            hc_charge(mut bytes, v)?
+            let v = hc_group_value(item, rows, group, limits, mut comparisons)?
+            read_reserve(mut row_bytes, read_value_bytes(v)?, limits.row_bytes)?
+            if row_bytes > limits.workspace_bytes { fail .Usage }
             vals.push(move v)
         }
         if distinct {
@@ -342,17 +374,26 @@ priv fn hc_select(db: Catalog, move query: HcQuery) -> sql.BatchOut fails { sql.
             } else { false }
             if duplicate { continue }
         }
+        if results.len() >= limits.rows { fail .Usage }
+        read_reserve(mut bytes, row_bytes, limits.workspace_bytes)?
         let keys = Vec.new<sql.Val>()
         for sort in sorts {
-            let v = hc_group_value(sort.item, rows, group)?
-            hc_charge(mut bytes, v)?
-            keys.push(move v)
+            if sort.output is .Some(slot) {
+                read_reserve(mut bytes, read_value_bytes(vals[slot])?, limits.workspace_bytes)?
+                keys.push(vals[slot].clone())
+            } else {
+                let key = hc_group_value(sort.item, rows, group, limits, mut comparisons)?
+                read_reserve(mut bytes, read_value_bytes(key)?, limits.workspace_bytes)?
+                keys.push(move key)
+            }
         }
         results.push(HcResultRow { row: sql.Record { vals }, keys })
     }
     if !sorts.is_empty() {
         results.sort_by(|a: HcResultRow, b: HcResultRow| -> Ordering { hc_sort_compare(a, b, sorts)? })?
     }
+    let result_bytes = 0u64
+    for item in items { read_reserve(mut result_bytes, 64 + item.label.len(), limits.result_bytes)? }
     let output = sql.Rows { columns: hc_columns(items), items: [] }
     let skip = offset
     for result in move results {
@@ -361,6 +402,7 @@ priv fn hc_select(db: Catalog, move query: HcQuery) -> sql.BatchOut fails { sql.
             continue
         }
         if output.items.len() == limit { break }
+        read_reserve(mut result_bytes, read_row_bytes(result.row, limits)?, limits.result_bytes)?
         output.items.push(move result.row)
     }
     .Rows { rows: move output }

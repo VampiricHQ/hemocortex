@@ -1,0 +1,190 @@
+namespace hemocortex
+
+// Compare the exact same statement and bindings on one page snapshot with
+// and without candidate indexes, and on an independently opened SQL store.
+priv fn expect_read(tx: PageCatalog, text: str, params: [sql.Val], expected: sql.Rows)
+    needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    let scanned = tx.read(text, params, .Reference)?
+    let indexed = tx.read(text, params)?
+    let .Rows { rows } = sql.Db.run(.Auto, .Query, text, params, 0)? else { fail sql.Error.Internal }
+    std.r#test.assert_eq(text, scanned, expected)
+    std.r#test.assert_eq(text, indexed, expected)
+    std.r#test.assert_eq(text, rows, expected)
+}
+
+priv fn read_fixture_change(mut tx: PageCatalog, statement: str)
+    needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    let direct = tx.run(.Exec, statement, [])?
+    assert sql.Db.run(.Auto, .Exec, statement, [], 0)? == direct
+}
+
+priv fn seed_read_examples(mut tx: PageCatalog)
+    needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    for statement in [
+        "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+        "CREATE TABLE stories (id INTEGER PRIMARY KEY, author INTEGER REFERENCES authors(id))",
+        "CREATE INDEX by_author ON stories(author)",
+        "CREATE TABLE votes (story INTEGER REFERENCES stories(id), voter INTEGER, PRIMARY KEY (story, voter))",
+        "CREATE TABLE posts (id INTEGER PRIMARY KEY, author INTEGER REFERENCES authors(id), body TEXT NOT NULL)",
+        "CREATE TABLE friends (lo INTEGER, hi INTEGER, accepted BOOLEAN, PRIMARY KEY (lo, hi))",
+        "INSERT INTO authors VALUES (11,'Mira'),(22,'Sol'),(33,'Ren')",
+        "INSERT INTO stories VALUES (42,11),(7,33)",
+        "INSERT INTO posts VALUES (42,11,'Meet at moonrise')",
+        "INSERT INTO friends VALUES (11,33,TRUE),(11,22,FALSE)"
+    ] { read_fixture_change(mut tx, statement)? }
+}
+
+priv fn expect_rank(tx: PageCatalog, voted: bool)
+    needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    let rank = "SELECT s.id, COUNT(v.voter) AS score, COUNT(*) AS joined
+        FROM stories s LEFT JOIN votes v ON s.id = v.story GROUP BY s.id
+        ORDER BY score DESC, s.id ASC LIMIT 1 OFFSET $$1"
+    let ids: Vec<i64> = if voted { [42, 7] } else { [7, 42] }
+    for page in 0u64..2 {
+        let score = if voted && page == 0 { 1i64 } else { 0i64 }
+        expect_read(tx, rank, [.Int(page.to_i64())], .{ columns: ["id", "score", "joined"],
+            items: [.{ vals: [.Int(ids[page]), .Int(score), .Int(1)] }] })?
+    }
+    expect_read(tx, rank, [.Int(2)], .{ columns: ["id", "score", "joined"], items: [] })?
+    expect_read(tx, "SELECT a.id, COUNT(s.id) AS stories, COUNT(*) AS joined
+        FROM authors a LEFT JOIN stories s ON s.author = a.id
+        GROUP BY a.id ORDER BY stories DESC, a.id", [], .{
+        columns: ["id", "stories", "joined"],
+        items: [.{ vals: [.Int(11), .Int(1), .Int(1)] }, .{ vals: [.Int(33), .Int(1), .Int(1)] },
+                .{ vals: [.Int(22), .Int(0), .Int(1)] }]
+    })?
+    let items = Vec.new<sql.Record>()
+    if voted { items.push(.{ vals: [.Text("Mira"), .Int(42)] }) }
+    expect_read(tx, "SELECT a.name, s.id FROM authors a JOIN stories s ON a.id = s.author
+        JOIN votes v ON v.story = s.id WHERE v.voter = $$1 ORDER BY s.id", [.Int(22)],
+        .{ columns: ["name", "id"], items })?
+}
+
+priv fn expect_friends(tx: PageCatalog, viewer: i64, visible: bool)
+    needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    let source = "FROM posts p LEFT JOIN friends f ON
+        ((p.author = f.lo AND $$1 = f.hi) OR (p.author = f.hi AND $$1 = f.lo))
+        WHERE (p.author = $$1 OR f.accepted)"
+    let items = Vec.new<sql.Record>()
+    if visible { items.push(.{ vals: [.Int(42), .Text("Meet at moonrise")] }) }
+    expect_read(tx, "SELECT p.id, p.body $source ORDER BY p.id DESC", [.Int(viewer)],
+        .{ columns: ["id", "body"], items: items.clone() })?
+    expect_read(tx, "SELECT p.id, p.body $source AND p.id = 42", [.Int(viewer)],
+        .{ columns: ["id", "body"], items })?
+    let count = if visible { 1i64 } else { 0i64 }
+    expect_read(tx, "SELECT COUNT(*) AS total $source", [.Int(viewer)],
+        .{ columns: ["total"], items: [.{ vals: [.Int(count)] }] })?
+}
+
+test "Q04 ranking and friendship visibility agree across scan, indexes and real reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let pages = dir.join("relations")?
+        let file = dir.join("relations.hcx")?
+        provide { Open(file) } {
+            let tree = PageTree.create(pages, 47, 1)?
+            defer PageTree.close(move tree)
+            let tx = PageCatalog.begin(mut tree)?
+            seed_read_examples(mut tx)?
+            expect_rank(tx, false)?
+            expect_friends(tx, 22, false)?
+            read_fixture_change(mut tx, "INSERT INTO votes VALUES (42,22)")?
+            read_fixture_change(mut tx, "UPDATE friends SET accepted = TRUE WHERE lo = 11 AND hi = 22")?
+            expect_rank(tx, true)?
+            expect_friends(tx, 22, true)?
+            PageCatalog.commit(move tx, mut tree)?
+            tree.checkpoint()?
+        }
+        provide { Open(file) } {
+            let tree = PageTree.open(pages, 47, 1)?
+            defer PageTree.close(move tree)
+            let tx = PageCatalog.begin(mut tree)?
+            expect_friends(tx, 22, true)?
+            read_fixture_change(mut tx, "DELETE FROM friends WHERE lo = 11 AND hi = 22")?
+            expect_friends(tx, 22, false)?
+            expect_friends(tx, 33, true)?
+            expect_friends(tx, 11, true)?
+            PageCatalog.commit(move tx, mut tree)?
+        }
+        provide { Open(file) } {
+            let tree = PageTree.open(pages, 47, 1)?
+            defer PageTree.close(move tree)
+            let tx = PageCatalog.begin(mut tree)?
+            expect_rank(tx, true)?
+            expect_friends(tx, 22, false)?
+            expect_friends(tx, 33, true)?
+        }
+    }
+}
+
+test "Q04 nulls, duplicates, empty aggregates and three-valued logic agree on both access paths" {
+    let tx = PageCatalog.from_entries([], 1, 54)?
+    let _ = tx.run(.Exec, "CREATE TABLE readings (id INTEGER PRIMARY KEY, amount BIGINT, live BOOLEAN)", [])?
+    let _ = tx.run(.Exec, "INSERT INTO readings VALUES
+        (5,NULL,NULL),(4,2,FALSE),(2,2,TRUE),(1,1,TRUE),(3,NULL,FALSE)", [])?
+    for path in [ReadPath.Reference, ReadPath.Automatic] {
+        let totals = "SELECT COUNT(*), COUNT(amount), COUNT(DISTINCT amount), SUM(amount), MIN(amount), MAX(amount) FROM readings"
+        assert tx.read(totals, [], path)?.items == [.{ vals: [.Int(5), .Int(3), .Int(2), .Int(5), .Int(1), .Int(2)] }]
+        assert tx.read("$totals WHERE FALSE", [], path)?.items == [.{ vals: [.Int(0), .Int(0), .Int(0), .Null, .Null, .Null] }]
+        assert tx.read("$totals WHERE FALSE GROUP BY live", [], path)?.items.is_empty()
+        let grouped = tx.read("SELECT amount, COUNT(*) AS n FROM readings GROUP BY amount ORDER BY 1 NULLS FIRST", [], path)?
+        assert grouped.items == [.{ vals: [.Null, .Int(2)] }, .{ vals: [.Int(1), .Int(1)] }, .{ vals: [.Int(2), .Int(2)] }]
+        let dedup = tx.read("SELECT DISTINCT amount FROM readings ORDER BY amount DESC NULLS LAST", [], path)?
+        assert dedup.items == [.{ vals: [.Int(2)] }, .{ vals: [.Int(1)] }, .{ vals: [.Null] }]
+        let qualified = tx.read("SELECT id FROM readings WHERE NOT live OR amount = 1 ORDER BY id", [], path)?
+        assert qualified.items == [.{ vals: [.Int(1)] }, .{ vals: [.Int(3)] }, .{ vals: [.Int(4)] }]
+        assert tx.read("SELECT id FROM readings WHERE amount NOT IN (1,NULL)", [], path)?.items.is_empty()
+        assert tx.read("SELECT id FROM readings WHERE live IS NULL", [], path)?.items == [.{ vals: [.Int(5)] }]
+        let truth = tx.read("SELECT NULL AND FALSE, NULL OR TRUE, NULL = NULL, NOT NULL, NULL IS NULL", [], path)?
+        assert truth.items == [.{ vals: [.Bool(false), .Bool(true), .Null, .Null, .Bool(true)] }]
+    }
+}
+
+test "Q04 reference bypasses a usable seek and budgets fail without truncating a page" {
+    let tx = PageCatalog.from_entries([], 1, 77)?
+    let _ = tx.run(.Exec, "CREATE TABLE ids (id INTEGER PRIMARY KEY)", [])?
+    let _ = tx.run(.Exec, "INSERT INTO ids VALUES (3),(1),(2)", [])?
+    let plan = tx.bind("SELECT id FROM ids WHERE id = $$1", [.Int(1)])?
+    let table = tx.db.tables[0]
+    let outer = sql.Record { vals: [] }
+    assert read_candidates(table, plan.query.predicate, outer, .Automatic, .{})? == .Some([1u64])
+    assert read_candidates(table, plan.query.predicate, outer, .Reference, .{})? == .None
+    for path in [ReadPath.Reference, ReadPath.Automatic] {
+        let plain = "SELECT id FROM ids"
+        // Each one-column row costs 128 bytes. The name adds 66 bytes.
+        assert tx.read(plain, [], path, .{ result_bytes: 450 })?.items.len() == 3
+        assert (try tx.read(plain, [], path, .{ result_bytes: 449 })) is .Err(.Usage)
+        assert (try tx.read(plain, [], path, .{ row_bytes: 127 })) is .Err(.Usage)
+        assert (try tx.read(plain, [], path, .{ rows: 2 })) is .Err(.Usage)
+        assert (try tx.read(plain, [], path, .{ rows: 100_001 })) is .Err(.Usage)
+        assert tx.read(plain, [], path, .{ workspace_bytes: 384 })?.items.len() == 3
+        assert (try tx.read(plain, [], path, .{ workspace_bytes: 383 })) is .Err(.Usage)
+        let joined = "SELECT a.id FROM ids a JOIN ids b ON b.id = a.id"
+        assert tx.read(joined, [], path, .{ row_bytes: 192, workspace_bytes: 576 })?.items.len() == 3
+        assert (try tx.read(joined, [], path, .{ row_bytes: 191 })) is .Err(.Usage)
+        assert (try tx.read(joined, [], path, .{ workspace_bytes: 575 })) is .Err(.Usage)
+        // Three distinct groups also need an ordinal for each member.
+        assert (try tx.read("$plain GROUP BY id", [], path, .{ workspace_bytes: 407 })) is .Err(.Usage)
+        assert tx.read("$plain GROUP BY id", [], path, .{ workspace_bytes: 408 })?.items.len() == 3
+        for order in ["1", "id", "id + 0"] {
+            let page = "$plain ORDER BY $order LIMIT 1 OFFSET 1"
+            // LIMIT applies only after all three sort keys have been checked.
+            assert (try tx.read(page, [], path, .{ workspace_bytes: 575 })) is .Err(.Usage)
+            assert tx.read(page, [], path, .{ workspace_bytes: 576 })?.items == [.{ vals: [.Int(2)] }]
+        }
+        assert (try tx.read("$plain WHERE id IN (id,id,id,id,id,id)", [], path, .{ workspace_bytes: 400 })) is .Err(.Usage)
+        assert (try tx.read("SELECT $$1", [.Bytes(Vec.filled<u8>(1_048_576, 1))], path)) is .Err(.Usage)
+        let ordered = tx.read("$plain ORDER BY id", [], path)?
+        assert ordered.items == [.{ vals: [.Int(1)] }, .{ vals: [.Int(2)] }, .{ vals: [.Int(3)] }]
+    }
+}
+
+test "Q04 oversized order and grouping term lists fail before execution" {
+    let tx = PageCatalog.from_entries([], 1, 97)?
+    let _ = tx.run(.Exec, "CREATE TABLE ids (id INTEGER)", [])?
+    let terms = std.text.repeat("id,", 1024)
+    for clause in ["ORDER BY", "GROUP BY"] {
+        assert (try tx.read("SELECT id FROM ids $clause ${terms}id", [])) is .Err(.Usage)
+    }
+}

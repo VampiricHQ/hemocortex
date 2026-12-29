@@ -1,0 +1,100 @@
+namespace hemocortex
+
+priv const READ_STAGE_BYTES: u64 = 32 * 1024 * 1024
+
+/// Both paths use the same typed expressions. Reference bypasses all
+/// candidate indexes without deleting or rewriting a catalog definition.
+@derive(Copy, Eq)
+pub enum ReadPath { Automatic, Reference }
+
+/// Per-stage logical allocation limits. Callers may reduce the defaults.
+@derive(Copy)
+pub struct ReadLimits {
+    pub rows: u64 = 100_000
+    pub row_bytes: u64 = 1_048_576
+    pub workspace_bytes: u64 = READ_STAGE_BYTES
+    pub result_bytes: u64 = READ_STAGE_BYTES
+}
+
+priv fn validate_read_limits(limits: ReadLimits) fails { sql.Error } {
+    let cap = ReadLimits {}
+    if limits.rows == 0 || limits.rows > cap.rows ||
+       limits.row_bytes == 0 || limits.row_bytes > cap.row_bytes ||
+       limits.workspace_bytes == 0 || limits.workspace_bytes > cap.workspace_bytes ||
+       limits.result_bytes == 0 || limits.result_bytes > cap.result_bytes { fail .Usage }
+}
+
+priv fn read_reserve(mut used: u64, extra: u64, maximum: u64) fails { sql.Error } {
+    if used > maximum || extra > maximum - used { fail .Usage }
+    used += extra
+}
+
+// A star can repeat a long identifier from the stored schema. Charge all
+// expanded labels before allocating copies of the names.
+priv fn read_projection_labels(items: [HcItem], fields: [HcField]) fails { sql.Error } {
+    let limits = ReadLimits {}
+    let bytes = 0u64
+    for item in items {
+        if !item.star {
+            read_reserve(mut bytes, 64 + item.label.len(), limits.result_bytes)?
+            continue
+        }
+        for field in fields {
+            if item.qualifier.is_empty() || field.source == item.qualifier {
+                read_reserve(mut bytes, 64 + field.name.len(), limits.result_bytes)?
+            }
+        }
+    }
+}
+
+priv fn read_value_bytes(v: sql.Val) -> u64 fails { sql.Error } {
+    let cost = 0u64
+    hc_charge(mut cost, v)?
+    cost
+}
+
+priv fn read_row_bytes(row: sql.Record, limits: ReadLimits) -> u64 fails { sql.Error } {
+    let cost = 64u64
+    hc_charge_row(mut cost, row.vals)?
+    if cost > limits.row_bytes { fail .Usage }
+    cost
+}
+
+// The evaluator owns copies of slot and literal operands. Bound even a
+// single IN list that refers to the same large value many times.
+priv fn read_operands(expr: HcExpr, row: sql.Record, maximum: u64) fails { sql.Error } {
+    let bytes = 0u64
+    for step in expr.steps {
+        match step {
+            .Slot(i) if i < row.vals.len() => hc_charge(mut bytes, row.vals[i])?,
+            .Literal(v) => hc_charge(mut bytes, v)?,
+            _ => {}
+        }
+        if bytes > maximum { fail .Usage }
+    }
+}
+
+priv fn read_eval(expr: HcExpr, row: sql.Record, limits: ReadLimits) -> sql.Val fails { sql.Error } {
+    read_operands(expr, row, limits.workspace_bytes)?
+    hc_eval(expr, row)?
+}
+
+priv fn read_matches(expr: HcExpr, row: sql.Record, limits: ReadLimits) -> bool fails { sql.Error } {
+    if expr.steps.is_empty() { return true }
+    hc_boolean(read_eval(expr, row, limits)?)? == .Some(true)
+}
+
+priv fn read_candidates(t: HcTable, expr: HcExpr, outer: sql.Record, path: ReadPath, limits: ReadLimits)
+    -> Option<Vec<u64>> fails { sql.Error } {
+    // A prefix lookup copies row ordinals. A scan avoids an oversized list.
+    if path == .Reference || t.orders.is_empty() || t.rows.len() * 8 > limits.workspace_bytes { return .None }
+    read_operands(expr, outer, limits.workspace_bytes)?
+    hc_candidates(t, expr, outer)?
+}
+
+pub fn PageCatalog.read(tx: PageCatalog, statement: str, params: [sql.Val],
+    path: ReadPath = .Automatic, limits: ReadLimits = ReadLimits {}) -> sql.Rows fails { sql.Error } {
+    let plan = tx.bind(statement, params)?
+    let .Rows { rows } = hc_select(tx.db, move plan.query, path, limits)? else { fail sql.Error.Internal }
+    rows
+}
