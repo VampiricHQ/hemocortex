@@ -1,4 +1,32 @@
-# First cross-project run
+# Cross-project checks
+
+## Four configurations per app
+
+The following revisions passed frozen dependency checks, lint and native tests with Blood 0.0.24 on Linux x86-64. Each app was built from its own public checkout. The apps pin the indexed SQL engine and extension below. The later experimental page store is independent of these checks.
+
+| Project | Tested revision | Native tests passed |
+| --- | --- | ---: |
+| Hemocortex | [1e57883](https://github.com/maplepreneur/hemocortex/tree/1e578830be1b2e982eafa3c03c0da2ed677e933b) | 42 |
+| Vampiric extension | [8c93bde](https://github.com/maplepreneur/vamp_hemocortex/tree/8c93bdef18e76b78554291e8489727393303f9e9) | 5 |
+| Nightwire | [3030882](https://github.com/maplepreneur/nightwire/tree/3030882f4fa8a54321a126b586b8806503c14fad) | 25 |
+| Coven | [4cdb41e](https://github.com/maplepreneur/coven/tree/4cdb41e5f756b086a49c774c98c1ef73df3a453c) | 25 |
+| Fangmates | [304299d](https://github.com/maplepreneur/fangmates/tree/304299d16db98abffa52d455a6d35d7cb74c1437) | 30 |
+
+The application counts include one opt-in test per project against a new local PostgreSQL 18.6 cluster. Follow each app’s `POSTGRES.md` to enable that test. Offline each suite reports a skip. The databases were on temporary memory-backed storage. The tests include concurrent votes, simultaneous posts and reciprocal likes. The SQL engine’s [fault injection results](crash-evidence.md) cover a separate recovery experiment.
+
+A local Blood runner exercised real two-worker release builds with SQLite, embedded Hemocortex, standalone Hemocortex and PostgreSQL. It kept the session cookie across app restarts, checked the forms and redirects and read the stored state again. Standalone Hemocortex also restarted. PostgreSQL stayed running. All 12 cases passed, with 300 journey requests and 24 readiness checks.
+
+| Workflow | Requests per configuration | Independent PostgreSQL check after restart |
+| --- | ---: | --- |
+| Nightwire voting and replies | 18 | One vote and two comments |
+| Coven post visibility after removing a friend | 27 | One post and one remaining friendship |
+| Fangmates mutual likes and retried message | 30 | One match and one message |
+
+The first attempt to repeat the run used two stale executables during compilation. The PostgreSQL preparation step failed in those cases. The final run above used all three completed builds and a new cluster. Finish both the app and `demo_db.main` builds before starting the runner.
+
+MySQL and MongoDB have separate database-level checks. Neither has passed the full HTTP suite. No run described here enforces a resource profile or measures competitive performance.
+
+## First cross-project run
 
 All five public projects were cloned into separate empty directories on Linux x86-64. The table records the specific revisions used for the first successful combined run. Later engine changes require a new run with updated pins.
 

@@ -1,0 +1,140 @@
+namespace hemocortex
+
+priv fn open_pages(path: str, id: u64) needs { std.sys.Fs } fails { sql.Error } {
+    let file = PageFile.open(path, id)?
+    PageFile.close(move file)
+}
+
+priv fn new_pages(path: str, id: u64) needs { std.sys.Fs } fails { sql.Error } {
+    let file = PageFile.create(path, id)?
+    PageFile.close(move file)
+}
+
+priv fn expect_rejection(path: str, id: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let header = std.sys.Fs.read("$path/data.hcp")?
+    let stamp = std.sys.Fs.read("$path/owner.lock")?
+    for _ in 0..2 {
+        assert (try open_pages(path, id)) is .Err(.Decode)
+        assert (try new_pages(path, id)) is .Err(.Connection)
+        assert std.sys.Fs.read("$path/data.hcp")? == header
+        assert std.sys.Fs.read("$path/owner.lock")? == stamp
+    }
+}
+
+priv layer PageCreation: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    let acknowledged: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn setup() fails { std.sys.IoError } {
+        acknowledged.store(false, .SeqCst)
+    }
+    fn run() fails { std.sys.IoError } {
+        new_pages("pages", 42) ?? fail std.sys.io(.Other { code: 91 }, "pages")
+        acknowledged.store(true, .SeqCst)
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let owner = std.sys.Fs.read("pages/owner.lock") ?? []
+        let data = std.sys.Fs.read("pages/data.hcp") ?? []
+        let canonical = encode_page(42, 0, 1, []) ?? return false
+        let valid = owner == std.bytes.Bytes.into_vec(owner_stamp(42)) &&
+            data == std.bytes.Bytes.into_vec(move canonical)
+        if acknowledged.load(.SeqCst) && !valid { return false }
+        for _ in 0..2 {
+            let opened = (try open_pages("pages", 42)) is .Ok(_)
+            if opened != valid { return false }
+            if (std.sys.Fs.read("pages/owner.lock") ?? []) != owner ||
+               (std.sys.Fs.read("pages/data.hcp") ?? []) != data { return false }
+        }
+        true
+    }
+}
+
+test "S01 interruptions during creation never acknowledge an incomplete page store" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, PageCreation } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.edges() >= 8 && sweep.checks() >= 272
+        std.r#test.assert_eq("first failed creation cut", sweep.first_bad(), (0u64, false))
+        assert sweep.passed()
+    }
+}
+
+test "S01 full disk, short writes and sync errors cannot return a page owner" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let scenarios: Vec<std.sim.SimFsFaults> = [.{space: 1024, eio_at: 0}]
+        // Descriptor write and sync fault counters exclude directory and file creation.
+        for i in 1u64..3 { scenarios.push(.{ space: 0, eio_at: 0, short_write_at: i }) }
+        for i in 3u64..7 { scenarios.push(.{ space: 0, eio_at: i, drop_dirty_on_sync_eio: true }) }
+        for scenario in scenarios {
+            let _ = std.sim.Disk.run(.Reset)?
+            std.sim.Disk.faults(scenario)
+            let created = try new_pages("pages", 42)
+            std.sim.Disk.faults(.{ space: 0, eio_at: 0 })
+            std.r#test.assert_eq("space=${scenario.space} short=${scenario.short_write_at} sync=${scenario.eio_at}", created is .Err(.Connection), true)
+        }
+    }
+}
+
+test "S01 creation requires a new location and opening never replaces a missing file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("db")?
+        assert (try open_pages(path, 42)) is .Err(.Connection)
+        assert (try new_pages(path, 0)) is .Err(.Usage)
+        assert !std.sys.Fs.exists(path)?
+        new_pages(path, 42)?
+        open_pages(path, 42)?
+        expect_rejection(path, 43)?
+        for name in ["owner.lock", "data.hcp"] {
+            let bytes = std.sys.Fs.read("$path/$name")?
+            std.sys.Fs.rename("$path/$name", "$path/saved")?
+            assert (try open_pages(path, 42)) is .Err(.Connection)
+            assert (try new_pages(path, 42)) is .Err(.Connection)
+            assert !std.sys.Fs.exists("$path/$name")?
+            assert std.sys.Fs.read("$path/saved")? == bytes
+            std.sys.Fs.rename("$path/saved", "$path/$name")?
+        }
+        open_pages(path, 42)?
+    }
+}
+
+test "S01 damaged headers and lock identities are rejected without changing either file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("db")?
+        new_pages(path, 42)?
+        let data = "$path/data.hcp"
+        let original = std.sys.Fs.read(data)?
+        assert original.len() == 4096
+        for length in [0u64, 7, 16, 39, 40, 4092, 4095] {
+            let bytes = original.clone()
+            bytes.truncate(length)
+            std.sys.Fs.write(data, bytes)?
+            expect_rejection(path, 42)?
+        }
+        let extra = original.clone()
+        extra.push(0)
+        std.sys.Fs.write(data, extra)?
+        expect_rejection(path, 42)?
+        // Unknown version, foreign identity, wrong page, generation, length,
+        // page size and nonzero padding. Give each a valid checksum.
+        for offset in [7u64, 8, 16, 24, 32, 36, 40, 4095] {
+            let bytes = original.clone()
+            bytes[offset] = bytes[offset] ^ 1u8
+            if offset < 4092 { seal_fixture(mut bytes) }
+            std.sys.Fs.write(data, bytes)?
+            expect_rejection(path, 42)?
+        }
+        std.sys.Fs.write(data, original)?
+        let owner = "$path/owner.lock"
+        let stamp = std.sys.Fs.read(owner)?
+        let foreign = stamp.clone()
+        foreign[8] = 43
+        std.sys.Fs.write(owner, foreign)?
+        expect_rejection(path, 42)?
+        std.sys.Fs.write(owner, [])?
+        expect_rejection(path, 42)?
+        std.sys.Fs.write(owner, stamp)?
+        open_pages(path, 42)?
+    }
+}

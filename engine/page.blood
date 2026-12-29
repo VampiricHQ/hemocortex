@@ -1,0 +1,58 @@
+namespace hemocortex
+
+// Format 1 fixes the entire page size, including the header and CRC32C.
+// Check the page number before multiplication to bound the file to 1 TiB.
+priv const PAGE_SIZE: u64 = 4096
+priv const PAGE_COUNT_LIMIT: u64 = 268435456
+priv const PAGE_HEADER_BYTES: u64 = 40
+priv const PAGE_CRC_AT: u64 = PAGE_SIZE - 4
+
+priv fn page_offset(number: u64) -> u64 fails { sql.Error } {
+    if number >= PAGE_COUNT_LIMIT { fail .Usage }
+    number * PAGE_SIZE
+}
+
+priv fn valid_page(identity: u64, number: u64, generation: u64, length: u64) -> bool {
+    identity != 0 && number < PAGE_COUNT_LIMIT && generation != 0 &&
+        length <= PAGE_CRC_AT - PAGE_HEADER_BYTES && (number != 0 || length == 0)
+}
+
+priv fn encode_page(identity: u64, number: u64, generation: u64, payload: [u8])
+    -> std.bytes.Bytes fails { sql.Error } {
+    if !valid_page(identity, number, generation, payload.len()) { fail .Usage }
+    let page = std.bytes.Bytes.with_capacity(PAGE_SIZE)
+    page.push_str("HCXPAGE1")
+    page.push_u64_le(identity)
+    page.push_u64_le(number)
+    page.push_u64_le(generation)
+    page.push_u32_le(payload.len().to_u32())
+    page.push_u32_le(PAGE_SIZE.to_u32())
+    page.push_bytes(payload)
+    page.resize(PAGE_CRC_AT, 0)
+    let checksum = std.hash.crc32c(page.view_of())
+    page.push_u32_le(checksum)
+    move page
+}
+
+priv fn decode_page(bytes: [u8], identity: u64, number: u64, generation: u64)
+    -> std.bytes.Bytes fails { sql.Error } {
+    if bytes.len() != PAGE_SIZE { fail .Decode }
+    let length = std.bytes.load_u32_le(bytes, 32).to_u64()
+    if !valid_page(identity, number, generation, length) ||
+       !matching_start(bytes[0..8], b"HCXPAGE1") ||
+       std.bytes.load_u64_le(bytes, 8) != identity ||
+       std.bytes.load_u64_le(bytes, 16) != number ||
+       std.bytes.load_u64_le(bytes, 24) != generation ||
+       std.bytes.load_u32_le(bytes, 36).to_u64() != PAGE_SIZE ||
+       std.bytes.load_u32_le(bytes, PAGE_CRC_AT) != std.hash.crc32c(bytes[0..PAGE_CRC_AT]) {
+        fail .Decode
+    }
+    // Reject hidden trailing data even when the checksum was recomputed.
+    let end = PAGE_HEADER_BYTES + length
+    for i in end..PAGE_CRC_AT {
+        if bytes[i] != 0 { fail .Decode }
+    }
+    let body = std.bytes.Bytes.with_capacity(length)
+    body.push_bytes(bytes[PAGE_HEADER_BYTES..end])
+    move body
+}

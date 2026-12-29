@@ -1,12 +1,14 @@
 # Hemocortex
 
-An experimental relational database written in Blood. The goal is to run the same engine inside an application or in a separate server process. We want to measure how much useful work a complete [Vampiric](https://github.com/maplepreneur/vampiric-web) app can do on 512 MB to 4 GB of memory.
+An experimental relational database written in Blood. Run the same engine inside an application or in a separate server process. We want to measure how much useful work a complete [Vampiric](https://github.com/maplepreneur/vampiric-web) app can do on 512 MB to 4 GB of memory.
 
 [Engineering roadmap](ROADMAP.md) · [Design brief](PLAN.md) · [Journal format](spec/format.md) · [SQL subset](spec/sql.md) · [Crash evidence](spec/crash-evidence.md)
 
 ## Current status
 
 The native library and loopback server share one SQL parser, catalog, transaction manager and durable journal. An [ordered index](spec/sql.md#ordered-indexes) accelerates matching equality filters, joins and reference checks. Other queries scan in-memory rows. Writes copy snapshots and serialize publication. Restart replays the entire logical journal. There is no stable file format, production release or measured speed advantage. Use disposable fictional data.
+
+All three example apps passed [HTTP and restart checks](spec/integration.md) with both Hemocortex modes, SQLite and PostgreSQL. In [368 simulated interruptions](spec/crash-evidence.md), every acknowledged match survived. A separate [4 KiB page format](spec/format.md#experimental-page-store) now supports creation, validation and exclusive ownership. SQL still uses the journal.
 
 ## Try a transaction
 
@@ -50,7 +52,7 @@ blood test --engine native
 - [Coven](https://github.com/maplepreneur/coven) exercises friendship changes and post visibility.
 - [Fangmates](https://github.com/maplepreneur/fangmates) exercises mutual likes and exactly one match per pair.
 
-The apps start with a SQLite reference implementation. See the [comparison protocol](roadmap/07-benchmarks.md) for the planned trials against SQLite, PostgreSQL, MySQL and MongoDB.
+Each checkout defaults to SQLite. Its README explains how to run embedded Hemocortex, start a separate server or connect to a disposable PostgreSQL 18 database. See the [comparison protocol](roadmap/07-benchmarks.md) for the planned trials against SQLite, PostgreSQL, MySQL and MongoDB.
 
 ## Contributing
 

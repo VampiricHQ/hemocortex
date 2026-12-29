@@ -1,0 +1,139 @@
+namespace hemocortex
+
+// The fixtures use literal little-endian headers and a bitwise Castagnoli
+// reference. They share neither the encoder nor its table-driven CRC routine.
+priv const SAMPLE_ID: u64 = 0x0807_0605_0403_0201
+priv const SAMPLE_GENERATION: u64 = 0xf8f7_f6f5_f4f3_f2f1
+
+priv fn page_reference_crc(input: [u8]) -> u32 {
+    let value = 0xffff_ffffu32
+    for byte in input {
+        value = value ^ byte.to_u32()
+        for _ in 0..8 {
+            let bit = value & 1u32
+            value = value >> 1
+            if bit != 0 { value = value ^ 0x82f6_3b78u32 }
+        }
+    }
+    value ^ 0xffff_ffffu32
+}
+
+priv fn seal_fixture(mut bytes: Vec<u8>) {
+    let crc = page_reference_crc(bytes[0..4092])
+    bytes[4092] = (crc & 255).to_u8()
+    bytes[4093] = ((crc >> 8) & 255).to_u8()
+    bytes[4094] = ((crc >> 16) & 255).to_u8()
+    bytes[4095] = (crc >> 24).to_u8()
+}
+
+priv fn page_fixture(header: [u8], fill: u8) -> Vec<u8> {
+    let bytes = Vec.filled<u8>(4096, fill)
+    for i in 0..header.len() { bytes[i] = header[i] }
+    seal_fixture(mut bytes)
+    bytes
+}
+
+priv fn page_zero_fixture() -> Vec<u8> {
+    page_fixture([
+        72, 67, 88, 80, 65, 71, 69, 49,
+        1, 2, 3, 4, 5, 6, 7, 8,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        241, 242, 243, 244, 245, 246, 247, 248,
+        0, 0, 0, 0, 0, 16, 0, 0,
+    ], 0)
+}
+
+test "S01 page offsets cover exactly one TiB and reject overflow before multiplication" {
+    assert PAGE_SIZE == 4096 && PAGE_COUNT_LIMIT == 268435456
+    assert page_offset(0)? == 0
+    assert page_offset(1)? == 4096
+    assert page_offset(268435455)? == 1_099_511_623_680
+    for invalid in [268435456u64, 0x0010_0000_0000_0000, std.u64.MAX] {
+        assert (try page_offset(invalid)) is .Err(.Usage)
+        assert (try encode_page(1, invalid, 1, [])) is .Err(.Usage)
+    }
+}
+
+test "S01 page zero and last full page agree with independent binary fixtures" {
+    assert page_reference_crc(b"123456789") == 0xe306_9283u32
+    let first = page_zero_fixture()
+    let encoded = encode_page(SAMPLE_ID, 0, SAMPLE_GENERATION, [])?
+    assert std.bytes.Bytes.into_vec(move encoded) == first
+    assert decode_page(first, SAMPLE_ID, 0, SAMPLE_GENERATION)?.is_empty()
+    let last = page_fixture([
+        72, 67, 88, 80, 65, 71, 69, 49,
+        1, 2, 3, 4, 5, 6, 7, 8,
+        255, 255, 255, 15, 0, 0, 0, 0,
+        241, 242, 243, 244, 245, 246, 247, 248,
+        212, 15, 0, 0, 0, 16, 0, 0,
+    ], 165)
+    let full = Vec.filled<u8>(4052, 165)
+    let actual = encode_page(SAMPLE_ID, 268435455, SAMPLE_GENERATION, full)?
+    assert std.bytes.Bytes.into_vec(move actual) == last
+    let round_trip = decode_page(last, SAMPLE_ID, 268435455, SAMPLE_GENERATION)?
+    assert std.bytes.Bytes.into_vec(move round_trip) == full
+    full.push(0)
+    assert (try encode_page(1, 1, 1, full)) is .Err(.Usage)
+}
+
+test "S01 page metadata binds the payload to its file, slot and generation" {
+    let payload = [0u8, 255, 0, 97, 0]
+    let padded = page_fixture([
+        72, 67, 88, 80, 65, 71, 69, 49,
+        7, 0, 0, 0, 0, 0, 0, 0,
+        3, 0, 0, 0, 0, 0, 0, 0,
+        11, 0, 0, 0, 0, 0, 0, 0,
+        5, 0, 0, 0, 0, 16, 0, 0,
+        0, 255, 0, 97, 0,
+    ], 0)
+    let page = encode_page(7, 3, 11, payload)?
+    assert page.view_of() == padded.view_of()
+    let decoded = decode_page(page.view_of(), 7, 3, 11)?
+    assert std.bytes.Bytes.into_vec(move decoded) == payload
+    assert (try encode_page(0, 3, 11, payload)) is .Err(.Usage)
+    assert (try encode_page(7, 3, 0, payload)) is .Err(.Usage)
+    assert (try encode_page(7, 0, 11, payload)) is .Err(.Usage)
+    assert (try decode_page(page.view_of(), 8, 3, 11)) is .Err(.Decode)
+    assert (try decode_page(page.view_of(), 7, 2, 11)) is .Err(.Decode)
+    assert (try decode_page(page.view_of(), 7, 3, 12)) is .Err(.Decode)
+    for size in [0u64, 7, 32, 39, 40, 4092, 4095] {
+        assert (try decode_page(page.view_range(0, size), 7, 3, 11)) is .Err(.Decode)
+    }
+    let damaged = std.bytes.Bytes.into_vec(move page)
+    for i in [0u64, 7, 8, 16, 24, 32, 36, 40, 43, 45, 4091, 4092, 4095] {
+        damaged[i] = damaged[i] ^ 1u8
+        assert (try decode_page(damaged, 7, 3, 11)) is .Err(.Decode)
+        damaged[i] = damaged[i] ^ 1u8
+    }
+    damaged.push(0)
+    assert (try decode_page(damaged, 7, 3, 11)) is .Err(.Decode)
+}
+
+test "S01 page validation rejects malformed fields even with a fresh checksum" {
+    let first = page_zero_fixture()
+    for at in [0u64, 7, 32, 36, 39, 40, 4091] {
+        let bad = first.clone()
+        bad[at] = bad[at] ^ 1u8
+        seal_fixture(mut bad)
+        assert (try decode_page(bad, SAMPLE_ID, 0, SAMPLE_GENERATION)) is .Err(.Decode)
+    }
+    let no_id = first.clone()
+    let no_generation = first.clone()
+    for i in 0u64..8 {
+        no_id[8 + i] = 0
+        no_generation[24 + i] = 0
+    }
+    seal_fixture(mut no_id)
+    seal_fixture(mut no_generation)
+    assert (try decode_page(no_id, 0, 0, SAMPLE_GENERATION)) is .Err(.Decode)
+    assert (try decode_page(no_generation, SAMPLE_ID, 0, 0)) is .Err(.Decode)
+    let bad = first.clone()
+    bad[19] = 16
+    seal_fixture(mut bad)
+    assert (try decode_page(bad, SAMPLE_ID, 268435456, SAMPLE_GENERATION)) is .Err(.Decode)
+    bad[19] = 0
+    bad[16] = 1
+    for i in 32u64..36 { bad[i] = 255 }
+    seal_fixture(mut bad)
+    assert (try decode_page(bad, SAMPLE_ID, 1, SAMPLE_GENERATION)) is .Err(.Decode)
+}

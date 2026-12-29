@@ -1,0 +1,92 @@
+namespace hemocortex
+
+/// Exclusive owner of a directory in the experimental page format.
+/// A caller must know the expected identity before opening a store.
+/// Keep this separate from the SQL journal until page commits are available.
+pub linear struct PageFile {
+    owner: std.os.Fd
+    data: std.os.Fd
+}
+
+priv fn page_file_args(path: str, identity: u64) fails { sql.Error } {
+    if identity == 0 || path.is_empty() || path.contains("\0") || path.ends_with("/") {
+        fail .Usage
+    }
+}
+
+priv fn lock_owner(owner: std.os.Fd) needs { std.sys.Fs } fails { sql.Error } {
+    if (try std.sys.Fs.lock(owner, .ExclusiveNonBlocking)) is .Err(reason) {
+        if reason.kind == .WouldBlock { fail .Busy }
+        fail .Connection
+    }
+}
+
+priv fn owner_stamp(identity: u64) -> std.bytes.Bytes {
+    let stamp = std.bytes.Bytes.with_capacity(16)
+    stamp.push_str("HCXLOCK1")
+    stamp.push_u64_le(identity)
+    move stamp
+}
+
+// Blood's write_at retries partial writes. Reject an incomplete success from
+// a custom filesystem and never move on to syncing a short page.
+priv fn write_exact_at(fd: std.os.Fd, offset: u64, bytes: [u8])
+    needs { std.sys.Fs } fails { sql.Error } {
+    let written = std.sys.Fs.write_at(fd, offset, bytes) ?? fail .Connection
+    if written != bytes.len() { fail .Connection }
+}
+
+priv fn sync_page_files(owner: std.os.Fd, data: std.os.Fd, path: str)
+    needs { std.sys.Fs } fails { sql.Error } {
+    std.sys.Fs.sync(owner, .Stable) ?? fail .Connection
+    std.sys.Fs.sync(data, .Stable) ?? fail .Connection
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path)) ?? fail .Connection
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? ".")) ?? fail .Connection
+}
+
+/// Reserve a new directory. Failed initialization leaves its files in place.
+pub fn PageFile.create(path: str, identity: u64) -> PageFile
+    needs { std.sys.Fs } fails { sql.Error } {
+    page_file_args(path, identity)?
+    std.sys.Fs.create_dir_mode(path, 448) ?? fail .Connection
+    let owner = std.sys.Fs.open("$path/owner.lock", .ReadWriteCreateNew) ?? fail .Connection
+    errdefer close_file(move owner)
+    lock_owner(owner)?
+    let data = std.sys.Fs.open("$path/data.hcp", .ReadWriteCreateNew) ?? fail .Connection
+    errdefer close_file(move data)
+    let stamp = owner_stamp(identity)
+    let header = encode_page(identity, 0, 1, [])?
+    write_exact_at(owner, 0, stamp.view_of())?
+    write_exact_at(data, page_offset(0)?, header.view_of())?
+    sync_page_files(owner, data, path)?
+    PageFile { owner: move owner, data: move data }
+}
+
+/// Never create, repair or truncate an existing store. For S01 an empty
+/// generation has one header and no allocated data pages.
+pub fn PageFile.open(path: str, identity: u64) -> PageFile
+    needs { std.sys.Fs } fails { sql.Error } {
+    page_file_args(path, identity)?
+    let owner = std.sys.Fs.open("$path/owner.lock", .ReadWriteNoFollow) ?? fail .Connection
+    errdefer close_file(move owner)
+    lock_owner(owner)?
+    if (std.sys.Fs.size(owner) ?? fail sql.Error.Connection) != 16 { fail .Decode }
+    let stamp = read_block(owner, 0, 16)?
+    let expected = owner_stamp(identity)
+    if !matching_start(stamp.view_of(), expected.view_of()) { fail .Decode }
+    let data = std.sys.Fs.open("$path/data.hcp", .ReadWriteNoFollow) ?? fail .Connection
+    errdefer close_file(move data)
+    if (std.sys.Fs.size(data) ?? fail sql.Error.Connection) != PAGE_SIZE { fail .Decode }
+    let header = read_block(data, page_offset(0)?, PAGE_SIZE)?
+    let _ = decode_page(header.view_of(), identity, 0, 1)?
+    // A prior creator could have failed on the last sync. Finish it only
+    // after validating the entire generation.
+    sync_page_files(owner, data, path)?
+    PageFile { owner: move owner, data: move data }
+}
+
+pub fn PageFile.close(move file: PageFile) needs { std.sys.Fs } {
+    let PageFile { owner, data } = move file
+    close_file(move data)
+    close_file(move owner)
+}
