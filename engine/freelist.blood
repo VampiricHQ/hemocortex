@@ -1,0 +1,61 @@
+namespace hemocortex
+
+// One private mutation batch, including its allocator. Aborting it does
+// not touch the committed cache, root, next page number or free list.
+priv struct TreeEdit {
+    meta: TreeMeta
+    pages: Vec<BatchItem> = []
+}
+
+priv fn edited_page(mut tree: PageTree, edit: TreeEdit, number: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { sql.Error } {
+    if !legal_link(number, edit.meta) { fail .Decode }
+    for page in edit.pages {
+        if page.number == number { return page.payload.clone() }
+    }
+    tree_page(mut tree, 0, number)?
+}
+
+priv fn stage_node(mut edit: TreeEdit, number: u64, move payload: Vec<u8>) fails { sql.Error } {
+    if !legal_link(number, edit.meta) { fail .Internal }
+    for i in 0..edit.pages.len() {
+        if edit.pages[i].number == number {
+            edit.pages[i].payload = move payload
+            return
+        }
+    }
+    if edit.pages.len() >= BATCH_PAGE_LIMIT - 1 { fail .Busy }
+    edit.pages.push(BatchItem { number, payload: move payload })
+}
+
+priv fn free_link(data: [u8], meta: TreeMeta) -> u64 fails { sql.Error } {
+    if data.len() != 16 || data[0..8] != b"HCXFREE1" { fail .Decode }
+    let next = std.bytes.load_u64_le(data, 8)
+    if next != 0 && !legal_link(next, meta) { fail .Decode }
+    next
+}
+
+priv fn retire_page(mut edit: TreeEdit, number: u64) fails { sql.Error } {
+    let body = std.bytes.Bytes.with_capacity(16)
+    body.push_str("HCXFREE1")
+    body.push_u64_le(edit.meta.free)
+    stage_node(mut edit, number, std.bytes.Bytes.into_vec(move body))?
+    edit.meta.free = number
+}
+
+priv fn allocate_page(mut tree: PageTree, mut edit: TreeEdit) -> u64
+    needs { std.sys.Fs } fails { sql.Error } {
+    // Readers can still point to the version before a page was retired.
+    if edit.meta.free != 0 && tree.journal.readers.is_empty() {
+        let id = edit.meta.free
+        let data = edited_page(mut tree, edit, id)?
+        let next = free_link(data, edit.meta)?
+        if next == id { fail .Decode }
+        edit.meta.free = next
+        return id
+    }
+    if edit.meta.next == PAGE_COUNT_LIMIT { fail .Busy }
+    let id = edit.meta.next
+    edit.meta.next += 1
+    id
+}

@@ -10,6 +10,8 @@ The native library and loopback server share one SQL parser, catalog, transactio
 
 All three example apps passed [HTTP and restart checks](spec/integration.md) with both Hemocortex modes, SQLite and PostgreSQL. In [368 simulated interruptions](spec/crash-evidence.md), every acknowledged match survived. A separate [4 KiB page store](spec/wal.md) supports atomic batches of up to 64 pages, [checkpoints](spec/format.md#checkpoint-generations) and pinned readers. See the [process crash matrix](spec/failure-matrix.md) and [session protocol](spec/protocol.md). SQL still uses the logical journal.
 
+The [ordered page tree](spec/ordered-tree.md) supports point lookups, range scans, atomic batches, page reuse and an independent consistency check. Its [crash tests](engine/tree_crash_tests.blood) cover root splits and retired-page reuse.
+
 ## Try a transaction
 
 On Linux x86-64 with Blood 0.0.24 and its native compiler, run from the repository root.

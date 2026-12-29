@@ -1,0 +1,69 @@
+namespace hemocortex
+
+@derive(Copy)
+pub struct TreeCheck {
+    nodes: u64 = 0
+    leaves: u64 = 0
+    entries: u64 = 0
+    free: u64 = 0
+}
+
+// Require global key order, exact high keys and the level at each pointer.
+// A live subtree cannot be visited twice because its first key would be
+// at or below the preceding high key. The stack is bounded by tree height.
+priv fn check_subtree(tree: PageTree, id: u64, level: u64, mut previous: Vec<u8>, mut counts: TreeCheck)
+    needs { std.sys.Fs } fails { sql.Error } {
+    if !legal_link(id, tree.meta) || counts.nodes >= tree.meta.next - 2 { fail .Decode }
+    let bytes = tree.journal.read(id)? ?? fail sql.Error.Decode
+    let node = parse_node(bytes.view_of(), tree.meta, level)?
+    counts.nodes += 1
+    if level == 0 { counts.leaves += 1 }
+    for e in node.entries {
+        if std.bytes.cmp(previous, e.key) != .Less { fail .Decode }
+        if level == 0 {
+            previous = e.key.clone()
+            counts.entries += 1
+        } else {
+            check_subtree(tree, e.child, level - 1, mut previous, mut counts)?
+            if previous != e.key { fail .Decode }
+        }
+    }
+}
+
+priv fn read_free(tree: PageTree, id: u64) -> u64 needs { std.sys.Fs } fails { sql.Error } {
+    if id == 0 { return 0 }
+    let bytes = tree.journal.read(id)? ?? fail sql.Error.Decode
+    free_link(bytes.view_of(), tree.meta)?
+}
+
+/// Traverse the authoritative journal without filling or trusting the cache.
+pub fn PageTree.check(tree: PageTree) -> TreeCheck needs { std.sys.Fs } fails { sql.Error } {
+    let header = tree.journal.read(1)? ?? fail sql.Error.Decode
+    if tree.journal.root() != 1 || parse_tree_header(header.view_of())? != tree.meta { fail .Decode }
+    let result = TreeCheck {}
+    if tree.meta.root != 0 {
+        let previous = Vec.new<u8>()
+        check_subtree(tree, tree.meta.root, tree.meta.height - 1, mut previous, mut result)?
+    }
+    if result.entries != tree.meta.count { fail .Decode }
+    // Free nodes have their own magic, precluding overlap with live nodes.
+    // A two-speed walk rejects cycles with constant auxiliary space.
+    let next = tree.meta.free
+    let fast = next
+    while next != 0 {
+        next = read_free(tree, next)?
+        fast = read_free(tree, read_free(tree, fast)?)?
+        if fast != 0 && fast == next { fail .Decode }
+        result.free += 1
+    }
+    if result.nodes + result.free != tree.meta.next - 2 { fail .Decode }
+    for key in tree.journal.offsets.keys() {
+        if key >= tree.meta.next { fail .Decode }
+    }
+    if tree.journal.image.count > 0 {
+        let (highest, _) = read_image_page(tree.journal.base.data, tree.journal.image.count,
+            tree.journal.identity, tree.journal.image.generation)?
+        if highest >= tree.meta.next { fail .Decode }
+    }
+    result
+}

@@ -1,0 +1,127 @@
+namespace hemocortex
+
+// A branch key is the inclusive high key of its child. Every non-root
+// node has at least one entry. Max leaf size is 8*(4+96+384)+16 = 3888.
+priv const KEY_MAX: u64 = 96
+priv const VALUE_MAX: u64 = 384
+priv const TREE_HEIGHT_MAX: u64 = 24
+priv const TREE_FANOUT_MAX: u64 = 8
+priv const TREE_CACHE_MAX: u64 = 256
+
+@derive(Copy, Eq)
+priv struct TreeMeta {
+    fanout: u64
+    root: u64 = 0
+    height: u64 = 0
+    next: u64 = 2
+    free: u64 = 0
+    count: u64 = 0
+}
+
+@derive(Eq)
+pub struct TreeEntry {
+    key: Vec<u8>
+    value: Vec<u8>
+}
+
+priv struct BranchEntry {
+    key: Vec<u8>
+    child: u64 = 0
+    value: Vec<u8> = []
+}
+
+priv struct TreeNode {
+    level: u64
+    entries: Vec<BranchEntry> = []
+}
+
+priv fn legal_link(id: u64, meta: TreeMeta) -> bool { id >= 2 && id < meta.next }
+
+priv fn tree_header(meta: TreeMeta) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(56)
+    bytes.push_str("HCXTREE1")
+    bytes.push_u64_le(meta.fanout)
+    bytes.push_u64_le(meta.root)
+    bytes.push_u64_le(meta.height)
+    bytes.push_u64_le(meta.next)
+    bytes.push_u64_le(meta.free)
+    bytes.push_u64_le(meta.count)
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn parse_tree_header(bytes: [u8]) -> TreeMeta fails { sql.Error } {
+    if bytes.len() != 56 || bytes[0..8] != b"HCXTREE1" { fail .Decode }
+    let meta = TreeMeta {
+        fanout: std.bytes.load_u64_le(bytes, 8),
+        root: std.bytes.load_u64_le(bytes, 16),
+        height: std.bytes.load_u64_le(bytes, 24),
+        next: std.bytes.load_u64_le(bytes, 32),
+        free: std.bytes.load_u64_le(bytes, 40),
+        count: std.bytes.load_u64_le(bytes, 48),
+    }
+    if meta.fanout < 3 || meta.fanout > TREE_FANOUT_MAX || meta.height > TREE_HEIGHT_MAX ||
+        meta.next < 2 || meta.next > PAGE_COUNT_LIMIT || meta.count > (meta.next - 2) * meta.fanout ||
+        (meta.count == 0) != (meta.root == 0) || (meta.height == 0) != (meta.root == 0) ||
+        (meta.root != 0 && !legal_link(meta.root, meta)) ||
+        (meta.free != 0 && !legal_link(meta.free, meta)) { fail .Decode }
+    meta
+}
+
+priv fn encode_node(node: TreeNode, meta: TreeMeta) -> Vec<u8> fails { sql.Error } {
+    if node.level >= TREE_HEIGHT_MAX || node.entries.is_empty() || node.entries.len() > meta.fanout { fail .Internal }
+    let out = std.bytes.Bytes.new()
+    out.push_str("HCXNODE1")
+    out.push_u32_le(node.level.to_u32())
+    out.push_u32_le(node.entries.len().to_u32())
+    for entry in node.entries {
+        if entry.key.is_empty() || entry.key.len() > KEY_MAX { fail .Usage }
+        out.push_u16_le(entry.key.len().to_u16())
+        out.push_bytes(entry.key)
+        if node.level == 0 {
+            if entry.value.len() > VALUE_MAX || entry.child != 0 { fail .Usage }
+            out.push_u16_le(entry.value.len().to_u16())
+            out.push_bytes(entry.value)
+        } else {
+            if !legal_link(entry.child, meta) || !entry.value.is_empty() { fail .Internal }
+            out.push_u64_le(entry.child)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_node(data: [u8], meta: TreeMeta, level: u64) -> TreeNode fails { sql.Error } {
+    if data.len() < 16 || data[0..8] != b"HCXNODE1" ||
+        std.bytes.load_u32_le(data, 8).to_u64() != level || level >= TREE_HEIGHT_MAX { fail .Decode }
+    let count = std.bytes.load_u32_le(data, 12).to_u64()
+    if count == 0 || count > meta.fanout { fail .Decode }
+    let node = TreeNode { level }
+    let input = std.bytes.Reader.new(data[16..data.len()])
+    for i in 0..count {
+        let size = input.u16_le() ?? fail sql.Error.Decode
+        if size == 0 || size.to_u64() > KEY_MAX { fail .Decode }
+        let key = (input.take(size.to_u64()) ?? fail sql.Error.Decode).to_vec()
+        if i != 0 && std.bytes.cmp(node.entries[i-1].key, key) != .Less { fail .Decode }
+        if level == 0 {
+            let n = input.u16_le() ?? fail sql.Error.Decode
+            if n.to_u64() > VALUE_MAX { fail .Decode }
+            let value = (input.take(n.to_u64()) ?? fail sql.Error.Decode).to_vec()
+            node.entries.push(BranchEntry { key, value })
+        } else {
+            let child = input.u64_le() ?? fail sql.Error.Decode
+            if !legal_link(child, meta) { fail .Decode }
+            node.entries.push(BranchEntry { key, child })
+        }
+    }
+    if !input.is_empty() { fail .Decode }
+    move node
+}
+
+priv fn lower_slot(node: TreeNode, key: [u8]) -> u64 {
+    let start = 0u64
+    let end = node.entries.len()
+    while start < end {
+        let mid = start + (end - start) / 2
+        if std.bytes.cmp(node.entries[mid].key, key) == .Less { start = mid + 1 } else { end = mid }
+    }
+    start
+}

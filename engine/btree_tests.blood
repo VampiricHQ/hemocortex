@@ -1,0 +1,123 @@
+namespace hemocortex
+
+priv fn tree_key(n: u64) -> Vec<u8> { [n.to_u8(), 0u8, 255u8] }
+
+priv fn compare_order(mut tree: PageTree, reference: [u64])
+    needs { std.sys.Fs, std.r#test.Asserts } fails { sql.Error } {
+    let actual = tree.range([], [], 4096)?
+    let index = 0u64
+    for key in 0..reference.len() {
+        if reference[key] == 0 { continue }
+        assert index < actual.len()
+        assert actual[index].key == tree_key(key)
+        assert actual[index].value == [reference[key].to_u8()]
+        index += 1
+    }
+    assert index == actual.len()
+    let report = tree.check()?
+    assert report.entries == index
+    assert report.nodes + report.free == tree.stats().allocated
+    assert tree.stats().cached <= tree.stats().limit
+}
+
+@timeout(ms: 120_000)
+test "S05 sorted, reversed and shuffled inserts survive every root change with a one-page cache" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        for order in ["sorted", "reverse", "shuffled"] {
+            let path = dir.join(order)?
+            let initial = PageTree.create(path, 42, 1, 3)?
+            PageTree.close(move initial)
+            let expected = Vec.filled<u64>(48, 0)
+            for n in 0u64..48 {
+                let key = if order == "sorted" { n } else if order == "reverse" { 47 - n } else { (n * 29 + 7) % 48 }
+                let tree = PageTree.open(path, 42, 1)?
+                defer PageTree.close(move tree)
+                compare_order(mut tree, expected)?
+                tree.put(tree_key(key), [(n + 1).to_u8()])?
+                expected[key] = n + 1
+                if n % 12 == 11 { tree.checkpoint()? }
+                compare_order(mut tree, expected)?
+            }
+            let tree = PageTree.open(path, 42, 1)?
+            defer PageTree.close(move tree)
+            let interval = tree.range(tree_key(7), tree_key(29), 4096)?
+            assert interval.len() == 22 && interval[0].key == tree_key(7) && interval[21].key == tree_key(28)
+            let limited = tree.range(tree_key(7), tree_key(29), 4)?
+            assert limited.len() == 4 && limited[3].key == tree_key(10)
+            assert tree.range(tree_key(29), tree_key(7), 1)?.is_empty()
+            assert tree.stats().height >= 4 && tree.stats().cached == 1 && tree.stats().evictions > 0
+            for n in 0u64..48 {
+                let key = (n * 31 + 5) % 48
+                tree.delete(tree_key(key))?
+                expected[key] = 0
+                assert tree.get(tree_key(key))? is .None
+                compare_order(mut tree, expected)?
+            }
+            let empty = tree.check()?
+            assert empty.free > 0 && empty.nodes == 0 && tree.stats().height == 0
+            tree.checkpoint()?
+            tree.put(b"after", b"reused")?
+            assert tree.check()?.free == empty.free - 1
+            assert tree.get(b"after")? == .Some(b"reused".to_vec())
+        }
+    }
+}
+
+test "S05 pinned pages are not reused until release, including across checkpoints" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let tree = PageTree.create("snap", 42, 2, 3)?
+        defer PageTree.close(move tree)
+        for k in 0u64..9 { tree.put(tree_key(k), b"old")? }
+        let snap = tree.pin()?
+        let initial = tree.stats().allocated
+        for k in 0u64..9 { tree.delete(tree_key(k))? }
+        assert tree.check()?.free == initial
+        tree.put(tree_key(4), b"new")?
+        assert tree.stats().allocated == initial + 1 && tree.check()?.free == initial
+        tree.checkpoint()?
+        assert tree.range([], [], 32, snap)?.len() == 9
+        assert tree.get(tree_key(4), snap)? == .Some(b"old".to_vec())
+        assert tree.get(tree_key(4))? == .Some(b"new".to_vec())
+        tree.release(snap)?
+        assert (try tree.get(tree_key(4), snap)) is .Err(.Transaction)
+        for k in 6u64..9 { tree.put(tree_key(k), b"again")? }
+        assert tree.stats().allocated == initial + 1 && tree.check()?.free < initial
+    }
+}
+
+test "S05 deterministic mixed edits agree with an independent ordered reference" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("generated")?
+        let tree = PageTree.create(path, 42, 2, 4)?
+        defer PageTree.close(move tree)
+        let reference = Vec.filled<u64>(80, 0)
+        let rng = 1731u64
+        for step in 0u64..500 {
+            rng = (rng * 48271) % 2147483647
+            let key = rng % 80
+            let encoded = tree_key(key)
+            if rng % 3 == 0 {
+                if reference[key] == 0 {
+                    assert (try tree.delete(encoded)) is .Err(.NotFound)
+                } else {
+                    tree.delete(encoded)?
+                    reference[key] = 0
+                }
+            } else {
+                let value = 1 + rng % 251
+                tree.put(encoded, [value.to_u8()])?
+                reference[key] = value
+            }
+            if step % 79 == 0 { tree.checkpoint()? }
+            if step % 11 == 0 { compare_order(mut tree, reference)? }
+            let observed = tree.get(encoded)?
+            if reference[key] == 0 { assert observed is .None }
+            else { assert observed == .Some([reference[key].to_u8()]) }
+        }
+        compare_order(mut tree, reference)?
+    }
+}

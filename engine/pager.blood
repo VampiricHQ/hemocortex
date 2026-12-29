@@ -1,0 +1,117 @@
+namespace hemocortex
+
+// Clean cache entries never own the durable version. Descent copies at most
+// one bounded node into each stack frame, so eviction cannot invalidate a
+// borrowed parent. Pins read from their own journal maps and bypass the cache.
+priv struct CachedNode {
+    number: u64
+    payload: Vec<u8>
+}
+
+pub struct TreeStats {
+    entries: u64
+    height: u64
+    allocated: u64
+    cached: u64
+    limit: u64
+    misses: u64
+    evictions: u64
+    sequence: u64
+    generation: u64
+}
+
+pub linear struct PageTree {
+    journal: PageJournal
+    meta: TreeMeta
+    limit: u64
+    cache: Vec<CachedNode> = []
+    misses: u64 = 0
+    evictions: u64 = 0
+}
+
+pub fn PageTree.create(path: str, identity: u64, cache_pages: u64 = 32, fanout: u64 = 8)
+    -> PageTree needs { std.sys.Fs } fails { sql.Error } {
+    if cache_pages == 0 || cache_pages > TREE_CACHE_MAX || fanout < 3 || fanout > TREE_FANOUT_MAX {
+        fail .Usage
+    }
+    let journal = PageJournal.create(path, identity)?
+    errdefer PageJournal.close(move journal)
+    let meta = TreeMeta { fanout }
+    let batch = PageBatch.new()
+    batch.put(1, tree_header(meta))?
+    journal.commit(batch, 1)?
+    PageTree { journal: move journal, meta, limit: cache_pages }
+}
+
+pub fn PageTree.open(path: str, identity: u64, cache_pages: u64 = 32)
+    -> PageTree needs { std.sys.Fs } fails { sql.Error } {
+    if cache_pages == 0 || cache_pages > TREE_CACHE_MAX { fail .Usage }
+    let journal = PageJournal.open(path, identity)?
+    errdefer PageJournal.close(move journal)
+    if journal.root() != 1 { fail .Decode }
+    let page = journal.read(1)? ?? fail sql.Error.Decode
+    let meta = parse_tree_header(page.view_of())?
+    PageTree { journal: move journal, meta, limit: cache_pages }
+}
+
+pub fn PageTree.close(move tree: PageTree) needs { std.sys.Fs } {
+    let PageTree { journal, .. } = move tree
+    PageJournal.close(move journal)
+}
+
+pub fn PageTree.stats(tree: PageTree) -> TreeStats {
+    TreeStats { entries: tree.meta.count, height: tree.meta.height, allocated: tree.meta.next - 2,
+        cached: tree.cache.len(), limit: tree.limit, misses: tree.misses, evictions: tree.evictions,
+        sequence: tree.journal.sequence(), generation: tree.journal.generation() }
+}
+
+pub fn PageTree.checkpoint(mut tree: PageTree) needs { std.sys.Fs } fails { sql.Error } {
+    tree.journal.checkpoint()?
+}
+
+pub fn PageTree.pin(mut tree: PageTree) -> u64 fails { sql.Error } { tree.journal.pin()? }
+
+pub fn PageTree.release(mut tree: PageTree, token: u64) needs { std.sys.Fs } fails { sql.Error } {
+    tree.journal.release(token)?
+}
+
+priv fn view_meta(tree: PageTree, token: u64) -> TreeMeta needs { std.sys.Fs } fails { sql.Error } {
+    if tree.journal.poisoned { fail .Connection }
+    if token == 0 { return tree.meta }
+    let bytes = tree.journal.read_pinned(token, 1)? ?? fail sql.Error.Decode
+    parse_tree_header(bytes.view_of())?
+}
+
+priv fn tree_page(mut tree: PageTree, token: u64, number: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { sql.Error } {
+    if tree.journal.poisoned { fail .Connection }
+    if token != 0 {
+        let bytes = tree.journal.read_pinned(token, number)? ?? fail sql.Error.Decode
+        return std.bytes.Bytes.into_vec(move bytes)
+    }
+    for i in 0..tree.cache.len() {
+        if tree.cache[i].number == number {
+            let hit = tree.cache.remove(i) ?? fail sql.Error.Internal
+            tree.cache.push(move hit)
+            return tree.cache[tree.cache.len() - 1].payload.clone()
+        }
+    }
+    tree.misses += 1
+    let bytes = tree.journal.read(number)? ?? fail sql.Error.Decode
+    if tree.cache.len() == tree.limit {
+        let _ = tree.cache.remove(0) ?? fail sql.Error.Internal
+        tree.evictions += 1
+    }
+    let payload = std.bytes.Bytes.into_vec(move bytes)
+    tree.cache.push(CachedNode { number, payload: payload.clone() })
+    move payload
+}
+
+priv fn drop_cached(mut tree: PageTree, number: u64) fails { sql.Error } {
+    for i in 0..tree.cache.len() {
+        if tree.cache[i].number == number {
+            let _ = tree.cache.remove(i) ?? fail sql.Error.Internal
+            return
+        }
+    }
+}

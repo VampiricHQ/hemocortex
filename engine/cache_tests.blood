@@ -1,0 +1,94 @@
+namespace hemocortex
+
+test "S05 a rejected batch leaves every node, root, allocator and cached lookup unchanged" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let tree = PageTree.create("reject", 17, 2, 3)?
+        defer PageTree.close(move tree)
+        tree.apply([
+            .Put { key: [0], value: [] },
+            .Put { key: [0, 0], value: [1] },
+            .Put { key: [255], value: [9] },
+        ])?
+        let before = tree.range([], [], 99)?
+        assert before.len() == 3 && before[0].key == [0u8] && before[1].key == [0u8, 0]
+        let seq = tree.stats().sequence
+        let rejected = try tree.apply([
+            .Put { key: [4], value: [3] },
+            .Delete([0]),
+            .Delete([20]),
+        ])
+        assert rejected is .Err(.NotFound)
+        assert tree.range([], [], 99)? == before && tree.stats().sequence == seq
+        assert tree.stats().allocated == 1
+        let changes = Vec.new<TreeMutation>()
+        for n in 1u64..231 { changes.push(.Put { key: [n.to_u8()], value: [17] }) }
+        assert (try tree.apply(changes)) is .Err(.Busy)
+        assert tree.range([], [], 99)? == before && tree.stats().sequence == seq
+        assert tree.check()?.nodes == 1
+        tree.apply([.Put { key: [4], value: [3] }, .Delete([0]), .Put { key: [5], value: [2] }])?
+        assert tree.check()?.entries == 4 && tree.stats().sequence == seq + 1
+        assert tree.get([0])? is .None
+        assert tree.get([4])? == .Some([3u8])
+    }
+}
+
+test "S05 binary key bounds, leaf capacity and snapshot admission are explicit" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let tree = PageTree.create("bounds", 17, 1)?
+        defer PageTree.close(move tree)
+        let full = Vec.filled<u8>(384, 171)
+        for n in 0u64..8 { tree.put(Vec.filled<u8>(96, n.to_u8()), full)? }
+        assert tree.check()?.nodes == 1
+        assert tree.get(Vec.filled<u8>(96, 2))? == .Some(full)
+        assert (try tree.put([], [])) is .Err(.Usage)
+        assert (try tree.put(Vec.filled<u8>(97, 2), [])) is .Err(.Usage)
+        assert (try tree.put([8], Vec.filled<u8>(385, 0))) is .Err(.Usage)
+        assert (try tree.range([], [], 4097)) is .Err(.Usage)
+        let tokens = Vec.new<u64>()
+        for _ in 0..PAGE_READER_LIMIT { tokens.push(tree.pin()?) }
+        assert (try tree.pin()) is .Err(.Busy)
+        tree.put([8], [2])?
+        for token in tokens {
+            assert tree.get([8], token)? is .None
+            tree.release(token)?
+        }
+        assert tree.check()?.nodes == 3 && tree.stats().cached <= 1
+    }
+}
+
+priv fn inject_node(mut tree: PageTree, number: u64, data: [u8])
+    needs { std.sys.Fs } fails { sql.Error } {
+    let batch = PageBatch.new()
+    batch.put(1, tree_header(tree.meta))?
+    batch.put(number, data)?
+    tree.journal.commit(batch, 1)?
+}
+
+test "S05 the consistency walk rejects shared children, wrong high keys and cycles despite valid page checksums" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let tree = PageTree.create("check", 17, 4, 3)?
+        defer PageTree.close(move tree)
+        for k in 0u64..4 { tree.put([k.to_u8()], [1])? }
+        assert tree.check()?.nodes == 3
+        let root = tree.meta.root
+        let raw = tree.journal.read(root)? ?? fail sql.Error.Decode
+        let parent = parse_node(raw.view_of(), tree.meta, 1)?
+        let second = parent.entries[1].child
+        parent.entries[1].child = parent.entries[0].child
+        inject_node(mut tree, root, encode_node(parent, tree.meta)?)?
+        assert (try tree.check()) is .Err(.Decode)
+        parent.entries[1].child = second
+        parent.entries[1].key = [9]
+        inject_node(mut tree, root, encode_node(parent, tree.meta)?)?
+        assert (try tree.check()) is .Err(.Decode)
+        inject_node(mut tree, root, raw.view_of())?
+        assert tree.check()?.entries == 4
+        for k in 0u64..4 { tree.delete([k.to_u8()])? }
+        assert tree.check()?.free == 3
+        let cycle = std.bytes.Bytes.new()
+        cycle.push_str("HCXFREE1")
+        cycle.push_u64_le(tree.meta.free)
+        inject_node(mut tree, tree.meta.free, cycle.view_of())?
+        assert (try tree.check()) is .Err(.Decode)
+    }
+}
