@@ -76,6 +76,16 @@ test "release server shares durable commits, scopes handles and rolls back disco
         assert identity.pid == child.pid() && identity.version == hemocortex.version()
         bad_version(port)?
         fill_listener(port)?
+        {
+            let reader = hc_client.Connection.open_read_only(port)?
+            defer hc_client.Connection.close(move reader)
+            assert (try reader.exec_script("DELETE FROM entries")) == .Err(.Usage)
+            assert (try reader.begin(.Immediate)) == .Err(.Usage)
+            let read = reader.begin(.ReadOnly)?
+            let result = reader.run(.In(read), .Query, "SELECT id FROM entries", [])?
+            assert result == (.Rows { rows: .{ columns: ["id"], items: [] } })
+            reader.commit(read)?
+        }
 
         // A peer blocked in its first header cannot block a second peer.
         let slow = std.sys.Net.connect(hc_client.wire.loopback(port), .Some(.{ sec: 1, nsec: 0 }))?
@@ -129,10 +139,14 @@ test "release server shares durable commits, scopes handles and rolls back disco
         let again = ready(mut restarted)?
         provide { hc_client.Open(again) } {
             assert count_entries()? == before + 2
-            let id = sql.Db.begin(.Immediate)?
+            let session = hemocortex.Session.open(false)
+            defer hemocortex.Session.dispose(move session)
+            let id = session.begin(.Immediate)?
             insert_entry(id, 8)?
             std.sys.Process.kill(restarted.pid().to_u64(), std.sys.SIGKILL)?
             assert restarted.wait_within(3_000_000_000)? is .Some(.Signal { number: 9 })
+            assert session.commit(id) == (.Unknown { tx: id })
+            assert session.is_closed()
         }
         provide { hemocortex.Open(path) } {
             assert count_entries()? == before + 2

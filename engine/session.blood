@@ -1,0 +1,99 @@
+namespace hemocortex
+
+/// The transaction number identifies this attempt within the owning store.
+/// Unknown requires fresh authoritative evidence before retrying any writes.
+@derive(Copy, Eq, Show)
+pub enum CommitOutcome {
+    Committed,
+    Rejected(sql.Error),
+    Unknown { tx: u64 }
+}
+
+/// One caller on one live sql.Db provider. Keep the provider and task fixed
+/// from open through close. Handles are scoped even on a multiplexed task.
+pub linear struct Session {
+    current: Option<u64> = .None,
+    read_only: bool,
+    closed: bool = false
+}
+
+pub fn Session.open(read_only: bool) -> Session {
+    Session { read_only }
+}
+
+pub fn Session.active(session: Session) -> Option<u64> { session.current }
+
+pub fn Session.is_closed(session: Session) -> bool { session.closed }
+
+priv fn require_scope(session: Session, tx: Option<u64>) fails { sql.Error } {
+    if session.closed { fail .Connection }
+    if session.current != tx { fail .Transaction }
+}
+
+pub fn Session.begin(mut session: Session, mode: sql.TxMode) -> u64 needs { sql.Db } fails { sql.Error } {
+    require_scope(session, .None)?
+    if session.read_only && mode != .ReadOnly { fail .Usage }
+    let id = sql.Db.begin(mode)?
+    session.current = .Some(id)
+    id
+}
+
+/// Also used before opening a temporary write to preflight a RETURNING frame.
+pub fn Session.validate_run(session: Session, tx: sql.TxScope, kind: sql.BatchKind) fails { sql.Error } {
+    require_scope(session, match tx { .In(id) => .Some(id), .Auto => .None })?
+    if session.read_only && kind != .Query { fail .Usage }
+}
+
+pub fn Session.run(session: Session, tx: sql.TxScope, kind: sql.BatchKind, statement: str, params: [sql.Val])
+    -> sql.BatchOut needs { sql.Db } fails { sql.Error } {
+    session.validate_run(tx, kind)?
+    sql.Db.run(tx, kind, statement, params, 0)?
+}
+
+pub fn Session.exec_script(session: Session, script: str) needs { sql.Db } fails { sql.Error } {
+    require_scope(session, .None)?
+    if session.read_only { fail .Usage }
+    sql.Db.exec_script(script)?
+}
+
+pub fn Session.savepoint(session: Session, id: u64, op: sql.SavepointOp, seq: u64)
+    needs { sql.Db } fails { sql.Error } {
+    require_scope(session, .Some(id))?
+    sql.Db.run_savepoint(id, op, seq)?
+}
+
+pub fn Session.rollback(mut session: Session, id: u64) needs { sql.Db } fails { sql.Error } {
+    require_scope(session, .Some(id))?
+    sql.Db.rollback(id)?
+    session.current = .None
+}
+
+pub fn Session.commit(mut session: Session, id: u64) -> CommitOutcome needs { sql.Db } {
+    if (try require_scope(session, .Some(id))) is .Err(e) { return .Rejected(e) }
+    match try sql.Db.commit(id) {
+        .Ok(_) => { session.current = .None; .Committed },
+        .Err(e) if e is .Connection | .Timeout | .Decode | .Internal => {
+            // The owner may have published before failing. No more commands
+            // can run on this session. Cleanup cannot settle the outcome.
+            session.closed = true
+            .Unknown { tx: id }
+        },
+        .Err(e) => .Rejected(e)
+    }
+}
+
+/// Best-effort rollback is also safe after losing an acknowledgement.
+/// A failed transport disposes of its own outstanding transaction on EOF.
+pub fn Session.close(mut session: Session) needs { sql.Db } fails { sql.Error } {
+    session.closed = true
+    if session.current is .Some(id) {
+        session.current = .None
+        sql.Db.rollback(id)?
+    }
+}
+
+/// Register with defer at open so an early return cannot strand a writer.
+pub fn Session.dispose(move session: Session) needs { sql.Db } {
+    session.close() ?? ()
+    let Session { .. } = move session
+}

@@ -1,0 +1,214 @@
+namespace hc_server
+
+// The recorder substitutes only the byte stream. Requests reach the real
+// dispatcher and engine. Losing a reply happens after the server encoded it.
+priv linear struct Recording {
+    peer: State = State {},
+    requests: Vec<std.bytes.Bytes> = [],
+    lose_commit: bool = false,
+    disconnected: bool = false
+}
+
+priv fn release_recording(move r: Recording) needs { sql.Db } {
+    let Recording { peer, .. } = move r
+    release_state(move peer)
+}
+
+priv fn record(log: std.sync.Mutex<Recording>, cmd: hc_client.wire.Command) -> hc_client.wire.Reply
+    needs { sql.Db, std.sys.Process, std.sys.Clock } fails { sql.Error } {
+    let answer: Result<hc_client.wire.Reply, sql.Error> = log.with { mut r => try {
+        if r.disconnected { fail sql.Error.Connection }
+        let id = r.requests.len() + 1
+        let request = hc_client.wire.request(id, cmd)?
+        let decoded = hc_client.wire.decode_request(request, id)?
+        r.requests.push(move request)
+        let response = try { dispatch(mut r.peer, decoded)? } catch { e => hc_client.wire.Reply.Error(e) }
+        let frame = hc_client.wire.reply(id, response)?
+        if cmd is .Commit(_) && r.lose_commit && response is .Done {
+            r.disconnected = true
+            fail sql.Error.Connection
+        }
+        let value = hc_client.wire.decode_reply(frame, id)?
+        if value is .Error(e) { fail e }
+        move value
+    } }
+    answer?
+}
+
+priv layer Recorded(log: std.sync.Mutex<Recording>): sql.Db
+    needs { sql.Db, std.sys.Process, std.sys.Clock } {
+    fn dialect() -> sql.Dialect { .Postgres }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        let .Began(id) = record(log, .Begin(mode))? else { fail sql.Error.Decode }
+        id
+    }
+    fn exec_script(s: str) fails { sql.Error } { let _ = record(log, .Script(s.clone()))? }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64)
+        -> sql.BatchOut fails { sql.Error } {
+        let .Output(out) = record(log, .Run { tx, kind, statement: s.clone(), params: params.to_vec() })?
+            else { fail sql.Error.Decode }
+        out
+    }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        let _ = record(log, .Savepoint { tx: tx_id, op, seq })?
+    }
+    fn commit(tx_id: u64) fails { sql.Error } { let _ = record(log, .Commit(tx_id))? }
+    fn rollback(tx_id: u64) fails { sql.Error } { let _ = record(log, .Rollback(tx_id))? }
+}
+
+priv const MEMBERS: str = "CREATE TABLE members (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)"
+priv const ADD_MEMBER: str = "INSERT INTO members (id, name) VALUES ($$1, $$2)"
+
+// Both paths check the same expected state and response at each boundary.
+priv fn session_trace() needs { sql.Db } fails { sql.Error } {
+    let s = hemocortex.Session.open(false)
+    defer hemocortex.Session.dispose(move s)
+    assert !s.is_closed() && s.active() == .None
+    s.exec_script(MEMBERS)?
+    assert s.active() == .None
+    let a = s.begin(.Immediate)?
+    assert s.active() == .Some(a)
+    assert (try s.begin(.Deferred)) == .Err(.Transaction) && s.active() == .Some(a)
+    assert (try s.run(.Auto, .Query, "SELECT * FROM members", [])) == .Err(.Transaction) && s.active() == .Some(a)
+    assert (try s.exec_script("DELETE FROM members")) == .Err(.Transaction) && s.active() == .Some(a)
+    let inserted = s.run(.In(a), .Exec, ADD_MEMBER, [.Int(11), .Text("Mira's $$1")])?
+    assert inserted == (.Exec { changes: 1 }) && s.active() == .Some(a)
+    let duplicate = try s.run(.In(a), .Exec, ADD_MEMBER, [.Int(22), .Text("Mira's $$1")])
+    assert duplicate == .Err(.UniqueViolation) && s.active() == .Some(a)
+    s.savepoint(a, .Save, 1)?
+    assert s.active() == .Some(a)
+    assert s.run(.In(a), .Exec, ADD_MEMBER, [.Int(22), .Text("Sol")])? == (.Exec { changes: 1 })
+    assert s.active() == .Some(a)
+    s.savepoint(a, .Rollback, 1)?
+    assert s.active() == .Some(a)
+    s.savepoint(a, .Release, 1)?
+    assert s.active() == .Some(a)
+    assert s.commit(a) == .Committed && s.active() == .None
+    assert s.commit(a) == .Rejected(.Transaction) && s.active() == .None
+    let b = s.begin(.ReadOnly)?
+    assert b != a && s.active() == .Some(b)
+    assert (try s.rollback(a)) == .Err(.Transaction) && s.active() == .Some(b)
+    assert (try s.run(.In(b), .Exec, "DELETE FROM members", [])) == .Err(.Usage) && s.active() == .Some(b)
+    let rows = s.run(.In(b), .Query, "SELECT id, name FROM members", [])?
+    assert rows == (.Rows { rows: .{ columns: ["id", "name"], items: [.{ vals: [.Int(11), .Text("Mira's $$1")] }] } })
+    assert s.active() == .Some(b)
+    s.rollback(b)?
+    assert s.active() == .None
+    let c = s.begin(.Immediate)?
+    assert s.active() == .Some(c)
+    let _ = s.run(.In(c), .Exec, "DELETE FROM members", [])?
+    assert s.active() == .Some(c)
+    s.close()?
+    assert s.is_closed() && s.active() == .None
+    assert (try s.begin(.Deferred)) == .Err(.Connection) && s.is_closed()
+}
+
+priv fn recorded_trace(log: std.sync.Mutex<Recording>, lose: bool)
+    needs { sql.Db, std.sys.Process, std.sys.Clock } fails { sql.Error } {
+    let _ = record(log, .Hello)?
+    provide { Recorded(log) } {
+        if lose {
+            let s = hemocortex.Session.open(false)
+            defer hemocortex.Session.dispose(move s)
+            s.exec_script(MEMBERS)?
+            let tx = s.begin(.Immediate)?
+            let _ = s.run(.In(tx), .Exec, ADD_MEMBER, [.Int(22), .Text("Sol")])?
+            assert s.commit(tx) == (.Unknown { tx })
+            assert s.is_closed() && s.commit(tx) == .Rejected(.Connection)
+            let _ = try s.close()
+        } else { session_trace()? }
+    }
+    if !lose { let _ = record(log, .Close)? }
+}
+
+test "N01 local and recorded sessions agree after each step and close releases the writer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        for name in ["local.hcx", "recorded.hcx"] {
+            let path = dir.join(name)?
+            provide { hemocortex.Open(path) } {
+                if name == "local.hcx" { session_trace()? }
+                else {
+                    let log = std.sync.Mutex.new(Recording {})
+                    let result = try recorded_trace(log, false)
+                    let recording = std.sync.Mutex.into_inner(move log)
+                    defer release_recording(move recording)
+                    result?
+                    assert recording.peer.session.is_closed() && recording.requests.len() > 10
+                }
+                let tx = sql.Db.begin(.Immediate)?
+                sql.Db.rollback(tx)?
+                assert sql"SELECT COUNT(*) FROM members".scalar<i64>()? == 1
+            }
+        }
+    }
+}
+
+test "N01 a lost commit reply is unknown and never replayed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("uncertain.hcx")?
+        provide { hemocortex.Open(path) } {
+            let log = std.sync.Mutex.new(Recording { lose_commit: true })
+            let result = try recorded_trace(log, true)
+            let recording = std.sync.Mutex.into_inner(move log)
+            defer release_recording(move recording)
+            result?
+            assert recording.disconnected && recording.peer.session.active() == .None
+            assert recording.requests.len() == 5
+            assert hc_client.wire.decode_request(recording.requests[4], 5)? is .Commit(_)
+        }
+        provide { hemocortex.Open(path) } {
+            assert sql"SELECT COUNT(*) FROM members WHERE id = 22".scalar<i64>()? == 1
+        }
+    }
+}
+
+// Bypass the client guard so the server must reject forged or stale handles
+// on its own. Both peers share one task and the same recovered store.
+priv fn peer_trace(owner: std.sync.Mutex<Recording>, reader: std.sync.Mutex<Recording>)
+    needs { sql.Db, std.sys.Process, std.sys.Clock } fails { sql.Error } {
+    let _ = record(owner, .Hello)?
+    let _ = record(reader, .HelloReadOnly)?
+    let _ = record(owner, .Script(MEMBERS))?
+    let .Began(writer) = record(owner, .Begin(.Immediate))? else { fail sql.Error.Decode }
+    assert (try record(owner, .Begin(.ReadOnly))) == .Err(.Transaction)
+    assert (try record(reader, .Commit(writer))) == .Err(.Transaction)
+    assert (try record(reader, .Rollback(writer))) == .Err(.Transaction)
+    assert (try record(reader, .Savepoint { tx: writer, op: .Save, seq: 5 })) == .Err(.Transaction)
+    assert (try record(reader, .Run { tx: .In(writer), kind: .Query, statement: "SELECT * FROM members", params: [] })) == .Err(.Transaction)
+    assert (try record(reader, .Begin(.Deferred))) == .Err(.Usage)
+    assert (try record(reader, .Script("DELETE FROM members"))) == .Err(.Usage)
+    assert (try record(reader, .Run { tx: .Auto, kind: .Exec, statement: "DELETE FROM members", params: [] })) == .Err(.Usage)
+    assert (try record(reader, .Run { tx: .Auto, kind: .Query, statement: "DELETE FROM members", params: [] })) == .Err(.Usage)
+    assert (try record(reader, .Run { tx: .Auto, kind: .Returning, statement: "DELETE FROM members RETURNING id", params: [] })) == .Err(.Usage)
+    let .Began(snapshot) = record(reader, .Begin(.ReadOnly))? else { fail sql.Error.Decode }
+    assert (try record(reader, .Rollback(writer))) == .Err(.Transaction)
+    assert (try record(reader, .Run { tx: .In(snapshot), kind: .Exec, statement: "DELETE FROM members", params: [] })) == .Err(.Usage)
+    let reply = record(reader, .Run { tx: .In(snapshot), kind: .Query, statement: "SELECT id FROM members", params: [] })?
+    assert reply == .Output(.Rows { rows: .{ columns: ["id"], items: [] } })
+    assert record(reader, .Rollback(snapshot))? == .Done
+    assert (try record(reader, .Commit(snapshot))) == .Err(.Transaction)
+    assert record(reader, .Close)? == .Done
+    assert (try sql.Db.begin(.Immediate)) == .Err(.Busy)
+    assert record(owner, .Close)? == .Done
+    let tx = sql.Db.begin(.Immediate)?
+    sql.Db.rollback(tx)?
+}
+
+test "N01 a read-only peer cannot write or borrow another peer's transaction" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("peers.hcx")?
+        provide { hemocortex.Open(path) } {
+            let owner = std.sync.Mutex.new(Recording {})
+            let reader = std.sync.Mutex.new(Recording {})
+            defer release_recording(std.sync.Mutex.into_inner(move owner))
+            defer release_recording(std.sync.Mutex.into_inner(move reader))
+            peer_trace(owner, reader)?
+        }
+    }
+}

@@ -7,6 +7,7 @@ pub struct Identity {
 
 priv linear struct Session {
     fd: std.os.Fd,
+    read_only: bool,
     next: u64 = 1,
     broken: bool = false,
     last: u64 = 0,
@@ -77,16 +78,16 @@ priv fn call(mut session: Session, frame: std.bytes.Bytes, committing: bool) -> 
     }
 }
 
-priv fn open_socket(port: u16) -> Session needs { std.sys.Net } fails { sql.Error } {
+priv fn open_socket(port: u16, read_only: bool) -> Session needs { std.sys.Net } fails { sql.Error } {
     let timeout = std.os.Timespec { sec: 3, nsec: 0 }
     let fd = std.sys.Net.connect(wire.loopback(port), .Some(timeout)) ?? fail sql.Error.Connection
     errdefer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true) ?? fail sql.Error.Connection
-    Session { fd: move fd }
+    Session { fd: move fd, read_only }
 }
 
 priv fn greet(mut session: Session) -> Identity needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
-    let frame = wire.request(session.next, .Hello)?
+    let frame = wire.request(session.next, if session.read_only { .HelloReadOnly } else { .Hello })?
     let .Hello { version, pid } = call(mut session, frame, false)? else { fail .Decode }
     Identity { version, pid }
 }
@@ -103,7 +104,7 @@ priv fn dispose(move session: Session) needs { std.sys.Net, std.sys.Poll, std.sy
 
 /// Read the version and owner PID from a fresh, handshaken session.
 pub fn identity(port: u16) -> Identity needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
-    let session = open_socket(port)?
+    let session = open_socket(port, false)?
     defer dispose(move session)
     greet(mut session)?
 }
@@ -115,7 +116,15 @@ pub linear struct Connection {
 }
 
 pub fn Connection.open(port: u16) -> Connection needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
-    let session = open_socket(port)?
+    connect(port, false)?
+}
+
+pub fn Connection.open_read_only(port: u16) -> Connection needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    connect(port, true)?
+}
+
+priv fn connect(port: u16, read_only: bool) -> Connection needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let session = open_socket(port, read_only)?
     errdefer dispose(move session)
     let _ = greet(mut session)?
     Connection { port, lock: std.sync.Mutex.new(move session) }
@@ -131,7 +140,7 @@ pub fn Connection.close(move conn: Connection) needs { std.sys.Net, std.sys.Poll
 priv fn refresh(mut session: Session, port: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
     if session.broken { fail .Connection }
     if session.active is .Some(_) || std.sys.Clock.now() - session.last < 30_000_000_000 { return }
-    let replacement = open_socket(port)?
+    let replacement = open_socket(port, session.read_only)?
     errdefer dispose(move replacement)
     let _ = greet(mut replacement)?
     let old = std.mem.replace(mut session, move replacement)

@@ -1,59 +1,41 @@
 namespace hc_server
 
-@derive(Copy)
-priv struct State {
-    active: Option<u64> = .None,
+priv linear struct State {
+    session: hemocortex.Session = hemocortex.Session.open(false),
     expires: u64 = 0
 }
 
-priv fn require_tx(state: State, id: u64) fails { sql.Error } {
-    if state.active != .Some(id) { fail .Transaction }
+priv fn release_state(move state: State) needs { sql.Db } {
+    let State { session, .. } = move state
+    hemocortex.Session.dispose(move session)
 }
 
-priv fn rollback(mut state: State) needs { sql.Db } fails { sql.Error } {
-    if state.active is .Some(id) {
-        sql.Db.rollback(id)?
-        state.active = .None
-    }
-}
-
-// All requests use one recovered database. Only IDs issued to this peer
-// can reach the engine, even though all peers run on the same task.
+// The connection admits exactly one greeting before dispatching SQL.
 priv fn dispatch(mut state: State, cmd: hc_client.wire.Command) -> hc_client.wire.Reply
     needs { sql.Db, std.sys.Clock, std.sys.Process } fails { sql.Error } {
     match cmd {
-        .Hello => .Hello { version: hemocortex.version(), pid: std.sys.Process.pid() },
-        .Close => { rollback(mut state)?; .Done },
+        .Hello | .HelloReadOnly => {
+            let old = std.mem.replace(mut state.session, hemocortex.Session.open(cmd is .HelloReadOnly))
+            hemocortex.Session.dispose(move old)
+            .Hello { version: hemocortex.version(), pid: std.sys.Process.pid() }
+        },
+        .Close => { state.session.close()?; .Done },
         .Begin(mode) => {
-            if state.active is .Some(_) { fail .Transaction }
-            let id = sql.Db.begin(mode)?
-            state.active = .Some(id)
+            let id = state.session.begin(mode)?
             state.expires = std.sys.Clock.now() + 60_000_000_000
             .Began(id)
         },
-        .Commit(id) => {
-            require_tx(state, id)?
-            sql.Db.commit(id)?
-            state.active = .None
-            .Done
+        .Commit(id) => match state.session.commit(id) {
+            .Committed => .Done,
+            .Rejected(e) => fail e,
+            .Unknown { .. } => fail .Connection
         },
-        .Rollback(id) => { require_tx(state, id)?; rollback(mut state)?; .Done },
-        .Savepoint { tx, op, seq } => {
-            require_tx(state, tx)?
-            sql.Db.run_savepoint(tx, op, seq)?
-            .Done
-        },
-        .Script(s) => {
-            if state.active is .Some(_) { fail .Transaction }
-            sql.Db.exec_script(s)?
-            .Done
-        },
+        .Rollback(id) => { state.session.rollback(id)?; .Done },
+        .Savepoint { tx, op, seq } => { state.session.savepoint(tx, op, seq)?; .Done },
+        .Script(s) => { state.session.exec_script(s)?; .Done },
         .Run { tx, kind, statement, params } => {
-            match tx {
-                .In(id) => require_tx(state, id)?,
-                .Auto => { if state.active is .Some(_) { fail .Transaction } }
-            }
             if tx == .Auto && kind == .Returning {
+                state.session.validate_run(tx, kind)?
                 // A returning autocommit must fit on the wire before it
                 // becomes durable. The request ID always occupies 8 bytes.
                 return sql.tx_write(|mut handle: sql.Tx| -> hc_client.wire.Reply {
@@ -63,7 +45,7 @@ priv fn dispatch(mut state: State, cmd: hc_client.wire.Command) -> hc_client.wir
                     move reply
                 })?
             }
-            .Output(sql.Db.run(tx, kind, statement, params.view_of(), 0)?)
+            .Output(state.session.run(tx, kind, statement, params.view_of())?)
         }
     }
 }

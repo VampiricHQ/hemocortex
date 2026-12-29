@@ -1,0 +1,33 @@
+namespace hemocortex
+
+test "N01 a known write conflict preserves the owner's handle for rollback" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("conflict.hcx")?
+        provide { Open(path) } {
+            let a = Session.open(false)
+            defer Session.dispose(move a)
+            let b = Session.open(false)
+            defer Session.dispose(move b)
+            let reader = Session.open(true)
+            defer Session.dispose(move reader)
+            a.exec_script("CREATE TABLE likes (id INTEGER PRIMARY KEY)")?
+            assert (try reader.begin(.Immediate)) == .Err(.Usage)
+            assert (try reader.exec_script("DELETE FROM likes")) == .Err(.Usage)
+            let stale = a.begin(.Deferred)?
+            let winner = b.begin(.Deferred)?
+            assert a.commit(winner) == .Rejected(.Transaction)
+            assert (try b.rollback(stale)) == .Err(.Transaction)
+            let _ = a.run(.In(stale), .Exec, "INSERT INTO likes (id) VALUES (11)", [])?
+            let _ = b.run(.In(winner), .Exec, "INSERT INTO likes (id) VALUES (22)", [])?
+            assert b.commit(winner) == .Committed
+            assert a.commit(stale) == .Rejected(.Busy)
+            assert a.active() == .Some(stale) && !a.is_closed()
+            a.rollback(stale)?
+            assert a.active() == .None
+            let result = reader.run(.Auto, .Query, "SELECT id FROM likes", [])?
+            assert result == (.Rows { rows: .{ columns: ["id"], items: [.{ vals: [.Int(22)] }] } })
+        }
+    }
+}
