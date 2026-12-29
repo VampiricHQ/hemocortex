@@ -1,0 +1,85 @@
+namespace hemocortex
+
+// Parse independently of the live catalog. Scalar expressions use postfix
+// steps. Parameter slots supply typed leaves, never fragments of SQL text.
+priv enum HcStatement {
+    Select(HcSelect),
+    CreateTable { table: HcTable, optional: bool },
+    CreateIndex { index: HcIndex, optional: bool },
+    AddColumn(HcTable),
+    Insert(HcInsert),
+    Update(HcChange),
+    Delete(HcChange),
+}
+
+priv fn hc_statement(mut p: HcParser, kind: sql.BatchKind, params: [sql.Val]) -> HcStatement fails { sql.Error } {
+    if hc_take(mut p, "select") {
+        if kind != .Query { fail .Usage }
+        return .Select(hc_parse_select(mut p, params)?)
+    }
+    if hc_at(p, "create") || hc_at(p, "alter") {
+        if kind != .Exec || !params.is_empty() { fail .Usage }
+        if hc_take(mut p, "create") { return hc_parse_create(mut p)? }
+        hc_need(mut p, "alter")?
+        return hc_parse_alter(mut p)?
+    }
+    if !hc_at(p, "insert") && !hc_at(p, "update") && !hc_at(p, "delete") { fail hc_syntax(p) }
+    if kind == .Query { fail .Usage }
+    if hc_take(mut p, "insert") { return .Insert(hc_parse_insert(mut p, params, kind)?) }
+    if hc_take(mut p, "update") { return .Update(hc_parse_change(mut p, params, kind, false)?) }
+    hc_need(mut p, "delete")?
+    .Delete(hc_parse_change(mut p, params, kind, true)?)
+}
+
+priv fn hc_parse(kind: sql.BatchKind, statement: str, params: [sql.Val]) -> HcStatement fails { sql.Error } {
+    let p = hc_lex(statement, params.len())?
+    for v in params {
+        if v is .Ext { .. } { fail .Usage }
+        if v is .Real(n) && !n.is_finite() { fail .Constraint }
+    }
+    let bind_bytes = 0u64
+    for token in p.tokens {
+        if token.kind == .Bind { hc_charge(mut bind_bytes, params[token.slot])? }
+    }
+    let tree = hc_statement(mut p, kind, params)?
+    hc_end(mut p)?
+    move tree
+}
+
+priv struct HcScriptEntry {
+    start: u64, end: u64, tree: HcStatement,
+}
+
+// One token stream keeps byte offsets relative to the complete script.
+// Each original statement remains independently replayable in the journal.
+priv fn hc_script(text: str) -> Vec<HcScriptEntry> fails { sql.Error } {
+    let p = hc_lex(text, 0)?
+    let entries = Vec.new<HcScriptEntry>()
+    while p.tokens[p.pos].kind != .End {
+        if hc_take(mut p, ";") { continue }
+        let start = p.tokens[p.pos].at
+        let tree = hc_statement(mut p, .Exec, [])?
+        let end = p.tokens[p.pos].at
+        if p.tokens[p.pos].kind != .End { hc_need(mut p, ";")? }
+        entries.push(HcScriptEntry { start, end, tree })
+    }
+    entries
+}
+
+priv fn hc_execute(mut db: Catalog, move tree: HcStatement) -> sql.BatchOut fails { sql.Error } {
+    match move tree {
+        .Select(s) => return hc_select(db, hc_bind_select(db, move s)?)?,
+        .Insert(s) => return hc_insert(mut db, move s)?,
+        .Update(s) => return hc_change(mut db, move s, false)?,
+        .Delete(s) => return hc_change(mut db, move s, true)?,
+        .CreateTable { table, optional } => hc_create_table(mut db, move table, optional)?,
+        .CreateIndex { index, optional } => hc_create_index(mut db, move index, optional)?,
+        .AddColumn(addition) => hc_add_column(mut db, move addition)?,
+    }
+    .Exec { changes: 0 }
+}
+
+/// Execute against a working snapshot. The caller discards it on failure.
+pub fn evaluate(mut db: Catalog, kind: sql.BatchKind, statement: str, params: [sql.Val]) -> sql.BatchOut fails { sql.Error } {
+    hc_execute(mut db, hc_parse(kind, statement, params)?)?
+}

@@ -1,28 +1,64 @@
 # SQL in the development engine
 
-Hemocortex parses SQL in Blood. It has its own storage format, transaction protocol, data types and execution rules. The `.Postgres` setting on `sql.Db` selects the placeholder convention used by Blood. Use the Hemocortex client to reach a server.
+Hemocortex parses SQL in Blood. The `.Postgres` setting on `sql.Db` selects Blood's placeholder convention. Hemocortex implements the subset below with its own storage and transaction protocol. It does not implement the complete PostgreSQL grammar, PostgreSQL wire protocol or either PostgreSQL or SQLite database files. Use the Hemocortex client to reach a server.
 
 | Area | Available now |
 | --- | --- |
-| Schema | `CREATE TABLE`, `CREATE [UNIQUE] INDEX`, `IF NOT EXISTS`, `ALTER TABLE … ADD COLUMN` |
-| Constraints | Single and composite primary keys, unique keys, defaults, identity, `NOT NULL`, row checks, references with restricted or cascading deletion |
-| Writes | Single and multi-row `VALUES`, updates, deletes, `RETURNING`, targeted `ON CONFLICT … DO NOTHING` or `DO UPDATE` |
-| Reads | Expressions, named columns, aliases, qualified stars, inner, cross and left joins, `WHERE`, `DISTINCT`, grouping, ordering, limit and offset |
-| Aggregates | `COUNT`, `MIN`, `MAX`, `SUM`, distinct inputs and literal defaults via `COALESCE` |
-| Predicates | Comparisons, `IS [NOT] NULL`, three-valued logic, list `IN`, inclusive `BETWEEN`, case-sensitive `LIKE` with % and _ wildcards |
+| Schema | `CREATE TABLE` and `CREATE [UNIQUE] INDEX` with optional `IF NOT EXISTS`. Index keys are ordered column lists. `ALTER TABLE … ADD [COLUMN]` accepts one column without a new primary key or identity. |
+| Constraints | Single or composite primary and unique keys, literal defaults, identity, `NOT NULL`, `CHECK`, column or table references. `ON DELETE` accepts `RESTRICT`, `NO ACTION` or `CASCADE`. The default restricts deletion. |
+| Inserts | `INSERT INTO` with optional column list and `DEFAULT VALUES` or one or more parenthesized expression lists. Individual cells can use `DEFAULT`. `ON CONFLICT` supports a key list and `DO NOTHING` or `DO UPDATE SET … [WHERE …]` with `excluded.column`. Only `DO NOTHING` can omit the key. |
+| Changes | `UPDATE … SET` with simultaneous assignments, `DELETE FROM`, optional aliases and `WHERE`. All three writes support projected `RETURNING` without aggregates. |
+| Projection | `SELECT [DISTINCT]` with scalar expressions, `*`, `alias.*` and optional `AS` aliases. Without `FROM`, expressions see one empty input row. |
+| Sources | Named tables and aliases, comma or `CROSS JOIN`, `[INNER] JOIN … ON`, `LEFT [OUTER] JOIN … ON`, then optional `WHERE`. |
+| Aggregates | `COUNT(*)`, `COUNT`, `MIN`, `MAX` and integer `SUM` with an optional `DISTINCT` input. A top-level aggregate can use `COALESCE(aggregate, literal)`. Nonconstant, nonaggregate projections must match a `GROUP BY` expression when grouped. |
+| Paging | `ORDER BY` expressions, projection aliases or one-based positions with optional `ASC` or `DESC` and `NULLS FIRST` or `LAST`. Ascending defaults to nulls last, descending to nulls first. Optional `LIMIT` then optional `OFFSET` each take a nonnegative integer literal or binding. |
+| Predicates | Comparisons, `IS [NOT] NULL`, three-valued logic, list `[NOT] IN`, inclusive `[NOT] BETWEEN`, case-sensitive `[NOT] LIKE`. The wildcards `%` and `_` match any number of Unicode scalar values and exactly one respectively. |
 | Transactions | Blood transaction methods, read-only snapshots, immediate write reservation, deferred optimistic validation and numbered savepoints |
 
-Subqueries, general functions, window expressions, schema drops, stored procedures and wire compatibility with other databases are outside this subset. Transactions use the session API. SQL transaction-control statements are unsupported.
+Subqueries, common table expressions, set operations, right or full joins, `HAVING`, window expressions, schema drops and stored procedures are outside this subset. Begin, commit, rollback and savepoints use the session API.
+
+## Statement shapes under test
+
+| Source | Operations |
+| --- | --- |
+| [Vampiric database contract](https://github.com/maplepreneur/vampiric-web/blob/main/framework/web/database_tests.blood) | Generated record identity, boolean, nullable note, 64-bit amount, unique title, restricted replies, bound insert with `RETURNING`, update by ID and ordered reads |
+| [Migration ledger](../engine/sql_engine_tests.blood) | Create `schema_migrations` if absent, select versions and checksums in ascending version order, insert version, name and checksum in the migration transaction |
+| [Nightwire](workloads.md#nightwire) | Count distinct voters and replies across left joins, group by story fields, order by score descending then ID ascending, page with limit and offset, enforce a unique member and story pair |
+| [Coven](workloads.md#coven) | Update and delete a canonical friendship, join on either member orientation and filter by author or accepted friendship for feed, count and direct reads |
+| [Fangmates](workloads.md#fangmates) | Insert a directed decision, count the reciprocal like, insert a canonical match and check membership before writing a message |
+
+The [parser tests](../engine/sql_parser_tests.blood) compare the parsed and bound forms of a feed query, exercise all statement variants and run Blood's `sql.migrate` twice across a real reopen. The [F03 reference model](../engine/outcomes_tests.blood) defines expected outcomes independently of SQL. Parsing an application query alone does not establish concurrent behavior.
 
 ## Bound statements
 
-Use either one-based numbered parameters such as `$1` or positional `?` markers. Keep values separate from SQL. A single statement permits one trailing semicolon. Unquoted names fold ASCII capitals to lowercase. Double quotes delimit names, single quotes delimit strings and doubling the delimiter escapes it. The lexer handles line and nested block comments. Syntax positions are byte offsets into UTF-8 text. The separate multi-statement script path rejects comments and rolls back the whole script on failure.
+The [parser](../engine/sql_parser.blood) builds a typed statement tree before requesting the automatic write transaction. The expression nodes contain postfix instructions. Parsing a parameter copies a typed value from its slot into a literal leaf. The value never becomes SQL text. Binding resolves source names, aliases and fields to table and column slots against the execution snapshot. This lets later statements in a script use tables created earlier in the same script. The journal records the original statement and typed parameters separately for replay.
 
-The [lexer](../engine/sql_lexer.blood) limits a statement to 1 MiB, 65,536 tokens and 65,535 parameters. The [expression parser](../engine/sql_expressions.blood) bounds recursion to 64. The executor limits a table to 512 columns, a projection to 1,024 items and a join to 32 sources. Work limits apply to comparisons, probes and materialized intermediates. These limits do not cap total database size or process memory. The [server](../server/README.md) also applies framing and response limits.
+Use one-based numbered parameters such as `$1` in any order, including repeats, or positional `?` markers in occurrence order. The highest numbered slot or the positional marker count must equal the supplied argument count. Mixing styles, zero, missing arguments and excess arguments fail with `.Usage`. DDL and scripts take no bindings. Use `.Query` for a select, `.Returning` for a write with `RETURNING`, and `.Exec` otherwise.
+
+Unquoted names start with an ASCII letter, underscore or non-ASCII character, then allow those characters, ASCII digits and dollar signs. Only ASCII capitals fold to lowercase. Double quotes preserve a nonempty name and single quotes delimit a string. Double the matching delimiter to embed it. Backslashes are ordinary characters. `--` starts a comment through the next line feed. Block comments delimited by `/*` and `*/` can nest.
+
+One statement accepts one optional trailing semicolon. `exec_script` accepts semicolon-separated `.Exec` statements, skips empty entries and uses the same lexer. Delimiters in quotes or comments cannot split statements. The entire script parses before the writer is reserved. If binding, constraint checks or execution then fail, the private snapshot and staged journal are discarded together. A storage failure during commit can still have an unknown outcome.
+
+Syntax errors carry a zero-based UTF-8 byte offset in the original statement or complete script. An unterminated quote or block comment points to its opener. A missing final token points to the end of the input. Resource limits and invalid API arguments usually return `.Usage`. Unknown names resolve to `.NotFound` and ambiguous fields to `.Usage`.
+
+## Operators and limits
+
+From lowest to highest precedence, expressions use `OR`, `AND`, prefix `NOT`, comparisons and predicates, `+` and `-`, then `*` and `/`. Comparison operators are `=`, `!=`, `<>`, `<`, `<=`, `>` and `>=`. Binary operators at one precedence associate left to right. Parentheses override precedence. A minus sign can prefix a numeric literal. Scalar functions are `length` and `coalesce`. Expression evaluation is eager, including boolean operands and scalar coalesce arguments.
+
+The [lexer](../engine/sql_lexer.blood) accepts at most 1 MiB of UTF-8 and 65,536 tokens per call, including a complete script. Trivia and the end marker consume no token slots. Single statements accept at most 65,535 arguments. The [expression parser](../engine/sql_expressions.blood) starts at depth zero and rejects recursion beyond 64 with a syntax error. A table has at most 512 columns, a projection at most 1,024 items before and after star expansion and a join at most 32 sources. Each bind occurrence costs 64 bytes plus the text or binary payload against a 32 MiB budget. The transaction journal body is limited to 16 MiB. Separate comparison, probe and intermediate limits apply during execution. These limits do not cap total database size or process memory. The [server](../server/README.md) also applies framing and response limits.
 
 ## Values
 
-Integers are signed 64-bit values. Integer arithmetic is checked, including division by zero. Nonfinite real inputs and unsupported extensions fail. Integer and real comparison preserves large integer distinctions. Text compares in UTF-8 byte order and `length` counts Unicode scalar values. Binary values compare lexicographically and their length counts bytes. Boolean fields also support the constrained integer domain used by the example migrations. Null comparisons produce unknown. A filter accepts only true. A check rejects only false. A nullable unique key can occur more than once.
+| Values | Representation and rules |
+| --- | --- |
+| `INT`, `INTEGER`, `BIGINT`, `SERIAL`, `BIGSERIAL` | Signed 64-bit. Out-of-range integer literals are syntax errors. Arithmetic accepts integers only. Overflow and division by zero fail with `.Constraint`. Division truncates toward zero. |
+| `REAL`, `FLOAT`, `FLOAT8` | Finite binary64. Decimal literals require a leading digit and a point. Exponent notation is unsupported. Assigning an integer to a real column can round. Mixed numeric comparisons preserve differences above 2⁵³. |
+| `BOOL`, `BOOLEAN` | False sorts before true. Only the inline integer domain `CHECK (column IN (0,1))` additionally accepts 0 and 1 and stores booleans. |
+| `TEXT`, `VARCHAR` | UTF-8 in byte order with no case folding. `length` counts Unicode scalar values. No length declaration. |
+| `BYTEA`, `BLOB` | Bound byte vectors compare lexicographically. `length` counts bytes. |
+| `NULL` | Ordinary comparisons and arithmetic with null yield unknown. `WHERE` and `ON` accept only true. A check rejects only false. Nullable unique keys may repeat. Aggregates except `COUNT(*)` ignore null inputs. |
+
+Other implicit conversions and comparisons of unrelated types fail with `.Constraint`. Extension values fail with `.Usage`. Serial columns, `GENERATED BY DEFAULT AS IDENTITY`, `AUTOINCREMENT` and single integer primary keys without a default use an increasing identity counter. An explicit value can advance the counter.
 
 ## Ordered indexes
 

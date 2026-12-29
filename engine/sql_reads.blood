@@ -1,13 +1,22 @@
 namespace hemocortex
 
+@derive(Eq)
+priv struct HcSource {
+    name: str,
+    alias: str,
+    left: bool,
+    predicate: HcExpr,
+}
+
+@derive(Eq)
 priv struct HcJoin {
     table: u64,
     left: bool,
     predicate: HcExpr,
 }
 
-priv fn hc_sources(db: Catalog, mut p: HcParser, params: [sql.Val], mut fields: Vec<HcField>) -> Vec<HcJoin> fails { sql.Error } {
-    let sources = Vec.new<HcJoin>()
+priv fn hc_sources(mut p: HcParser, params: [sql.Val]) -> Vec<HcSource> fails { sql.Error } {
+    let sources = Vec.new<HcSource>()
     if !hc_take(mut p, "from") { return sources }
     loop {
         if sources.len() >= 32 { fail .Usage }
@@ -21,21 +30,30 @@ priv fn hc_sources(db: Catalog, mut p: HcParser, params: [sql.Val], mut fields: 
             hc_need(mut p, "join")?
         }
         let name = hc_name(mut p)?
-        let table = hc_table(db, name)?
-        let source = hc_alias(mut p, name)?
-        for field in fields {
-            if field.source == source { fail .Usage }
-        }
-        let extra = hc_fields(db.tables[table], source)
-        for field in move extra { fields.push(move field) }
+        let alias = hc_alias(mut p, name)?
         let predicate = HcExpr {}
         if !cross {
             hc_need(mut p, "on")?
-            predicate = hc_bound_expr(mut p, params, fields)?
+            predicate = hc_expr(mut p, params)?
         }
-        sources.push(HcJoin { table, left, predicate })
+        sources.push(HcSource { name, alias, left, predicate })
         if !hc_at(p, ",") && !hc_at(p, "join") && !hc_at(p, "inner") &&
            !hc_at(p, "left") && !hc_at(p, "cross") { break }
+    }
+    sources
+}
+
+priv fn hc_bind_sources(db: Catalog, move raw: Vec<HcSource>, mut fields: Vec<HcField>) -> Vec<HcJoin> fails { sql.Error } {
+    let sources = Vec.new<HcJoin>()
+    for source in move raw {
+        let table = hc_table(db, source.name)?
+        for field in fields {
+            if field.source == source.alias { fail .Usage }
+        }
+        let extra = hc_fields(db.tables[table], source.alias)
+        for field in move extra { fields.push(move field) }
+        hc_bind(mut source.predicate, fields)?
+        sources.push(HcJoin { table, left: source.left, predicate: move source.predicate })
     }
     sources
 }
@@ -95,35 +113,20 @@ priv fn hc_scan(db: Catalog, sources: [HcJoin], predicate: HcExpr) -> Vec<sql.Re
     filtered
 }
 
+@derive(Eq)
 priv struct HcSort {
     item: HcItem,
     desc: bool,
     nulls_first: bool,
 }
 
-priv fn hc_order(mut p: HcParser, params: [sql.Val], fields: [HcField], items: [HcItem]) -> Vec<HcSort> fails { sql.Error } {
+priv fn hc_order(mut p: HcParser, params: [sql.Val]) -> Vec<HcSort> fails { sql.Error } {
     let sorts = Vec.new<HcSort>()
     if !hc_take(mut p, "order") { return sorts }
     hc_need(mut p, "by")?
     loop {
         let item = hc_item(mut p, params)?
         if item.star { fail .Usage }
-        if item.aggregate.is_empty() && item.expr.steps.len() == 1 {
-            if item.expr.steps[0] is .Field { source, name } && source.is_empty() {
-                let resolved = items.len()
-                for i in 0u64..items.len() {
-                    if items[i].label == name {
-                        if resolved != items.len() { fail .Usage }
-                        resolved = i
-                    }
-                }
-                if resolved < items.len() { item = items[resolved].clone() }
-            } else if item.expr.steps[0] is .Literal(.Int(n)) {
-                if n < 1 || n.to_u64() > items.len() { fail .Usage }
-                item = items[n.to_u64() - 1].clone()
-            }
-        }
-        hc_bind(mut item.expr, fields)?
         let desc = hc_take(mut p, "desc")
         if !desc { let _ = hc_take(mut p, "asc") }
         let nulls_first = desc
@@ -135,6 +138,32 @@ priv fn hc_order(mut p: HcParser, params: [sql.Val], fields: [HcField], items: [
         if !hc_take(mut p, ",") { break }
     }
     sorts
+}
+
+priv fn hc_order_index(item: HcItem, items: [HcItem]) -> Option<u64> fails { sql.Error } {
+    if !item.aggregate.is_empty() || item.expr.steps.len() != 1 { return .None }
+    if item.expr.steps[0] is .Field { source, name } && source.is_empty() {
+        let resolved: Option<u64> = .None
+        for i in 0u64..items.len() {
+            if items[i].label == name {
+                if resolved.is_some() { fail .Usage }
+                resolved = .Some(i)
+            }
+        }
+        return resolved
+    }
+    if item.expr.steps[0] is .Literal(.Int(n)) {
+        if n < 1 || n.to_u64() > items.len() { fail .Usage }
+        return .Some(n.to_u64() - 1)
+    }
+    .None
+}
+
+priv fn hc_bind_order(mut sorts: Vec<HcSort>, fields: [HcField], items: [HcItem]) fails { sql.Error } {
+    for sort in mut sorts {
+        if hc_order_index(sort.item, items)? is .Some(i) { sort.item = items[i].clone() }
+        else { hc_bind(mut sort.item.expr, fields)? }
+    }
 }
 
 priv fn hc_limit(mut p: HcParser, params: [sql.Val]) -> u64 fails { sql.Error } {
@@ -242,25 +271,45 @@ priv fn hc_sort_compare(a: HcResultRow, b: HcResultRow, sorts: [HcSort]) -> Orde
     .Equal
 }
 
-priv fn hc_select(db: Catalog, mut p: HcParser, params: [sql.Val]) -> sql.BatchOut fails { sql.Error } {
+@derive(Eq)
+priv struct HcSelect {
+    distinct: bool, items: Vec<HcItem>, sources: Vec<HcSource>, predicate: HcExpr,
+    by: Vec<HcExpr>, sorts: Vec<HcSort>, limit: u64, offset: u64,
+}
+
+@derive(Eq)
+priv struct HcQuery {
+    distinct: bool, items: Vec<HcItem>, sources: Vec<HcJoin>, predicate: HcExpr,
+    by: Vec<HcExpr>, sorts: Vec<HcSort>, limit: u64, offset: u64, grouped: bool,
+}
+
+priv fn hc_parse_select(mut p: HcParser, params: [sql.Val]) -> HcSelect fails { sql.Error } {
     let distinct = hc_take(mut p, "distinct")
-    let raw = hc_items(mut p, params)?
-    let fields = Vec.new<HcField>()
-    let sources = hc_sources(db, mut p, params, mut fields)?
-    let items = hc_expand(move raw, fields)?
-    let predicate = hc_where(mut p, params, fields)?
+    let items = hc_items(mut p, params)?
+    let sources = hc_sources(mut p, params)?
+    let predicate = hc_where(mut p, params)?
     let by = Vec.new<HcExpr>()
     if hc_take(mut p, "group") {
         hc_need(mut p, "by")?
         loop {
-            by.push(hc_bound_expr(mut p, params, fields)?)
+            by.push(hc_expr(mut p, params)?)
             if !hc_take(mut p, ",") { break }
         }
     }
-    let sorts = hc_order(mut p, params, fields, items)?
+    let sorts = hc_order(mut p, params)?
     let limit = if hc_take(mut p, "limit") { hc_limit(mut p, params)? } else { std.u64.MAX }
     let offset = if hc_take(mut p, "offset") { hc_limit(mut p, params)? } else { 0u64 }
-    hc_end(mut p)?
+    HcSelect { distinct, items, sources, predicate, by, sorts, limit, offset }
+}
+
+priv fn hc_bind_select(db: Catalog, move tree: HcSelect) -> HcQuery fails { sql.Error } {
+    let HcSelect { distinct, items: raw, sources: names, predicate, by, sorts, limit, offset } = move tree
+    let fields = Vec.new<HcField>()
+    let sources = hc_bind_sources(db, move names, mut fields)?
+    let items = hc_expand(move raw, fields)?
+    hc_bind(mut predicate, fields)?
+    for expr in mut by { hc_bind(mut expr, fields)? }
+    hc_bind_order(mut sorts, fields, items)?
     let grouped = !by.is_empty()
     for item in items { if !item.aggregate.is_empty() { grouped = true } }
     for sort in sorts { if !sort.item.aggregate.is_empty() { grouped = true } }
@@ -268,6 +317,11 @@ priv fn hc_select(db: Catalog, mut p: HcParser, params: [sql.Val]) -> sql.BatchO
         for item in items { hc_check_group(item, by)? }
         for sort in sorts { hc_check_group(sort.item, by)? }
     }
+    HcQuery { distinct, items, sources, predicate, by, sorts, limit, offset, grouped }
+}
+
+priv fn hc_select(db: Catalog, move query: HcQuery) -> sql.BatchOut fails { sql.Error } {
+    let HcQuery { distinct, items, sources, predicate, by, sorts, limit, offset, grouped } = move query
     let rows = hc_scan(db, sources, predicate)?
     let groups = hc_groups(rows, by, grouped)?
     let results = Vec.new<HcResultRow>()

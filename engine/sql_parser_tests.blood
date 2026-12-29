@@ -1,0 +1,161 @@
+namespace hemocortex
+
+priv fn parsed_feed(text: str) -> HcSelect fails { sql.Error } {
+    let .Select(tree) = hc_parse(.Query, text, [.Int(7), .Int(2)])? else { fail .Internal }
+    move tree
+}
+
+test "Q01 whitespace, comments and optional AS normalize before binding aliases to renamed tables" {
+    let a = parsed_feed("SELECT n.id, COUNT(v.id) AS votes FROM news AS n
+        LEFT JOIN votes AS v ON v.story = n.id WHERE n.id >= $$1
+        GROUP BY n.id ORDER BY votes DESC, n.id LIMIT $$2 OFFSET 1")?
+    let b = parsed_feed("select n.id,count(v.id) votes /* ; */ from news n left outer join votes v
+        on v.story=n.id where (n.id>=?) group by n.id order by votes desc,n.id asc limit ? offset 1;")?
+    assert a == b
+    let c = parsed_feed("SELECT s.id, COUNT(r.id) votes FROM stories s
+        LEFT JOIN ratings r ON r.story=s.id WHERE s.id >= $$1 GROUP BY s.id
+        ORDER BY votes DESC, s.id LIMIT $$2 OFFSET 1")?
+    assert a != c
+    let x = empty_catalog()
+    let y = empty_catalog()
+    let _ = hc_test_exec(mut x, "CREATE TABLE news(id INT)", [])?
+    let _ = hc_test_exec(mut x, "CREATE TABLE votes(id INT, story INT)", [])?
+    let _ = hc_test_exec(mut y, "CREATE TABLE stories(id INT)", [])?
+    let _ = hc_test_exec(mut y, "CREATE TABLE ratings(id INT, story INT)", [])?
+    assert hc_bind_select(x, move a)? == hc_bind_select(y, move c)?
+}
+
+test "Q01 the statement tree covers schema, ledger, friendships, votes and reciprocal likes without a catalog" {
+    let ddl = "CREATE TABLE IF NOT EXISTS schema_migrations(version BIGINT PRIMARY KEY,name TEXT,checksum TEXT)"
+    assert (hc_parse(.Exec, ddl, [])?) is .CreateTable { optional: true, .. }
+    assert (hc_parse(.Exec, "CREATE UNIQUE INDEX pair ON matches(lo, hi)", [])?) is .CreateIndex { .. }
+    assert (hc_parse(.Exec, "ALTER TABLE notes ADD COLUMN body TEXT", [])?) is .AddColumn(_)
+    let sql_text = "INSERT INTO votes VALUES($$2,$$1) ON CONFLICT(member,story) DO NOTHING RETURNING story"
+    assert (hc_parse(.Returning, sql_text, [.Int(42), .Int(22)])?) is .Insert(_)
+    assert (hc_parse(.Exec, "UPDATE friends SET accepted = TRUE WHERE lo = ? AND hi = ?", [.Int(11), .Int(22)])?) is .Update(_)
+    assert (hc_parse(.Returning, "DELETE FROM friends WHERE lo = ? RETURNING *", [.Int(11)])?) is .Delete(_)
+    assert (hc_parse(.Query, "SELECT COUNT(*) FROM likes WHERE actor=$$2 AND target=$$1", [.Int(11), .Int(22)])?) is .Select(_)
+}
+
+test "Q01 typed bindings do not become SQL even inside comments, quotes or delimiters" {
+    let db = empty_catalog()
+    let title = "Ren's $$2; 雪 🦇 /* end */ -- ?"
+    let _ = hc_test_exec(mut db, "CREATE TABLE \"a\"\"b\" (\"semi;colon\" TEXT, marker BYTEA, flag BOOLEAN)", [])?
+    let values: Vec<sql.Val> = [.Bytes([0, 128, 255]), .Text(title.clone()), .Bool(false)]
+    let text = "INSERT INTO \"a\"\"b\" VALUES ($$2, $$1, $$3) RETURNING *, $$2, '$$1;?', length($$1)"
+    let rows = hc_test_return(mut db, text, values)?
+    assert rows.columns[0] == "semi;colon"
+    assert rows.items[0].vals == [.Text(title.clone()), .Bytes([0, 128, 255]), .Bool(false), .Text(title.clone()), .Text("$$1;?"), .Int(3)]
+    let read = "SELECT $$2, $$1, $$2 FROM \"a\"\"b\" WHERE \"semi;colon\" = $$1 AND marker = $$2"
+    assert hc_test_read(mut db, read, [.Text(title.clone()), .Bytes([0, 128, 255])])?.items.len() == 1
+    for bad in ["SELECT $$2", "SELECT ?,?", "SELECT $$0", "SELECT $$1,?", "SELECT 1"] {
+        assert (try hc_parse(.Query, bad, [.Text(title.clone())])) is .Err(.Usage)
+    }
+    assert (try hc_parse(.Query, "SELECT $$1word", [.Int(2)])) is .Err(.Syntax { at: 9 })
+    assert (try hc_parse(.Query, "SELECT ?", [.Real(std.f64.NAN)])) is .Err(.Constraint)
+}
+
+test "Q01 syntax diagnostics use zero-based UTF-8 offsets even in comments and scripts" {
+    let prefix = "SELECT '🦇' AS \"é\", "
+    for suffix in ["'bad", "\"bad", "\"\"", "/* unclosed", "/* /* nested */"] {
+        let result = try hc_parse(.Query, "$prefix$suffix", [])
+        assert result is .Err(.Syntax { at }) && at == prefix.len()
+    }
+    let table = "CREATE TABLE notes(i "
+    assert (try hc_parse(.Exec, "${table}JSON)", [])) is .Err(.Syntax { at }) && at == table.len()
+    let first = "INSERT INTO missing VALUES (';'); -- 雪\n"
+    assert (try hc_parse(.Exec, "${first}DELETE FROM missing", [])) is .Err(.Syntax { at }) && at == first.len()
+    assert (try hc_script("${first}BEGIN")) is .Err(.Syntax { at }) && at == first.len()
+    assert (try hc_script("${first}UPDATE missing SET body='bad")) is .Err(.Syntax { at }) && at == first.len() + 24
+    for statement in ["BEGIN", "COMMIT", "ROLLBACK", "DROP TABLE notes", "WITH rows AS (SELECT 1) SELECT * FROM rows"] {
+        assert (try hc_parse(.Exec, statement, [])) is .Err(.Syntax { at: 0 })
+    }
+}
+
+test "Q01 statement bytes, token budget, binding range and expression depth have inclusive limits" {
+    let exact = "SELECT 1"
+    exact.push(std.text.repeat(" ", 1_048_576 - exact.len()))
+    assert hc_parse(.Query, exact, [])? is .Select(_)
+    exact.push(" ")
+    assert (try hc_parse(.Query, exact, [])) is .Err(.Usage)
+    let tokens = std.text.repeat(";", 65_536)
+    tokens.push(" /* trailing trivia */ ")
+    assert hc_lex(tokens, 0)?.tokens.len() == 65_537
+    tokens.push(";")
+    assert (try hc_lex(tokens, 0)) is .Err(.Usage)
+    assert hc_lex("SELECT $$65535", 65_535)?.tokens[1].slot == 65_534
+    assert (try hc_lex("SELECT $$65536", 65_536)) is .Err(.Usage)
+    let nested = std.text.repeat("(", 64)
+    nested.push("7")
+    nested.push(std.text.repeat(")", 64))
+    assert hc_parse(.Query, "SELECT $nested", [])? is .Select(_)
+    assert (try hc_parse(.Query, "SELECT ($nested)", [])) is .Err(.Syntax { at: 72 })
+}
+
+test "Q01 invalid scripts fail before reserving the writer and roll back runtime errors on disk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("atomic.hcx")?
+        provide { Open(path) } {
+            sql.Db.exec_script("; /* ; /* nested */ */ CREATE TABLE names(id INT PRIMARY KEY, label TEXT);
+                -- ; DELETE FROM names;
+                INSERT INTO names VALUES(1, 'Ren''s ; $$3'); ;")?
+            let before = std.sys.Fs.read(path)?
+            let head = std.sys.Fs.read("$path.head")?
+            let invalid = "INSERT INTO names VALUES(2,'Sol'); CREATE TABLE lost(id INT); DELETE FROM names; BOGUS"
+            let blocked = sql.Db.begin(.Immediate)?
+            assert (try sql.Db.run(.Auto, .Exec, "DELETE FROM names", [], 0)) is .Err(.Busy)
+            assert (try sql.Db.run(.Auto, .Exec, "DELETE FROM names; UPDATE", [], 0)) is .Err(.Syntax { at: 19 })
+            assert (try sql.Db.exec_script(invalid)) is .Err(.Syntax { .. })
+            sql.Db.rollback(blocked)?
+            assert (try sql.Db.exec_script(invalid)) is .Err(.Syntax { .. })
+            assert (try sql.Db.exec_script("DELETE FROM names; INSERT INTO names VALUES(2,'bad")) is .Err(.Syntax { .. })
+            assert (try sql.Db.exec_script("CREATE TABLE lost(id INT); INSERT INTO names VALUES(1,'duplicate')")) is .Err(.UniqueViolation)
+            assert (try sql.Db.exec_script("DELETE FROM names; UPDATE absent SET x=1")) is .Err(.NotFound)
+            assert sql"SELECT COUNT(*) FROM names".scalar<i64>()? == 1
+            assert std.sys.Fs.read(path)? == before
+            assert std.sys.Fs.read("$path.head")? == head
+        }
+        provide { Open(path) } {
+            assert sql"SELECT label FROM names WHERE id=1".scalar<str>()? == "Ren's ; $$3"
+            assert (try sql.Db.run(.Auto, .Query, "SELECT * FROM lost", [], 0)) is .Err(.NotFound)
+        }
+    }
+}
+
+test "Q01 the Blood migration ledger and parameterized updates survive reopening" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("ledger.hcx")?
+        let migration = sql.Migration {
+            version: 1, name: "card",
+            up: "CREATE TABLE cards(id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, title TEXT UNIQUE, revision INT DEFAULT 1);
+                 CREATE INDEX card_revision ON cards(revision)",
+        }
+        let title = "Léa's $$1; 🦇"
+        provide { Open(path) } {
+            assert sql.migrate([migration.clone()])? == 1
+            assert sql"INSERT INTO cards(title) VALUES($title)".exec()? == 1
+            assert sql"UPDATE cards SET revision = revision + 1 WHERE title = $title".exec()? == 1
+        }
+        provide { Open(path) } {
+            assert sql.migrate([migration.clone()])? == 0
+            assert sql"SELECT revision FROM cards WHERE title = $title".scalar<i64>()? == 2
+            assert sql"SELECT COUNT(*) FROM schema_migrations".scalar<i64>()? == 1
+        }
+    }
+}
+
+test "Q01 comparison and arithmetic boundaries reject unsupported conversions" {
+    let db = empty_catalog()
+    let numbers = hc_test_read(mut db, "SELECT -9223372036854775808, 9223372036854775807, -7 / 2, 4 = 4.0, -2 < -1.5", [])?
+    assert numbers.items[0].vals == [.Int(std.i64.MIN), .Int(std.i64.MAX), .Int(-3), .Bool(true), .Bool(true)]
+    let ordered = hc_test_read(mut db, "SELECT FALSE < TRUE, 'A' < 'é', ? < ?, NULL = NULL, TRUE OR FALSE AND FALSE", [.Bytes([1]), .Bytes([1, 0])])?
+    assert ordered.items[0].vals == [.Bool(true), .Bool(true), .Bool(true), .Null, .Bool(true)]
+    for invalid in ["SELECT -9223372036854775808 / -1", "SELECT 2 * 9223372036854775807",
+                    "SELECT 1.0 + 2.0", "SELECT '1' = 1", "SELECT TRUE = 1", "SELECT NOT 0"] {
+        assert (try hc_test_read(mut db, invalid, [])) is .Err(.Constraint)
+    }
+}

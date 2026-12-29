@@ -147,6 +147,7 @@ priv fn hc_column_def(mut p: HcParser, mut t: HcTable) fails { sql.Error } {
     if t.columns.len() >= 512 { fail .Usage }
     let name = hc_name(mut p)?
     if (try hc_column(t, name)) is .Ok(_) { fail .Constraint }
+    let type_at = p.tokens[p.pos].at
     let ty = hc_name(mut p)?
     let kind: HcType = match ty {
         "integer" | "int" | "bigint" | "serial" | "bigserial" => .Integer,
@@ -154,7 +155,7 @@ priv fn hc_column_def(mut p: HcParser, mut t: HcTable) fails { sql.Error } {
         "bool" | "boolean" => .Bool,
         "real" | "float" | "float8" => .Real,
         "blob" | "bytea" => .Bytes,
-        _ => fail hc_syntax(p),
+        _ => fail .Syntax { at: type_at },
     }
     let col = HcColumn { name: name.clone(), kind, identity: ty == "serial" || ty == "bigserial" }
     loop {
@@ -284,7 +285,7 @@ priv fn hc_references(db: Catalog, changed: str) fails { sql.Error } {
 }
 
 
-priv fn hc_create(mut db: Catalog, mut p: HcParser) fails { sql.Error } {
+priv fn hc_parse_create(mut p: HcParser) -> HcStatement fails { sql.Error } {
     let unique = hc_take(mut p, "unique")
     let index = hc_take(mut p, "index")
     if !index {
@@ -301,25 +302,27 @@ priv fn hc_create(mut db: Catalog, mut p: HcParser) fails { sql.Error } {
         hc_need(mut p, "on")?
         let table = hc_name(mut p)?
         let columns = hc_names(mut p)?
-        hc_end(mut p)?
-        for existing in db.indexes {
-            if existing.name == name {
-                if optional { return }
-                fail .Constraint
-            }
-        }
-        let id = hc_table(db, table)?
-        let slots = hc_slots(db.tables[id], columns)?
-        hc_ensure_order(mut db.tables[id], slots, unique)
-        hc_refresh(mut db.tables[id], 0)?
-        if unique {
-            db.tables[id].keys.push(columns.clone())
-        }
-        db.indexes.push(HcIndex { name, table, columns, unique })
-        return
+        return .CreateIndex { index: HcIndex { name, table, columns, unique }, optional }
     }
-    let t = hc_table_def(mut p)?
-    hc_end(mut p)?
+    .CreateTable { table: hc_table_def(mut p)?, optional }
+}
+
+priv fn hc_create_index(mut db: Catalog, move index: HcIndex, optional: bool) fails { sql.Error } {
+    for existing in db.indexes {
+        if existing.name == index.name {
+            if optional { return }
+            fail .Constraint
+        }
+    }
+    let id = hc_table(db, index.table)?
+    let slots = hc_slots(db.tables[id], index.columns)?
+    hc_ensure_order(mut db.tables[id], slots, index.unique)
+    hc_refresh(mut db.tables[id], 0)?
+    if index.unique { db.tables[id].keys.push(index.columns.clone()) }
+    db.indexes.push(move index)
+}
+
+priv fn hc_create_table(mut db: Catalog, move t: HcTable, optional: bool) fails { sql.Error } {
     if (try hc_table(db, t.name)) is .Ok(_) {
         if optional { return }
         fail .Constraint
@@ -329,19 +332,26 @@ priv fn hc_create(mut db: Catalog, mut p: HcParser) fails { sql.Error } {
     hc_references(db, changed)?
 }
 
-priv fn hc_add_column(mut db: Catalog, mut p: HcParser) fails { sql.Error } {
+priv fn hc_parse_alter(mut p: HcParser) -> HcStatement fails { sql.Error } {
     hc_need(mut p, "table")?
-    let name = hc_name(mut p)?
-    let id = hc_table(db, name)?
+    let addition = HcTable { name: hc_name(mut p)? }
     hc_need(mut p, "add")?
     let _ = hc_take(mut p, "column")
+    hc_column_def(mut p, mut addition)?
+    if !addition.primary.is_empty() || addition.columns[0].identity { fail .Usage }
+    .AddColumn(move addition)
+}
+
+priv fn hc_add_column(mut db: Catalog, move addition: HcTable) fails { sql.Error } {
+    let id = hc_table(db, addition.name)?
     let slot = db.tables[id].columns.len()
-    let primary_size = db.tables[id].primary.len()
-    hc_column_def(mut p, mut db.tables[id])?
-    hc_end(mut p)?
-    if db.tables[id].primary.len() != primary_size || db.tables[id].columns[slot].identity {
-        fail .Usage
-    }
+    if slot >= 512 { fail .Usage }
+    let col = addition.columns.pop() ?? fail sql.Error.Internal
+    if (try hc_column(db.tables[id], col.name)) is .Ok(_) { fail .Constraint }
+    db.tables[id].columns.push(move col)
+    for key in move addition.keys { db.tables[id].keys.push(move key) }
+    for fk in move addition.refs { db.tables[id].refs.push(move fk) }
+    for check in move addition.checks { db.tables[id].checks.push(move check) }
     hc_bind_checks(mut db.tables[id])?
     if !db.tables[id].rows.is_empty() {
         let col = db.tables[id].columns[slot]
@@ -350,5 +360,5 @@ priv fn hc_add_column(mut db: Catalog, mut p: HcParser) fails { sql.Error } {
         for row in db.tables[id].rows { hc_check_row(db.tables[id], row)? }
     }
     hc_prepare_keys(mut db.tables[id])?
-    hc_references(db, name)?
+    hc_references(db, addition.name)?
 }
