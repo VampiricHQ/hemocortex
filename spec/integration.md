@@ -1,5 +1,19 @@
 # Cross-project checks
 
+## Five working app configurations
+
+Clean release builds used [Hemocortex e4fe600](https://github.com/maplepreneur/hemocortex/tree/e4fe600bb4f5ba5352139a03119ab190c109e952) and [vamp_hemocortex f175c3f](https://github.com/maplepreneur/vamp_hemocortex/tree/f175c3fa4f2c3822078fd2b5d78f9cb93a18f634). Both Hemocortex modes here use the logical journal. All 100 uncached native tests passed with both PostgreSQL 18.6 and MySQL 8.4.13 enabled. No provider test skipped.
+
+| Public app and MySQL instructions | Native tests | HTTP and restart coverage |
+| --- | ---: | --- |
+| [Nightwire 3419603](https://github.com/maplepreneur/nightwire/blob/341960342fdb2070dee13df7be4677913864c1e4/MYSQL.md) | 30 | Votes, ranked pages, comments and nested replies |
+| [Coven 0130be1](https://github.com/maplepreneur/coven/blob/0130be171c9b10519995b37eb39097c6e704ad8e/MYSQL.md) | 31 | Invitations, acceptance, removal and post visibility |
+| [Fangmates 981bc22](https://github.com/maplepreneur/fangmates/blob/981bc22544dcccd76163a840e285fe639e40af1c/MYSQL.md) | 39 | Reciprocal likes, a single match and deduplicated messages |
+
+The standard release executables passed the twelve four-provider HTTP cases below. The separate MySQL comparison binaries exercised the same app routes with private and shared sessions over a private Unix socket. MySQL runs with one worker and one migrator. Its DDL ledger reconciles a table created before the receipt, rejects altered schema and checksums, and verifies binary logging, flush-on-commit, foreign keys and autocommit. The tests bind Unicode and null values, verify duplicate and orphan failures and roll back a two-row write before reconnecting.
+
+The first combined harness used the client's default socket name and failed during fixture setup. The repeat explicitly selected the disposable server's socket. Both external databases used memory-backed storage. These checks establish application behavior across restarts. They give no physical power-loss or comparative performance evidence.
+
 ## Application fixtures
 
 The independent [Nightwire](https://github.com/maplepreneur/nightwire/blob/b816a3fd6d0e6ce6aa1557a1630af27fdf854990/test/a01_tests.blood), [Coven](https://github.com/maplepreneur/coven/blob/088b569d4a9bbb6c949915c28e99655ce08db551/test/a01_tests.blood) and [Fangmates](https://github.com/maplepreneur/fangmates/blob/3e39ef6aab991f1974bb59924188efe4e5750071/test/a01_tests.blood) checkouts passed `blood check --frozen`, `blood lint` and `BLOOD_NO_VERDICT_CACHE=1 blood test --engine native -k A01`. Each app uses its own SQLite file, two visitors and the [version 1 seed](workloads.md). The tests run the actual HTTP handler in process, parse forms, submit the selected controls, follow redirects and independently check persisted rows.
@@ -46,7 +60,7 @@ A local Blood runner exercised real two-worker release builds with SQLite, embed
 
 The first attempt to repeat the run used two stale executables during compilation. The PostgreSQL preparation step failed in those cases. The final run above used all three completed builds and a new cluster. Finish both the app and `demo_db.main` builds before starting the runner.
 
-MySQL and MongoDB have separate database-level checks. Neither has passed the full HTTP suite. No run described here enforces a resource profile or measures competitive performance.
+At the time of this earlier run, MySQL and MongoDB had separate database-level checks. See the [newer MySQL application checks](#five-working-app-configurations) above. No run described here measures competitive performance.
 
 ## First cross-project run
 

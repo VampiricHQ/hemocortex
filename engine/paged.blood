@@ -1,0 +1,141 @@
+namespace hemocortex
+
+// Paged SQL handles live until successful commit or explicit rollback.
+// TreeStore consumes a rejected commit, so keep the failed handle solely
+// for the SQL transaction guard's subsequent rollback.
+@derive(Copy)
+priv struct PageHandle {
+    id: u64
+    owner: u64
+    mode: sql.TxMode
+    failed: bool = false
+}
+
+priv struct PageSessions {
+    store: TreeStore
+    handles: Vec<PageHandle> = []
+}
+
+priv fn open_paged(path: str, identity: u64, create: bool) -> std.sync.Mutex<PageSessions>
+    needs { std.sys.Fs } fails { sql.Error } {
+    let tree = if create { PageTree.create(path, identity)? } else { PageTree.open(path, identity)? }
+    let store = TreeStore.attach(move tree)?
+    errdefer TreeStore.close(move store)
+    let _ = std.sync.Mutex.with<TreeState, Result<TreeCheck, sql.Error>>(store.state,
+        |mut state: TreeState| -> Result<TreeCheck, sql.Error> { try state.tree.check() })?
+    let read = store.begin()?
+    let _ = store.catalog(read)?
+    store.rollback(read)?
+    std.sync.Mutex.new<PageSessions>(PageSessions { store: move store })
+}
+
+priv fn close_paged(move sessions: std.sync.Mutex<PageSessions>) needs { std.sys.Fs } {
+    let PageSessions { store, .. } = std.sync.Mutex.into_inner<PageSessions>(move sessions)
+    TreeStore.close(move store)
+}
+
+priv fn page_begin(mut db: PageSessions, mode: sql.TxMode) -> u64 fails { sql.Error } {
+    if db.handles.len() >= 32 { fail .Busy }
+    for handle in db.handles {
+        if handle.failed { continue }
+        if mode == .Exclusive || handle.mode == .Exclusive ||
+           (mode == .Immediate && handle.mode == .Immediate) { fail .Busy }
+    }
+    let id = db.store.begin()?
+    db.handles.push(PageHandle { id, owner: std.tasks.job_id(), mode })
+    id
+}
+
+priv fn page_handle(db: PageSessions, id: u64, rollback: bool = false) -> u64 fails { sql.Error } {
+    for i in 0..db.handles.len() {
+        let h = db.handles[i]
+        if h.id == id && h.owner == std.tasks.job_id() && (rollback || !h.failed) { return i }
+    }
+    fail .Transaction
+}
+
+priv fn page_end(mut db: PageSessions, id: u64, commit: bool) needs { std.sys.Fs } fails { sql.Error } {
+    let at = page_handle(db, id, !commit)?
+    if commit {
+        if (try db.store.commit(id)) is .Err(e) {
+            db.handles[at].failed = true
+            fail e
+        }
+    } else if !db.handles[at].failed {
+        db.store.rollback(id)?
+    }
+    let _ = db.handles.swap_remove(at) ?? fail sql.Error.Internal
+}
+
+priv fn end_auto(mut db: PageSessions, id: u64) needs { std.sys.Fs } fails { sql.Error } {
+    if (try page_end(mut db, id, true)) is .Err(e) {
+        page_end(mut db, id, false) ?? ()
+        fail e
+    }
+}
+
+priv fn page_run(mut db: PageSessions, tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val])
+    -> sql.BatchOut needs { std.sys.Fs } fails { sql.Error } {
+    page_request_limit(tx, kind, s, params)?
+    if tx is .In(id) {
+        let i = page_handle(db, id)?
+        if db.handles[i].mode == .ReadOnly && kind != .Query { fail .Usage }
+        return db.store.run(id, kind, s, params)?
+    }
+    let id = page_begin(mut db, if kind == .Query { .ReadOnly } else { .Immediate })?
+    let output = try { db.store.run(id, kind, s, params)? } catch {
+        e => { page_end(mut db, id, false)?; fail e },
+    }
+    end_auto(mut db, id)?
+    move output
+}
+
+priv fn page_script(mut db: PageSessions, s: str) needs { std.sys.Fs } fails { sql.Error } {
+    if s.len() > 1_048_576 - 13 { fail .Usage }
+    let _ = hc_script(s)?
+    let id = page_begin(mut db, .Immediate)?
+    if (try db.store.script(id, s)) is .Err(e) {
+        page_end(mut db, id, false)?
+        fail e
+    }
+    end_auto(mut db, id)?
+}
+
+priv fn page_mark(db: PageSessions, id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+    let _ = page_handle(db, id)?
+    db.store.savepoint(id, op, "sp_$seq")?
+}
+
+/// Open a page-backed SQL provider. Creating a store requires an explicit
+/// flag, a fresh directory and a nonzero application-chosen file identity.
+pub layer Paged(path: str, identity: u64, create: bool): sql.Db
+    needs { std.sys.Fs } fails { sql.Error } {
+    let db: std.sync.Mutex<PageSessions> = open_paged(path, identity, create)?
+    defer close_paged(move db)
+    fn dialect() -> sql.Dialect { .Postgres }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        let result = db.with { mut state => try page_begin(mut state, mode) }
+        result?
+    }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64)
+        -> sql.BatchOut fails { sql.Error } {
+        let result = db.with { mut state => try page_run(mut state, tx, kind, s, params) }
+        result?
+    }
+    fn exec_script(s: str) fails { sql.Error } {
+        let result = db.with { mut state => try page_script(mut state, s) }
+        result?
+    }
+    fn commit(tx_id: u64) fails { sql.Error } {
+        let result = db.with { mut state => try page_end(mut state, tx_id, true) }
+        result?
+    }
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        let result = db.with { mut state => try page_end(mut state, tx_id, false) }
+        result?
+    }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        let result = db.with { mut state => try page_mark(state, tx_id, op, seq) }
+        result?
+    }
+}

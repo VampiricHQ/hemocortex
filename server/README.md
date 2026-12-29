@@ -17,9 +17,23 @@ to stdout.
 READY 127.0.0.1:<port> <engine-version> <pid>
 ```
 
+### Experimental page-backed SQL
+
+Pass an explicit directory and a nonzero store identity to run the [ordered page catalog](../spec/catalog.md) instead of the logical journal. Use the create flag only once. Stop the first server before running the second command.
+
+```sh
+./hc_server --create-pages ./example-pages 74 0
+./hc_server --pages ./example-pages 74 0
+```
+
+The same `hc_client.Open(port)` works with either backend. In an embedded host use `provide { hemocortex.Paged(path, 74, false) }` to reopen the closed directory. Pass `true` for an explicit fresh create. This provider walks the tree and decodes all catalog entries before readiness. The [mode tests](sql_modes_tests.blood) run the same typed queries in both modes and exercise listener admission, reader visibility, disconnection, missing replies and shutdown.
+
+Both page-backed paths enforce protocol v1 limits of 1 MiB per body, at most 1,024 parameters or result columns, 16,384 rows and 65,536 result cells. They reject an oversized returning projection before staging the change. The [catalog size and transaction limits](../spec/catalog.md) apply separately. The entire bounded snapshot is materialized for each statement. Use small test data.
+
 An invalid command exits 2. Open and listener failures exit 1 without
-announcing readiness. SIGINT and SIGTERM stop admission and close sessions,
-rolling back active transactions. A signal can interrupt a pending reply.
+announcing readiness. SIGINT and SIGTERM stop admission and allow up to
+250 ms for queued replies before closing sessions and rolling back active
+transactions. A signal can interrupt a pending reply.
 The loop polls for shutdown at least every 100 ms while idle. Synchronous
 engine work completes before the loop handles the next event.
 

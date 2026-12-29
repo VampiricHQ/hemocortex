@@ -27,8 +27,12 @@ priv fn drain(move peers: Vec<Peer>, mut poll: std.sys.Poller)
     for peer in move peers { disconnect(move peer, mut poll) }
 }
 
+priv fn timed_out(session: hemocortex.Session, expires: u64, deadline: u64, now: u64) -> bool {
+    now >= deadline || (session.active() is .Some(_) && now >= expires)
+}
+
 priv fn expired(peer: Peer, now: u64) -> bool {
-    now >= peer.deadline || (peer.state.session.active() is .Some(_) && now >= peer.state.expires)
+    timed_out(peer.state.session, peer.state.expires, peer.deadline, now)
 }
 
 priv fn pump(mut peer: Peer, mut poll: std.sys.Poller, event: std.sys.PollEvent)
@@ -58,7 +62,7 @@ pub fn serve(port: u16)
     std.sys.Stdio.write_out("READY 127.0.0.1:$bound ${hemocortex.version()} ${std.sys.Process.pid()}\n")?
     let next: u64 = 1
     loop {
-        if std.sys.Signals.try_recv(signals)? is .Some(_) { return }
+        if std.sys.Signals.try_recv(signals)? is .Some(_) { flush_replies(mut peers, mut poll); return }
         let _ = std.sys.Poll.wait(mut poll, mut events, .Some(100_000_000))?
         for event in events {
             if event.token.raw == 0 {
@@ -82,5 +86,24 @@ pub fn serve(port: u16)
                 if (try peers.swap_remove(i)) is .Ok(peer) { disconnect(move peer, mut poll) }
             }
         }
+    }
+}
+
+// On termination stop accepting and reading commands. Give already encoded
+// responses a bounded opportunity to drain before dropping the sessions.
+priv fn flush_replies(mut peers: Vec<Peer>, mut poll: std.sys.Poller)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 250_000_000
+    while std.sys.Clock.now() < until {
+        let waiting = false
+        for i in 0..peers.len() {
+            if !peers[i].sending { continue }
+            if (try write_frame(mut peers[i], mut poll)) is .Err(_) {
+                peers[i].sending = false
+            }
+            if peers[i].sending { waiting = true }
+        }
+        if !waiting { break }
+        std.sys.Clock.sleep(std.time.millis(1))
     }
 }

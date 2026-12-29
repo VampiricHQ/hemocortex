@@ -12,7 +12,7 @@ All three example apps passed [HTTP and restart checks](spec/integration.md) wit
 
 The [ordered page tree](spec/ordered-tree.md) supports point lookups, range scans, atomic batches, page reuse and an independent consistency check. [Concurrent transactions](spec/isolation.md) validate reads, ranges and staged edits before publication. The [crash tests](engine/tree_crash_tests.blood) cover root splits and retired-page reuse.
 
-The experimental [page catalog](spec/catalog.md) stores typed rows, schema and index order in that tree. It currently materializes at most 4,095 chunks for a catalog snapshot. Try [constrained SQL writes](spec/writes.md) and [indexed or reference reads](spec/reads.md) on these pages. The default SQL provider still uses the logical journal described above.
+The experimental [page catalog](spec/catalog.md) stores typed rows, schema and index order in that tree. It currently materializes at most 4,095 chunks for a catalog snapshot. Try [constrained SQL writes](spec/writes.md) and [indexed or reference reads](spec/reads.md) through [page-backed SQL in either mode](server/README.md#experimental-page-backed-sql). The default SQL provider still uses the logical journal described above.
 
 The first [storage baseline](bench/storage/README.md) contains the reproduction command, enforced limits, measured timings and write volume. It exercises the experimental page store independently of the web applications.
 

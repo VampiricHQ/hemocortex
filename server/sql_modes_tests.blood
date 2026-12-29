@@ -1,0 +1,112 @@
+namespace hc_server
+
+priv fn page_trace() needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    relational_trace()?
+    let id = sql.Db.begin(.Immediate)?
+    sql.Db.run_savepoint(id, .Save, 1)?
+    insert_entry(id, 55)?
+    assert (try insert_entry(id, 55)) is .Err(.UniqueViolation)
+    sql.Db.run_savepoint(id, .Rollback, 1)?
+    sql.Db.run_savepoint(id, .Release, 1)?
+    sql.Db.commit(id)?
+    assert count_entries()? == 0
+    let read = sql.Db.begin(.ReadOnly)?
+    assert (try insert_entry(read, 17)) is .Err(.Usage)
+    sql.Db.rollback(read)?
+    let columns = std.text.repeat("label,", 128)
+    let large = std.text.repeat("x", 8192)
+    let output = try sql.Db.run(.Auto, .Returning,
+        "INSERT INTO entries VALUES (80,$$1) RETURNING ${columns}id", [.Text(large)], 0)
+    assert output is .Err(.Usage)
+    assert count_entries()? == 0
+    let many = Vec.filled<sql.Val>(1025, .Null)
+    assert (try sql.Db.run(.Auto, .Query, "SELECT 1", many, 0)) is .Err(.Usage)
+}
+
+priv fn ensure_pages(path: str, identity: u64) needs { std.sys.Fs } fails { sql.Error } {
+    provide { hemocortex.Paged(path, identity, false) } { let _ = count_entries()? }
+}
+
+@timeout(ms: 300_000)
+test "N03 page SQL uses one contract across a library, release server, competing sessions and restart" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("pages")?
+        let exe = dir.join("hc_server")?
+        let build = std.sys.command("blood")
+        build.args = ["build", "hc_server.main", "--release", "--slot", "hc-page-server", "-o", exe.clone()]
+        build.timeout_ns = 240_000_000_000
+        let result = std.sys.Process.run_status(build)?
+        std.r#test.assert_eq(result.stderr, result.status, .Code(0))
+        let cmd = std.sys.command(exe)
+        cmd.timeout_ns = 5_000_000_000
+        cmd.args = ["--create-pages", path.clone(), "74", "0", "unknown"]
+        assert std.sys.Process.run_status(cmd)?.status == .Code(2)
+        assert !std.sys.Fs.exists(path)?
+        provide { hemocortex.Paged(path, 74, true) } {
+            sql.exec_script("CREATE TABLE entries (id INTEGER PRIMARY KEY, label TEXT NOT NULL)")?
+            page_trace()?
+        }
+        cmd.args = ["--pages", path.clone(), "88", "0"]
+        let wrong = std.sys.Process.run_status(cmd)?
+        assert wrong.status == .Code(1) && wrong.stdout.is_empty()
+        cmd.args = ["--pages", path.clone(), "74", "0"]
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer child.abort()
+        let port = ready(mut child)?
+        assert (try ensure_pages(path, 74)) is .Err(.Busy)
+        fill_listener(port)?
+        provide { hc_client.Open(port) } {
+            page_trace()?
+            let a = sql.Db.begin(.Immediate)?
+            insert_entry(a, 1)?
+            verify_other_client(port, a, 0)?
+            sql.Db.commit(a)?
+            verify_other_client(port, a, 1)?
+            let stale = sql.Db.begin(.Deferred)?
+            let _ = sql.Db.run(.In(stale), .Exec, "UPDATE entries SET label = $$1", [.Text("private parameter")], 0)?
+            competing_write(port)?
+            assert (try sql.Db.commit(stale)) is .Err(.Busy)
+            sql.Db.rollback(stale)?
+            assert sql"SELECT label FROM entries".scalar<str>()? == "winner"
+            drop_session(port, false)?
+            assert count_entries()? == 1
+            let lock = sql.Db.begin(.Immediate)?
+            sql.Db.rollback(lock)?
+            drop_session(port, true)?
+            assert count_entries()? == 2
+            let last = sql.Db.begin(.Immediate)?
+            insert_entry(last, 99)?
+            std.sys.Process.kill(child.pid().to_u64(), std.os.SIGTERM)?
+            assert child.wait_within(3_000_000_000)? == .Some(.Code(0))
+            let diagnostic = std.bytes.Bytes.new()
+            assert child.read_stderr_within(mut diagnostic, 1_000_000_000)? == 0
+            assert (try sql.Db.commit(last)) is .Err(.Connection)
+        }
+        provide { hemocortex.Paged(path, 74, false) } {
+            assert count_entries()? == 2
+            assert sql"SELECT COUNT(*) FROM entries WHERE id=99".scalar<i64>()? == 0
+            assert sql"SELECT label FROM entries WHERE id=1".scalar<str>()? == "winner"
+            assert sql"SELECT label FROM entries WHERE id=7".scalar<str>()? == "lost reply"
+        }
+    }
+}
+
+test "N03 deadline expiration covers idle sockets and active transactions independently" {
+    assert IO_NS < IDLE_NS && IO_NS > 0
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        provide { hemocortex.Paged("deadline", 45, true) } {
+            let session = hemocortex.Session.open(false)
+            defer hemocortex.Session.dispose(move session)
+            assert !timed_out(session, 0, 9, 8)
+            assert timed_out(session, 0, 9, 9)
+            let id = session.begin(.Immediate)?
+            assert !timed_out(session, 5, 9, 4)
+            assert timed_out(session, 5, 9, 5)
+            session.rollback(id)?
+            assert !timed_out(session, 5, 9, 5)
+        }
+    }
+}
