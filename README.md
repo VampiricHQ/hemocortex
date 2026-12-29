@@ -8,7 +8,7 @@ An experimental relational database written in Blood. Run the same engine inside
 
 The native library and loopback server share one SQL parser, catalog, transaction manager and durable journal. An [ordered index](spec/sql.md#ordered-indexes) accelerates matching equality filters, joins and reference checks. Other queries scan in-memory rows. Writes copy snapshots and serialize publication. Restart replays the entire logical journal. There is no stable file format, production release or measured speed advantage. Use disposable fictional data.
 
-All three example apps passed [HTTP and restart checks](spec/integration.md) with both Hemocortex modes, SQLite and PostgreSQL. In [368 simulated interruptions](spec/crash-evidence.md), every acknowledged match survived. A separate [4 KiB page format](spec/format.md#experimental-page-store) now supports creation, validation and exclusive ownership. SQL still uses the journal.
+All three example apps passed [HTTP and restart checks](spec/integration.md) with both Hemocortex modes, SQLite and PostgreSQL. In [368 simulated interruptions](spec/crash-evidence.md), every acknowledged match survived. A separate [4 KiB page store](spec/wal.md) supports atomic batches of up to 64 pages. SQL still uses the logical journal.
 
 ## Try a transaction
 

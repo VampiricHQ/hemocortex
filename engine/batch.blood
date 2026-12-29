@@ -1,0 +1,129 @@
+namespace hemocortex
+
+priv const BATCH_HEADER_BYTES: u64 = 56
+priv const BATCH_TRAILER_BYTES: u64 = 16
+priv const BATCH_PAGE_LIMIT: u64 = 64
+
+priv struct BatchItem {
+    number: u64
+    payload: Vec<u8>
+}
+
+/// Private page images in insertion order. The caller retains its input buffers.
+pub struct PageBatch {
+    pages: Vec<BatchItem>
+}
+
+pub fn PageBatch.new() -> PageBatch { PageBatch { pages: [] } }
+
+pub fn PageBatch.put(mut batch: PageBatch, number: u64, payload: [u8]) fails { sql.Error } {
+    if number == 0 || number >= PAGE_COUNT_LIMIT || batch.pages.len() >= BATCH_PAGE_LIMIT ||
+       payload.len() > PAGE_CRC_AT - PAGE_HEADER_BYTES { fail .Usage }
+    for page in batch.pages {
+        if page.number == number { fail .Usage }
+    }
+    batch.pages.push(BatchItem { number, payload: payload.to_vec() })
+}
+
+priv struct DecodedBatch {
+    numbers: Vec<u64>
+    root: u64
+    checksum: u32
+}
+
+// Only call with a count validated against BATCH_PAGE_LIMIT. Even the largest
+// frame fits the fixed u32 length field.
+priv fn batch_length(count: u64) -> u64 {
+    BATCH_HEADER_BYTES + count * PAGE_SIZE + BATCH_TRAILER_BYTES
+}
+
+// CRC32C of each fixed-size image together with its own CRC has a constant
+// residue. Skip the inner CRC fields so the frame chain reflects the header
+// and page contents. The caller already bounded the count and prefix length.
+priv fn batch_checksum(prefix: [u8], count: u64) -> u32 {
+    let crc = std.hash.crc32c(prefix[0..52])
+    let at = BATCH_HEADER_BYTES
+    for _ in 0u64..count {
+        crc = std.hash.crc32c_from(crc, prefix[at..at + PAGE_CRC_AT])
+        at += PAGE_SIZE
+    }
+    std.hash.crc32c_from(crc, prefix[at..at + 12])
+}
+
+// A streaming reader validates the complete fixed prefix before reserving
+// storage for page images. All offsets below are little endian.
+priv fn batch_size(header: [u8]) -> u64 fails { sql.Error } {
+    if header.len() != BATCH_HEADER_BYTES { fail .Decode }
+    if !matching_start(header[0..8], b"HCXBATCH") ||
+       std.bytes.load_u32_le(header, 52) != std.hash.crc32c(header[0..52]) { fail .Decode }
+    let count = std.bytes.load_u32_le(header, 44).to_u64()
+    let root = std.bytes.load_u64_le(header, 32)
+    if count == 0 || count > BATCH_PAGE_LIMIT || root == 0 || root >= PAGE_COUNT_LIMIT ||
+       std.bytes.load_u64_le(header, 8) == 0 || std.bytes.load_u64_le(header, 16) == 0 ||
+       std.bytes.load_u64_le(header, 24) == 0 { fail .Decode }
+    let length = batch_length(count)
+    if std.bytes.load_u32_le(header, 48).to_u64() != length { fail .Decode }
+    length
+}
+
+priv fn encode_batch(batch: PageBatch, identity: u64, generation: u64, sequence: u64,
+    previous: u32, root: u64) -> std.bytes.Bytes fails { sql.Error } {
+    let count = batch.pages.len()
+    if identity == 0 || generation == 0 || sequence == 0 || root == 0 || root >= PAGE_COUNT_LIMIT ||
+       count == 0 || count > BATCH_PAGE_LIMIT { fail .Usage }
+    let numbers = Vec.new<u64>()
+    for page in batch.pages {
+        if page.number == 0 || numbers.contains(page.number) { fail .Usage }
+        numbers.push(page.number)
+    }
+    if !numbers.contains(root) { fail .Usage }
+    let length = batch_length(count)
+    let frame = std.bytes.Bytes.with_capacity(length)
+    frame.push_str("HCXBATCH")
+    frame.push_u64_le(identity)
+    frame.push_u64_le(generation)
+    frame.push_u64_le(sequence)
+    frame.push_u64_le(root)
+    frame.push_u32_le(previous)
+    frame.push_u32_le(count.to_u32())
+    frame.push_u32_le(length.to_u32())
+    let header_crc = std.hash.crc32c(frame.view_of())
+    frame.push_u32_le(header_crc)
+    for page in batch.pages {
+        let image = encode_page(identity, page.number, generation, page.payload)?
+        frame.push_bytes(image.view_of())
+    }
+    frame.push_str("CMIT")
+    frame.push_u64_le(sequence)
+    let checksum = batch_checksum(frame.view_of(), count)
+    frame.push_u32_le(checksum)
+    move frame
+}
+
+priv fn decode_batch(frame: [u8], identity: u64, generation: u64, sequence: u64, previous: u32)
+    -> DecodedBatch fails { sql.Error } {
+    if identity == 0 || generation == 0 || sequence == 0 { fail .Usage }
+    if frame.len() < BATCH_HEADER_BYTES { fail .Decode }
+    let size = batch_size(frame[0..BATCH_HEADER_BYTES])?
+    if frame.len() != size || std.bytes.load_u64_le(frame, 8) != identity ||
+       std.bytes.load_u64_le(frame, 16) != generation || std.bytes.load_u64_le(frame, 24) != sequence ||
+       std.bytes.load_u32_le(frame, 40) != previous { fail .Decode }
+    let trailer = size - BATCH_TRAILER_BYTES
+    let count = std.bytes.load_u32_le(frame, 44).to_u64()
+    let checksum = std.bytes.load_u32_le(frame, size - 4)
+    if !matching_start(frame[trailer..trailer + 4], b"CMIT") ||
+       std.bytes.load_u64_le(frame, trailer + 4) != sequence ||
+       batch_checksum(frame[0..size - 4], count) != checksum { fail .Decode }
+
+    let root = std.bytes.load_u64_le(frame, 32)
+    let numbers = Vec.with_capacity<u64>(count)
+    for i in 0u64..count {
+        let at = BATCH_HEADER_BYTES + i * PAGE_SIZE
+        let number = std.bytes.load_u64_le(frame, at + 16)
+        if number == 0 || numbers.contains(number) { fail .Decode }
+        let _ = decode_page(frame[at..at + PAGE_SIZE], identity, number, generation)?
+        numbers.push(number)
+    }
+    if !numbers.contains(root) { fail .Decode }
+    DecodedBatch { numbers, root, checksum }
+}

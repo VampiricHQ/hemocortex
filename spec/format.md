@@ -27,7 +27,7 @@ This first format logs deterministic mutations with bound values. Replay depends
 
 ## Experimental page store
 
-[S01](../roadmap/02-storage.md#s01-open-a-versioned-store-with-one-file-owner) introduces a separate directory format for the upcoming page journal. The running SQL engine continues to use the two files described above. Never point a page experiment at an existing database or reuse its files for SQL.
+[S01](../roadmap/02-storage.md#s01-open-a-versioned-store-with-one-file-owner) introduces a separate directory format for the [page journal](wal.md). The running SQL engine continues to use the two files described above. Never point a page experiment at an existing database or reuse its files for SQL.
 
 `PageFile.create(path, identity)` reserves a new directory with mode 0700 before the umask. The caller supplies a unique nonzero 64-bit identity and retains it outside the store. The owner creates `owner.lock` exclusively, takes a nonblocking exclusive lock on that descriptor and retains it until the data file closes. The lock file holds the eight ASCII bytes `HCXLOCK1` and the little-endian identity. It is never replaced. The owner writes `data.hcp` with a single page numbered zero in generation one, syncs both files, then syncs the directory and its parent. Only then does creation succeed.
 
@@ -35,7 +35,7 @@ This first format logs deterministic mutations with bound values. Replay depends
 
 ### Page layout
 
-Each page occupies 4,096 bytes. Numbers are unsigned and little-endian. Page numbers range from zero through 268,435,455, for a maximum addressable file of 1 TiB. Check the number before multiplying by 4,096. The first implementation accepts only the initial header on disk. The codec also tests future data pages independently.
+Each page occupies 4,096 bytes. Numbers are unsigned and little-endian. Page numbers range from zero through 268,435,455, for a maximum addressable file of 1 TiB. Check the number before multiplying by 4,096. The base file currently holds only the initial header. Replacement pages live in the [page journal](wal.md).
 
 | Offset | Bytes | Meaning |
 | ---: | ---: | --- |

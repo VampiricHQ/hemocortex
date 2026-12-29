@@ -1,0 +1,165 @@
+namespace hemocortex
+
+priv fn check_match_pages(store: PageJournal, matched: bool)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let first = store.read(1)? ?? fail .Decode
+    assert first.view_of() == b"Mira likes Sol"
+    if matched {
+        assert store.sequence() == 2 && store.root() == 3
+        let reciprocal = store.read(2)? ?? fail .Decode
+        let pair = store.read(3)? ?? fail .Decode
+        assert reciprocal.view_of() == b"Sol likes Mira"
+        assert pair.view_of() == b"Mira + Sol"
+    } else {
+        assert store.sequence() == 1 && store.root() == 1
+        assert store.read(2)? is .None
+        assert store.read(3)? is .None
+    }
+}
+
+priv fn commit_match(path: str) needs { std.sys.Fs } fails { sql.Error } {
+    let store = PageJournal.create(path, 42)?
+    defer PageJournal.close(move store)
+    assert store.sequence() == 0 && store.root() == 0
+    let first = PageBatch.new()
+    first.put(1, b"Mira likes Sol")?
+    store.commit(first, 1)?
+    let batch = PageBatch.new()
+    batch.put(2, b"Sol likes Mira")?
+    batch.put(3, b"Mira + Sol")?
+    check_match_pages(store, false)?
+    // An existing root outside this batch cannot publish the staged pages.
+    assert (try store.commit(batch, 1)) is .Err(.Usage)
+    check_match_pages(store, false)?
+    store.commit(batch, 3)?
+    check_match_pages(store, true)?
+}
+
+test "S02 a reciprocal like and match become visible together and survive two reopens" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("matches")?
+        commit_match(path)?
+        let log = std.sys.Fs.read("$path/log.hcw")?
+        let head = std.sys.Fs.read("$path/commit.hch")?
+        for _ in 0..2 {
+            let store = PageJournal.open(path, 42)?
+            defer PageJournal.close(move store)
+            check_match_pages(store, true)?
+            assert std.sys.Fs.read("$path/log.hcw")? == log
+            assert std.sys.Fs.read("$path/commit.hch")? == head
+        }
+    }
+}
+
+priv const HISTORY_FRAME_BYTES: u64 = 56 + 4096 + 16
+
+priv fn write_history(path: str, identity: u64, second: u8) needs { std.sys.Fs } fails { sql.Error } {
+    let store = PageJournal.create(path, identity)?
+    defer PageJournal.close(move store)
+    for version in 1u64..5 {
+        let batch = PageBatch.new()
+        let value = if version == 2 { second } else { version.to_u8() }
+        batch.put(1, [value])?
+        store.commit(batch, 1)?
+    }
+}
+
+priv fn reopen_history(path: str, identity: u64) needs { std.sys.Fs } fails { sql.Error } {
+    let store = PageJournal.open(path, identity)?
+    defer PageJournal.close(move store)
+    assert store.sequence() == 4 && store.root() == 1
+    let latest = store.read(1)? ?? fail .Decode
+    assert latest.view_of() == [4u8]
+}
+
+priv fn reject_history(path: str, identity: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let log = std.sys.Fs.read("$path/log.hcw")?
+    let head = std.sys.Fs.read("$path/commit.hch")?
+    let data = std.sys.Fs.read("$path/data.hcp")?
+    let owner = std.sys.Fs.read("$path/owner.lock")?
+    for _ in 0..2 {
+        let rejected = match try PageJournal.open(path, identity) {
+            .Err(reason) => reason == .Decode,
+            .Ok(store) => { PageJournal.close(move store); false },
+        }
+        assert rejected
+        assert std.sys.Fs.read("$path/log.hcw")? == log
+        assert std.sys.Fs.read("$path/commit.hch")? == head
+        assert std.sys.Fs.read("$path/data.hcp")? == data
+        assert std.sys.Fs.read("$path/owner.lock")? == owner
+    }
+}
+
+test "S02 replay rejects damaged, reordered and deleted interior frames without repair" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("history")?
+        write_history(path, 42, 2)?
+        let file = "$path/log.hcw"
+        let original = std.sys.Fs.read(file)?
+        let frame = HISTORY_FRAME_BYTES
+        assert original.len() == frame * 4
+        let damaged = original.clone()
+        let payload = frame + 56 + 40
+        damaged[payload] = damaged[payload] ^ 1u8
+        std.sys.Fs.write(file, damaged)?
+        reject_history(path, 42)?
+        let swapped = original.clone()
+        for i in 0..frame { swapped.swap(frame + i, 2 * frame + i) }
+        std.sys.Fs.write(file, swapped)?
+        reject_history(path, 42)?
+        let deleted = original[0..frame].to_vec()
+        for byte in original[2 * frame..original.len()] { deleted.push(byte) }
+        std.sys.Fs.write(file, deleted)?
+        reject_history(path, 42)?
+        std.sys.Fs.write(file, original)?
+        reopen_history(path, 42)?
+    }
+}
+
+test "S02 a foreign identity, log or commit boundary cannot replace matching history" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("local")?
+        let other = dir.join("other")?
+        write_history(path, 42, 2)?
+        write_history(other, 43, 2)?
+        reject_history(path, 43)?
+        for name in ["log.hcw", "commit.hch"] {
+            let original = std.sys.Fs.read("$path/$name")?
+            std.sys.Fs.write("$path/$name", std.sys.Fs.read("$other/$name")?)?
+            reject_history(path, 42)?
+            std.sys.Fs.write("$path/$name", original)?
+        }
+        reopen_history(path, 42)?
+    }
+}
+
+test "S02 the commit boundary binds the complete history even when the last page agrees" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("local")?
+        let fork = dir.join("fork")?
+        write_history(path, 42, 2)?
+        write_history(fork, 42, 99)?
+        reopen_history(path, 42)?
+        reopen_history(fork, 42)?
+        let original = std.sys.Fs.read("$path/commit.hch")?
+        let other = std.sys.Fs.read("$fork/commit.hch")?
+        assert original != other
+        std.sys.Fs.write("$path/commit.hch", other)?
+        reject_history(path, 42)?
+        std.sys.Fs.write("$path/commit.hch", original)?
+        // A valid frame with the same predecessor must still agree with its successor.
+        let log = std.sys.Fs.read("$path/log.hcw")?
+        let alternate = std.sys.Fs.read("$fork/log.hcw")?
+        for i in HISTORY_FRAME_BYTES..2 * HISTORY_FRAME_BYTES { log[i] = alternate[i] }
+        std.sys.Fs.write("$path/log.hcw", log)?
+        reject_history(path, 42)?
+    }
+}

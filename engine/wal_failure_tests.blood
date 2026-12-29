@@ -1,0 +1,61 @@
+namespace hemocortex
+
+test "S02 an invalid batch leaves publication available and reads see only committed offsets" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let store = PageJournal.create("pages", 42)?
+        defer PageJournal.close(move store)
+        let batch = PageBatch.new()
+        batch.put(1, b"first")?
+        batch.put(2, b"kept")?
+        assert (try store.commit(batch, 3)) is .Err(.Usage)
+        assert store.sequence() == 0 && store.root() == 0 && (store.read(1)?) is .None
+        store.commit(batch, 1)?
+        let replace = PageBatch.new()
+        replace.put(1, b"last")?
+        store.commit(replace, 1)?
+        assert store.sequence() == 2 && store.root() == 1
+        let first = store.read(1)? ?? fail sql.Error.Decode
+        let kept = store.read(2)? ?? fail sql.Error.Decode
+        assert first.view_of() == b"last" && kept.view_of() == b"kept"
+    }
+}
+
+test "S02 a failed write or flush poisons the handle until the owner reopens and reconciles" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        // Creation takes eleven descriptor writes and syncs. Fail each
+        // subsequent write or sync through the final directory flush.
+        let faults: Vec<std.sim.SimFsFaults> = [.{ space: 5000, eio_at: 0 }]
+        // Short-write numbering counts just the three preceding data writes.
+        for i in [4u64, 5] { faults.push(.{ space: 0, eio_at: 0, short_write_at: i }) }
+        for i in 12u64..17 { faults.push(.{ space: 0, eio_at: i, drop_dirty_on_sync_eio: true }) }
+        for fault in faults {
+            let _ = std.sim.Disk.run(.Reset)?
+            let batch = PageBatch.new()
+            batch.put(1, b"Sol")?
+            batch.put(2, b"Matched")?
+            {
+                let store = PageJournal.create("pages", 42)?
+                defer PageJournal.close(move store)
+                std.sim.Disk.faults(fault)
+                let result = try store.commit(batch, 2)
+                std.sim.Disk.faults(.{ space: 0, eio_at: 0 })
+                std.r#test.assert_eq("space=${fault.space} short=${fault.short_write_at} sync=${fault.eio_at}",
+                    result is .Err(.Connection), true)
+                assert (try store.commit(batch, 2)) is .Err(.Connection)
+                assert (try store.read(1)) is .Err(.Connection)
+            }
+            std.sim.Disk.crash(7)
+            let reopened = PageJournal.open("pages", 42)?
+            defer PageJournal.close(move reopened)
+            if reopened.sequence() == 0 {
+                assert reopened.root() == 0
+                assert reopened.read(1)? is .None && reopened.read(2)? is .None
+            } else {
+                assert fault.eio_at == 16 && reopened.sequence() == 1 && reopened.root() == 2
+                let first = reopened.read(1)? ?? fail sql.Error.Decode
+                let second = reopened.read(2)? ?? fail sql.Error.Decode
+                assert first.view_of() == b"Sol" && second.view_of() == b"Matched"
+            }
+        }
+    }
+}

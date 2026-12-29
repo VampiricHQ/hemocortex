@@ -1,0 +1,100 @@
+namespace hemocortex
+
+priv fn seed_wal_like() needs { std.sys.Fs } fails { sql.Error } {
+    let store = PageJournal.create("pair", 42)?
+    defer PageJournal.close(move store)
+    let batch = PageBatch.new()
+    batch.put(1, b"Mira likes Sol")?
+    store.commit(batch, 1)?
+}
+
+priv fn commit_wal_match() needs { std.sys.Fs } fails { sql.Error } {
+    let store = PageJournal.open("pair", 42)?
+    defer PageJournal.close(move store)
+    let batch = PageBatch.new()
+    batch.put(1, b"Mira likes Sol; Sol likes Mira")?
+    batch.put(2, b"Matched")?
+    store.commit(batch, 2)?
+}
+
+// Check the application values independently of the WAL decoder and its offsets.
+priv fn recovered_page_pair() -> u64 needs { std.sys.Fs } fails { sql.Error } {
+    let store = PageJournal.open("pair", 42)?
+    defer PageJournal.close(move store)
+    let .Some(likes) = store.read(1)? else { fail sql.Error.Internal }
+    let pair = store.read(2)?
+    if store.sequence() == 1 && store.root() == 1 && likes.view_of() == b"Mira likes Sol" && pair is .None {
+        return 1
+    }
+    if store.sequence() == 2 && store.root() == 2 && likes.view_of() == b"Mira likes Sol; Sol likes Mira" &&
+        pair is .Some(value) && value.view_of() == b"Matched" {
+        return 2
+    }
+    fail .Internal
+}
+
+priv layer PageCommitCuts: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    let ack: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn setup() fails { std.sys.IoError } {
+        ack.store(false, .SeqCst)
+        seed_wal_like() ?? fail std.sys.io(.Other { code: 91 }, "pair")
+    }
+    fn run() fails { std.sys.IoError } {
+        commit_wal_match() ?? fail std.sys.io(.Other { code: 91 }, "pair")
+        ack.store(true, .SeqCst)
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let first = recovered_page_pair() ?? return false
+        if ack.load(.SeqCst) && first != 2 { return false }
+        (recovered_page_pair() ?? return false) == first
+    }
+}
+
+@timeout(ms: 120_000)
+test "S02 a crash cannot split reciprocal likes and their match or lose an acknowledged commit" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, PageCommitCuts } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.edges() >= 4 && sweep.checks() >= 144
+        std.r#test.assert_eq("first failed page commit cut", sweep.first_bad(), (0u64, false))
+        assert sweep.passed()
+    }
+}
+
+@timeout(ms: 240_000)
+test "S02 every byte cut of a final two-page frame respects the published boundary" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        seed_wal_like()?
+        let committed = std.sys.Fs.read("pair/log.hcw")?
+        let first = std.sys.Fs.read("pair/commit.hch")?
+        assert committed.len() == 56 + 4096 + 16 && recovered_page_pair()? == 1
+        commit_wal_match()?
+        let full = std.sys.Fs.read("pair/log.hcw")?
+        let second = std.sys.Fs.read("pair/commit.hch")?
+        let frame = 56u64 + 2 * 4096 + 16
+        assert full.len() == committed.len() + frame && first != second
+        assert recovered_page_pair()? == 2 && recovered_page_pair()? == 2
+
+        // A short log under a published boundary is evidence of lost durable data.
+        for cut in 0u64..frame {
+            let partial = full[0..committed.len() + cut].to_vec()
+            std.sys.Fs.write("pair/log.hcw", partial)?
+            for _ in 0..2 {
+                std.r#test.assert_eq("published frame cut $cut", try recovered_page_pair(), .Err(.Decode))
+                assert std.sys.Fs.read("pair/log.hcw")? == partial
+                assert std.sys.Fs.read("pair/commit.hch")? == second
+            }
+        }
+
+        // Even a complete append has no effect until its boundary is published.
+        std.sys.Fs.write("pair/commit.hch", first)?
+        for cut in 0u64..frame + 1 {
+            std.sys.Fs.write("pair/log.hcw", full[0..committed.len() + cut].to_vec())?
+            for _ in 0..2 {
+                std.r#test.assert_eq("unpublished frame cut $cut", try recovered_page_pair(), .Ok(1u64))
+                assert std.sys.Fs.read("pair/log.hcw")? == committed
+                assert std.sys.Fs.read("pair/commit.hch")? == first
+            }
+        }
+    }
+}

@@ -1,0 +1,157 @@
+namespace hemocortex
+
+// Independently concatenate the four protected ranges in the two-page fixture.
+priv fn two_page_checksum(frame: [u8]) -> u32 {
+    let input = Vec.new<u8>()
+    for b in frame[0..52] { input.push(b) }
+    for b in frame[56..4148] { input.push(b) }
+    for b in frame[4152..8244] { input.push(b) }
+    for b in frame[8248..8260] { input.push(b) }
+    page_reference_crc(input)
+}
+
+// Use the independent bitwise CRC from page_tests for repaired fixtures. A bad
+// field must still be rejected when all enclosing checksums are valid.
+priv fn fixture_checksum(mut data: Vec<u8>, start: u64, at: u64) {
+    let crc = if at == 8260 { two_page_checksum(data) } else { page_reference_crc(data[start..at]) }
+    data[at] = (crc & 255).to_u8()
+    data[at + 1] = ((crc >> 8) & 255).to_u8()
+    data[at + 2] = ((crc >> 16) & 255).to_u8()
+    data[at + 3] = (crc >> 24).to_u8()
+}
+
+priv fn two_page_frame() -> Vec<u8> fails { sql.Error } {
+    let batch = PageBatch.new()
+    let input = [11u8, 22, 0, 255]
+    batch.put(42, input)?
+    input[0] = 99
+    batch.put(7, [22u8, 11])?
+    let bytes = encode_batch(batch, 1, 9, 4, 0x1122_3344, 7)?
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+test "S02 batch frame preserves owned images, wire order and the complete checksum" {
+    let frame = two_page_frame()?
+    let expected: Vec<u8> = [
+        72,67,88,66,65,84,67,72,
+        1,0,0,0,0,0,0,0,
+        9,0,0,0,0,0,0,0,
+        4,0,0,0,0,0,0,0,
+        7,0,0,0,0,0,0,0,
+        68,51,34,17, 2,0,0,0, 72,32,0,0,
+    ]
+    assert frame.len() == 8264 && frame[0..52] == expected.view_of()
+    assert std.bytes.load_u32_le(frame, 52) == page_reference_crc(expected)
+    assert batch_size(frame[0..56])? == 8264
+    let first = decode_page(frame[56..4152], 1, 42, 9)?
+    let last = decode_page(frame[4152..8248], 1, 7, 9)?
+    assert std.bytes.Bytes.into_vec(move first) == [11u8,22,0,255]
+    assert std.bytes.Bytes.into_vec(move last) == [22u8,11]
+    assert frame[8248..8252] == b"CMIT"
+    assert std.bytes.load_u64_le(frame, 8252) == 4
+    let result = decode_batch(frame, 1, 9, 4, 0x1122_3344)?
+    assert result.numbers == [42u64,7] && result.root == 7
+    assert result.checksum == std.bytes.load_u32_le(frame, 8260)
+    assert result.checksum == two_page_checksum(frame)
+}
+
+test "S02 batch rejects invalid writes and supports one through 64 distinct pages" {
+    let batch = PageBatch.new()
+    assert (try encode_batch(batch, 1, 1, 1, 0, 1)) is .Err(.Usage)
+    assert (try batch.put(0, [])) is .Err(.Usage)
+    assert (try batch.put(PAGE_COUNT_LIMIT, [])) is .Err(.Usage)
+    let large = Vec.filled<u8>(4053, 255)
+    assert (try batch.put(1, large)) is .Err(.Usage)
+    batch.put(1, [])?
+    assert (try batch.put(1, [1u8])) is .Err(.Usage)
+    assert (try encode_batch(batch, 0, 1, 1, 0, 1)) is .Err(.Usage)
+    assert (try encode_batch(batch, 1, 0, 1, 0, 1)) is .Err(.Usage)
+    assert (try encode_batch(batch, 1, 1, 0, 0, 1)) is .Err(.Usage)
+    assert (try encode_batch(batch, 1, 1, 1, 0, 0)) is .Err(.Usage)
+    assert (try encode_batch(batch, 1, 1, 1, 0, 2)) is .Err(.Usage)
+    let one = encode_batch(batch, 1, 1, 1, 0, 1)?
+    assert one.len() == 4168 && batch_size(one.view_range(0, 56))? == 4168
+    let previous = decode_batch(one.view_of(), 1, 1, 1, 0)?.checksum
+    for n in 2u64..65 { batch.put(n, large[0..4052])? }
+    assert (try batch.put(65, [])) is .Err(.Usage)
+    let full = encode_batch(batch, 1, 1, 2, previous, 33)?
+    assert full.len() == 262216 && batch_size(full.view_range(0, 56))? == 262216
+    let decoded = decode_batch(full.view_of(), 1, 1, 2, previous)?
+    assert decoded.numbers.len() == 64 && decoded.root == 33
+    for i in 0u64..64 { assert decoded.numbers[i] == i + 1 }
+}
+
+test "S02 batch refuses every truncation, extra bytes, stale context and altered frame sections" {
+    let bytes = two_page_frame()?
+    for n in 0..bytes.len() {
+        assert (try decode_batch(bytes[0..n], 1, 9, 4, 0x1122_3344)) is .Err(.Decode)
+    }
+    assert (try batch_size(bytes[0..55])) is .Err(.Decode)
+    assert (try batch_size(bytes[0..57])) is .Err(.Decode)
+    assert (try decode_batch(bytes, 2, 9, 4, 0x1122_3344)) is .Err(.Decode)
+    assert (try decode_batch(bytes, 1, 8, 4, 0x1122_3344)) is .Err(.Decode)
+    assert (try decode_batch(bytes, 1, 9, 3, 0x1122_3344)) is .Err(.Decode)
+    assert (try decode_batch(bytes, 1, 9, 4, 0)) is .Err(.Decode)
+    assert (try decode_batch(bytes, 1, 9, 0, 0)) is .Err(.Usage)
+    for at in [0u64, 8, 16, 24, 32, 40, 44, 48, 52, 56, 96, 4148, 4152, 4192, 8248, 8252, 8263] {
+        bytes[at] = bytes[at] ^ 1u8
+        assert (try decode_batch(bytes, 1, 9, 4, 0x1122_3344)) is .Err(.Decode)
+        bytes[at] = bytes[at] ^ 1u8
+    }
+    bytes.push(0)
+    assert (try decode_batch(bytes, 1, 9, 4, 0x1122_3344)) is .Err(.Decode)
+}
+
+test "S02 batch validates header fields before trusting the streaming length" {
+    let frame = two_page_frame()?
+    for at in [0u64, 8, 16, 24, 32, 44, 48, 51] {
+        let header = frame[0..56].to_vec()
+        header[at] = if at == 51 { 255u8 } else { 0u8 }
+        fixture_checksum(mut header, 0, 52)
+        assert (try batch_size(header)) is .Err(.Decode)
+    }
+    let bad_count = frame[0..56].to_vec()
+    bad_count[44] = 65
+    // A self-consistent size for 65 pages still exceeds the limit.
+    bad_count[49] = 16
+    bad_count[50] = 4
+    fixture_checksum(mut bad_count, 0, 52)
+    assert (try batch_size(bad_count)) is .Err(.Decode)
+}
+
+test "S02 batch detects missing roots, duplicate or foreign pages and bad commit markers after resealing" {
+    let original = two_page_frame()?
+    for at in [32u64, 64, 72, 80, 8248, 8252] {
+        let frame = original.clone()
+        if at == 72 { frame[at] = 7 }
+        else { frame[at] = frame[at] ^ 2u8 }
+        fixture_checksum(mut frame, 0, 52)
+        fixture_checksum(mut frame, 56, 4148)
+        fixture_checksum(mut frame, 0, 8260)
+        assert (try decode_batch(frame, 1, 9, 4, 0x1122_3344)) is .Err(.Decode)
+    }
+    let inner = original.clone()
+    inner[96] = 0
+    fixture_checksum(mut inner, 0, 8260)
+    assert (try decode_batch(inner, 1, 9, 4, 0x1122_3344)) is .Err(.Decode)
+    let swapped = original.clone()
+    swapped[96] = 0
+    fixture_checksum(mut swapped, 56, 4148)
+    assert (try decode_batch(swapped, 1, 9, 4, 0x1122_3344)) is .Err(.Decode)
+}
+
+priv fn chained_checksum(value: u8, previous: u32) -> u32 fails { sql.Error } {
+    let batch = PageBatch.new()
+    batch.put(42, [value])?
+    batch.put(7, b"unchanged")?
+    let bytes = encode_batch(batch, 1, 2, 3, previous, 7)?
+    decode_batch(bytes.view_of(), 1, 2, 3, previous)?.checksum
+}
+
+test "S02 batch checksum changes with page content and the previous frame checksum" {
+    let first = chained_checksum(11, 123)?
+    let second = chained_checksum(22, 123)?
+    assert first != second
+    assert chained_checksum(11, 124)? != first
+    assert chained_checksum(33, first)? != chained_checksum(33, second)?
+}

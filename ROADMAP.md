@@ -71,7 +71,8 @@ For code changes, check unfamiliar APIs with `blood show`. In each affected Bloo
 - [x] F02 [Five public checkouts](spec/integration.md) build independently with pinned dependencies. Each app includes the same loopback database launcher and exercises real HTTP requests with its own fixtures.
 - [x] F03 [Versioned traces](spec/workloads.md) and [outcome rules](spec/outcomes.md) are checked by [five independent tests](engine/outcomes_tests.blood), including three deliberate violations.
 - [x] F04 [Lifecycle tests](server/process_tests.blood) run a release binary with an ephemeral loopback listener. They check ownership failure, a wrong wire version, identity, disconnect, graceful stop, forced exit and restart.
-- [x] S01 [Page files](spec/format.md#experimental-page-store) validate identity, generation, size and integrity under one stable lock. [File tests](engine/file_tests.blood) cover interrupted creation and rejected opens. A [process test](engine/page_process_tests.blood) kills the owner and reacquires the same files. SQL still uses the logical journal until page commits are implemented.
+- [x] S01 [Page files](spec/format.md#experimental-page-store) validate identity, generation, size and integrity under one stable lock. [File tests](engine/file_tests.blood) cover interrupted creation and rejected opens. A [process test](engine/page_process_tests.blood) kills the owner and reacquires the same files.
+- [x] S02 [Multi-page publication](spec/wal.md) commits a reciprocal like and match together. [Recovery tests](engine/wal_crash_tests.blood) check both published and unpublished appends at every byte. The page API remains separate from the SQL engine.
 
 ## What counts as a win
 
