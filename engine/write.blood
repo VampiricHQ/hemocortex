@@ -1,0 +1,56 @@
+namespace hemocortex
+
+/// Acquire a typed snapshot plus a predicate lock in the form of a
+/// validated range read. This includes missing index and reference keys.
+pub fn TreeStore.catalog(store: TreeStore, id: u64)
+    -> PageCatalog needs { std.sys.Fs } fails { sql.Error } {
+    let (sequence, identity) = store.snapshot(id)?
+    let rows = store.range(id, CATALOG_START, CATALOG_END, CATALOG_CHUNK_LIMIT + 1)?
+    PageCatalog.from_entries(rows, sequence, identity)?
+}
+
+// Changes are generated exclusively by PageCatalog.changes. Check capacity
+// for the entire statement before appending even the first private edit.
+priv fn stage_catalog(mut state: TreeState, id: u64, changes: [TreeMutation]) fails { sql.Error } {
+    let i = writer_index(state, id)?
+    if state.tree.journal.poisoned { fail .Connection }
+    if changes.len() > state.budget.writes - state.writers[i].writes.len() {
+        state.meter.refusals += 1
+        fail .Busy
+    }
+    for edit in changes {
+        let bytes = match edit {
+            .Put { key, value } => key.len() + value.len(),
+            .Delete(key) => key.len(),
+        }
+        state.writers[i].writes.push(edit.clone())
+        charge_edit(mut state, i, bytes)
+    }
+}
+
+priv fn stage_snapshot(store: TreeStore, id: u64, snapshot: PageCatalog) fails { sql.Error } {
+    let changes = snapshot.changes()?
+    std.sync.Mutex.with<TreeState, Result<(), sql.Error>>(store.state,
+        |mut state: TreeState| -> Result<(), sql.Error> { try stage_catalog(mut state, id, changes) })?
+}
+
+/// A failed statement leaves prior pending changes intact. Successful
+/// counts and RETURNING projections stay provisional until commit.
+pub fn TreeStore.run(store: TreeStore, id: u64, kind: sql.BatchKind, statement: str, params: [sql.Val])
+    -> sql.BatchOut needs { std.sys.Fs } fails { sql.Error } {
+    let snapshot = store.catalog(id)?
+    let output = snapshot.run(kind, statement, params)?
+    if kind != .Query { stage_snapshot(store, id, snapshot)? }
+    move output
+}
+
+/// Stage a complete script as one diff. Failed DDL or DML cannot publish
+/// a valid prefix, even when the caller commits other pending statements.
+pub fn TreeStore.script(store: TreeStore, id: u64, text: str) needs { std.sys.Fs } fails { sql.Error } {
+    let entries = hc_script(text)?
+    let snapshot = store.catalog(id)?
+    for item in move entries {
+        let _ = snapshot.run(.Exec, text[item.start..item.end].clone(), [])?
+    }
+    stage_snapshot(store, id, snapshot)?
+}
