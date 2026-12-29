@@ -1,0 +1,59 @@
+namespace hc_probe
+
+// A deterministic read experiment. This intentionally excludes the journal,
+// transactions and network. Both paths execute the identical parameterized
+// statement. Check every result against its key outside the engine.
+priv fn dataset() -> hemocortex.Catalog fails { sql.Error } {
+    let db = hemocortex.empty_catalog()
+    let _ = hemocortex.evaluate(mut db, .Exec, "CREATE TABLE posts (id BIGINT, author BIGINT)", [])?
+    for batch in 0i64..16 {
+        let args = Vec.new<sql.Val>()
+        let s = "INSERT INTO posts VALUES "
+        for j in 0i64..256 {
+            let id = (batch * 256 + j) * 137 % 4096
+            if j > 0 { s.push(",") }
+            s.push("(?,?)")
+            args.push(.Int(id))
+            args.push(.Int(id % 97))
+        }
+        let .Exec { changes: 256 } = hemocortex.evaluate(mut db, .Exec, s, args)? else { fail sql.Error.Internal }
+    }
+    move db
+}
+
+priv fn reads(mut db: hemocortex.Catalog, n: i64) -> i64 fails { sql.Error } {
+    let sum = 0i64
+    for i in 0i64..n {
+        let id = i * 421 % 4096
+        let .Rows { rows } = hemocortex.evaluate(mut db, .Query, "SELECT author FROM posts WHERE id = ?", [.Int(id)])?
+            else { fail sql.Error.Internal }
+        if rows.items.len() != 1 || rows.items[0].vals != [.Int(id % 97)] { fail .Internal }
+        sum += id % 97
+    }
+    sum
+}
+
+priv fn sample(mut db: hemocortex.Catalog, label: str, round: u64)
+    needs { std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let start = std.perf.now_ns()
+    let checksum = reads(mut db, 128)?
+    let elapsed = std.perf.now_ns() - start
+    std.sys.Stdio.write_out("$round,$label,4096,128,$elapsed,$checksum\n")?
+}
+
+pub fn main() needs { std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let plain = dataset()?
+    let indexed = plain.clone()
+    let _ = hemocortex.evaluate(mut indexed, .Exec, "CREATE INDEX posts_id ON posts(id)", [])?
+    if reads(mut plain, 16)? != reads(mut indexed, 16)? { fail sql.Error.Internal }
+    std.sys.Stdio.write_out("round,access,rows,queries,elapsed_ns,checksum\n")?
+    for i in 1u64..7 {
+        if i % 2 == 0 {
+            sample(mut plain, "scan", i)?
+            sample(mut indexed, "index", i)?
+        } else {
+            sample(mut indexed, "index", i)?
+            sample(mut plain, "scan", i)?
+        }
+    }
+}

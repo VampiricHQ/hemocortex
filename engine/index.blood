@@ -1,0 +1,176 @@
+namespace hemocortex
+
+// Store row ordinals, never a second copy of a key or its payload. A table
+// snapshot owns its order vectors, so a rollback restores all of them.
+priv struct HcOrder {
+    slots: Vec<u64>
+    unique: bool
+    rows: Vec<u64> = []
+}
+
+priv fn hc_order_value(a: sql.Val, b: sql.Val) -> Ordering fails { sql.Error } {
+    if a is .Null { return if b is .Null { .Equal } else { .Less } }
+    if b is .Null { return .Greater }
+    hc_compare(a, b)?
+}
+
+priv fn hc_key_cmp(a: sql.Record, b: sql.Record, slots: [u64]) -> Ordering fails { sql.Error } {
+    for k in slots {
+        let order = hc_order_value(a.vals[k], b.vals[k])?
+        if order != .Equal { return order }
+    }
+    .Equal
+}
+
+priv fn hc_bound(rows: [sql.Record], order: HcOrder, key: [sql.Val], upper: bool)
+    -> u64 fails { sql.Error } {
+    let low = 0u64
+    let high = order.rows.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let record = rows[order.rows[mid]]
+        let cmp: Ordering = .Equal
+        for i in 0u64..key.len() {
+            cmp = hc_order_value(record.vals[order.slots[i]], key[i])?
+            if cmp != .Equal { break }
+        }
+        if cmp == .Less || (upper && cmp == .Equal) { low = mid + 1 }
+        else { high = mid }
+    }
+    low
+}
+
+priv fn hc_span(rows: [sql.Record], order: HcOrder, key: [sql.Val])
+    -> (u64, u64) fails { sql.Error } {
+    if key.is_empty() || key.len() > order.slots.len() { fail .Internal }
+    (hc_bound(rows, order, key, false)?, hc_bound(rows, order, key, true)?)
+}
+
+// Dense rewrites invalidate row ordinals. For append-only statements
+// insert into the old order, or sort once when loading a large batch.
+priv fn hc_refresh(mut table: HcTable, first: u64) fails { sql.Error } {
+    for order in mut table.orders {
+        let rows = table.rows
+        let slots = order.slots.clone()
+        if first == 0 || first != order.rows.len() || rows.len() - first > 32 {
+            order.rows.clear()
+            for i in 0u64..rows.len() { order.rows.push(i) }
+            order.rows.sort_by(|a: u64, b: u64| -> Ordering {
+                let cmp = hc_key_cmp(rows[a], rows[b], slots)?
+                if cmp == .Equal { a.cmp(b) } else { cmp }
+            })?
+            if order.unique {
+                for i in 1u64..rows.len() {
+                    if hc_same_key(rows[order.rows[i-1]], slots, rows[order.rows[i]], slots) { fail .UniqueViolation }
+                }
+            }
+        } else {
+            for i in first..rows.len() {
+                let low = 0u64
+                let high = order.rows.len()
+                while low < high {
+                    let mid = low + (high - low) / 2
+                    let cmp = hc_key_cmp(rows[order.rows[mid]], rows[i], slots)?
+                    if cmp == .Greater { high = mid } else { low = mid + 1 }
+                }
+                if order.unique && low != 0 && hc_same_key(rows[order.rows[low-1]], slots, rows[i], slots) {
+                    fail .UniqueViolation
+                }
+                order.rows.insert(low, i) ?? fail .Internal
+            }
+        }
+    }
+}
+
+priv fn hc_ensure_order(mut t: HcTable, slots: [u64], unique: bool) {
+    for order in mut t.orders {
+        if order.slots.view_of() == slots {
+            order.unique = order.unique || unique
+            return
+        }
+    }
+    t.orders.push(HcOrder { slots: slots.to_vec(), unique })
+}
+
+priv fn hc_prepare_keys(mut t: HcTable) fails { sql.Error } {
+    for i in 0u64..t.keys.len() {
+        let slots = hc_slots(t, t.keys[i])?
+        hc_ensure_order(mut t, slots, true)
+    }
+    hc_refresh(mut t, 0)?
+}
+
+// A seek is only a candidate filter. Always evaluate the original predicate.
+// Recognize equality terms joined exclusively by AND. OR, NOT, calculations
+// and NULL semantics remain on the general execution path.
+priv fn hc_probe_step(column: HcStep, value: HcStep, outer: sql.Record,
+    mut bound: Vec<Option<sql.Val>>) -> bool {
+    let .Slot(slot) = column else { return false }
+    let width = outer.vals.len()
+    if slot < width || slot >= width + bound.len() { return false }
+    let key = match value {
+        .Literal(v) => v.clone(),
+        .Slot(i) if i < width => outer.vals[i].clone(),
+        _ => return false,
+    }
+    bound[slot - width] = .Some(move key)
+    true
+}
+
+priv fn hc_candidates(table: HcTable, expr: HcExpr, outer: sql.Record)
+    -> Option<Vec<u64>> fails { sql.Error } {
+    if table.orders.is_empty() || expr.steps.len() < 3 { return .None }
+    let bound = Vec.filled<Option<sql.Val>>(table.columns.len(), .None)
+    let i = 0u64
+    let terms = 0u64
+    while i < expr.steps.len() {
+        if expr.steps[i] is .Binary("and") && terms > 1 {
+            terms -= 1
+            i += 1
+            continue
+        }
+        if i + 2 >= expr.steps.len() || !(expr.steps[i+2] is .Binary("=")) { return .None }
+        let a = expr.steps[i]
+        let b = expr.steps[i+1]
+        if !hc_probe_step(a, b, outer, mut bound) && !hc_probe_step(b, a, outer, mut bound) { return .None }
+        i += 3
+        terms += 1
+    }
+    if terms != 1 { return .None }
+    let best = 0u64
+    let prefix = 0u64
+    for k in 0u64..table.orders.len() {
+        let count = 0u64
+        for slot in table.orders[k].slots {
+            if bound[slot].is_none() { break }
+            count += 1
+        }
+        if count > prefix { best = k; prefix = count }
+    }
+    if prefix == 0 { return .None }
+    let order = table.orders[best]
+    let key = Vec.new<sql.Val>()
+    for j in 0u64..prefix {
+        if bound[order.slots[j]] is .Some(v) {
+            if v is .Null { return .Some([]) }
+            key.push(v.clone())
+        } else { fail .Internal }
+    }
+    let (start, end) = hc_span(table.rows, order, key)?
+    // Preserve scan order for a partially matched composite key.
+    let hits = order.rows[start..end].to_vec()
+    if prefix < order.slots.len() { hits.sort() }
+    .Some(move hits)
+}
+
+priv fn hc_has_parent(parent: HcTable, remote: [u64], child: sql.Record, local: [u64])
+    -> bool fails { sql.Error } {
+    for order in parent.orders {
+        if !order.unique || order.slots.view_of() != remote { continue }
+        let key = Vec.new<sql.Val>()
+        for k in local { key.push(child.vals[k].clone()) }
+        let at = hc_bound(parent.rows, order, key, false)?
+        return at < order.rows.len() && hc_same_key(child, local, parent.rows[order.rows[at]], remote)
+    }
+    fail .Internal
+}

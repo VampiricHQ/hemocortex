@@ -2,11 +2,11 @@
 
 An experimental relational database written in Blood. The goal is to run the same engine inside an application or in a separate server process. We want to measure how much useful work a complete [Vampiric](https://github.com/maplepreneur/vampiric-web) app can do on 512 MB to 4 GB of memory.
 
-[Engineering roadmap](ROADMAP.md) · [Design brief](PLAN.md) · [Journal format](spec/format.md)
+[Engineering roadmap](ROADMAP.md) · [Design brief](PLAN.md) · [Journal format](spec/format.md) · [SQL subset](spec/sql.md) · [Crash evidence](spec/crash-evidence.md)
 
 ## Current status
 
-The native library and loopback server share one SQL parser, catalog, transaction manager and durable journal. Queries use in-memory scans. Keys and unique indexes enforce constraints, but indexes do not accelerate lookups yet. Writes copy snapshots and serialize publication. Restart replays the entire logical journal. There is no stable file format, production release or measured speed advantage. Use disposable fictional data.
+The native library and loopback server share one SQL parser, catalog, transaction manager and durable journal. An [ordered index](spec/sql.md#ordered-indexes) accelerates matching equality filters, joins and reference checks. Other queries scan in-memory rows. Writes copy snapshots and serialize publication. Restart replays the entire logical journal. There is no stable file format, production release or measured speed advantage. Use disposable fictional data.
 
 ## Try a transaction
 

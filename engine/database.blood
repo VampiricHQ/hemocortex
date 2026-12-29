@@ -100,16 +100,22 @@ priv fn finish_tx(fd: std.os.Fd, mut db: Database, id: u64, commit: bool)
     db.visible = move done.snapshot
 }
 
-priv fn stage(mut tx: Working, kind: sql.BatchKind, s: str, params: [sql.Val])
+priv fn stage(mut tx: Working, kind: sql.BatchKind, s: str, params: [sql.Val], discard_on_error: bool)
     -> sql.BatchOut fails { sql.Error } {
     if kind == .Query { return evaluate(mut tx.snapshot, kind, s, params)? }
     if tx.mode == .ReadOnly { fail .Usage }
     let data = encode_mutation(kind, s, params)?
     if data.len() > MAX_BODY - tx.journal.len() { fail .Usage }
-    // The executor may touch several rows before a late constraint failure.
-    let candidate = tx.snapshot.clone()
-    let out = evaluate(mut candidate, kind, s, params)?
-    tx.snapshot = move candidate
+    // An autocommit or a script discards its entire working snapshot on
+    // failure. A caller-managed transaction must keep its earlier statements.
+    let out = if discard_on_error {
+        evaluate(mut tx.snapshot, kind, s, params)?
+    } else {
+        let candidate = tx.snapshot.clone()
+        let result = evaluate(mut candidate, kind, s, params)?
+        tx.snapshot = move candidate
+        move result
+    }
     tx.journal.push_bytes(data.view_of())
     move out
 }
@@ -119,7 +125,7 @@ priv fn run_statement(fd: std.os.Fd, mut db: Database, scope: sql.TxScope, kind:
     if db.poisoned { fail .Connection }
     if scope is .In(id) {
         let i = find_tx(db, id)?
-        return stage(mut db.active[i], kind, s, params)?
+        return stage(mut db.active[i], kind, s, params, false)?
     }
     for other in db.active {
         if other.mode == .Exclusive { fail .Busy }
@@ -128,7 +134,7 @@ priv fn run_statement(fd: std.os.Fd, mut db: Database, scope: sql.TxScope, kind:
     let id = start_tx(mut db, .Immediate)?
     let n = db.active.len() - 1
     errdefer { db.active.truncate(n) }
-    let out = stage(mut db.active[n], kind, s, params)?
+    let out = stage(mut db.active[n], kind, s, params, true)?
     finish_tx(fd, mut db, id, true)?
     move out
 }

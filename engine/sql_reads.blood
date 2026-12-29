@@ -40,8 +40,8 @@ priv fn hc_sources(db: Catalog, mut p: HcParser, params: [sql.Val], mut fields: 
     sources
 }
 
-// Bound each intermediate join. These scans are intentionally independent
-// of any future index or persistence implementation.
+// Bound each intermediate join. On a single relation the filter can run
+// before copying any row. Outer joins always apply WHERE after null extension.
 priv fn hc_scan(db: Catalog, sources: [HcJoin], predicate: HcExpr) -> Vec<sql.Record> fails { sql.Error } {
     let rows: Vec<sql.Record> = [sql.Record { vals: [] }]
     let probes = 0u64
@@ -51,9 +51,23 @@ priv fn hc_scan(db: Catalog, sources: [HcJoin], predicate: HcExpr) -> Vec<sql.Re
         let bytes = 0u64
         for row in rows {
             let matched = false
-            for other in table.rows {
+            let single = sources.len() == 1
+            let candidates = if single { hc_candidates(table, predicate, row)? }
+                             else { hc_candidates(table, source.predicate, row)? }
+            let count = if candidates is .Some(hits) { hits.len() } else { table.rows.len() }
+            for k in 0u64..count {
                 probes += 1
                 if probes > 4_000_000 { fail .Usage }
+                let index = if candidates is .Some(hits) { hits[k] } else { k }
+                let other = table.rows[index]
+                if single {
+                    if hc_matches(predicate, other)? {
+                        if joined.len() >= 100_000 { fail .Usage }
+                        hc_charge_row(mut bytes, other.vals)?
+                        joined.push(other.clone())
+                    }
+                    continue
+                }
                 let pair = row.clone()
                 for v in other.vals { pair.vals.push(v.clone()) }
                 if hc_matches(source.predicate, pair)? {
@@ -73,6 +87,7 @@ priv fn hc_scan(db: Catalog, sources: [HcJoin], predicate: HcExpr) -> Vec<sql.Re
         }
         rows = move joined
     }
+    if sources.len() == 1 { return move rows }
     let filtered = Vec.new<sql.Record>()
     for row in move rows {
         if hc_matches(predicate, row)? { filtered.push(move row) }

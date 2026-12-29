@@ -68,6 +68,7 @@ For code changes, check unfamiliar APIs with `blood show`. In each affected Bloo
 ## Verified work
 
 - [x] F01 [Native consumer and server](README.md#try-a-transaction) built from a clean Linux x86-64 checkout of 1eda77f. Both printed the same version outside the source tree. All 35 release tests passed.
+- [x] F02 [Five public checkouts](spec/integration.md) build independently with pinned dependencies. Each app includes the same loopback database launcher and exercises real HTTP requests with its own fixtures.
 - [x] F03 [Versioned traces](spec/workloads.md) and [outcome rules](spec/outcomes.md) are checked by [five independent tests](engine/outcomes_tests.blood), including three deliberate violations.
 - [x] F04 [Lifecycle tests](server/process_tests.blood) run a release binary with an ephemeral loopback listener. They check ownership failure, a wrong wire version, identity, disconnect, graceful stop, forced exit and restart.
 
