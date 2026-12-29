@@ -77,6 +77,7 @@ For code changes, check unfamiliar APIs with `blood show`. In each affected Bloo
 - [x] S04 [Crash matrix](spec/failure-matrix.md) covers 400 seed and cut combinations, seven native termination schedules, repeated interruptions and an early-acknowledgement negative control.
 - [x] Q01 [Typed SQL trees](engine/sql_parser.blood) are built before writer reservation. The [language specification](spec/sql.md) and [parser tests](engine/sql_parser_tests.blood) cover scripts, limits, dialect boundaries and typed bindings.
 - [x] N01 [Session contract](spec/protocol.md) covers ownership, read-only access, savepoints, explicit unknown outcomes and closure. [Parity tests](server/session_tests.blood) use the codec, recording transport and actual dispatcher.
+- [x] N02 [Two-process handoff](spec/protocol.md) opens the same page store from either process. [Integration tests](pair_probe/two_modes_tests.blood) recover a two-page operation after a lost reply and reconcile retries by operation ID.
 - [x] A01 [Independent app replays](spec/integration.md#application-fixtures) submit real forms with a fixed clock, verify the stored records and repeat the seed after restart and reset.
 
 ## What counts as a win

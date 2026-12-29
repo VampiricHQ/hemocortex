@@ -1,0 +1,214 @@
+namespace hc_pair_probe
+
+priv fn build_child(entry: str, path: str, slot: str, release: bool)
+    needs { std.sys.Process, std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    let cmd = std.sys.command("blood")
+    cmd.args = ["build", entry.clone(), "--frozen", "--slot", slot.clone(), "-o", path.clone()]
+    if release { cmd.args.push("--release") }
+    cmd.timeout_ns = 180_000_000_000
+    let result = std.sys.Process.run_status(cmd)?
+    std.r#test.assert_eq(result.stderr, result.status, .Code(0))
+    let image = std.sys.Fs.read_regular_bounded_nofollow(path, 64 * 1024 * 1024)?
+    assert std.bytes.rfind(image.view_of(), b"HC_N02_SOL_LIKE").is_none() == release
+    assert std.bytes.rfind(image.view_of(), b"HC_N02_READ_PAIR").is_none() == release
+}
+
+priv fn line(mut child: std.sys.IoChild) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail std.sys.io(.TimedOut, "fixture signal") }
+        let n = child.read_stdout_within(mut data, deadline - now)?
+        if n == 0 || data.len() > 512 { fail std.sys.io(.Invalid, "fixture signal") }
+        if data.byte(data.len() - 1) == 10 { return data.to_str() ?? fail std.sys.io(.Invalid, "fixture text") }
+    }
+}
+
+priv fn launch(exe: str, path: str, mode: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(exe)
+    cmd.args = [path.clone(), mode.clone()]
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+priv fn ready(mut child: std.sys.IoChild) -> u16 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let message = line(mut child)?
+    let parts = std.text.split(message.trim(), " ")
+    if parts.len() != 4 || parts[0] != "READY" || parts[2] != hemocortex.version() ||
+       parts[3] != "${child.pid()}" { fail std.sys.io(.Invalid, "fixture owner") }
+    let endpoint = std.text.split(parts[1], ":")
+    if endpoint.len() != 2 || endpoint[0] != "127.0.0.1" { fail std.sys.io(.Invalid, "fixture listener") }
+    std.num.parse_u16(endpoint[1]) ?? fail std.sys.io(.Invalid, "fixture port")
+}
+
+priv fn stop(mut child: std.sys.IoChild, phase: str)
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let crash = phase != "none"
+    if crash && line(mut child)? != "STOP $phase\n" { fail std.sys.io(.Invalid, "commit cut") }
+    let signal = if crash { std.sys.SIGKILL } else { std.os.SIGTERM }
+    std.sys.Process.kill(child.pid().to_u64(), signal) ?? fail std.sys.io(.Invalid, "owned fixture")
+    let status = child.wait_within(3_000_000_000)? ?? fail std.sys.io(.TimedOut, "fixture exit")
+    if crash && status is .Signal { number: 9 } { return }
+    if !crash && status == .Code(0) { return }
+    fail std.sys.io(.Invalid, "fixture exit")
+}
+
+priv fn seed(path: str) needs { std.sys.Fs } fails { sql.Error } {
+    let store = hemocortex.PageJournal.create(path, IDENTITY)?
+    defer hemocortex.PageJournal.close(move store)
+    let batch = hemocortex.PageBatch.new()
+    batch.put(1, b"Mira likes Sol")?
+    store.commit(batch, 1)?
+}
+
+// Check raw pages after ownership changes, independently of the test service.
+priv fn inspect(path: str, matched: bool) needs { std.sys.Fs, std.r#test.Asserts } fails { sql.Error } {
+    let store = hemocortex.PageJournal.open(path, IDENTITY)?
+    defer hemocortex.PageJournal.close(move store)
+    let first = store.read(1)? ?? fail sql.Error.Decode
+    let second = store.read(2)?
+    if matched {
+        let pair = second ?? fail sql.Error.Decode
+        assert first.view_of() == b"Mira likes Sol; Sol likes Mira"
+        assert pair.view_of() == b"Matched:SolLike"
+        assert store.sequence() == 2 && store.root() == 2
+    } else {
+        assert first.view_of() == b"Mira likes Sol" && second is .None
+        assert store.sequence() == 1 && store.root() == 1
+    }
+}
+
+priv fn observe(matched: bool) needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    let s = hemocortex.Session.open(true)
+    defer hemocortex.Session.dispose(move s)
+    let result = s.run(.Auto, .Query, READ, [])?
+    let key: sql.Val = if matched { .Text("SolLike") } else { .Null }
+    let sequence: i64 = if matched { 2 } else { 1 }
+    assert result == (.Rows { rows: .{ columns: ["operation", "sequence"],
+        items: [.{ vals: [move key, .Int(sequence)] }] } })
+}
+
+priv fn submit(changes: i64) -> hemocortex.CommitOutcome needs { sql.Db } fails { sql.Error } {
+    let s = hemocortex.Session.open(false)
+    defer hemocortex.Session.dispose(move s)
+    let id = s.begin(.Immediate)?
+    let out = s.run(.In(id), .Exec, LIKE, [.Text("SolLike")])?
+    if out != (.Exec { changes }) { fail sql.Error.Internal }
+    s.commit(id)
+}
+
+priv fn remote_submit(port: u16) -> hemocortex.CommitOutcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    provide { hc_client.Open(port) } { submit(1)? }
+}
+
+@timeout(ms: 240_000)
+test "N02 transfer a two-page commit in both directions and refuse a second owner" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let exe = dir.join("pair-probe")?
+        build_child("hc_pair_probe.main", exe, "hc-n02-handoff", false)?
+        for direction in ["embedded", "server"] {
+            let path = dir.join(direction)?
+            seed(path)?
+            provide { PairStore(path, "none") } {
+                observe(false)?
+                let competitor = std.sys.command(exe)
+                competitor.args = [path.clone(), "none"]
+                competitor.timeout_ns = 5_000_000_000
+                let denied = std.sys.Process.run_status(competitor)?
+                assert denied.status == .Code(3) && denied.stderr.trim() == "pair owner busy" && denied.stdout.is_empty()
+                if direction == "embedded" { assert submit(1)? == .Committed }
+            }
+            let server = launch(exe, path, "none")?
+            defer server.abort()
+            let port = ready(mut server)?
+            let refused = match try hemocortex.PageJournal.open(path, IDENTITY) {
+                .Err(e) => e == .Busy,
+                .Ok(other) => { hemocortex.PageJournal.close(move other); false }
+            }
+            assert refused
+            if direction == "server" {
+                check_bounds(port)?
+                abandon_writer(port)?
+            }
+            provide { ShortIo, hc_client.Open(port) } {
+                observe(direction == "embedded")?
+                if direction == "server" {
+                    let tx = sql.Db.begin(.Immediate)?
+                    assert (try sql.Db.run(.In(tx), .Exec, LIKE, [.Text("unrecognized")], 0)) == .Err(.Usage)
+                    let _ = sql.Db.run(.In(tx), .Exec, LIKE, [.Text(KEY)], 0)?
+                    sql.Db.rollback(tx)?
+                    observe(false)?
+                    assert submit(1)? == .Committed
+                }
+                observe(true)?
+            }
+            stop(mut server, "none")?
+            inspect(path, true)?
+            provide { PairStore(path, "none") } { observe(true)? }
+        }
+    }
+}
+
+@timeout(ms: 240_000)
+test "N02 a missing reply before or after publication resolves by operation ID" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let exe = dir.join("pair-probe")?
+        build_child("hc_pair_probe.main", exe, "hc-n02-interrupt", false)?
+        for phase in ["before", "after"] {
+            let path = dir.join(phase)?
+            seed(path)?
+            let child = launch(exe, path, phase)?
+            defer child.abort()
+            let port = ready(mut child)?
+            scope {
+                let attempt = fork { try remote_submit(port) }
+                let stopped = try stop(mut child, phase)
+                let outcome = std.tasks.Task.join_ok(move attempt)
+                stopped?
+                assert outcome? is .Unknown { tx: 1 }
+            }
+            let published = phase == "after"
+            inspect(path, published)?
+            let recovered = launch(exe, path, "none")?
+            defer recovered.abort()
+            let again = ready(mut recovered)?
+            provide { hc_client.Open(again) } {
+                observe(published)?
+                // A retry is permitted only after a proven rollback. If the
+                // receipt is present, a deliberate duplicate must be a no-op.
+                assert submit(if published { 0 } else { 1 })? == .Committed
+                observe(true)?
+            }
+            stop(mut recovered, "none")?
+            inspect(path, true)?
+        }
+    }
+}
+
+@timeout(ms: 240_000)
+test "N02 the production release server refuses both test operations" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let exe = dir.join("hc_server")?
+        build_child("hc_server.main", exe, "hc-n02-release", true)?
+        let server = launch(exe, dir.join("ordinary.hcx")?, "0")?
+        defer server.abort()
+        let port = ready(mut server)?
+        provide { hc_client.Open(port) } {
+            assert (try sql.Db.run(.Auto, .Query, READ, [], 0)) is .Err(.Syntax { .. })
+            let tx = sql.Db.begin(.Immediate)?
+            assert (try sql.Db.run(.In(tx), .Exec, LIKE, [.Text(KEY)], 0)) is .Err(.Syntax { .. })
+            sql.Db.rollback(tx)?
+        }
+        stop(mut server, "none")?
+    }
+}

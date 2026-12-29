@@ -1,0 +1,76 @@
+namespace hc_pair_probe
+
+priv fn read_frame(fd: std.os.Fd, id: u64)
+    -> hc_client.wire.Reply needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
+    let deadline = std.sys.Clock.now() + 2_000_000_000
+    let buf = std.bytes.Bytes.new()
+    let goal = hc_client.wire.HEADER
+    while buf.len() < goal {
+        let left = goal - buf.len()
+        while std.sys.Net.readable(fd)? < left {
+            if std.sys.Clock.now() >= deadline { fail sql.Error.Timeout }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        if std.sys.Net.recv_upto(fd, mut buf, left)? == 0 { fail sql.Error.Connection }
+        if buf.len() == hc_client.wire.HEADER { goal = hc_client.wire.frame_size(buf)? }
+    }
+    hc_client.wire.decode_reply(buf, id)?
+}
+
+// The ordinary client always sends Close. A raw peer can instead vanish
+// after staging the write, without sending Rollback, Commit or Close.
+priv fn abandon_writer(port: u16)
+    needs { std.sys.Net, std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError, sql.Error } {
+    let fd = std.sys.Net.connect(hc_client.wire.loopback(port), .Some(.{ sec: 1, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, hc_client.wire.request(1, .Hello)?)?
+    assert read_frame(fd, 1)? is .Hello { .. }
+    std.sys.Net.send(fd, hc_client.wire.request(2, .Begin(.Immediate))?)?
+    let .Began(tx) = read_frame(fd, 2)? else { fail sql.Error.Transaction }
+    std.sys.Net.send(fd, hc_client.wire.run_frame(3, .In(tx), .Exec, LIKE, [.Text(KEY)])?)?
+    assert read_frame(fd, 3)? == .Output(.Exec { changes: 1 })
+    std.sys.Net.shutdown_write(fd)?
+    assert until_closed(fd, std.sys.Clock.now() + 2_000_000_000)?.len() == 0
+}
+
+// Wait for bounded rejection or EOF without blocking the test on a bad peer.
+priv fn until_closed(fd: std.os.Fd, deadline: u64) -> std.bytes.Bytes
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Clock.now() >= deadline { fail std.sys.io(.TimedOut, "fixture peer") }
+        match try std.sys.Net.recv_upto(fd, mut buf, 128) {
+            .Ok(0) => return move buf,
+            .Ok(_) => { if buf.len() > 128 { fail std.sys.io(.Invalid, "oversized rejection") } },
+            .Err(e) if e.kind is .WouldBlock => std.sys.Clock.sleep(std.time.millis(10)),
+            .Err(e) => fail e
+        }
+    }
+}
+
+priv fn check_bounds(port: u16)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.r#test.Asserts } fails { sql.Error, std.sys.IoError } {
+    let address = hc_client.wire.loopback(port)
+    let timeout = std.os.Timespec { sec: 1, nsec: 0 }
+    let slow = std.sys.Net.connect(address, .Some(timeout))?
+    defer std.sys.Net.close_quiet(move slow)
+    let started = std.sys.Clock.now()
+    std.sys.Net.send(slow, b"H")?
+    // Never send the advertised body. An invalid header must be rejected
+    // immediately, without waiting for the five-second partial-read timeout.
+    for mismatch in [false, true] {
+        let fd = std.sys.Net.connect(address, .Some(timeout))?
+        defer std.sys.Net.close_quiet(move fd)
+        let frame = hc_client.wire.request(1, .Hello)?
+        if mismatch { frame.put_u32_be(0, hc_client.wire.MAGIC + 1) }
+        else { frame.put_u32_be(4, 0xffff_ffff) }
+        std.sys.Net.send(fd, frame.view_range(0, hc_client.wire.HEADER))?
+        let response = until_closed(fd, std.sys.Clock.now() + 2_000_000_000)?
+        let expected: sql.Error = if mismatch { .Usage } else { .Decode }
+        assert hc_client.wire.decode_reply(response, 0)? == .Error(expected)
+    }
+    assert hc_client.identity(port)?.version == hemocortex.version()
+    assert until_closed(slow, started + 8_000_000_000)?.len() == 0
+    assert std.sys.Clock.now() - started >= 4_500_000_000
+}

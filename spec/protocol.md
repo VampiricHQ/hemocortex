@@ -63,4 +63,27 @@ blood test --engine native server/process_tests.blood
 blood test --engine native client/codec_tests.blood
 ```
 
-The [recording harness](../server/session_tests.blood) replaces the byte stream, uses the real codec and dispatcher, and checks the same state and expected results as a direct session. It drops one encoded success, counts the requests and reopens the store. The [local conflict test](../engine/session_tests.blood) checks that a known rejection leaves the handle available for rollback. [Process checks](../server/process_tests.blood) additionally exercise read-only negotiation and abrupt loss over loopback. This covers the session contract with the current SQL journal. The page-journal cross-process proof and release fault matrix remain separate N02 and N04 work.
+The [recording harness](../server/session_tests.blood) replaces the byte stream, uses the real codec and dispatcher, and checks the same state and expected results as a direct session. It drops one encoded success, counts the requests and reopens the store. The [local conflict test](../engine/session_tests.blood) checks that a known rejection leaves the handle available for rollback. [Process checks](../server/process_tests.blood) additionally exercise read-only negotiation and abrupt loss over loopback. This covers the session contract with the current SQL journal.
+
+## N02 cross-process page proof
+
+Run the [native handoff and recovery tests](../pair_probe/two_modes_tests.blood) with disposable files, child processes and loopback ports.
+
+```sh
+blood test --engine native -k N02
+```
+
+The [test executable](../pair_probe/main.blood) supplies a [fixed fixture provider](../pair_probe/store.blood) to the same listener and dispatcher as the production server. The embedded harness opens that provider directly. Both use `hemocortex.Session` and the same `PageJournal.commit` implementation. The child accepts an existing fixture from its parent before it binds to an ephemeral port. Clients can request the fixture state and submit the single bound action key `SolLike`. They cannot specify files, page numbers or page contents.
+
+Each case seeds a fresh [Fangmates recovery fixture](workloads.md#fangmates). Sequence 1 has only Mira's like on page 1. Sequence 2 atomically updates page 1 with both likes and writes the match and receipt to page 2, the new root. An independent reader checks the exact bytes, root and sequence after ownership changes. An embedded commit is read over loopback and a client commit is read after clean server shutdown. While either owner is live a second owner receives `Busy`.
+
+The fault tests wait for a private pipe marker from the spawned owner, then terminate that child before it can send its commit reply. Both cases yield `Unknown`. A newly started server reads the recovered operation ID before any retry or duplicate check.
+
+| Interruption | Recovered observation | Follow-up |
+| --- | --- | --- |
+| Immediately before the page commit | No receipt, sequence 1 | Retry once and verify one match at sequence 2. |
+| Immediately after the page commit returns | `SolLike`, sequence 2 | A deliberately injected duplicate changes zero rows and leaves sequence 2 intact. |
+
+The fixture limits each server frame send to three bytes and receive to two. [Transport checks](../pair_probe/bounds_tests.blood) send invalid headers without bodies, keep a different client progressing during a stalled header and observe the stalled peer close. A raw peer also disconnects after staging a write. The next session must observe the original state and acquire the writer. A separate test builds the production release server, checks both operation markers are absent from the binary and verifies both requests fail as SQL syntax errors. The release server has no dependency on the fixture package.
+
+This evidence covers the two-page operation. General SQL writes still use the SQL journal. Page-backed relational execution and the N04 release crash matrix remain separate work.

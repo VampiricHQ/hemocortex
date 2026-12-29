@@ -1,0 +1,111 @@
+namespace hc_pair_probe
+
+// Exactly two test commands use the normal Run envelope. They have no
+// meaning in the SQL engine. Never accept a path, page number or page image.
+priv const LIKE: str = "HC_N02_SOL_LIKE $$1"
+priv const READ: str = "HC_N02_READ_PAIR"
+priv const KEY: str = "SolLike"
+priv const IDENTITY: u64 = 42
+
+priv linear struct Fixture {
+    journal: hemocortex.PageJournal,
+    serial: u64 = 0,
+    writer: Option<u64> = .None,
+    staged: bool = false
+}
+
+// Refuse any state other than the exact old or new S02 fixture. The receipt
+// lives with the pair, so reconciliation reads the operation ID from disk.
+priv fn receipt(store: hemocortex.PageJournal) -> Option<str> needs { std.sys.Fs } fails { sql.Error } {
+    let likes = store.read(1)? ?? fail sql.Error.Decode
+    let pair = store.read(2)?
+    if store.sequence() == 1 && store.root() == 1 && likes.view_of() == b"Mira likes Sol" && pair is .None {
+        return .None
+    }
+    let .Some(data) = pair else { fail sql.Error.Decode }
+    if store.sequence() != 2 || store.root() != 2 || likes.view_of() != b"Mira likes Sol; Sol likes Mira" ||
+       data.view_of() != b"Matched:SolLike" { fail .Decode }
+    .Some(std.bytes.to_str(data.view_range(8, data.len())) ?? fail sql.Error.Decode)
+}
+
+priv fn open_fixture(path: str) -> std.sync.Mutex<Fixture> needs { std.sys.Fs } fails { sql.Error } {
+    let journal = hemocortex.PageJournal.open(path, IDENTITY)?
+    errdefer hemocortex.PageJournal.close(move journal)
+    let _ = receipt(journal)?
+    std.sync.Mutex.new(Fixture { journal: move journal })
+}
+
+priv fn close_fixture(move owner: std.sync.Mutex<Fixture>) needs { std.sys.Fs } {
+    let Fixture { journal, .. } = std.sync.Mutex.into_inner(move owner)
+    hemocortex.PageJournal.close(move journal)
+}
+
+priv fn run_fixture(mut f: Fixture, tx: sql.TxScope, kind: sql.BatchKind, statement: str, params: [sql.Val])
+    -> sql.BatchOut needs { std.sys.Fs } fails { sql.Error } {
+    if tx == .Auto && kind == .Query && statement == READ && params.is_empty() {
+        let key = receipt(f.journal)?
+        let value: sql.Val = match key { .Some(name) => .Text(name), .None => .Null }
+        return .Rows { rows: .{ columns: ["operation", "sequence"],
+            items: [.{ vals: [move value, .Int(f.journal.sequence().cast_signed())] }] } }
+    }
+    let .In(id) = tx else { fail sql.Error.Usage }
+    if f.writer != .Some(id) { fail .Transaction }
+    if kind != .Exec || statement != LIKE || params.len() != 1 || params[0] != .Text(KEY) { fail .Usage }
+    if f.staged || receipt(f.journal)? is .Some(_) { return .Exec { changes: 0 } }
+    f.staged = true
+    .Exec { changes: 1 }
+}
+
+priv fn stop_at(cut: str, stage: str) needs { std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
+    if cut == stage {
+        std.sys.Stdio.write_out("STOP $stage\n") ?? fail sql.Error.Connection
+        std.sys.Clock.sleep(std.time.seconds(30))
+    }
+}
+
+priv fn finish_fixture(mut f: Fixture, id: u64, commit: bool, cut: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
+    if f.writer != .Some(id) { fail .Transaction }
+    if commit && f.staged {
+        let batch = hemocortex.PageBatch.new()
+        batch.put(1, b"Mira likes Sol; Sol likes Mira")?
+        batch.put(2, b"Matched:SolLike")?
+        stop_at(cut, "before")?
+        f.journal.commit(batch, 2)?
+        stop_at(cut, "after")?
+    }
+    f.writer = .None
+    f.staged = false
+}
+
+priv layer PairStore(path: str, cut: str): sql.Db
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
+    let owner: std.sync.Mutex<Fixture> = open_fixture(path)?
+    defer close_fixture(move owner)
+    fn dialect() -> sql.Dialect { .Postgres }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        let result: Result<u64, sql.Error> = owner.with { mut f => try {
+            if mode != .Immediate { fail sql.Error.Usage }
+            if f.writer is .Some(_) { fail sql.Error.Busy }
+            f.serial += 1
+            f.writer = .Some(f.serial)
+            f.serial
+        } }
+        result?
+    }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64)
+        -> sql.BatchOut fails { sql.Error } {
+        let result = owner.with { mut f => try run_fixture(mut f, tx, kind, s, params) }
+        result?
+    }
+    fn commit(tx_id: u64) fails { sql.Error } {
+        let result = owner.with { mut f => try finish_fixture(mut f, tx_id, true, cut) }
+        result?
+    }
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        let result = owner.with { mut f => try finish_fixture(mut f, tx_id, false, cut) }
+        result?
+    }
+    fn exec_script(_s: str) fails { sql.Error } { fail .Usage }
+    fn run_savepoint(_id: u64, _op: sql.SavepointOp, _seq: u64) fails { sql.Error } { fail .Usage }
+}
