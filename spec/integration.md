@@ -8,6 +8,20 @@ Each run prepared twice, rejected a wrong expected member ID, reopened the file 
 
 All 86 application tests passed with the disposable PostgreSQL fixture enabled. The release executables passed all twelve HTTP and restart cases again. The PostgreSQL votes, replies, friendships, posts, matches and message counts matched the earlier verification below.
 
+## Concurrent application checks
+
+The following public checkouts passed frozen dependency checks and lint, then 94 uncached native tests with PostgreSQL 18.6 enabled. The concurrent schedules in this table use SQLite. All checks use fictional accounts.
+
+| App and tested revision | Native tests | Observation |
+| --- | ---: | --- |
+| [Nightwire 5700542](https://github.com/maplepreneur/nightwire/blob/5700542b71086e60074795b8ff179c916b4b11ce/test/worker_tests.blood) | 28 | Two concurrent votes for story 42 left one vote and reversed the rank of 7 and 42. A cross-story reply failed without altering either thread. |
+| [Coven d22a659](https://github.com/maplepreneur/coven/blob/d22a6595400e50625886ef441cef3920348a6801/test/independent_readers_tests.blood) | 29 | Independent sessions retained access across an uncommitted removal and rollback. After commit Sol lost access while Mira and Ren retained it. |
+| [Fangmates fdefa70](https://github.com/maplepreneur/fangmates/blob/fdefa70982af827e93defbef843b9a4a82c3c325/test/shared_race_tests.blood) | 37 | Simultaneous likes produced a match before any retry. A retried message remained unique. Ren could neither read nor post to the conversation. |
+
+Fangmates uses native horizontal scrolling for touch previews. Visitors confirm Like or Pass using a button, including from the keyboard. The tests check markup and server behavior. Physical touch input still needs a device check.
+
+All twelve release HTTP and restart cases below passed on these revisions, for 300 journey requests plus 24 readiness checks. Independent PostgreSQL queries confirmed one vote and two comments, one post and one remaining friendship, one match and one message. These runs retain the earlier engine and adapter pins.
+
 ## Four configurations per app
 
 The following revisions passed frozen dependency checks, lint and native tests with Blood 0.0.24 on Linux x86-64. Each app was built from its own public checkout. The apps pin the indexed SQL engine and extension below. The later experimental page store is independent of these checks.

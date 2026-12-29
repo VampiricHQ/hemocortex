@@ -80,6 +80,10 @@ For code changes, check unfamiliar APIs with `blood show`. In each affected Bloo
 - [x] N01 [Session contract](spec/protocol.md) covers ownership, read-only access, savepoints, explicit unknown outcomes and closure. [Parity tests](server/session_tests.blood) use the codec, recording transport and actual dispatcher.
 - [x] N02 [Two-process handoff](spec/protocol.md) opens the same page store from either process. [Integration tests](pair_probe/two_modes_tests.blood) recover a two-page operation after a lost reply and reconcile retries by operation ID.
 - [x] A01 [Independent app replays](spec/integration.md#application-fixtures) submit real forms with a fixed clock, verify the stored records and repeat the seed after restart and reset.
+- [x] A02 [Nightwire](spec/integration.md#concurrent-application-checks) covers article submissions, concurrent votes, ranking, nested replies and cross-story refusal.
+- [x] A03 [Coven](spec/integration.md#concurrent-application-checks) checks independent readers before and after rollback, removal and restart.
+- [x] A04 [Fangmates](spec/integration.md#concurrent-application-checks) checks reciprocal likes, match creation, message retries and access control. Swipes preview a choice and require explicit confirmation.
+- [x] B01 [Protocol v3](spec/benchmark-v3/protocol.json) fixes the workloads and comparison rules. The Blood generator in the Vampiric website working tree reproduced all [20 digests](spec/benchmark-v3/inputs.sha256) including the 54-case matrix. These are inputs only.
 
 ## What counts as a win
 
