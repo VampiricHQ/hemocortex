@@ -1,0 +1,220 @@
+namespace hemocortex
+
+// The F03 recovery variant starts after the first like is already durable.
+// A receipt and a logical event are ordinary rows in this test database.
+priv const RECOVERY_FILE: str = "fangmates.hcx"
+
+priv fn recovery_setup(path: str) needs { std.sys.Fs } fails { sql.Error } {
+    provide { Open(path) } {
+        sql.exec_script("
+            CREATE TABLE members (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER NOT NULL);
+            CREATE TABLE likes (actor INTEGER REFERENCES members(id), target INTEGER REFERENCES members(id),
+                PRIMARY KEY(actor, target), CHECK(actor <> target));
+            CREATE TABLE matches (lo INTEGER REFERENCES members(id), hi INTEGER REFERENCES members(id),
+                PRIMARY KEY(lo, hi), CHECK(lo < hi));
+            CREATE TABLE receipts (request TEXT PRIMARY KEY, actor INTEGER NOT NULL, target INTEGER NOT NULL,
+                instant INTEGER NOT NULL, FOREIGN KEY(actor, target) REFERENCES likes(actor, target));
+            CREATE TABLE events (request TEXT PRIMARY KEY REFERENCES receipts(request), kind TEXT NOT NULL);
+            INSERT INTO members VALUES (11,'Mira',31), (22,'Sol',29), (33,'Ren',34);
+            INSERT INTO likes VALUES (11,22);
+            INSERT INTO receipts VALUES ('MiraLike',11,22,1735689605)
+        ")?
+    }
+}
+
+// Reusing SolLike returns the previous success without issuing another mutation.
+// Only reconcile against a new provider, after the old owner has closed.
+priv fn submit_sol(path: str) -> bool needs { std.sys.Fs } fails { sql.Error } {
+    provide { Open(path) } {
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            provide { sql.InTx(tx.id()) } {
+                let key = "SolLike"
+                let instant = v1_time(.SolLike)
+                let actor = 22i64
+                let target = 11i64
+                if sql"SELECT COUNT(*) FROM receipts WHERE request = $key".scalar<i64>()? == 1 {
+                    return false
+                }
+                let _ = sql"INSERT INTO likes VALUES ($actor, $target)".exec()?
+                if sql"SELECT COUNT(*) FROM likes WHERE actor = $target AND target = $actor".scalar<i64>()? != 1 {
+                    fail sql.Error.Constraint
+                }
+                let _ = sql"INSERT INTO matches VALUES ($target, $actor)".exec()?
+                let _ = sql"INSERT INTO receipts VALUES ($key, $actor, $target, $instant)".exec()?
+                let _ = sql"INSERT INTO events VALUES ($key, 'Matched')".exec()?
+                true
+            }
+        })?
+    }
+}
+
+@derive(Copy, Eq)
+priv enum RecoveredPair { MiraOnly, Matched, Invalid }
+
+// Inspect all row sets independently. A missing receipt cannot hide a torn write.
+priv fn recovered_pair(path: str) -> RecoveredPair needs { std.sys.Fs } fails { sql.Error } {
+    provide { Open(path) } {
+        let members = sql"SELECT COUNT(*) FROM members WHERE
+            (id=11 AND name='Mira' AND age=31) OR (id=22 AND name='Sol' AND age=29)
+            OR (id=33 AND name='Ren' AND age=34)".scalar<i64>()?
+        if members != 3 || sql"SELECT COUNT(*) FROM members".scalar<i64>()? != 3 { return .Invalid }
+        if sql"SELECT COUNT(*) FROM likes WHERE actor=11 AND target=22".scalar<i64>()? != 1 ||
+           sql"SELECT COUNT(*) FROM receipts WHERE request='MiraLike' AND actor=11 AND target=22
+               AND instant=1735689605".scalar<i64>()? != 1 { return .Invalid }
+
+        let likes = sql"SELECT COUNT(*) FROM likes".scalar<i64>()?
+        let pairs = sql"SELECT COUNT(*) FROM matches".scalar<i64>()?
+        let receipts = sql"SELECT COUNT(*) FROM receipts".scalar<i64>()?
+        let events = sql"SELECT COUNT(*) FROM events".scalar<i64>()?
+        if likes == 1 && pairs == 0 && receipts == 1 && events == 0 { return .MiraOnly }
+        if likes != 2 || pairs != 1 || receipts != 2 || events != 1 { return .Invalid }
+        if sql"SELECT COUNT(*) FROM likes WHERE actor=22 AND target=11".scalar<i64>()? != 1 ||
+           sql"SELECT COUNT(*) FROM matches WHERE lo=11 AND hi=22".scalar<i64>()? != 1 ||
+           sql"SELECT COUNT(*) FROM receipts WHERE request='SolLike' AND actor=22 AND target=11
+               AND instant=1735689605".scalar<i64>()? != 1 ||
+           sql"SELECT COUNT(*) FROM events WHERE request='SolLike' AND kind='Matched'".scalar<i64>()? != 1 {
+            return .Invalid
+        }
+        .Matched
+    }
+}
+
+priv fn reconcile_pair(path: str, acknowledged: bool) -> RecoveredPair needs { std.sys.Fs } fails { sql.Error } {
+    let observed = recovered_pair(path)?
+    if observed == .Invalid || (acknowledged && observed != .Matched) { return .Invalid }
+    // Resolve the missing reply first. Only a confirmed rollback permits a write.
+    if submit_sol(path)? != (observed == .MiraOnly) { return .Invalid }
+    if submit_sol(path)? || recovered_pair(path)? != .Matched { return .Invalid }
+    observed
+}
+
+priv service RecoveryCounts {
+    fn outcomes() -> (u64, u64, u64)
+}
+
+priv layer PairCrashTarget: std.sim.CutSweepTarget, RecoveryCounts needs { std.sys.Fs } {
+    let ack: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let old: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let lost: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let success: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn outcomes() -> (u64, u64, u64) {
+        (old.load(.SeqCst), lost.load(.SeqCst), success.load(.SeqCst))
+    }
+    fn setup() fails { std.sys.IoError } {
+        ack.store(false, .SeqCst)
+        recovery_setup(RECOVERY_FILE) ?? fail cut_error()
+    }
+    fn run() fails { std.sys.IoError } {
+        let inserted = submit_sol(RECOVERY_FILE) ?? fail cut_error()
+        if !inserted { fail cut_error() }
+        ack.store(true, .SeqCst)
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let acknowledged = ack.load(.SeqCst)
+        let result = reconcile_pair(RECOVERY_FILE, acknowledged) ?? fail cut_error()
+        match result {
+            .Invalid => return false,
+            .MiraOnly => { let _ = old.fetch_add(1, .SeqCst) },
+            .Matched if acknowledged => { let _ = success.fetch_add(1, .SeqCst) },
+            .Matched => { let _ = lost.fetch_add(1, .SeqCst) },
+        }
+        true
+    }
+}
+
+test "Fangmates recovery sweeps the SQL commit and reconciles both retries after a crash" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, PairCrashTarget, std.sys.SystemStdio } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.edges() >= 4 && sweep.checks() == (2 * sweep.edges() + 1) * 16
+        std.r#test.assert_eq("first failed SQL crash cut", sweep.first_bad(), (0u64, false))
+        assert sweep.passed()
+        let (old, lost, success) = RecoveryCounts.outcomes()
+        std.sys.Stdio.write_out("Fangmates ran ${sweep.checks()} checks across ${sweep.edges()} edges, $old rolled back, $lost committed without reply, $success acknowledged\n")?
+        assert old > 0 && lost > 0 && success == 16
+        assert old + lost + success == sweep.checks()
+    }
+}
+
+test "Fangmates recovery rejects a false acknowledgement and an isolated reciprocal like" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        recovery_setup(RECOVERY_FILE)?
+        assert reconcile_pair(RECOVERY_FILE, true)? == .Invalid
+        assert recovered_pair(RECOVERY_FILE)? == .MiraOnly
+        provide { Open(RECOVERY_FILE) } {
+            let _ = sql"INSERT INTO likes VALUES (22,11)".exec()?
+        }
+        assert reconcile_pair(RECOVERY_FILE, false)? == .Invalid
+        assert recovered_pair(RECOVERY_FILE)? == .Invalid
+    }
+}
+
+// Compare the full contents after each refused Open, including any bytes beyond
+// a corrupt committed offset. An early truncate here would discard evidence.
+priv fn refuse_damaged_pair(path: str) needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    let journal = std.sys.Fs.read(path)?
+    let head = std.sys.Fs.read("$path.head")?
+    for _ in 0..2 {
+        assert (try recovered_pair(path)) is .Err(.Decode)
+        assert std.sys.Fs.read(path)? == journal
+        assert std.sys.Fs.read("$path.head")? == head
+    }
+}
+
+test "Fangmates recovery refuses committed SQL damage without trimming the journal or head" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join(RECOVERY_FILE)?
+        recovery_setup(path)?
+        let baseline = std.sys.Fs.read(path)?.len()
+        assert submit_sol(path)?
+        let journal = std.sys.Fs.read(path)?
+        let head = std.sys.Fs.read("$path.head")?
+        // Damage the first and second transaction bodies, then the last marker.
+        for at in [16u64 + PREFIX, baseline + PREFIX, journal.len() - TRAILER] {
+            let broken = journal.clone()
+            broken[at] = broken[at] ^ 1u8
+            std.sys.Fs.write(path, broken)?
+            refuse_damaged_pair(path)?
+        }
+        let short = journal.clone()
+        short.truncate(journal.len() - 1)
+        std.sys.Fs.write(path, short)?
+        refuse_damaged_pair(path)?
+        std.sys.Fs.write(path, journal)?
+        assert std.sys.Fs.read("$path.head")? == head
+        assert recovered_pair(path)? == .Matched
+    }
+}
+
+test "Fangmates recovery refuses a damaged or inconsistent head without discarding a valid match" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join(RECOVERY_FILE)?
+        recovery_setup(path)?
+        let baseline = std.sys.Fs.read(path)?.len()
+        assert submit_sol(path)?
+        let journal = std.sys.Fs.read(path)?
+        let tip = committed_tip(path, journal.len())?
+        let head = std.sys.Fs.read("$path.head")?
+        for at in [0u64, 8, 16, 24, 28] {
+            let broken = head.clone()
+            broken[at] = broken[at] ^ 1u8
+            std.sys.Fs.write("$path.head", broken)?
+            refuse_damaged_pair(path)?
+        }
+        let short = head.clone()
+        short.truncate(31)
+        std.sys.Fs.write("$path.head", short)?
+        refuse_damaged_pair(path)?
+        // The boundary checksum is valid here. The shorter prefix does not
+        // reproduce the boundary's claimed sequence and final payload CRC.
+        publish_tip(path, Position { offset: baseline, sequence: tip.sequence, previous: tip.previous })?
+        refuse_damaged_pair(path)?
+        std.sys.Fs.write("$path.head", head)?
+        assert std.sys.Fs.read(path)? == journal
+        assert recovered_pair(path)? == .Matched
+    }
+}
