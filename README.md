@@ -80,7 +80,9 @@ Clone one of the repositories below. Each guide uses Git and Blood 0.0.24 on Lin
 - [Coven](https://github.com/VampiricHQ/coven#run-locally) exercises friendship changes and post visibility.
 - [Fangmates](https://github.com/VampiricHQ/fangmates#run-locally) exercises mutual likes and exactly one match per pair.
 
-Each checkout defaults to SQLite. [All 18 local browser and restart journeys](bench/journeys/) passed with embedded Hemocortex, Hemocortex server, SQLite, PostgreSQL, MySQL and MongoDB. The [performance study](roadmap/07-benchmarks.md) will measure complete applications under shared CPU and memory limits.
+Each checkout defaults to SQLite. [All 18 local browser and restart journeys](bench/journeys/) passed with embedded Hemocortex, Hemocortex server, SQLite, PostgreSQL, MySQL and MongoDB.
+
+See the [per-action measurements](https://github.com/VampiricHQ/vampiric.dev/tree/097974b08533d3a9e2c5404b6124c9252118e2d9/benchmarks/database/results/controls-v1) and the [Nightwire rehearsal](https://github.com/VampiricHQ/vampiric.dev/tree/097974b08533d3a9e2c5404b6124c9252118e2d9/benchmarks/database/results/rehearsal-v1). The public apps pin an earlier engine revision. Both Hemocortex modes hit the 512 MiB limit in that rehearsal. The [full study](roadmap/07-benchmarks.md) is still open.
 
 ## Contributing
 
