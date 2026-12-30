@@ -6,6 +6,8 @@ Build one relational engine from scratch in Blood. The first public prototype mu
 
 **[0.0.1 experimental preview](https://github.com/VampiricHQ/hemocortex/releases/tag/v0.0.1) is available.** [Try the two builds](releases/0.0.1/QUICKSTART.md) and read the [support limits](spec/support.md). The first 49 cards cover the original release and adoption plan. See [verified work](#verified-work) for the subset with evidence. The [single-client comparison](bench/preview/README.md) is exploratory. The application study has no scores yet.
 
+**[Vampiric Studio](studio/README.md)** now runs locally through the development `vamp db studio` command. It includes a table editor, a read-only SQL console and a local data API. Track the remaining local and hosted work in [H01–H06](roadmap/09-studio.md).
+
 ## What to prove first
 
 Take one transaction through both builds before investing in the full SQL surface. Mira likes Sol. When Sol likes Mira back, the second like and the match must commit together. Lose the confirmation, restart the database and retry. The app must find exactly one match. Start with two page changes, then repeat through SQL, HTTP and the browser.

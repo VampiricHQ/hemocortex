@@ -1,0 +1,92 @@
+namespace hc_studio
+
+priv struct Options {
+    database: str = ""
+    project: str = "Hemocortex"
+    port: u16 = 0
+    launch: bool = true
+    mcp: bool = false
+}
+
+priv fn options() -> Option<Options> needs { std.sys.Env } {
+    let result = Options {}
+    let i = 0u64
+    while std.sys.Env.arg(i) is .Some(name) {
+        i += 1
+        if name == "--no-open" { result.launch = false; continue }
+        if name == "--mcp" { result.mcp = true; continue }
+        let value = std.sys.Env.arg(i) ?? return .None
+        i += 1
+        match name {
+            "--database" => result.database = value.clone(),
+            "--project" => result.project = value.clone(),
+            "--port" => result.port = std.num.parse_u16(value) ?? return .None,
+            _ => return .None
+        }
+    }
+    if result.database.is_empty() || result.project.is_empty() { return .None }
+    .Some(move result)
+}
+
+priv fn report(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("hc_studio: $message")
+    1
+}
+
+priv fn run_owner(path: str, ready: std.sync.Channel<u16>, stop: std.sync.Atomic<bool>) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    try {
+        hc_server.serve_managed(path, ready, stop)?
+        ""
+    } catch {
+        std.sys.IoError { .. } => "Database listener I/O failed.",
+        reason => "Cannot serve this database ($reason). Check the path and file ownership. For a running server use --database hc://127.0.0.1:PORT."
+    }
+}
+
+priv fn serve_mode(config: Options, port: u16, signals: Option<std.sys.SignalWatcher>) -> u8
+    needs { std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
+    match signals {
+        .Some(watch) => serve(config, port, watch),
+        .None => serve_mcp(port)
+    }
+}
+
+priv fn start(config: Options, signals: Option<std.sys.SignalWatcher>) -> u8
+    needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock,
+            std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
+    if config.database.starts_with("hc://127.0.0.1:") {
+        let endpoint = config.database.strip_prefix("hc://127.0.0.1:") ?? return report("Invalid address.")
+        let port = std.num.parse_u16(endpoint) ?? return report("Expected a loopback server port.")
+        if port == 0 { return report("The database port must be nonzero.") }
+        return serve_mode(config, port, signals)
+    }
+    if config.database.contains("://") || !config.database.ends_with(".hcx") {
+        return report("Choose a .hcx file or hc://127.0.0.1:PORT.")
+    }
+    let ready = std.sync.Channel.new<u16>(1)
+    defer ready.release()
+    let stop = std.sync.Atomic.new<bool>(false)
+    scope {
+        let owner = fork { run_owner(config.database, ready, stop) }
+        let status = match try ready.recv() {
+            .Ok(port) => serve_mode(config, port, signals),
+            .Err(_) => 1,
+        }
+        stop.store(true, .SeqCst)
+        let error = std.tasks.Task.join_ok(move owner)
+        if !error.is_empty() { return report(error) }
+        status
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock,
+                           std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals } {
+    let config = options() ?? return report("Usage: hc_studio --database PATH.hcx|hc://127.0.0.1:PORT [--mcp | --project NAME --port PORT --no-open]")
+    std.sys.Process.ignore_sigpipe()
+    // The stdio transport stops at EOF and retains ordinary process signal handling.
+    let signals: Option<std.sys.SignalWatcher> = if config.mcp { .None }
+        else { .Some(std.sys.Signals.open([.Int, .Term]) ?? return report("Cannot watch for shutdown.")) }
+    defer { if move signals is .Some(watch) { let _ = try watch.close() } }
+    provide { std.tasks.PoolTasks } { start(config, signals) }
+}

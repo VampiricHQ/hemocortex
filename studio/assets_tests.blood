@@ -1,0 +1,90 @@
+namespace hc_studio
+
+priv const PIXEL_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+// Pad a one-pixel PNG with a tEXt chunk to reach the exact wire boundary.
+priv fn large_png(marker: u8) -> Vec<u8> fails { std.Malformed } {
+    let pixel = std.enc.base64_decode_vec(PIXEL_PNG, .Standard)?
+    let text = std.bytes.Bytes.new()
+    text.push_str("tEXtNote")
+    text.push_byte(0)
+    text.push_bytes(Vec.filled<u8>(ASSET_LIMIT - pixel.len() - 17, marker))
+    let png = std.bytes.Bytes.new()
+    let end = pixel.len() - 12
+    png.push_bytes(pixel[0..end])
+    png.push_u32_be((text.len()-4).to_u32())
+    png.push_bytes(text.view_of())
+    png.push_u32_be(std.hash.crc32(text.view_of()))
+    png.push_bytes(pixel[end..pixel.len()])
+    png.view_of().to_vec()
+}
+
+priv fn exercise_assets(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.r#test.Asserts } fails { std.Malformed, std.json.Bad } {
+    expect_data(port,"assets","{}",r#"{"assets":[],"more":false}"#)
+    for body in [r#"{"name":"x.png","content":"bad!"}"#,r#"{"name":"x.png","content":"PHN2Zz4="}"#,
+                 "{\"name\":\"../x.png\",\"content\":\"$PIXEL_PNG\"}"] {
+        assert data_response(port,"upload",body,0).status == 400
+    }
+    expect_data(port,"catalog","{}",r#"{"tables":[]}"#)
+    for marker in [65u8, 66, 67] {
+        let png = large_png(marker)?
+        assert png.len() == ASSET_LIMIT
+        let content = std.enc.base64_str(png,.Standard)
+        let body = std.json.encode(UploadRequest { name:"$marker.png", content:content.clone() })
+        let id = asset_id(png)
+        let info = data(port,"upload",body)
+        let expected = AssetInfo { name:"$marker.png", id:id.clone(), mime:"image/png", size:ASSET_LIMIT }
+        std.r#test.assert_eq("asset metadata",info,std.json.encode(expected))
+        let duplicate = std.json.encode(UploadRequest { name:"another.png", content:content.clone() })
+        expect_data(port,"upload",duplicate,info)
+        let reply = data(port,"asset",std.json.encode(AssetRequest { id:id.clone() }))
+        let result = std.json.decode<AssetContent>(reply)?
+        assert result.content == content && result.id == id && result.mime == "image/png"
+        png.push(0)
+        assert (try asset_type(png)) is .Err(_)
+    }
+    // Fetching every BLOB here would exceed the protocol's 1 MiB reply limit.
+    let list = data(port,"assets","{}")
+    assert list.len() < 1024 && list.contains("65.png") && list.contains("66.png") && list.contains("67.png")
+    expect_data(port,"assets",r#"{"offset":3}"#,r#"{"assets":[],"more":false}"#)
+    assert data_response(port,"save",r#"{"table":"studio_assets","changes":[{"op":"insert","values":{}}]}"#,0).status == 400
+    expect_data(port,"create",r#"{"sql":"CREATE TABLE posts(id INTEGER PRIMARY KEY,cover_id TEXT REFERENCES studio_assets(id))"}"#,r#"{"created":true}"#)
+    let cover = asset_id(large_png(65)?)
+    let insert = "{\"table\":\"posts\",\"changes\":[{\"op\":\"insert\",\"values\":{\"cover_id\":\"$cover\"}}]}"
+    expect_data(port,"save",insert,r#"{"saved":1}"#)
+    assert data_response(port,"delete_asset",std.json.encode(AssetRequest { id:cover }),0).status == 409
+    let item = std.json.encode(AssetRequest { id:asset_id(large_png(66)?) })
+    expect_data(port,"delete_asset",item,r#"{"deleted":true}"#)
+    assert data_response(port,"asset",item,0).status == 404
+}
+
+test "Studio stores large images, rejects invalid input, honors references and reopens actual bytes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("images.hcx")?
+        for round in 0..2 {
+            let ports = std.sync.Channel.new<u16>(1)
+            defer ports.release()
+            let stop = std.sync.Atomic.new<bool>(false)
+            scope {
+                let owner = fork { run_owner(path, ports, stop) }
+                defer {
+                    stop.store(true, .SeqCst)
+                    assert std.tasks.Task.join_ok(move owner).is_empty()
+                }
+                let port = ports.recv_timeout(5_000_000_000)?
+                if round == 0 { exercise_assets(port)? }
+                else {
+                    let png = large_png(65)?
+                    let reply = data(port,"asset",std.json.encode(AssetRequest { id:asset_id(png) }))
+                    let result = std.json.decode<AssetContent>(reply)?
+                    assert result.content == std.enc.base64_str(png,.Standard)
+                    assert !data(port,"assets","{}").contains("66.png")
+                }
+            }
+        }
+    }
+}

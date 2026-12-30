@@ -1,5 +1,7 @@
 # Hemocortex loopback server
 
+For a browser editor, start this server as usual and pass its printed port to `vamp db studio --database hc://127.0.0.1:PORT`. [Vampiric Studio](../studio/README.md) runs separately and requires a server with [`SHOW COLUMNS`](../spec/sql.md#inspecting-the-live-schema). The standalone executable has no Studio runtime dependency.
+
 Run from the workspace root with Blood 0.0.24.
 
 The journal listener can [share a durable publication](../spec/format.md#group-commit) across eligible autocommit writes that are ready in the same poll turn. It checks session permissions before grouping, queues at most eight writes and 256 KiB of wire data, and flushes before a read or transaction command. A single ready event goes directly to dispatch. No wire change or intentional delay is required. Custom `serve` providers and the page server continue to dispatch serially. See the [loopback comparison](../bench/commits/sync/).

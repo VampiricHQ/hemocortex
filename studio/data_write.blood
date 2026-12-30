@@ -1,0 +1,115 @@
+namespace hc_studio
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DataChange {
+    op: str
+    original: Vec<Option<str>> = []
+    values: std.json.Value = .Null
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SaveRequest { table: str, changes: Vec<DataChange> }
+
+// The immediate transaction holds the writer from before this check
+// through the last modification. Compare even fields the editor left alone.
+priv fn check_original(conn: hc_client.Connection, tx: u64, table: DataTable, original: [Option<str>],
+                       mut params: Vec<sql.Val>) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { DataProblem, sql.Error } {
+    if original.len() != table.columns.len() {
+        fail invalid_input("Include the full original row in column order. Refresh if the schema changed.")
+    }
+    let parts = Vec.new<str>()
+    let keys = Vec.new<sql.Val>()
+    for i in 0..table.columns.len() {
+        let column = table.columns[i]
+        if !column.primary { continue }
+        if original[i] is .None { fail invalid_input("A primary key cannot be null.") }
+        parts.push("${quoted_name(column.name)} = ?")
+        keys.push(cell_value(column, original[i])?)
+    }
+    if keys.is_empty() { fail invalid_input("A primary key is required to edit or delete rows.") }
+    let predicate = std.text.join(parts, " AND ")
+    let query = "SELECT * FROM ${quoted_name(table.name)} WHERE $predicate"
+    let rows = read_sql(conn, tx, query, keys)?
+    let conflict = DataProblem { status: 409, message: "Conflict. This row changed or was deleted. Refresh and reconcile your draft." }
+    if rows.items.len() != 1 || rows.items[0].vals.len() != original.len() { fail conflict }
+    for i in 0..original.len() {
+        if cell_text(rows.items[0].vals[i])? != original[i] { fail conflict }
+    }
+    for key in move keys { params.push(move key) }
+    predicate
+}
+
+priv fn change_fields(table: DataTable, change: DataChange, mut params: Vec<sql.Val>)
+    -> str fails { DataProblem, sql.Error } {
+    let .Object { keys, values } = change.values else { fail invalid_input("Expected a values object.") }
+    if keys.len() > table.columns.len() { fail invalid_input("Too many fields.") }
+    let insert = change.op == "insert"
+    if keys.len() == 0 {
+        if insert { return "DEFAULT VALUES" }
+        fail invalid_input("Choose at least one field to update.")
+    }
+    let fields = Vec.new<str>()
+    let markers = Vec.new<str>()
+    for i in 0..keys.len() {
+        let column = table.columns[column_index(table, keys[i])?]
+        let name = quoted_name(column.name)
+        let field = if insert { name.clone() } else { "$name = ?" }
+        if fields.contains(field) { fail invalid_input("A field was provided more than once.") }
+        fields.push(move field)
+        let value: Option<str> = match values[i] {
+            .Str { value } => .Some(value.clone()),
+            .Null => .None,
+            _ => fail invalid_input("Use a string or null for each value."),
+        }
+        params.push(cell_value(column, value)?)
+        if insert { markers.push("?") }
+    }
+    let names = std.text.join(fields, ", ")
+    if insert { "($names) VALUES (${std.text.join(markers, ", ")})" } else { "SET $names" }
+}
+
+priv fn apply_change(conn: hc_client.Connection, tx: u64, table: DataTable, change: DataChange)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error, DataProblem } {
+    let name = quoted_name(table.name)
+    let params = Vec.new<sql.Val>()
+    let statement = match change.op {
+        "insert" => {
+            if !change.original.is_empty() { fail invalid_input("An insert cannot refer to an existing row.") }
+            let fields = change_fields(table, change, mut params)?
+            "INSERT INTO $name $fields"
+        },
+        "update" => {
+            let fields = change_fields(table, change, mut params)?
+            let predicate = check_original(conn, tx, table, change.original, mut params)?
+            "UPDATE $name $fields WHERE $predicate"
+        },
+        "delete" => {
+            if change.values != .Null { fail invalid_input("A delete cannot contain replacement values.") }
+            let predicate = check_original(conn, tx, table, change.original, mut params)?
+            "DELETE FROM $name WHERE $predicate"
+        },
+        _ => fail invalid_input("Expected insert, update or delete."),
+    }
+    let result = conn.run(.In(tx), .Exec, statement, params)?
+    if result != (.Exec { changes: 1 }) { fail invalid_input("Expected exactly one affected row.") }
+}
+
+priv fn save_changes(conn: hc_client.Connection, tx: u64, request: SaveRequest)
+    -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error, DataProblem } {
+    if request.table == "studio_assets" {
+        fail invalid_input("Use the Assets panel or the upload tool to add images.")
+    }
+    let count = request.changes.len()
+    if count == 0 || count > 100 { fail invalid_input("Submit between 1 and 100 changes.") }
+    let table = data_table(conn, tx, request.table)?
+    for i in 0..count {
+        try { apply_change(conn, tx, table, request.changes[i])? } catch {
+            DataProblem { message, status } => fail DataProblem { status, message: "Change ${i + 1}. $message" },
+            error => fail DataProblem { status: db_status(error), message: "Change ${i + 1}. ${db_problem(error)}" },
+        }
+    }
+    "{\"saved\":$count}"
+}

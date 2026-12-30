@@ -8,6 +8,7 @@ pub struct Identity {
 priv linear struct Session {
     fd: std.os.Fd,
     read_only: bool,
+    expected_pid: u32 = 0,
     next: u64 = 1,
     broken: bool = false,
     last: u64 = 0,
@@ -89,6 +90,7 @@ priv fn open_socket(port: u16, read_only: bool) -> Session needs { std.sys.Net }
 priv fn greet(mut session: Session) -> Identity needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
     let frame = wire.request(session.next, if session.read_only { .HelloReadOnly } else { .Hello })?
     let .Hello { version, pid } = call(mut session, frame, false)? else { fail .Decode }
+    if session.expected_pid != 0 && session.expected_pid != pid { fail .Connection }
     Identity { version, pid }
 }
 
@@ -116,16 +118,21 @@ pub linear struct Connection {
 }
 
 pub fn Connection.open(port: u16) -> Connection needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
-    connect(port, false)?
+    Connection.open_verified(port, false, 0)?
 }
 
 pub fn Connection.open_read_only(port: u16) -> Connection needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
-    connect(port, true)?
+    Connection.open_verified(port, true, 0)?
 }
 
-priv fn connect(port: u16, read_only: bool) -> Connection needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+/// Compare a previously observed server PID at each greeting, including
+/// idle reconnection. A nonzero PID guards against accidental port reuse.
+/// This consistency check cannot authenticate a peer.
+pub fn Connection.open_verified(port: u16, read_only: bool, expected_pid: u32) -> Connection
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
     let session = open_socket(port, read_only)?
     errdefer dispose(move session)
+    session.expected_pid = expected_pid
     let _ = greet(mut session)?
     Connection { port, lock: std.sync.Mutex.new(move session) }
 }
@@ -142,6 +149,7 @@ priv fn refresh(mut session: Session, port: u16) needs { std.sys.Net, std.sys.Po
     if session.active is .Some(_) || std.sys.Clock.now() - session.last < 30_000_000_000 { return }
     let replacement = open_socket(port, session.read_only)?
     errdefer dispose(move replacement)
+    replacement.expected_pid = session.expected_pid
     let _ = greet(mut replacement)?
     let old = std.mem.replace(mut session, move replacement)
     dispose(move old)

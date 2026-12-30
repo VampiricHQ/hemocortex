@@ -5,6 +5,7 @@ Hemocortex parses SQL in Blood. The `.Postgres` setting on `sql.Db` selects Bloo
 | Area | Available now |
 | --- | --- |
 | Schema | `CREATE TABLE` and `CREATE [UNIQUE] INDEX` with optional `IF NOT EXISTS`. Index keys are ordered column lists. `ALTER TABLE … ADD [COLUMN]` accepts one column without a new primary key or identity. |
+| Catalog | [`SHOW COLUMNS`](#inspecting-the-live-schema) returns one row per column in the current transaction's schema. |
 | Constraints | Single or composite primary and unique keys, literal defaults, identity, `NOT NULL`, `CHECK`, column or table references. `ON DELETE` accepts `RESTRICT`, `NO ACTION` or `CASCADE`. The default restricts deletion. |
 | Inserts | `INSERT INTO` with optional column list and `DEFAULT VALUES` or one or more parenthesized expression lists. Individual cells can use `DEFAULT`. `ON CONFLICT` supports a key list and `DO NOTHING` or `DO UPDATE SET … [WHERE …]` with `excluded.column`. Only `DO NOTHING` can omit the key. |
 | Changes | `UPDATE … SET` with simultaneous assignments, `DELETE FROM`, optional aliases and `WHERE`. All three writes support projected `RETURNING` without aggregates. |
@@ -16,6 +17,19 @@ Hemocortex parses SQL in Blood. The `.Postgres` setting on `sql.Db` selects Bloo
 | Transactions | Blood transaction methods, read-only snapshots, immediate write reservation, deferred optimistic validation and numbered savepoints |
 
 Subqueries, common table expressions, set operations, right or full joins, `HAVING`, window expressions, schema drops and stored procedures are outside this subset. Begin, commit, rollback and savepoints use the session API.
+
+## Inspecting the live schema
+
+Run `SHOW COLUMNS` as a single `.Query` with no parameters on either provider. The [catalog query](../engine/show_columns.blood) lists tables in creation order and columns in definition order. An empty database returns the same nine labels with no rows. A read-only transaction sees the schema at its start. A writer also sees its own pending definitions.
+
+| Field | Meaning |
+| --- | --- |
+| `table_name`, `column_name` | Stored identifiers, preserving quoted names. Quote identifiers when generating SQL and double any embedded double quotes. |
+| `data_type` | `integer`, `text`, `boolean`, `real` or `bytes`. The integer boolean domain reports `boolean`. |
+| `nullable`, `primary_key`, `identity`, `has_default` | Boolean flags. Every member of a composite primary key reports true for `primary_key`. An explicit `DEFAULT NULL` sets `has_default`. An automatically generated identity sets `identity`. |
+| `reference_table`, `reference_column` | The target of an unambiguous single-column foreign key, resolving an omitted target column to its primary key. Both fields are empty strings for no reference, composite references or multiple references on the same column. |
+
+The [transaction tests](../engine/show_columns_tests.blood) cover rollback and reopen. The [client trace](../server/process_tests.blood) checks typed results through the server. Normal read and wire limits apply to the complete result.
 
 ## Statement shapes under test
 

@@ -1,0 +1,84 @@
+namespace hc_studio
+
+priv const MCP_HELLO: str = r#"{"jsonrpc":"2.0","id":"hello","method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}}"#
+priv const MCP_PIXEL: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+lm2UAAAAASUVORK5CYII="
+
+priv fn mcp_test_request(id: u64, name: str, args: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}\n"
+}
+
+test "Studio MCP validates envelopes, ignores notifications and recovers after malformed or oversized lines" {
+    provide { std.sys.Stdio.Capture, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let session = McpSession { port: 0, pid: 0 }
+        std.sys.Stdio.Capture.feed_text(mcp_test_request(0, "catalog", "{}"))
+        std.sys.Stdio.Capture.feed_text("$MCP_HELLO\r\n")
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        std.sys.Stdio.Capture.feed_text("\n{bad\n")
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":4,"id":5,"method":"tools/list"}"#)
+        std.sys.Stdio.Capture.feed_text("\n${std.text.repeat("x", MCP_LIMIT + 1)}")
+        std.sys.Stdio.Capture.feed_text(mcp_test_request(6, "save", "{}"))
+        std.sys.Stdio.Capture.feed_text(mcp_test_request(7, "missing", "{}"))
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":8,"method":"tools/list"}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        mcp_stream(mut session)?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        let replies = output.trim().split("\n")
+        assert replies.len() == 7
+        assert replies[0].contains("-32002")
+        assert replies[1].contains("\"hello\"") && replies[1].contains("2025-11-25")
+        assert replies[2].contains("-32700") && replies[3].contains("-32600")
+        assert replies[4].contains("1 MiB") && replies[5].contains("-32602")
+        let tools = std.json.Value.parse(replies[6])?.get("result")?.get("tools")?
+        assert tools.len() == 8
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+test "Studio MCP saves and edits real rows, checks stale originals and recovers an uploaded image after EOF" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.tasks.PoolTasks,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Signals.Test } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let signals: Option<std.sys.SignalWatcher> = .None
+        defer { if move signals is .Some(watch) { let _ = try watch.close() } }
+        let config = Options { mcp: true, database: dir.join("mcp.hcx")? }
+        std.sys.Stdio.Capture.feed_text("$MCP_HELLO\n")
+        std.sys.Stdio.Capture.feed_text(mcp_test_request(1, "create_table",
+            r#"{"sql":"CREATE TABLE notes(id INTEGER PRIMARY KEY, title TEXT NOT NULL)"}"#))
+        std.sys.Stdio.Capture.feed_text(mcp_test_request(2, "save",
+            r#"{"table":"notes","changes":[{"op":"insert","values":{"title":"Résumé"}}]}"#))
+        let edit = r#"{"table":"notes","changes":[{"op":"update","original":["1","Résumé"],"values":{"title":"Sol"}}]}"#
+        std.sys.Stdio.Capture.feed_text(mcp_test_request(3, "save", edit))
+        std.sys.Stdio.Capture.feed_text(mcp_test_request(4, "save", edit))
+        std.sys.Stdio.Capture.feed_text(mcp_test_request(5, "query", r#"{"sql":"DELETE FROM notes"}"#))
+        std.sys.Stdio.Capture.feed_text(mcp_test_request(6, "upload", "{\"name\":\"pixel.png\",\"content\":\"$MCP_PIXEL\"}"))
+        std.sys.Stdio.Capture.feed_text(mcp_test_request(7, "save",
+            r#"{"table":"studio_assets","changes":[{"op":"insert","values":{}}]}"#))
+        // An unfinished final frame cannot execute when the client disconnects.
+        let truncated = mcp_test_request(8, "save", r#"{"table":"notes","changes":[{"op":"delete","original":["1","Sol"]}]}"#)
+        std.sys.Stdio.Capture.feed_text(truncated.trim())
+        assert start(config, signals) == 0
+        let first = std.sys.Stdio.Capture.stdout_text()?
+        let replies = first.trim().split("\n")
+        assert replies.len() == 8
+        for i in [1u64, 2, 3, 6] { assert replies[i].contains("\"isError\":false") }
+        assert replies[4].contains("Conflict") && replies[5].contains("\"isError\":true")
+        assert replies[7].contains("Assets panel")
+        let uploaded = std.json.Value.parse(replies[6])?.get("result")?.get("content")?.at(0)?
+        let id = std.json.Value.parse(mcp_field(uploaded, "text"))?.get("id")?.encode()
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("$MCP_HELLO\n")
+        std.sys.Stdio.Capture.feed_text(mcp_test_request(1, "rows", r#"{"table":"notes"}"#))
+        std.sys.Stdio.Capture.feed_text(mcp_test_request(2, "asset", "{\"id\":$id}"))
+        std.sys.Stdio.Capture.feed_text(mcp_test_request(3, "assets", "{}"))
+        std.sys.Stdio.Capture.feed_text(mcp_test_request(4, "catalog", "{}"))
+        assert start(config, signals) == 0
+        let second = std.sys.Stdio.Capture.stdout_text()?
+        let recovered = second.trim().split("\n")
+        assert recovered.len() == 5
+        assert recovered[1].contains("Sol")
+        assert recovered[2].contains("\"type\":\"image\"") && recovered[2].contains(MCP_PIXEL)
+        assert recovered[3].contains("pixel.png") && recovered[4].contains("notes")
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}

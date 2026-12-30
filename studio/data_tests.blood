@@ -1,0 +1,129 @@
+namespace hc_studio
+
+priv fn data(port: u16, action: str, body: str, expected_pid: u32 = 0) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    data_response(port, action, body, expected_pid).body
+}
+
+test "Studio keeps typed cells lossless, rejects invalid values and quotes identifiers" {
+    let column = DataColumn {
+        name: "a\"b", r#type: "integer", nullable: false, primary: true, identity: true,
+        has_default: false, reference_table: "", reference_column: "",
+    }
+    let descriptor = std.json.encode(column)
+    std.r#test.assert_eq(descriptor, descriptor.contains(r#""type":"integer""#), true)
+    assert quoted_name(column.name) == r#""a""b""#
+    assert cell_value(column, .Some("9223372036854775807"))? == .Int(9_223_372_036_854_775_807)
+    assert (try cell_value(column, .Some("9223372036854775808"))) is .Err(_)
+    assert cell_value(column, .None)? == .Null
+    column.r#type = "boolean"
+    assert cell_value(column, .Some("false"))? == .Bool(false)
+    assert (try cell_value(column, .Some("0"))) is .Err(_)
+    column.r#type = "bytes"
+    assert cell_value(column, .Some("00ff"))? == .Bytes([0, 255])
+    assert (try cell_value(column, .Some("xyz"))) is .Err(_)
+    column.r#type = "real"
+    for f in [0.1f64, 1.2345678901234567, -1.0] {
+        let shown = cell_text(.Real(f))?
+        assert cell_value(column, shown)? == .Real(f)
+    }
+    assert (try cell_value(column, .Some("NaN"))) is .Err(_)
+}
+
+test "Studio rejects malformed batch shapes and limits creation to one kind of statement" {
+    for body in [r#"{"table":"stories","changes":[],"table":"members"}"#,
+                 r#"{"table":"stories","changes":[{"op":"insert","op":"delete"}]}"#,
+                 r#"{"table":"stories","changes":[{"op":"delete","original":[1]}]}"#,
+                 r#"{"table":"stories","changes":[]}{}"#] {
+        assert (try request_body<SaveRequest>(body)) is .Err(_)
+    }
+    assert create_statement("  CrEaTe\nTABLE public_notes(id INTEGER)")
+    for sql in ["CREATE TABLES bad", "CREATETABLE bad", "SELECT 1", "CREATE INDEX test ON stories(id)"] {
+        assert !create_statement(sql)
+    }
+}
+
+priv fn expect_data(port: u16, action: str, body: str, expected: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.r#test.Asserts } {
+    let got = data(port, action, body)
+    std.r#test.assert_eq("$action $body -> $got", got, expected)
+}
+
+priv fn exercise_data(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.r#test.Asserts, std.sys.Process } {
+    let create = r#"{"sql":"CREATE TABLE stories (id INTEGER PRIMARY KEY, title TEXT NOT NULL, published BOOL DEFAULT FALSE, author INTEGER REFERENCES members(id))"}"#
+    let rows = r#"{"table":"stories"}"#
+    let ready = r#"{"created":true}"#
+    assert data(port, "create", create, std.sys.Process.pid() + 1).contains("error")
+    expect_data(port, "catalog", "{}", r#"{"tables":[]}"#)
+    expect_data(port, "create", r#"{"sql":"CREATE TABLE members (id INTEGER PRIMARY KEY)"}"#, ready)
+    expect_data(port, "create", create, ready)
+    let catalog = data(port, "catalog", "{}", std.sys.Process.pid())
+    std.r#test.assert_eq(catalog, catalog.contains(r#""reference_table":"members""#), true)
+    expect_data(port, "save", r#"{"table":"members","changes":[{"op":"insert","values":{}}]}"#, r#"{"saved":1}"#)
+    let duplicate = r#"{"table":"members","changes":[{"op":"insert","values":{"id":"1"}}]}"#
+    assert data_response(port, "save", duplicate, 0).status == 409
+    assert data_response(port, "rows", r#"{"table":"missing"}"#, 0).status == 404
+    expect_data(port, "save", r#"{"table":"stories","changes":[{"op":"insert","values":{"title":"Ren's draft","author":"1"}},{"op":"insert","values":{"title":"Sol"}}]}"#, r#"{"saved":2}"#)
+    let initial = r#"{"columns":["id","title","published","author"],"rows":[["1","Ren's draft","false","1"],["2","Sol","false",null]],"total":2}"#
+    expect_data(port, "rows", rows, initial)
+    expect_data(port, "rows", r#"{"table":"stories","sort":"title","desc":true,"offset":1,"limit":1}"#,
+        r#"{"columns":["id","title","published","author"],"rows":[["1","Ren's draft","false","1"]],"total":2}"#)
+    for filter in [r#"{"column":"author","op":"=","value":null}"#, r#"{"column":"title","op":"contains","value":"ol"}"#] {
+        expect_data(port, "rows", "{\"table\":\"stories\",\"filter\":$filter}",
+            r#"{"columns":["id","title","published","author"],"rows":[["2","Sol","false",null]],"total":1}"#)
+    }
+    for body in [r#"{"sql":"DELETE FROM stories"}"#, r#"{"sql":"SELECT 1; DELETE FROM stories"}"#] {
+        assert data(port, "query", body).contains("error")
+        assert data(port, "create", body).contains("error")
+    }
+    assert data(port, "create", r#"{"sql":"CREATE TABLE bad(id INT); DELETE FROM stories"}"#).contains("error")
+    assert data(port, "rows", r#"{"table":"stories","sort":"id; DELETE FROM stories"}"#).contains("error")
+    assert data(port, "rows", r#"{"table":"stories","limit":201}"#).contains("error")
+    assert data(port, "save", r#"{"table":"stories","changes":[{"op":"delete","original":["2","Sol","false",null]},{"op":"insert","values":{"title":"Missing author","author":"99"}}]}"#).contains("foreign key")
+    expect_data(port, "rows", rows, initial)
+    expect_data(port, "save", r#"{"table":"stories","changes":[{"op":"update","original":["2","Sol","false",null],"values":{"published":"true"}}]}"#, r#"{"saved":1}"#)
+    assert data(port, "save", r#"{"table":"stories","changes":[{"op":"insert","values":{"title":"Lost draft"}},{"op":"delete","original":["2","Sol","false",null]}]}"#).contains("Conflict")
+    for change in [r#"{"op":"update","original":["2"],"values":{"title":"new"}}"#,
+                   r#"{"op":"insert","values":{"title":"new","title":"duplicate"}}"#,
+                   r#"{"op":"insert","values":{"title":123}}"#,
+                   r#"{"op":"insert","values":{"title":"new"},"unknown":true}"#] {
+        assert data(port, "save", "{\"table\":\"stories\",\"changes\":[$change]}").contains("error")
+    }
+    expect_data(port, "query", r#"{"sql":"SELECT id, published FROM stories ORDER BY id"}"#,
+        r#"{"columns":["id","published"],"rows":[["1","false"],["2","true"]]}"#)
+    expect_data(port, "save", r#"{"table":"stories","changes":[{"op":"delete","original":["2","Sol","true",null]}]}"#, r#"{"saved":1}"#)
+    expect_data(port, "create", r#"{"sql":"CREATE TABLE notes (body TEXT)"}"#, ready)
+    expect_data(port, "save", r#"{"table":"notes","changes":[{"op":"insert","values":{"body":"draft"}}]}"#, r#"{"saved":1}"#)
+    assert data(port, "save", r#"{"table":"notes","changes":[{"op":"delete","original":["draft"]}]}"#).contains("primary key")
+    expect_data(port, "create", r#"{"sql":"CREATE TABLE \"odd\"\"name\" (a INTEGER, b TEXT, payload BYTEA, PRIMARY KEY(a, b))"}"#, ready)
+    expect_data(port, "save", r#"{"table":"odd\"name","changes":[{"op":"insert","values":{"a":"1","b":"A"}},{"op":"insert","values":{"a":"1","b":"B"}}]}"#, r#"{"saved":2}"#)
+    expect_data(port, "save", r#"{"table":"odd\"name","changes":[{"op":"update","original":["1","B",null],"values":{"payload":"01ff"}}]}"#, r#"{"saved":1}"#)
+    expect_data(port, "rows", r#"{"table":"odd\"name"}"#,
+        r#"{"columns":["a","b","payload"],"rows":[["1","A",null],["1","B","01ff"]],"total":2}"#)
+}
+
+test "Studio reads live rows, enforces atomic edits and detects conflicts across connections" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("studio.hcx")?
+        for round in 0..2 {
+            let ports = std.sync.Channel.new<u16>(1)
+            defer ports.release()
+            let stop = std.sync.Atomic.new<bool>(false)
+            scope {
+                let owner = fork { run_owner(path, ports, stop) }
+                match ports.recv_timeout(5_000_000_000) {
+                    .Ok(port) if round == 0 => exercise_data(port),
+                    .Ok(port) => expect_data(port, "query", r#"{"sql":"SELECT title FROM stories"}"#,
+                        r#"{"columns":["title"],"rows":[["Ren's draft"]]}"#),
+                    .Err(_) => assert false,
+                }
+                stop.store(true, .SeqCst)
+                assert std.tasks.Task.join_ok(move owner).is_empty()
+            }
+        }
+    }
+}

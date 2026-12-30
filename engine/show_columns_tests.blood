@@ -1,0 +1,81 @@
+namespace hemocortex
+
+test "SHOW COLUMNS reports stored types, primary keys, defaults and unambiguous references in definition order" {
+    let db = empty_catalog()
+    let empty = hc_test_read(mut db, "show /* schema */ COLUMNS;", [])?
+    assert empty.items.is_empty()
+    assert empty.columns == ["table_name", "column_name", "data_type", "nullable", "primary_key",
+        "identity", "has_default", "reference_table", "reference_column"]
+    let _ = hc_test_exec(mut db, "CREATE TABLE \"People\" (
+        id INTEGER PRIMARY KEY, handle TEXT NOT NULL UNIQUE, enabled INT DEFAULT 1 CHECK(enabled IN (0,1)))", [])?
+    let _ = hc_test_exec(mut db, "CREATE TABLE badges (
+        owner_id BIGINT REFERENCES \"People\", badge_id INT, label TEXT REFERENCES \"People\"(handle),
+        image BYTEA, rank REAL DEFAULT NULL, active BOOLEAN, PRIMARY KEY(owner_id, badge_id))", [])?
+    let _ = hc_test_exec(mut db, "CREATE TABLE claims (
+        person INT, badge INT, FOREIGN KEY (person, badge) REFERENCES badges,
+        alias_id INT REFERENCES \"People\" REFERENCES \"People\"(id))", [])?
+    let result = hc_test_read(mut db, "SHOW COLUMNS", [])?
+    assert result.items.len() == 12
+    let items = result.items
+    assert items[0].vals == [.Text("People"), .Text("id"), .Text("integer"), .Bool(false),
+        .Bool(true), .Bool(true), .Bool(false), .Text(""), .Text("")]
+    assert items[1].vals == [.Text("People"), .Text("handle"), .Text("text"), .Bool(false),
+        .Bool(false), .Bool(false), .Bool(false), .Text(""), .Text("")]
+    assert items[2].vals == [.Text("People"), .Text("enabled"), .Text("boolean"), .Bool(true),
+        .Bool(false), .Bool(false), .Bool(true), .Text(""), .Text("")]
+    assert items[3].vals == [.Text("badges"), .Text("owner_id"), .Text("integer"), .Bool(false),
+        .Bool(true), .Bool(false), .Bool(false), .Text("People"), .Text("id")]
+    assert items[4].vals[4] == .Bool(true) && items[4].vals[5] == .Bool(false)
+    assert items[5].vals[7] == .Text("People") && items[5].vals[8] == .Text("handle")
+    assert items[6].vals[2] == .Text("bytes")
+    assert items[7].vals[2] == .Text("real") && items[7].vals[6] == .Bool(true)
+    assert items[8].vals[2] == .Text("boolean")
+    for i in 9u64..12 {
+        assert items[i].vals[7] == .Text("") && items[i].vals[8] == .Text("")
+    }
+}
+
+test "SHOW COLUMNS is a single query without parameters or script execution" {
+    assert (try hc_parse(.Query, "SHOW COLUMNS", [.Int(1)])) is .Err(.Usage)
+    assert (try hc_parse(.Query, "SHOW COLUMNS; SELECT 1", [])) is .Err(.Syntax { at: 14 })
+    assert (try hc_parse(.Query, "SHOW TABLES", [])) is .Err(.Syntax { at: 5 })
+    assert (try hc_parse(.Returning, "SHOW COLUMNS", [])) is .Err(.Usage)
+    assert (try hc_script("CREATE TABLE t(id INT); SHOW COLUMNS")) is .Err(.Usage)
+}
+
+priv fn read_columns(tx: sql.TxScope) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    let .Rows { rows } = sql.Db.run(tx, .Query, "SHOW COLUMNS", [], 0)? else { fail .Internal }
+    rows
+}
+
+test "SHOW COLUMNS sees only the transaction's schema across publication, rollback and reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("studio.hcx")?
+        provide { Open(path) } {
+            sql.exec_script("CREATE TABLE entries (id BIGINT PRIMARY KEY)")?
+            let first = read_columns(.Auto)?
+            assert first.items.len() == 1
+            let reader = sql.Db.begin(.ReadOnly)?
+            let writer = sql.Db.begin(.Immediate)?
+            assert read_columns(.In(writer))? == first
+            let _ = sql.Db.run(.In(writer), .Exec, "ALTER TABLE entries ADD label TEXT", [], 0)?
+            let next = read_columns(.In(writer))?
+            assert next.items.len() == 2 && next.items[1].vals[1] == .Text("label")
+            assert read_columns(.Auto)? == first
+            sql.Db.commit(writer)?
+            assert read_columns(.In(reader))? == first
+            assert read_columns(.Auto)? == next
+            sql.Db.commit(reader)?
+            let pending = sql.Db.begin(.Deferred)?
+            let _ = sql.Db.run(.In(pending), .Exec, "CREATE TABLE hidden (code TEXT)", [], 0)?
+            assert read_columns(.In(pending))?.items.len() == 3
+            sql.Db.rollback(pending)?
+        }
+        provide { Open(path) } {
+            let rows = read_columns(.Auto)?
+            assert rows.items.len() == 2 && rows.items[1].vals[1] == .Text("label")
+        }
+    }
+}

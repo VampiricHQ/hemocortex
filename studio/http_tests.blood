@@ -1,0 +1,51 @@
+namespace hc_studio
+
+test "Studio requires its loopback host and session, separates the application data key and never embeds either key in assets" {
+    let session = Session {
+        host: "127.0.0.1:52300", key: "fictional-owner-session", api_key: "fictional-backend-key",
+        project: "Mira's \"garden\"", database: "garden.hcx", port: 52301, pid: 77, version: "test"
+    }
+    let host = "Host: ${session.host}\r\n"
+    let base = "${host}Content-Type: application/json\r\n"
+    let owner = "${base}Authorization: Bearer ${session.key}\r\n"
+    let app = "${base}Authorization: Bearer ${session.api_key}\r\n"
+    let bundle = studio_bundle()?
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, Studio(session, bundle) } {
+        std.sys.Fs.make_dir_all("/stage")?
+        export_studio("/stage")?
+        assert std.sys.Fs.list("/stage")?.len() == 4
+        assert (try export_studio("/stage")) is .Err(_)
+        let html = std.sys.Fs.read_text("/stage/index.html")?
+        assert html.contains("Vampiric Web") && html.contains("Table editor")
+        assert html.contains("/studio.css") && html.contains("/studio.js") && html.contains("/studio.svg")
+        for path in ["/", "/studio.css", "/studio.js", "/studio.svg"] {
+            let reply = http.call(.Get, path, host)
+            assert reply.status == 200
+            let .Text(text) = reply.body else { fail std.sys.io(.Invalid, "response body") }
+            let file = if path == "/" { "/index.html" } else { path.clone() }
+            assert text == std.sys.Fs.read_text("/stage$file")?
+            assert !text.contains(session.host) && !text.contains(session.database) && !text.contains(session.project)
+            assert !text.contains(session.key) && !text.contains(session.api_key)
+            assert reply.headers.contains("no-store")
+            assert reply.headers.contains("X-Request-ID")
+            assert reply.headers.contains("nosniff")
+            assert reply.headers.contains("frame-ancestors 'none'")
+        }
+        let url = "/api/v1/session"
+        assert http.call(.Post, url, base, "{}").status == 401
+        assert http.call(.Post, url, app, "{}").status == 403
+        for action in ["query", "create", "upload", "asset", "assets", "delete_asset"] {
+            assert http.call(.Post, "/api/v1/$action", app, "{}").status == 403
+        }
+        assert http.call(.Post, url, owner.replace(session.host, "garden.example"), "{}").status == 403
+        assert http.call(.Post, url, "${owner}Origin: http://127.0.0.1:52302", "{}").status == 403
+        assert http.call(.Post, url, owner.replace("application/json", "text/plain"), "{}").status == 415
+        let reply = http.call(.Post, url, "${owner}Origin: http://${session.host}", "{}")
+        assert reply.status == 200
+        let .Text(body) = reply.body else { fail std.sys.io(.Invalid, "response body") }
+        let info = std.json.decode<std.json.Value>(body)?
+        assert info.get("project")?.as_str() == .Some(session.project.clone())
+        assert info.get("key")?.as_str() == .Some(session.api_key.clone())
+        assert !body.contains(session.key)
+    }
+}

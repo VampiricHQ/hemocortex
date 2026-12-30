@@ -1,0 +1,107 @@
+namespace hc_studio
+
+priv const MCP_LIMIT: u64 = 1_048_576
+
+@derive(Copy)
+priv struct McpSession {
+    port: u16
+    pid: u32
+    initialized: bool = false
+}
+
+priv fn mcp_field(object: std.json.Value, key: str) -> str {
+    let value = object.get(key) ?? return ""
+    value.as_str() ?? ""
+}
+
+priv fn mcp_error(id: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}"
+}
+
+priv fn mcp_result(id: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+}
+
+// Reject ambiguous method names, IDs and tool arguments before dispatch.
+// The typed Studio decoders separately check the request inside arguments.
+priv fn mcp_object(value: std.json.Value) -> bool {
+    let .Object { keys, .. } = value else { return false }
+    if keys.len() > 64 { return false }
+    let names = std.Set.new<str>()
+    for i in 0..keys.len() {
+        if !names.insert(keys[i].clone()) { return false }
+    }
+    true
+}
+
+priv fn mcp_dispatch(mut server: McpSession, line: [u8]) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if line.len() > MCP_LIMIT { return .Some(mcp_error("null", -32600, "Request exceeds 1 MiB.")) }
+    let message = std.json.decode_value_bytes(line, 32) ?? return .Some(mcp_error("null", -32700, "Invalid JSON."))
+    let method = mcp_field(message, "method")
+    if !mcp_object(message) || mcp_field(message, "jsonrpc") != "2.0" || method.is_empty() ||
+       (try message.get("result")) is .Ok(_) || (try message.get("error")) is .Ok(_) {
+        return .Some(mcp_error("null", -32600, "Invalid JSON-RPC request."))
+    }
+    // Notifications have no reply and must never execute a database action.
+    let key = message.get("id") ?? return .None
+    if !key.is_str() && key.as_i64() is .None { return .Some(mcp_error("null", -32600, "Invalid request ID.")) }
+    let id = key.encode()
+    let params = message.get("params") ?? (std.json.Value.parse("{}") ?? return .None)
+    if !mcp_object(params) { return .Some(mcp_error(id, -32602, "Invalid params.")) }
+    if method == "ping" { return .Some(mcp_result(id, "{}")) }
+    if method == "initialize" {
+        let version = mcp_field(params, "protocolVersion")
+        if version.is_empty() { return .Some(mcp_error(id, -32602, "Missing protocol version.")) }
+        let agreed = match version {
+            "2025-03-26" | "2025-06-18" => version.clone(),
+            _ => "2025-11-25",
+        }
+        server.initialized = true
+        let info = r#"{"name":"vampiric-studio","version":"0.0.1"}"#
+        return .Some(mcp_result(id, "{\"protocolVersion\":\"$agreed\",\"capabilities\":{\"tools\":{}},\"serverInfo\":$info}"))
+    }
+    if !server.initialized { return .Some(mcp_error(id, -32002, "Initialize Studio first.")) }
+    .Some(match method {
+        "tools/list" => {
+            let tools = MCP_TOOLS.replace("\n", "")
+            mcp_result(id, "{\"tools\":$tools}")
+        },
+        "tools/call" => mcp_call(server, id, params),
+        _ => mcp_error(id, -32601, "Unknown method."),
+    })
+}
+
+// Buffer across reads (including split UTF-8 sequences). Discard the rest of
+// oversized lines, never treating an arbitrary suffix as a second request.
+priv fn mcp_stream(mut server: McpSession)
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        if std.sys.Stdio.read_in(mut chunk)? == 0 { return }
+        for i in 0..chunk.len() {
+            let byte = chunk.byte(i)
+            if byte != 10 {
+                if line.len() <= MCP_LIMIT { line.push_byte(byte) }
+                continue
+            }
+            if line.is_empty() { continue }
+            if mcp_dispatch(mut server, line.view_of()) is .Some(reply) {
+                std.sys.Stdio.write_out_no_sigpipe("$reply\n")?
+            }
+            line.clear()
+        }
+    }
+}
+
+priv fn serve_mcp(port: u16) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let owner = hc_client.identity(port) ?? return report("Cannot reach Hemocortex on port $port.")
+    if data_response(port, "catalog", "{}", owner.pid).status != 200 {
+        return report("Cannot read the catalog. Use a Studio-compatible Hemocortex server.")
+    }
+    let server = McpSession { port, pid: owner.pid }
+    mcp_stream(mut server) ?? return report("MCP stream closed unexpectedly.")
+    0
+}

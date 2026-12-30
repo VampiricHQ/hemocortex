@@ -1,0 +1,92 @@
+namespace hc_studio
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DataFilter { column: str, op: str, value: Option<str> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PageRequest {
+    table: str
+    limit: u64 = 50
+    offset: u64 = 0
+    sort: str = ""
+    desc: bool = false
+    filter: Option<DataFilter> = .None
+}
+
+@derive(std.Json)
+priv struct DataResult {
+    columns: Vec<str>
+    rows: Vec<Vec<Option<str>>> = []
+    @std.Json(omit_empty) total: Option<i64> = .None
+}
+
+priv fn data_result(result: sql.Rows, total: Option<i64>) -> str fails { sql.Error } {
+    let output = DataResult { columns: result.columns.clone(), total }
+    for row in result.items {
+        let cells = Vec.with_capacity<Option<str>>(row.vals.len())
+        for value in row.vals { cells.push(cell_text(value)?) }
+        output.rows.push(move cells)
+    }
+    std.json.encode(output)
+}
+
+priv fn filter_sql(table: DataTable, filter: DataFilter, mut params: Vec<sql.Val>)
+    -> str fails { DataProblem, sql.Error } {
+    let field = table.columns[column_index(table, filter.column)?]
+    let name = quoted_name(field.name)
+    let op = filter.op
+    let invalid = invalid_input("Choose a supported comparison for ${field.name}.")
+    if filter.value is .None {
+        return match op {
+            "=" => " WHERE $name IS NULL",
+            "!=" => " WHERE $name IS NOT NULL",
+            _ => fail invalid,
+        }
+    }
+    let value = cell_value(field, filter.value)?
+    match op {
+        "contains" | "like" => {
+            let .Text(text) = value else { fail invalid }
+            params.push(.Text(if op == "contains" { "%$text%" } else { text.clone() }))
+            " WHERE $name LIKE ?"
+        },
+        "=" | "!=" | "<" | ">" | "<=" | ">=" => {
+            params.push(move value)
+            " WHERE $name $op ?"
+        },
+        _ => fail invalid,
+    }
+}
+
+// Both queries run against the same pinned catalog. Use all key columns
+// to keep tied values in a stable order when crossing page boundaries.
+priv fn read_page(conn: hc_client.Connection, tx: u64, page: PageRequest) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error, DataProblem } {
+    if page.limit == 0 || page.limit > 200 || page.offset > 9_223_372_036_854_775_807 {
+        fail invalid_input("Choose a page size from 1 to 200 and a valid offset.")
+    }
+    let table = data_table(conn, tx, page.table)?
+    let name = quoted_name(table.name)
+    let params = Vec.new<sql.Val>()
+    let predicate = match page.filter {
+        .Some(filter) => filter_sql(table, filter, mut params)?,
+        .None => "",
+    }
+    let keys = Vec.new<str>()
+    if !page.sort.is_empty() {
+        let field = table.columns[column_index(table, page.sort)?]
+        let direction = if page.desc { "DESC" } else { "ASC" }
+        keys.push("${quoted_name(field.name)} $direction")
+    }
+    for col in table.columns {
+        if col.primary && col.name != page.sort { keys.push(quoted_name(col.name)) }
+    }
+    let order = if keys.is_empty() { "" } else { " ORDER BY ${std.text.join(keys, ", ")}" }
+    let count = read_sql(conn, tx, "SELECT COUNT(*) FROM $name$predicate", params)?
+    if count.items.len() != 1 || count.items[0].vals.len() != 1 { fail sql.Error.Decode }
+    let .Int(total) = count.items[0].vals[0] else { fail sql.Error.Decode }
+    let query = "SELECT * FROM $name$predicate$order LIMIT ${page.limit} OFFSET ${page.offset}"
+    data_result(read_sql(conn, tx, query, params)?, .Some(total))?
+}

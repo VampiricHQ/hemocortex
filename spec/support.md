@@ -18,6 +18,8 @@ The [development candidate review](../releases/candidates/bc7a0a4/decision.md) c
 
 The [offline maintenance guide](../docs/operations.md) describes work added after 0.0.1. Build the tool from a checkout containing that guide. The 0.0.1 downloads remain unchanged.
 
+The [Vampiric Studio development build](../studio/README.md) is optional. It opens one local journal or attaches to a loopback server with `SHOW COLUMNS`. Use disposable data. The HTTP owner session and application data key expire when Studio stops. Both can read and modify all tables. The native database port still accepts any local client. Neither listener is suitable for remote access.
+
 The default provider keeps the catalog in memory and replays the full [logical journal](format.md) on open. A growing history increases startup cost. Keep the closed `.hcx` file and the entire sibling `.hcx.head` directory together. On version 1 the sibling is a file. Do not edit, remove or mix these pieces. Never copy an open journal. This preview has no qualified online backup or restore procedure.
 
 A new journal uses version 2. Hemocortex syncs the journal, renames an already synced marker inside its directory and syncs that directory before acknowledging success. This assumes durable file and directory sync, locking and atomic same-directory rename. Existing version 1 journals retain the three-sync protocol. See [process crashes](release-evidence.md) and [simulated storage failures](crash-evidence.md). Pulling power from physical hardware was outside these tests.

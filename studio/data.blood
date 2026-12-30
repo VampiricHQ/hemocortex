@@ -1,0 +1,193 @@
+namespace hc_studio
+
+priv struct DataProblem { message: str, status: u16 = 400 }
+priv struct DataResponse { status: u16, body: str }
+
+priv fn invalid_input(message: str) -> DataProblem { DataProblem { message: message.clone() } }
+
+priv fn db_problem(error: sql.Error) -> str {
+    match error {
+        .UniqueViolation => "A primary or unique key already exists.",
+        .ForeignKeyViolation => "This change violates a foreign key. Check related rows.",
+        .Constraint => "Check the column types, required values and constraints.",
+        .Syntax { at } => "SQL syntax error at byte $at.",
+        .NotFound => "Table or column not found. Refresh the schema.",
+        .Busy => "Another writer is active. Refresh before trying again.",
+        .Connection | .Timeout => "Lost contact with Hemocortex. Verify the data before retrying a write.",
+        .Usage => "Unsupported statement or server limit exceeded. Try a smaller result.",
+        .Transaction => "Transaction ended. Refresh and verify the data.",
+        _ => "Could not complete the database request."
+    }
+}
+
+priv fn data_error(message: str) -> str { "{\"error\":${std.json.encode(message)}}" }
+
+priv fn request_body<T: std.Json>(body: str) -> T fails { DataProblem } {
+    std.json.decode<T>(body) ?? fail invalid_input("Invalid request. Check field names and types.")
+}
+
+@derive(std.Json)
+priv struct DataColumn {
+    name: str
+    r#type: str
+    nullable: bool
+    primary: bool
+    identity: bool
+    has_default: bool
+    reference_table: str
+    reference_column: str
+}
+
+@derive(std.Json)
+priv struct DataTable { name: str, columns: Vec<DataColumn> = [] }
+
+priv fn read_sql(conn: hc_client.Connection, tx: u64, statement: str, params: [sql.Val]) -> sql.Rows
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let .Rows { rows } = conn.run(.In(tx), .Query, statement, params)? else { fail sql.Error.Decode }
+    rows
+}
+
+priv fn live_catalog(conn: hc_client.Connection, tx: u64) -> Vec<DataTable>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let result = read_sql(conn, tx, "SHOW COLUMNS", [])?
+    let tables = Vec.new<DataTable>()
+    for row in result.items {
+        let cells = row.vals
+        if cells.len() != 9 { fail .Decode }
+        let .Text(table) = cells[0] else { fail sql.Error.Decode }
+        let .Text(name) = cells[1] else { fail sql.Error.Decode }
+        let .Text(kind) = cells[2] else { fail sql.Error.Decode }
+        let .Bool(nullable) = cells[3] else { fail sql.Error.Decode }
+        let .Bool(primary) = cells[4] else { fail sql.Error.Decode }
+        let .Bool(identity) = cells[5] else { fail sql.Error.Decode }
+        let .Bool(has_default) = cells[6] else { fail sql.Error.Decode }
+        let .Text(target) = cells[7] else { fail sql.Error.Decode }
+        let .Text(field) = cells[8] else { fail sql.Error.Decode }
+        if tables.is_empty() || tables[tables.len() - 1].name != table {
+            tables.push(.{ name: table.clone() })
+        }
+        let index = tables.len() - 1
+        tables[index].columns.push(DataColumn {
+            name: name.clone(), r#type: kind.clone(), nullable, primary, identity, has_default,
+            reference_table: target.clone(), reference_column: field.clone(),
+        })
+    }
+    tables
+}
+
+priv fn data_table(conn: hc_client.Connection, tx: u64, name: str) -> DataTable
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    for table in move live_catalog(conn, tx)? {
+        if table.name == name { return move table }
+    }
+    fail .NotFound
+}
+
+priv fn column_index(table: DataTable, name: str) -> u64 fails { sql.Error } {
+    for i in 0..table.columns.len() {
+        if table.columns[i].name == name { return i }
+    }
+    fail .NotFound
+}
+
+priv fn quoted_name(name: str) -> str {
+    let escaped = name.replace("\"", "\"\"")
+    "\"$escaped\""
+}
+
+// A JSON string preserves 64-bit IDs and distinguishes a literal "null" from SQL NULL.
+priv fn cell_text(value: sql.Val) -> Option<str> fails { sql.Error } {
+    match value {
+        .Null => .None,
+        .Text(s) => .Some(s.clone()),
+        .Bool(b) => .Some(if b { "true" } else { "false" }),
+        .Int(n) => .Some("$n"),
+        .Real(f) => .Some("$f"),
+        .Bytes(bytes) => .Some(std.enc.hex_str(bytes)),
+        .Ext { .. } => fail .Decode,
+    }
+}
+
+priv fn cell_value(column: DataColumn, value: Option<str>) -> sql.Val fails { DataProblem } {
+    let .Some(text) = value else { return .Null }
+    let invalid = invalid_input("Expected ${column.r#type} for ${column.name}.")
+    match column.r#type {
+        "text" => .Text(text.clone()),
+        "integer" => .Int(std.num.parse_i64(text) ?? fail invalid),
+        "real" => {
+            let f = std.num.parse_f64(text) ?? fail invalid
+            if !f.is_finite() { fail invalid }
+            .Real(f)
+        },
+        "boolean" => match text { "true" => .Bool(true), "false" => .Bool(false), _ => fail invalid },
+        "bytes" => .Bytes(std.enc.hex_decode_vec(text) ?? fail invalid),
+        _ => fail invalid,
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct StatementRequest { sql: str }
+
+// Restrict the DDL endpoint to CREATE TABLE. The engine parses the entire
+// statement in single-operation mode, including any optional terminator.
+priv fn create_statement(statement: str) -> bool {
+    let text = std.text.ascii_lower_str(statement.trim())
+    let rest = text.strip_prefix("create") ?? return false
+    if rest.is_empty() || !std.text.is_ascii_space(rest.byte(0)) { return false }
+    let tail = rest.trim().strip_prefix("table") ?? return false
+    !tail.is_empty() && std.text.is_ascii_space(tail.byte(0))
+}
+
+priv fn run_data(port: u16, action: str, body: str, expected_pid: u32) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error, DataProblem } {
+    let write = action == "create" || action == "save" || action == "upload" || action == "delete_asset"
+    let conn = hc_client.Connection.open_verified(port, !write, expected_pid)?
+    defer hc_client.Connection.close(move conn)
+    let tx = conn.begin(if write { .Immediate } else { .ReadOnly })?
+    errdefer { let _ = try conn.rollback(tx) }
+    let reply = match action {
+        "catalog" => {
+            let input = request_body<std.json.Value>(body)?
+            if !input.is_object() || input.len() != 0 { fail invalid_input("Expected an empty object.") }
+            "{\"tables\":${std.json.encode(live_catalog(conn, tx)?)}}"
+        },
+        "upload" => asset_upload(conn, tx, request_body<UploadRequest>(body)?)?,
+        "assets" => asset_list(conn, tx, request_body<AssetsRequest>(body)?)?,
+        "asset" | "delete_asset" => asset_item(conn, tx, request_body<AssetRequest>(body)?, action == "delete_asset")?,
+        "rows" => read_page(conn, tx, request_body<PageRequest>(body)?)?,
+        "save" => save_changes(conn, tx, request_body<SaveRequest>(body)?)?,
+        "query" => {
+            let query = request_body<StatementRequest>(body)?
+            data_result(read_sql(conn, tx, query.sql, [])?, .None)?
+        },
+        "create" => {
+            let query = request_body<StatementRequest>(body)?
+            if !create_statement(query.sql) { fail invalid_input("Expected one CREATE TABLE statement.") }
+            let _ = conn.run(.In(tx), .Exec, query.sql, [])?
+            r#"{"created":true}"#
+        },
+        _ => fail invalid_input("Unknown data action.")
+    }
+    conn.commit(tx)?
+    reply
+}
+
+priv fn db_status(error: sql.Error) -> u16 {
+    match error {
+        .Connection | .Timeout | .Busy => 503,
+        .NotFound => 404,
+        .UniqueViolation | .ForeignKeyViolation => 409,
+        _ => 400
+    }
+}
+
+priv fn data_response(port: u16, action: str, body: str, expected_pid: u32) -> DataResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        DataResponse { status: 200, body: run_data(port, action, body, expected_pid)? }
+    } catch {
+        DataProblem { message, status } => DataResponse { status, body: data_error(message) },
+        error => DataResponse { status: db_status(error), body: data_error(db_problem(error)) },
+    }
+}

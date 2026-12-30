@@ -1,0 +1,131 @@
+namespace hc_studio
+
+// One BLOB per response. The base64 envelope fits Studio's 1 MiB JSON limit.
+priv const ASSET_LIMIT: u64 = 524_288
+priv const ASSET_SCHEMA: str = "CREATE TABLE studio_assets (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, mime TEXT NOT NULL, bytes BLOB NOT NULL)"
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct UploadRequest { name: str, content: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AssetRequest { id: str }
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+priv struct AssetsRequest { offset: u64 = 0 }
+
+@derive(std.Json)
+priv struct AssetInfo { id: str, name: str, mime: str, size: u64 }
+
+@derive(std.Json)
+priv struct AssetContent { id: str, name: str, mime: str, content: str }
+
+priv fn asset_id(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(bytes)) }
+
+// Check container signatures, not a caller-supplied extension or media type.
+// Neither markup nor executable web formats are served from this store.
+priv fn asset_type(bytes: [u8]) -> str fails { DataProblem } {
+    let n = bytes.len()
+    if n > ASSET_LIMIT { fail invalid_input("Choose an image up to 512 KiB.") }
+    if n >= 45 && std.bytes.load_u32_be(bytes, 0) == 0x89504e47 &&
+       std.bytes.load_u32_be(bytes, 4) == 0x0d0a1a0a && std.bytes.load_u32_be(bytes, 8) == 13 &&
+       std.bytes.cmp(bytes[12..16], b"IHDR") == .Equal && std.bytes.cmp(bytes[n-8..n-4], b"IEND") == .Equal {
+        return "image/png"
+    }
+    if n >= 12 && bytes[0] == 255 && bytes[1] == 216 && bytes[2] == 255 &&
+       bytes[n-2] == 255 && bytes[n-1] == 217 { return "image/jpeg" }
+    if n >= 20 && std.bytes.cmp(bytes[0..4], b"RIFF") == .Equal && std.bytes.load_u32_le(bytes, 4).to_u64() == n - 8 &&
+       std.bytes.cmp(bytes[8..15], b"WEBPVP8") == .Equal && (bytes[15] == 32 || bytes[15] == 76 || bytes[15] == 88) {
+        return "image/webp"
+    }
+    fail invalid_input("Expected a PNG, JPEG or WebP image.")
+}
+
+priv fn asset_name(name: str) fails { DataProblem } {
+    if name.trim().is_empty() || name.len() > 180 || name == "." || name == ".." ||
+       name.contains("/") || name.contains("\\") { fail invalid_input("Use a filename up to 180 bytes without directories.") }
+    for i in 0..name.len() {
+        if name.byte(i) < 32 || name.byte(i) == 127 { fail invalid_input("Invalid filename.") }
+    }
+}
+
+priv fn assets_exist(conn: hc_client.Connection, tx: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error, DataProblem } {
+    for table in live_catalog(conn, tx)? {
+        if table.name != "studio_assets" { continue }
+        let conflict = invalid_input("The existing studio_assets table has an incompatible schema.")
+        let names = ["id","name","mime","bytes"]
+        if table.columns.len() != names.len() { fail conflict }
+        for i in 0..names.len() {
+            let c = table.columns[i]
+            let kind = if i == 3 { "bytes" } else { "text" }
+            if c.name != names[i] || c.r#type != kind || c.primary != (i == 0) || c.nullable { fail conflict }
+        }
+        return true
+    }
+    false
+}
+
+priv fn asset_list(conn: hc_client.Connection, tx: u64, request: AssetsRequest) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error, DataProblem } {
+    if request.offset > 9_223_372_036_854_775_807 { fail invalid_input("Invalid asset offset.") }
+    if !assets_exist(conn, tx)? { return r#"{"assets":[],"more":false}"# }
+    let rows = read_sql(conn, tx, "SELECT id, name, mime, length(bytes) FROM studio_assets ORDER BY id LIMIT 101 OFFSET ?",
+        [.Int(request.offset.to_i64())])?
+    let assets = Vec.new<AssetInfo>()
+    for row in rows.items {
+        if assets.len() == 100 { break }
+        let .Text(id) = row.vals[0] else { fail sql.Error.Decode }
+        let .Text(name) = row.vals[1] else { fail sql.Error.Decode }
+        let .Text(mime) = row.vals[2] else { fail sql.Error.Decode }
+        let .Int(size) = row.vals[3] else { fail sql.Error.Decode }
+        assets.push(AssetInfo { id: id.clone(), name: name.clone(), mime: mime.clone(), size: size.to_u64() })
+    }
+    "{\"assets\":${std.json.encode(assets)},\"more\":${rows.items.len() > 100}}"
+}
+
+priv fn asset_upload(conn: hc_client.Connection, tx: u64, request: UploadRequest) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error, DataProblem } {
+    asset_name(request.name)?
+    if request.content.len() > 699_052 { fail invalid_input("Choose an image up to 512 KiB.") }
+    let bytes = std.enc.base64_decode_vec(request.content, .Standard) ?? fail invalid_input("Expected base64 image data.")
+    let mime = asset_type(bytes)?
+    let id = asset_id(bytes)
+    let size = bytes.len()
+    if !assets_exist(conn, tx)? { let _ = conn.run(.In(tx), .Exec, ASSET_SCHEMA, [])? }
+    let existing = read_sql(conn, tx, "SELECT name, mime, bytes FROM studio_assets WHERE id = ?", [.Text(id.clone())])?
+    if !existing.items.is_empty() {
+        let values = existing.items[0].vals
+        let .Text(name) = values[0] else { fail sql.Error.Decode }
+        if values[1] != .Text(mime.clone()) || values[2] != .Bytes(move bytes) {
+            fail invalid_input("Stored asset does not match its content ID.")
+        }
+        return std.json.encode(AssetInfo { id, name: name.clone(), mime, size })
+    }
+    let _ = conn.run(.In(tx), .Exec, "INSERT INTO studio_assets (id, name, mime, bytes) VALUES (?, ?, ?, ?)",
+        [.Text(id.clone()), .Text(request.name.clone()), .Text(mime.clone()), .Bytes(move bytes)])?
+    std.json.encode(AssetInfo { id, name: request.name.clone(), mime, size })
+}
+
+priv fn asset_item(conn: hc_client.Connection, tx: u64, request: AssetRequest, remove: bool) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error, DataProblem } {
+    let id = request.id
+    if id.len() != 64 || (try std.enc.hex_decode_vec(id)) is .Err(_) { fail invalid_input("Invalid asset ID.") }
+    if !assets_exist(conn, tx)? { fail sql.Error.NotFound }
+    let rows = read_sql(conn, tx, "SELECT name, mime, bytes FROM studio_assets WHERE id = ?", [.Text(id.clone())])?
+    if rows.items.is_empty() { fail DataProblem { message: "Asset not found.", status: 404 } }
+    let cells = rows.items[0].vals
+    let .Text(name) = cells[0] else { fail sql.Error.Decode }
+    let .Text(mime) = cells[1] else { fail sql.Error.Decode }
+    let .Bytes(bytes) = cells[2] else { fail sql.Error.Decode }
+    if asset_type(bytes)? != mime || asset_id(bytes) != id { fail invalid_input("Stored asset does not match its content ID.") }
+    if remove {
+        let _ = conn.run(.In(tx), .Exec, "DELETE FROM studio_assets WHERE id = ?", [.Text(id.clone())])?
+        return r#"{"deleted":true}"#
+    }
+    std.json.encode(AssetContent { id: id.clone(), name: name.clone(), mime: mime.clone(),
+        content: std.enc.base64_str(bytes, .Standard) })
+}

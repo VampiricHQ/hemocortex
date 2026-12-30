@@ -1,0 +1,322 @@
+namespace hc_studio
+
+// Read only complete startup lines. Neither the port nor the Studio session
+// link is fixed, and the link must stay out of assertion messages.
+priv fn browser_ready(mut child: std.sys.IoChild, marker: str) -> str
+    needs { std.sys.Clock } fails { std.sys.IoError } {
+    let output = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while output.len() < 4096 {
+        let now = std.sys.Clock.now()
+        if now >= deadline || child.read_stdout_within(mut output, deadline - now)? == 0 { break }
+        let text = output.to_str() ?? continue
+        let match_line = text.split_once(marker) ?? continue
+        let line = match_line.after.split_once("\n") ?? continue
+        return line.before.trim().clone()
+    }
+    fail std.sys.io(.Invalid, "Missing startup line containing $marker")
+}
+
+priv fn webdriver(method: str, url: str, body: str = "{}") -> std.json.Value
+    needs { http.Client } fails { http.ClientError, std.sys.IoError } {
+    let request = match method {
+        "POST" => http.ClientRequest.post(url).with_json_body(body),
+        "GET" => http.ClientRequest.get(url),
+        "DELETE" => http.ClientRequest.delete(url),
+        _ => fail std.sys.io(.Invalid, "WebDriver method")
+    }
+    let response = http.Client.execute(request.with_timeout(.{ total_ms: 15_000 }))?
+    let payload = std.json.decode<std.json.Value>(response.text()?) ?? fail std.sys.io(.Invalid, "WebDriver JSON")
+    let value = payload.get("value") ?? fail std.sys.io(.Invalid, "WebDriver reply")
+    if response.status != 200 {
+        let message = value.get("message") ?? fail std.sys.io(.Invalid, "WebDriver failure")
+        fail std.sys.io(.Invalid, message.as_str() ?? "WebDriver error")
+    }
+    value
+}
+
+// Poll the rendered controls, never replay a click or a write on timeout.
+priv fn wait_control(session: str, selector: str, text: str = "") -> str
+    needs { http.Client, std.sys.Clock } fails { http.ClientError, std.sys.IoError } {
+    let script = "return Array.from(document.querySelectorAll(arguments[0])).find(el =>
+        el.getClientRects().length && !el.matches(':disabled') && !el.closest('[inert]') &&
+        (!document.querySelector('dialog[open]') || el.closest('dialog[open]')) &&
+        (!arguments[1] || el.textContent.trim() === arguments[1])) || null"
+    let body = "{\"script\":${std.json.encode(script)},\"args\":[${std.json.encode(selector)},${std.json.encode(text)}]}"
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let result = webdriver("POST", "$session/execute/sync", body)?
+        if (try result.get("element-6066-11e4-a52e-4f735466cecf")) is .Ok(key) && key.as_str() is .Some(id) {
+            return "$session/element/$id"
+        }
+        std.sys.Clock.sleep(std.time.millis(40))
+    }
+    fail std.sys.io(.TimedOut, "Studio control $selector $text")
+}
+
+priv fn browser_click(session: str, selector: str, text: str = "")
+    needs { http.Client, std.sys.Clock } fails { http.ClientError, std.sys.IoError } {
+    let control = wait_control(session, selector, text)?
+    let _ = webdriver("POST", "$control/click")?
+}
+
+priv fn browser_fill(session: str, selector: str, value: str)
+    needs { http.Client, std.sys.Clock } fails { http.ClientError, std.sys.IoError } {
+    let control = wait_control(session, selector)?
+    let _ = webdriver("POST", "$control/clear")?
+    let _ = webdriver("POST", "$control/value", "{\"text\":${std.json.encode(value)}}")?
+}
+
+priv fn browser_capture(session: str, name: str)
+    needs { http.Client, std.sys.Env, std.sys.Fs } fails { http.ClientError, std.sys.IoError } {
+    let path = std.sys.Env.var("HC_STUDIO_SCREENSHOTS") ?? return
+    let value = webdriver("GET", "$session/screenshot")?
+    let encoded = value.as_str() ?? fail std.sys.io(.Invalid, "WebDriver screenshot")
+    let bytes = std.enc.base64_decode_vec(encoded, .Standard) ?? fail std.sys.io(.Invalid, "WebDriver PNG")
+    let fd = std.sys.Fs.open("$path/$name.png", .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+priv fn browser_import_and_delete(session: str, csv: str)
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { http.ClientError, std.sys.IoError } {
+    // The second record conflicts with the original story. Retrying only
+    // the first record succeeds if its insert rolled back with the batch.
+    let title = "Haze, \"south\""
+    std.sys.Fs.write(csv, b"id,title\r\n2,\"Haze, \"\"south\"\"\"\r\n1,Duplicate\r\n".to_vec())?
+    browser_click(session, ".toolbar button", "Import")?
+    let file = wait_control(session, "dialog input[type=file]")?
+    let _ = webdriver("POST", "$file/value", "{\"text\":${std.json.encode(csv)}}")?
+    let _ = wait_control(session, "dialog td", title)?
+    let _ = wait_control(session, "dialog td", "Duplicate")?
+    browser_capture(session, "preview")?
+    browser_click(session, "#import")?
+    browser_click(session, "#save")?
+    let _ = wait_control(session, "dialog .error", "Change 2. A primary or unique key already exists.")?
+    let _ = wait_control(session, "dialog .change ins", std.json.encode(title))?
+    let _ = wait_control(session, "dialog .change ins", "\"Duplicate\"")?
+    browser_capture(session, "rejected")?
+    browser_click(session, "dialog .change:last-child button", "Remove")?
+    browser_click(session, "#save")?
+    browser_click(session, "#grid tbody tr:not(.changed) td", title)?
+    browser_click(session, "dialog button", "Queue delete")?
+    browser_click(session, "#review")?
+    let _ = wait_control(session, "dialog del", std.json.encode(title))?
+    browser_capture(session, "delete")?
+    browser_click(session, "#save")?
+    // The required checkbox must block the first submission.
+    browser_click(session, "dialog input[type=checkbox]:required:invalid")?
+    browser_click(session, "#save")?
+}
+
+priv fn browser_select_next(session: str, selector: str)
+    needs { http.Client, std.sys.Clock } fails { http.ClientError, std.sys.IoError } {
+    let select = wait_control(session, selector)?
+    let _ = webdriver("POST", "$select/value", r#"{"text":"\uE015"}"#)?
+}
+
+priv fn browser_image(session: str, file: str)
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs }
+    fails { http.ClientError, std.sys.IoError } {
+    let bytes = std.enc.base64_decode_vec(PIXEL_PNG, .Standard) ?? fail std.sys.io(.Invalid, "test image")
+    let id = asset_id(bytes)
+    std.sys.Fs.write(file, bytes)?
+    browser_click(session, "#assets")?
+    browser_click(session, "#add-image")?
+    let upload = wait_control(session, "#image-file")?
+    let _ = webdriver("POST", "$upload/value", "{\"text\":${std.json.encode(file)}}")?
+    browser_click(session, "#upload")?
+    browser_click(session, ".asset-row button", "Preview")?
+    let _ = wait_control(session, "dialog img.image-preview")?
+    let _ = wait_control(session, "dialog code", id)?
+    browser_capture(session, "assets")?
+    browser_click(session, "dialog button[title='Close']")?
+    browser_click(session, "#new-table")?
+    browser_fill(session, "#table-name", "posts")?
+    browser_click(session, "dialog button", "Add column")?
+    browser_fill(session, "dialog .grow:last-child input[aria-label='Column name']", "cover_id")?
+    let kind = wait_control(session, "dialog .grow:last-child select")?
+    let _ = webdriver("POST", "$kind/value", r#"{"text":"Image"}"#)?
+    browser_click(session, "#create-table")?
+    browser_click(session, "#insert")?
+    browser_fill(session, "dialog [name='title']", "Snow in June")?
+    browser_select_next(session, "dialog select[aria-label='Related image']")?
+    browser_click(session, "#queue")?
+    browser_click(session, "#review")?
+    let _ = wait_control(session, "dialog ins", "\"$id\"")?
+    browser_click(session, "#save")?
+    let _ = wait_control(session, "#grid td", id)?
+    browser_click(session, "#assets")?
+    browser_click(session, ".asset-row button", "Delete")?
+    browser_click(session, "dialog input[type=checkbox]")?
+    browser_click(session, "#delete-asset")?
+    let _ = wait_control(session, "dialog .error", "This change violates a foreign key. Check related rows.")?
+    browser_click(session, "dialog button", "Cancel")?
+    browser_click(session, "#tables button", "stories")?
+}
+
+// More than one native reply's worth of text. Listing related records
+// must not transfer every article body or disable the chooser on edit.
+priv fn browser_gallery(session: str)
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.r#test.Asserts }
+    fails { http.ClientError, std.sys.IoError } {
+    browser_click(session, "#connect")?
+    let address = wait_control(session, "dialog .row code")?
+    let text = webdriver("GET", "$address/text")?
+    let endpoint = (text.as_str() ?? "").strip_prefix("hc://127.0.0.1:") ?? fail std.sys.io(.Invalid, "Database address")
+    let port = std.num.parse_u16(endpoint) ?? fail std.sys.io(.Invalid, "Database port")
+    browser_click(session, "dialog button[title='Close']")?
+    for schema in [
+        "CREATE TABLE articles(id INTEGER PRIMARY KEY, title TEXT, body TEXT)",
+        "CREATE TABLE post_images(id INTEGER PRIMARY KEY, post_id INTEGER NOT NULL REFERENCES articles(id), asset_id TEXT NOT NULL REFERENCES studio_assets(id))"
+    ] {
+        assert data_response(port, "create", std.json.encode(StatementRequest { sql: schema.clone() }), 0).status == 200
+    }
+    let body = std.text.repeat("x", 190_000)
+    for i in 1..7 {
+        let insert = "{\"table\":\"articles\",\"changes\":[{\"op\":\"insert\",\"values\":{\"title\":\"Article $i\",\"body\":\"$body\"}}]}"
+        assert data_response(port, "save", insert, 0).status == 200
+    }
+    let _ = webdriver("POST", "$session/refresh")?
+    browser_click(session, "#tables button", "articles")?
+    let _ = wait_control(session, "#grid tbody td", "Article 5")?
+    browser_click(session, "button[title='Next page']")?
+    let _ = wait_control(session, "#grid tbody tr:only-child td", "Article 6")?
+    browser_click(session, "#tables button", "post_images")?
+    browser_click(session, "#insert")?
+    let post = "dialog select[aria-label='Related articles']"
+    let image = "dialog select[aria-label='Related image']"
+    browser_select_next(session, post)?
+    browser_select_next(session, image)?
+    browser_click(session, "#queue")?
+    browser_click(session, "#review")?
+    browser_click(session, "#save")?
+    browser_click(session, "#grid tbody tr:only-child:not(.changed)")?
+    for (selector, label) in [(post.clone(), "1 · Article 1"), (image, "nightwire.hcx.png · ")] {
+        let picker = wait_control(session, "$selector:has(option:nth-child(2):checked)")?
+        let labels = webdriver("GET", "$picker/text")?
+        assert (labels.as_str() ?? "").contains(label)
+    }
+    browser_fill(session, "dialog [name='post_id']", "6")?
+    let _ = wait_control(session, "$post:has(option:nth-child(7):checked)")?
+    browser_click(session, "dialog button", "Cancel")?
+    browser_click(session, "#tables button", "stories")?
+}
+
+priv fn browser_journey(session: str, executable: str, database: str, reopen: bool)
+    needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.r#test.Asserts }
+    fails { http.ClientError, std.sys.IoError } {
+    let cmd = std.sys.command(executable)
+    cmd.args = ["--no-open", "--database", database.clone(), "--project", "Nightwire"]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    defer child.abort()
+    let link = browser_ready(mut child, "http://127.0.0.1:")?
+    let _ = webdriver("POST", "$session/url", "{\"url\":\"http://127.0.0.1:$link\"}")?
+    errdefer { let _: Option<()> = try browser_capture(session, "failure") }
+    let _ = wait_control(session, "#project", "Nightwire")?
+    let changed = "Mira's midnight update"
+    // A queued edit already appears in the grid. Wait for the saved row.
+    let committed = "#grid tbody tr:only-child:not(.changed):not(.removed) td"
+    if reopen {
+        let _ = wait_control(session, committed, changed)?
+        browser_capture(session, "reopened")?
+        browser_import_and_delete(session, "$database.csv")?
+        let _ = wait_control(session, committed, changed)?
+        browser_image(session, "$database.png")?
+        browser_gallery(session)?
+        let _ = wait_control(session, committed, changed)?
+        let _ = webdriver("POST", "$session/goog/cdp/execute", r#"{"cmd":"Emulation.setDeviceMetricsOverride",
+            "params":{"width":390,"height":844,"deviceScaleFactor":1,"mobile":true}}"#)?
+        let _ = wait_control(session, committed, changed)?
+        let fits = webdriver("POST", "$session/execute/sync",
+            r#"{"script":"return innerWidth === 390 && document.documentElement.scrollWidth <= innerWidth","args":[]}"#)?
+        assert fits.as_bool() == .Some(true)
+        browser_capture(session, "mobile")?
+    } else {
+        let _ = wait_control(session, "#screen .empty")?
+        browser_capture(session, "empty")?
+        browser_click(session, "#new-table")?
+        browser_fill(session, "#table-name", "stories")?
+        browser_capture(session, "create")?
+        browser_click(session, "#create-table")?
+        let first = "Moonrise in Montréal"
+        for (button, title) in [("#insert", first.clone()), ("#grid tbody tr", changed.clone())] {
+            browser_click(session, button)?
+            browser_fill(session, "dialog [name='title']", title)?
+            browser_click(session, "#queue")?
+            browser_click(session, "#review")?
+            let _ = wait_control(session, "dialog ins", "\"$title\"")?
+            if title == changed {
+                let _ = wait_control(session, "dialog del", "\"$first\"")?
+                browser_capture(session, "review")?
+            }
+            browser_click(session, "#save")?
+            let _ = wait_control(session, committed, title)?
+        }
+        browser_click(session, "#sql")?
+        browser_fill(session, "textarea[aria-label='SQL statement']", "SELECT title FROM stories WHERE id = 1")?
+        browser_click(session, "#run-query")?
+        let _ = wait_control(session, "#screen tbody td", changed)?
+        browser_capture(session, "sql")?
+        browser_click(session, "#api")?
+        browser_click(session, "#screen button.primary")?
+        // Send request is disabled until the response has been displayed.
+        let _ = wait_control(session, "#screen button.primary")?
+        let response = wait_control(session, "#screen pre:last-child")?
+        let body = webdriver("GET", "$response/text")?
+        assert (body.as_str() ?? "").contains(changed)
+        browser_capture(session, "api")?
+    }
+    std.sys.Process.kill(child.pid().to_u64(), std.os.SIGTERM) ?? fail std.sys.io(.Invalid, "Studio shutdown")
+    assert child.wait_within(5_000_000_000)? == .Some(.Code(0))
+}
+
+@timeout(ms: 300_000)
+test "Studio browser creates a table, inserts and edits a row and reads it after restart" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live,
+              std.sys.Poll.Live, std.sys.Random.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live,
+              http.DnsLookup, http.ClientFetch(.{ allow_http: true, allow_private_ips: true }), http.TlsNone } {
+        if std.sys.Env.var("HC_STUDIO_BROWSER") != .Some("1") {
+            std.r#test.skip("Set HC_STUDIO_BROWSER=1 with chromium and chromedriver on PATH")
+        }
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let executable = dir.join("hc_studio")?
+        let database = dir.join("nightwire.hcx")?
+        let build = std.sys.command("blood")
+        build.args = ["build", "hc_studio.main", "--slot", "hc-studio-browser", "-o", executable.clone()]
+        build.timeout_ns = 180_000_000_000
+        let result = std.sys.Process.run_status(build)?
+        std.r#test.assert_eq(result.stderr, result.status, .Code(0))
+
+        let browser = std.sys.which("chromium", .BinaryOnly) ?? fail std.sys.io(.Invalid, "Chromium missing")
+        let path = std.sys.which("chromedriver", .BinaryOnly) ?? fail std.sys.io(.Invalid, "ChromeDriver missing")
+        let cmd = std.sys.command(path)
+        cmd.args = ["--port=0"]
+        cmd.env = .Some(["HOME=${dir.path()}", "TMPDIR=${dir.path()}", "PATH=/usr/local/bin:/usr/bin:/bin"])
+        let driver = std.sys.spawn_io(cmd, .{
+            stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+        })?
+        defer driver.abort()
+        let line = browser_ready(mut driver, "started successfully on port ")?
+        let port = std.num.parse_u16(line.strip_suffix(".") ?? line.clone()) ?? fail std.sys.io(.Invalid, "Driver port")
+        let url = "http://127.0.0.1:$port/session"
+        let options = """
+            {"capabilities":{"alwaysMatch":{"browserName":"chrome","goog:chromeOptions":{
+              "binary":${std.json.encode(browser)},
+              "args":["--headless","--disable-background-networking","--disable-dev-shm-usage","--window-size=1440,960"]
+            }}}}
+            """
+        let reply = webdriver("POST", url, options)?
+        let key = reply.get("sessionId") ?? fail std.sys.io(.Invalid, "WebDriver session")
+        let session = "$url/${key.as_str() ?? fail std.sys.io(.Invalid, "WebDriver session ID")}"
+        defer { let _: Option<std.json.Value> = try webdriver("DELETE", session) }
+        try {
+            browser_journey(session, executable, database, false)?
+            browser_journey(session, executable, database, true)?
+        } catch {
+            std.sys.IoError { path, .. } => std.r#test.fail_msg(path),
+            _ => std.r#test.fail_msg("WebDriver transport failed"),
+        }
+    }
+}

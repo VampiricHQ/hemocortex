@@ -1,0 +1,71 @@
+namespace hc_studio
+
+priv struct Session {
+    host: str
+    key: str
+    api_key: str
+    project: str
+    database: str
+    port: u16
+    pid: u32
+    version: str
+}
+
+priv fn open_browser(url: str) needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command(if std.os.target() is .MacOs { "open" } else { "xdg-open" })
+    cmd.args = [url.clone()]
+    cmd.timeout_ns = 5_000_000_000
+    if (try std.sys.Process.run_status(cmd)) is .Ok(output) && output.status == .Code(0) { return }
+    std.sys.Stdio.eprintln("Open the Studio link above in a browser on this machine.")
+}
+
+// Convert Vampiric Web's ready event to the private CLI link. The browser
+// opens only after the framework has validated routes and attached signals.
+priv layer StudioReady(notice: str, url: str, launch: bool): std.sys.Stdio
+    needs { std.sys.Stdio, std.sys.Process } {
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        let line = std.text.from_utf8_slice(bytes) ?? fail std.sys.io(.Invalid, "readiness")
+        let event = std.json.decode<vamp_web.ServerReady>(line) ?? fail std.sys.io(.Invalid, "readiness")
+        if event.event != "ready" { fail std.sys.io(.Invalid, "readiness") }
+        std.sys.Stdio.write_out_no_sigpipe(notice)?
+        if launch { open_browser(url) }
+    }
+    ..
+}
+
+priv fn serve(config: Options, port: u16, signals: std.sys.SignalWatcher) -> u8
+    needs { std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock,
+            std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
+    let bundle = studio_bundle() ?? return report("Invalid static Studio routes.")
+    let owner = hc_client.identity(port) ?? return report("Cannot reach the Hemocortex server on port $port.")
+    if config.database.starts_with("hc://") {
+        let probe = data_response(port, "catalog", "{}", owner.pid)
+        if probe.status != 200 {
+            return report("Cannot read the live catalog. Use a Hemocortex server with SHOW COLUMNS support. ${probe.body}")
+        }
+    }
+    let key = std.enc.hex_str(std.sys.Random.bytes(32) ?? return report("Cannot create session key."))
+    let api_key = std.enc.hex_str(std.sys.Random.bytes(32) ?? return report("Cannot create data key."))
+    let profile = vamp_web.Profile { environment: .Development, hosts: ["127.0.0.1"], editor: true,
+                                     max_bytes: BODY_LIMIT, referrer_policy: "no-referrer" }
+    let (server, handle) = vamp_server.bind(.{
+        port: config.port, max_connections: 32, drain_ms: 1000,
+        max_body_bytes: profile.max_bytes, read_ms: 10_000, write_ms: 10_000
+    }) ?? return report("Cannot bind Studio on loopback. Try --port 0.")
+    defer handle.release()
+    let host = "127.0.0.1:${handle.port()}"
+    let url = "http://$host/#$key"
+    let session = Session { host, key, api_key, project: config.project.clone(), database: config.database.clone(),
+                            port, version: owner.version.clone(), pid: owner.pid }
+    let notice = "Hemocortex  hc://127.0.0.1:$port\nStudio      $url\nKeep this link private. Press Ctrl+C to stop.\n"
+    provide { Studio(session, bundle), http.Exchange.FromApp, vamp_server.Guarded(profile),
+              http.Ticker.None, http.SseHub.None, http.PipeLane.None, http.WorkerLane.None,
+              StudioReady(notice, url, config.launch) } {
+        try {
+            vamp_server.serve(move server, signals)?
+            0
+        } catch {
+            _ => report("Studio HTTP server failed.")
+        }
+    }
+}

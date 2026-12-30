@@ -1,0 +1,92 @@
+namespace hc_studio
+
+// All arguments use the same JSON types as Studio. Keep the schema readable
+// here and compact it once for the newline-delimited transport.
+priv const MCP_TOOLS: str = r#"[
+  {
+    "name":"catalog",
+    "description":"List tables and ordered columns with types, keys, nullability, defaults and single-column references.",
+    "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
+    "annotations":{"readOnlyHint":true}
+  },
+  {
+    "name":"rows",
+    "description":"Read a table page. Cells are strings or null. Use the complete row as original when saving. The default limit is 50.",
+    "inputSchema":{"type":"object","required":["table"],"additionalProperties":false,"properties":{
+      "table":{"type":"string"},"sort":{"type":"string"},"desc":{"type":"boolean"},
+      "offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200},
+      "filter":{"type":"object","required":["column","op","value"],"additionalProperties":false,"properties":{
+        "column":{"type":"string"},"op":{"enum":["=","!=","<",">","<=",">=","like","contains"]},"value":{"type":["string","null"]}
+      }}
+    }},
+    "annotations":{"readOnlyHint":true}
+  },
+  {
+    "name":"query",
+    "description":"Run one read-only Hemocortex SELECT. Use LIMIT to bound results.",
+    "inputSchema":{"type":"object","required":["sql"],"properties":{"sql":{"type":"string"}},"additionalProperties":false},
+    "annotations":{"readOnlyHint":true}
+  },
+  {
+    "name":"create_table",
+    "description":"Create one table in the selected local database. Submit one CREATE TABLE statement.",
+    "inputSchema":{"type":"object","required":["sql"],"properties":{"sql":{"type":"string"}},"additionalProperties":false},
+    "annotations":{"readOnlyHint":false,"destructiveHint":false}
+  },
+  {
+    "name":"save",
+    "description":"Apply an atomic batch on one table. Insert or update with values keyed by column, using strings or null. Omit insert fields for defaults. For update and delete include the full original row in catalog order, including the primary key. Omit values for delete. Reconcile conflicts before retrying.",
+    "inputSchema":{"type":"object","required":["table","changes"],"additionalProperties":false,"properties":{
+      "table":{"type":"string"},"changes":{"type":"array","minItems":1,"maxItems":100,"items":{
+        "type":"object","required":["op"],"additionalProperties":false,"properties":{
+          "op":{"enum":["insert","update","delete"]},
+          "original":{"type":"array","items":{"type":["string","null"]}},
+          "values":{"type":"object","additionalProperties":{"type":["string","null"]}}
+        }
+      }}
+    }},
+    "annotations":{"readOnlyHint":false,"destructiveHint":true}
+  },
+  {
+    "name":"upload",
+    "description":"Store a PNG, JPEG or WebP up to 512 KiB. Supply a filename and standard base64 bytes without a data URL prefix. Returns a content ID.",
+    "inputSchema":{"type":"object","required":["name","content"],"additionalProperties":false,"properties":{
+      "name":{"type":"string","maxLength":180},"content":{"type":"string","maxLength":699052}
+    }},
+    "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true}
+  },
+  {
+    "name":"assets",
+    "description":"List up to 100 stored images. Increase offset by 100 when more is true.",
+    "inputSchema":{"type":"object","properties":{"offset":{"type":"integer","minimum":0}},"additionalProperties":false},
+    "annotations":{"readOnlyHint":true}
+  },
+  {
+    "name":"asset",
+    "description":"Read an image by the content ID returned by upload or assets.",
+    "inputSchema":{"type":"object","required":["id"],"properties":{"id":{"type":"string","pattern":"^[a-f0-9]{64}$"}},"additionalProperties":false},
+    "annotations":{"readOnlyHint":true}
+  }
+]"#
+
+priv fn mcp_call(server: McpSession, id: str, params: std.json.Value) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let name = mcp_field(params, "name")
+    let action = match name {
+        "catalog" | "rows" | "query" | "save" | "upload" | "asset" | "assets" => name.clone(),
+        "create_table" => "create",
+        _ => return mcp_error(id, -32602, "Unknown tool."),
+    }
+    let args = params.get("arguments") ?? (std.json.Value.parse("{}") ?? return mcp_error(id, -32603, "Invalid request."))
+    if !args.is_object() { return mcp_error(id, -32602, "Expected an arguments object.") }
+    let reply = data_response(server.port, action, args.encode(), server.pid)
+    let failed = reply.status != 200
+    if name == "asset" && !failed {
+        let image = std.json.decode<AssetContent>(reply.body) ?? return mcp_error(id, -32603, "Invalid image response.")
+        let mime = std.json.encode(image.mime)
+        let bytes = std.json.encode(image.content)
+        return mcp_result(id, "{\"content\":[{\"type\":\"image\",\"mimeType\":$mime,\"data\":$bytes}],\"isError\":false}")
+    }
+    let text = std.json.encode(reply.body)
+    mcp_result(id, "{\"content\":[{\"type\":\"text\",\"text\":$text}],\"isError\":$failed}")
+}

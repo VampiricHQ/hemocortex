@@ -1,0 +1,713 @@
+namespace hc_studio
+
+priv const SCRIPT: str = r###"'use strict';
+
+// All project data enters the DOM as text, including identifiers and SQL errors.
+const byId = id => document.getElementById(id);
+const screenBody = byId('screen'), dialog = document.querySelector('dialog');
+const paths = {
+  image:'M3 3h18v18H3z M3 17l5-6 4 4 3-3 6 6 M16 8a1 1 0 1 0 .01 0',
+  table:'M3 4h18v16H3z M3 9h18 M9 9v11 M3 14h18',
+  terminal:'M4 6l6 6-6 6 M12 18h8',
+  braces:'M9 3H7Q5 3 5 5V9Q5 12 2 12Q5 12 5 15V19Q5 21 7 21H9 M15 3H17Q19 3 19 5V9Q19 12 22 12Q19 12 19 15V19Q19 21 17 21H15',
+  plus:'M12 5v14 M5 12h14', close:'M6 6l12 12M18 6L6 18',
+  next:'M9 5l7 7-7 7', prev:'M15 5l-7 7 7 7',
+  filter:'M3 5h18M6 12h12M10 19h4',
+  refresh:'M20 10a8 8 0 1 0 -1 7M20 4v6h-6',
+  download:'M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4',
+  upload:'M12 15V3m-5 5 5-5 5 5M4 16v4h16v-4',
+  plug:'M8 3v6M16 3v6M5 9h14v2a7 7 0 0 1-14 0zM12 18v3',
+  key:'M13 10a5.5 5.5 0 1 1 2 2L7 20H3v-4zM17 7h.1',
+  copy:'M9 8h11v13H9zM15 5V3H4v13h2',
+  run:'M6 4l13 8-13 8z',
+  pen:'M4 16 16 4l4 4L8 20H4zM13 7l4 4',
+  link:'M10 14a4 4 0 0 1 0-6l4-4a4 4 0 0 1 6 6l-2 2M14 10a4 4 0 0 1 0 6l-4 4a4 4 0 0 1-6-6l2-2'
+};
+function icon(name, size=16) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns,'svg'), p = document.createElementNS(ns,'path');
+  for (const [k,v] of Object.entries({width:size,height:size,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',
+    'stroke-linecap':'round','stroke-linejoin':'round','stroke-width':1.7,'aria-hidden':'true'})) svg.setAttribute(k,v);
+  p.setAttribute('d',paths[name]); svg.append(p);
+  return svg;
+}
+function el(tag, cls='', ...children) {
+  const node = document.createElement(tag);
+  node.className = cls;
+  node.append(...children);
+  return node;
+}
+function button(label, click, cls='', symbol='', id='') {
+  const b = el('button',cls);
+  b.type = 'button';
+  if (symbol) b.append(icon(symbol));
+  if (label) b.append(label);
+  if (id) b.id = id;
+  if (click) b.onclick = click;
+  return b;
+}
+function tool(title, symbol, click) {
+  const b = button('',click,'quiet',symbol);
+  b.title = title; b.setAttribute('aria-label',title);
+  return b;
+}
+function input(value='', placeholder='') {
+  return Object.assign(el('input'),{value,placeholder});
+}
+function select(options, value, label) {
+  const s = el('select');
+  for (const item of options) s.add(Array.isArray(item) ? new Option(item[1],item[0]) : new Option(item,item));
+  if (value !== undefined) s.value = value;
+  s.setAttribute('aria-label',label);
+  return s;
+}
+const spacer = () => el('span','spacer');
+const field = (name, control) => el('label','field',name,control);
+const row = (...contents) => el('div','row',...contents);
+const title = (name,symbol) => el('div','heading',icon(symbol,22),el('h1','ellip',name));
+const quote = name => '"' + name.replaceAll('"','""') + '"';
+const renderValue = value => value === null ? 'NULL' : value === undefined ? 'DEFAULT' : JSON.stringify(value);
+const state = { tables:[], page:0, limit:25, drafts:[], sort:'', desc:false, view:'editor', tab:'rows', sequence:0 };
+const sessionKey = 'vampiric-studio';
+let bearer = location.hash.slice(1);
+if (bearer) {
+  history.replaceState(null,'',location.pathname);
+  sessionStorage.setItem(sessionKey,bearer);
+} else bearer = sessionStorage.getItem(sessionKey);
+let toastTimer;
+function toast(message) {
+  clearTimeout(toastTimer);
+  byId('toast').textContent = message;
+  byId('toast').hidden = false;
+  toastTimer = setTimeout(() => byId('toast').hidden = true,3000);
+}
+function notice(message='') {
+  byId('notice').textContent = message;
+  byId('notice').hidden = !message;
+}
+async function request(action, body={}, key=bearer) {
+  let result, response;
+  try {
+    response = await fetch('/api/v1/'+action,{
+      method:'POST', headers:{'Content-Type':'application/json',Authorization:'Bearer '+key},
+      body:JSON.stringify(body), redirect:'error'
+    });
+    result = await response.json();
+  } catch {
+    throw Error('No JSON response. Check the server and the 1 MiB request limit. Verify any pending writes before retrying.');
+  }
+  if (!response.ok || result.error) throw Error(result.error || 'Request failed.');
+  return result;
+}
+function modal(name, submitLabel, submitId, onSubmit) {
+  const heading = el('h2','',name);
+  heading.id = 'dialog-title';
+  const content = el('div','stack'), actions = el('div','actions'), error = el('div','error');
+  error.hidden = true;
+  error.setAttribute('role','alert');
+  const close = () => dialog.close();
+  const closeButton = tool('Close','close',close);
+  const form = el('form','',row(heading,spacer(),closeButton),content,error,actions);
+  const submit = button(submitLabel,null,'primary','',submitId);
+  submit.type = 'submit';
+  if (submitLabel) actions.append(button('Cancel',close),submit);
+  function fail(message) { error.textContent = message; error.hidden = false; error.scrollIntoView({block:'nearest'}); }
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (!onSubmit || submit.disabled) return;
+    form.inert = true;
+    dialog.oncancel = e => e.preventDefault();
+    try { await onSubmit(); }
+    catch (err) { fail(err.message); }
+    finally { form.inert = false; dialog.oncancel = null; }
+  };
+  byId('dialog-content').replaceChildren(form);
+  if (!dialog.open) dialog.showModal();
+  dialog.scrollTop = 0;
+  return {content, actions, submit, fail};
+}
+function tableMenu() {
+  const query = byId('search').value.toLowerCase();
+  const menu = byId('tables');
+  menu.replaceChildren();
+  for (const table of state.tables.filter(t=>t.name.toLowerCase().includes(query))) {
+    const b = button('',()=>go('editor',table),state.table === table ? 'active' : '','table');
+    b.append(el('span','ellip',table.name));
+    b.title = table.name;
+    menu.append(b);
+  }
+  if (!menu.childElementCount) menu.append(el('p','',query ? 'No matches' : 'No tables yet'));
+}
+async function catalog(preferred) {
+  const seq=++state.sequence;
+  const {tables} = await request('catalog');
+  if (seq!==state.sequence) return;
+  state.assetsReady = tables.some(t=>t.name==='studio_assets');
+  state.tables = tables.filter(t=>t.name!=='studio_assets');
+  byId('search').value = '';
+  const table = state.tables.find(t=>t.name===preferred) || state.tables[0];
+  byId('server').className = 'online';
+  byId('status').textContent = 'Hemocortex '+state.session.version;
+  go('editor',table);
+}
+function go(view,table=state.table) {
+  if (table !== state.table && state.drafts.length) return notice('Review or discard the queued changes before switching tables.');
+  state.sequence++;
+  if (table !== state.table) {
+    Object.assign(state,{table,page:0,sort:'',desc:false,filter:null,result:null});
+  }
+  state.view=view;
+  state.tab='rows';
+  document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('active',b.id===view));
+  notice(); tableMenu();
+  if (view==='sql') return sqlEditor();
+  if (view==='api') return dataApi();
+  if (view==='assets') return assetLibrary();
+  if (!table) {
+    const empty = el('div','empty',icon('table',52),el('h1','','Create your first table'),
+      el('p','','Define columns here or run your app’s migrations, then refresh.'),
+      row(button('Refresh',refresh,'','refresh'),button('New table',newTable,'primary','plus')));
+    screenBody.replaceChildren(empty);
+    return;
+  }
+  loadRows();
+}
+async function refresh() {
+  if (state.drafts.length) return loadRows();
+  try { await catalog(state.table?.name); }
+  catch (err) { notice(err.message); }
+}
+function pageBody() {
+  return {table:state.table.name,limit:state.limit,offset:state.page*state.limit,sort:state.sort,desc:state.desc,filter:state.filter || null};
+}
+const pageSizes=[1,5,10,25,50,100,200];
+const overLimit=err=>err.message.includes('server limit exceeded');
+// Only retry reads. Dividing the page size keeps the same first row even
+// when a large record first appears on a later page.
+async function readPage(body) {
+  while (true) {
+    try { return await request('rows',body); }
+    catch (err) {
+      if (!overLimit(err) || body.limit===1) throw err;
+      body.limit=pageSizes.findLast(n=>n<body.limit && body.limit%n===0);
+    }
+  }
+}
+async function loadRows() {
+  const seq = ++state.sequence;
+  notice();
+  screenBody.replaceChildren(el('p','sheet','Loading rows…'));
+  try {
+    const body=pageBody();
+    const result = await readPage(body);
+    if (seq!==state.sequence) return;
+    state.limit=body.limit;
+    state.page=body.offset/body.limit;
+    if (JSON.stringify(result.columns)!==JSON.stringify(state.table.columns.map(c=>c.name))) {
+      throw Error('The schema changed. Refresh the catalog before editing.');
+    }
+    if (state.page && result.total <= state.page*state.limit) {
+      state.page=Math.max(0,Math.ceil(result.total/state.limit)-1);
+      return loadRows();
+    }
+    state.result=result;
+    renderTable();
+  } catch (err) {
+    if (seq!==state.sequence) return;
+    notice(err.message);
+    screenBody.replaceChildren(el('div','empty',button('Refresh catalog',refresh,'','refresh'),
+      button('Clear filter',()=>{state.filter=null;state.page=0;loadRows();})));
+  }
+}
+function pendingFor(original) {
+  return state.drafts.find(d=>d.original && JSON.stringify(d.original)===JSON.stringify(original));
+}
+function grid(result, editable=false) {
+  const table=el('table'), head=el('tr'), body=el('tbody');
+  const columns = state.table?.columns;
+  if (editable) table.id='grid';
+  const canEdit=editable && columns.some(c=>c.primary);
+  result.columns.forEach((name,i)=>{
+    const cell=el('th');
+    if (editable) {
+      const c=columns[i];
+      const sort=button(name,()=>{
+        state.desc=state.sort===name && !state.desc;
+        state.sort=name;state.page=0;loadRows();
+      },'quiet',c.primary?'key':c.reference_table?'link':'');
+      sort.title='Order by '+name;
+      if (state.sort===name) sort.append(state.desc?' ↓':' ↑');
+      cell.append(sort,el('small','',c.type));
+    } else cell.textContent=name;
+    head.append(cell);
+  });
+  if (canEdit) head.append(el('th','',''));
+  for (const original of result.rows) {
+    const draft=editable && pendingFor(original);
+    const tr=el('tr',draft ? (draft.op==='delete'?'removed':'changed') : '');
+    original.forEach((v,i)=>{
+      const name=result.columns[i];
+      if (draft?.values && Object.hasOwn(draft.values,name)) v=draft.values[name];
+      const td=el('td',v===null?'null':editable && columns[i].type==='boolean'?'boolean':'',v===null?'NULL':v);
+      td.title=td.textContent;
+      tr.append(td);
+    });
+    if (canEdit) {
+      tr.dataset.edit='';
+      tr.onclick=()=>editRow(original,draft);
+      tr.append(el('td','',tool('Edit row','pen',null)));
+    }
+    body.append(tr);
+  }
+  table.append(el('thead','',head),body);
+  const wrap=el('div','grid-wrap',table);
+  if (!result.rows.length) wrap.append(el('div','empty',el('h2','','No rows found')));
+  return wrap;
+}
+function renderTable() {
+  const {table,result,tab,filter}=state;
+  const heading=title(table.name,'table');
+  heading.append(el('span','badge',result.total+' '+(result.total===1?'row':'rows')),spacer(),tool('Refresh','refresh',refresh));
+  const tabs=el('div','tabs');
+  for (const [key,label] of [['rows','Data'],['schema','Columns']]) {
+    tabs.append(button(label,()=>{state.tab=key;renderTable();},key===tab?'active':''));
+  }
+  screenBody.replaceChildren(heading,tabs);
+  if (tab==='schema') {
+    screenBody.append(grid({columns:['Name','Type','Primary key','Nullable','Default','References'],
+      rows:table.columns.map(c=>[c.name,c.type,c.primary?'Yes':'—',c.nullable?'Yes':'No',
+        c.identity?'Identity':c.has_default?'Defined':'—',c.reference_table?c.reference_table+'.'+c.reference_column:'—'])}));
+    return;
+  }
+  const toolbar=el('div','toolbar',button('Filter',filterRows,filter?'selected':'','filter'));
+  if (filter) toolbar.append(button(filter.column+' '+filter.op+' '+renderValue(filter.value).slice(0,24)+' ×',()=>{
+    state.filter=null;state.page=0;loadRows();
+  },'selected'));
+  toolbar.append(spacer(),button('Import',importCsv,'','upload'),button('Export',exportCsv,'','download'),
+    button('Insert row',()=>editRow(),'primary','plus','insert'));
+  screenBody.append(toolbar,grid(result,true));
+  const pages=Math.max(1,Math.ceil(result.total/state.limit));
+  const previous=tool('Previous page','prev',()=>{state.page--;loadRows();});
+  const next=tool('Next page','next',()=>{state.page++;loadRows();});
+  previous.disabled=!state.page; next.disabled=state.page+1>=pages;
+  const size=select(pageSizes.map(n=>[n,n+' per page']),state.limit,'Page size');
+  size.onchange=()=>{state.limit=Number(size.value);state.page=0;loadRows();};
+  const hint=table.columns.some(c=>c.primary)?'Select a row to edit':'No primary key · Existing rows are read-only';
+  screenBody.append(el('footer','',hint,spacer(),size,previous,'Page '+(state.page+1)+' of '+pages,next));
+}
+
+function newTable() {
+  if (state.drafts.length) return notice('Review your queued changes before creating a table.');
+  const name=input('','Table name');
+  name.id='table-name';name.required=true;
+  const defs=el('div','stack'), preview=el('pre');
+  const columns=[];
+  function statement() {
+    const items=columns.map(({name,type,nullable,key})=>quote(name.value.trim())+' '+
+      (type.value==='image'?'TEXT':type.value)+(key?' PRIMARY KEY':nullable.checked?'':' NOT NULL')+
+      (type.value==='image'?' REFERENCES studio_assets(id)':''));
+    return 'CREATE TABLE '+quote(name.value.trim())+' (\n  '+items.join(',\n  ')+'\n)';
+  }
+  function update() { preview.textContent=statement()+';'; }
+  function add(label='', kind='TEXT', key=false) {
+    const name=input(label,'Column name');
+    name.required=true;name.setAttribute('aria-label','Column name');
+    const type=select(['INTEGER','TEXT','BOOLEAN','REAL','BYTEA'],kind,'Column type');
+    if (!key && state.assetsReady) type.add(new Option('Image','image'));
+    const nullable=input();nullable.type='checkbox';
+    const entry={name,type,nullable,key};
+    const controls=el('div','row grow',name,type);
+    if (!key) controls.append(el('label','row',nullable,'Null'),tool('Remove column','close',()=>{
+      columns.splice(columns.indexOf(entry),1);controls.remove();update();
+    }));
+    else controls.append(el('small','',icon('key'),' Primary key'));
+    controls.oninput=update;
+    columns.push(entry);defs.append(controls);update();
+  }
+  const box=modal('New table','Create table','create-table',async()=>{
+    if (name.value.trim()==='studio_assets') throw Error('The Assets library uses this table name.');
+    if (!name.value.trim() || columns.some(c=>!c.name.value.trim())) throw Error('Enter a table and column names.');
+    await request('create',{sql:statement()});
+    dialog.close();
+    toast('Table created');
+    try { await catalog(name.value.trim()); } catch(err) { notice(err.message); }
+  });
+  name.oninput=update;
+  add('id','INTEGER',true);add('title');
+  box.content.append(field('Table name',name),el('h3','','Columns'),defs,
+    button('Add column',()=>add(),'','plus'),
+    el('small','','This creates a table directly in the local database. Copy the SQL into an app migration if the schema needs to travel with your project.'),
+    preview,button('Copy SQL',()=>copy(preview.textContent),'quiet','copy'));
+  name.focus();
+}
+function filterRows() {
+  const columns=state.table.columns;
+  const prev=state.filter;
+  const name=select(columns.map(c=>c.name),prev?.column || columns.find(c=>c.type==='text')?.name,'Column');
+  const value=input(prev?.value ?? '','Filter value');
+  const op=select(['contains','like','=','!=','<','<=','>','>=','is null','is not null'],
+    prev?.value===null?(prev.op==='='?'is null':'is not null'):prev?.op,'Comparison');
+  function update() {
+    const text=columns.find(c=>c.name===name.value).type==='text';
+    op.options[0].disabled=op.options[1].disabled=!text;
+    if (!text && op.selectedIndex<2) op.value='=';
+    value.disabled=op.value.startsWith('is ');
+  }
+  name.onchange=op.onchange=update; update();
+  const box=modal('Filter rows','Apply filter','apply-filter',()=>{
+    state.filter={column:name.value,op:value.disabled?(op.value==='is null'?'=':'!='):op.value,value:value.disabled?null:value.value};
+    state.page=0;dialog.close();loadRows();
+  });
+  box.content.append(field('Column',name),field('Comparison',op),field('Value',value),
+    el('small','','Text matching is case-sensitive. In contains and like, % matches any sequence and _ matches one character.'));
+  value.focus();
+}
+function queueChange(change,previous) {
+  const index=state.drafts.indexOf(previous);
+  if (index===-1 && state.drafts.length>=100) throw Error('Save or discard the first 100 changes.');
+  if (index>=0) state.drafts.splice(index,1,change);
+  else state.drafts.push(change);
+  dialog.close(); showDrafts();
+}
+async function relatedPicker(container,c,control,mode,sync) {
+  const table=c.reference_table, key=c.reference_column;
+  const picker=select([['','Choose from '+table+'…']],undefined,'Related '+table);
+  picker.disabled=true;
+  container.append(picker);
+  // Fetch keys and at most one descriptive column. A page of complete posts
+  // or files can exceed the native reply limit before the form even opens.
+  const columns=state.tables.find(t=>t.name===table)?.columns || [];
+  const label=['title','name','label','slug'].find(name=>
+    name!==key && columns.some(col=>col.name===name && col.type==='text'));
+  const lookup=field=>request('query',{sql:'SELECT '+quote(key)+(field?', '+quote(field):'')+
+    ' FROM '+quote(table)+' WHERE '+quote(key)+' IS NOT NULL ORDER BY '+quote(key)+' LIMIT 101'});
+  try {
+    const result=await lookup(label).catch(err=>{
+      if (label && overLimit(err)) return lookup();
+      throw err;
+    });
+    const rows=result.rows.slice(0,100);
+    for (const [i,[value,title]] of rows.entries()) {
+      const text=title?value+' · '+title:value;
+      picker.add(new Option(text.slice(0,90),String(i)));
+    }
+    const restore=()=>{
+      picker.selectedIndex=mode.value==='Value'?1+rows.findIndex(r=>r[0]===control.value):0;
+    };
+    picker.onchange=()=>{
+      if (picker.value==='') return restore();
+      mode.value='Value';sync();control.value=rows[picker.selectedIndex-1][0];control.dataset.changed='yes';
+    };
+    control.addEventListener('input',restore);
+    mode.addEventListener('change',restore);
+    restore();
+    picker.disabled=!rows.length;
+    if (result.rows.length>100) container.append(el('small','','First 100 choices shown. Enter any key directly.'));
+  } catch (err) {
+    container.append(el('small','',err.message+' Enter the key directly.'));
+  }
+}
+function editRow(original,previous,duplicate) {
+  const insert=!original;
+  const fields=[];
+  const box=modal(insert?(duplicate?'Duplicate row':'Insert row'):'Edit row','Queue change','queue',()=>{
+    const values=Object.create(null);
+    for (const {c,index,control,mode,initial} of fields) {
+      if (mode.value==='Default') continue;
+      // Keep original CRLFs when a textarea normalizes an unchanged value.
+      const value=mode.value==='NULL'?null:!control.dataset.changed && initial!=null?initial:control.value;
+      if (!insert && value===original[index]) continue;
+      values[c.name]=value;
+    }
+    if (!insert && !Object.keys(values).length) throw Error('No changes to queue.');
+    queueChange({op:insert?'insert':'update',original,values},previous);
+  });
+  box.content.append(el('small','',state.table.name+' · Select NULL for a database null. Default omits the field.'));
+  state.table.columns.forEach((c,index)=>{
+    const saved=previous?.values && Object.hasOwn(previous.values,c.name);
+    const initial=saved?previous.values[c.name]:original?original[index]:duplicate && !c.identity?duplicate[index]:undefined;
+    const defaults=insert && (c.has_default || c.identity || c.nullable);
+    const choices=['Value'];
+    if (c.nullable) choices.push('NULL');
+    if (defaults) choices.push('Default');
+    const mode=select(choices,initial===null?'NULL':initial===undefined && defaults?'Default':'Value',c.name+' mode');
+    const control=c.type==='boolean'?select(['true','false'],initial ?? 'false',c.name):
+      c.type==='text'?el('textarea'):input('',c.type==='bytes'?'Hexadecimal bytes':c.type);
+    if (initial!=null) control.value=initial;
+    control.name=c.name;
+    control.setAttribute('aria-label',c.name);
+    control.oninput=()=>{control.dataset.changed='yes';};
+    function sync() {
+      control.disabled=mode.value!=='Value';
+      control.required=!control.disabled && c.type!=='text' && c.type!=='bytes';
+    }
+    mode.onchange=()=>{sync();control.dataset.changed='yes';};sync();
+    const line=row(control);
+    if (choices.length>1) line.append(mode);
+    const label=row(el('b','',c.name),el('small','',c.type),c.primary?icon('key'):'');
+    const container=el('div','field',label,line);
+    if (c.reference_table==='studio_assets' && c.reference_column==='id') {
+      assetPicker(container, control, mode, sync);
+    } else if (c.reference_table) {
+      relatedPicker(container, c, control, mode, sync);
+    }
+    box.content.append(container);
+    fields.push({c,index,control,mode,initial});
+  });
+  if (original) box.actions.prepend(button('Queue delete',()=>queueChange({op:'delete',original},previous),'danger'),
+    button('Duplicate',()=>editRow(null,null,original),'','copy'),spacer());
+  fields.find(f=>!f.control.disabled)?.control.focus();
+}
+function showDrafts() {
+  const bar=byId('queue-bar'), n=state.drafts.length;
+  bar.hidden=n===0;
+  bar.replaceChildren(el('strong','',n+' queued · '+state.table.name),spacer(),
+    button('Discard',()=>{if (confirm('Discard all queued changes?')) {state.drafts=[];showDrafts();}}),
+    button('Review changes',review,'primary','','review'));
+  if (state.view==='editor' && state.result) renderTable();
+}
+function review() {
+  const deleting=state.drafts.filter(c=>c.op==='delete').length;
+  const box=modal('Review changes',deleting?'Save and delete':'Save changes','save',async()=>{
+    const result=await request('save',{table:state.table.name,changes:state.drafts});
+    state.drafts=[];dialog.close();showDrafts();
+    toast('Saved '+result.saved+(result.saved===1?' change':' changes'));
+    if (state.view==='editor') await loadRows();
+  });
+  box.content.append(el('p','',state.table.name+' · All changes commit together.'));
+  for (const [index,draft] of state.drafts.entries()) {
+    const undo=button('Remove',()=>{
+      state.drafts.splice(index,1);showDrafts();if (state.drafts.length) review();else dialog.close();
+    },'quiet');
+    const head=row(el('strong','',index+1+'. '+draft.op),spacer());
+    if (draft.op!=='delete') head.append(button('Edit',()=>editRow(draft.original,draft),'quiet','pen'));
+    head.append(undo);
+    const change=el('div','change',head);
+    state.table.columns.forEach((c,i)=>{
+      const provided=draft.values && Object.hasOwn(draft.values,c.name);
+      const line=el('div','mono',c.name+'  ');
+      if (draft.original) {
+        if (draft.op==='delete' || provided) line.append(el('del','',renderValue(draft.original[i])));
+        else line.append(renderValue(draft.original[i]));
+      }
+      if (provided || !draft.original) {
+        if (draft.original) line.append(' → ');
+        line.append(el('ins','',renderValue(draft.values[c.name])));
+      }
+      change.append(line);
+    });
+    box.content.append(change);
+  }
+  if (deleting) {
+    const allow=input();allow.type='checkbox';allow.required=true;
+    box.content.append(el('label','row',allow,'Confirm deletion of '+deleting+' row(s) and any cascading deletes.'));
+    box.submit.className='danger';
+  }
+}
+
+
+async function copy(text) {
+  try {await navigator.clipboard.writeText(text); toast('Copied');}
+  catch {notice('Clipboard unavailable. Select and copy the text manually.');}
+}
+function connection() {
+  const box=modal('Connect to Hemocortex');
+  const address=state.session.address;
+  if (address!==state.session.database) {
+    box.content.append(el('h3','','Database file'),el('code','',state.session.database));
+  }
+  box.content.append(el('p','',address===state.session.database?'Attached to an existing server. Closing Studio leaves it running.':'Use this address in a local Vamp app while Studio is running.'),
+    row(el('code','',address),button('Copy',()=>copy(address),'','copy')),
+    el('small','','Any process on this machine can issue SQL on the database port. Keep it on trusted loopback and do not forward it.'),
+    button('View data API',()=>{dialog.close();go('api');},'primary','braces'));
+}
+function dataApi() {
+  const endpoint=location.origin+'/api/v1/';
+  const names=state.tables.map(t=>t.name);
+  const tables=select(names,state.table?.name,'Table');
+  const actions=select(['catalog','rows','save'],names.length?'rows':'catalog','Operation');
+  const body=el('textarea','sql'), snippet=el('pre'), output=el('pre');
+  const run=button('Send request',async()=>{
+    run.disabled=true;
+    try {
+      const result=await request(actions.value,JSON.parse(body.value),state.session.key);
+      output.textContent=JSON.stringify(result,null,2);
+    } catch(err) {output.textContent=err.message;}
+    finally {run.disabled=false;}
+  },'primary','run');
+  function sample() {
+    snippet.textContent=`curl -sS '${endpoint}${actions.value}' \\
+  -H "Authorization: Bearer $HC_DATA_KEY" \\
+  -H 'Content-Type: application/json' \\
+  -d '${body.value.replaceAll("'","'\\''")}'`;
+  }
+  function reset() {
+    const table=tables.value;
+    const required=state.tables.find(t=>t.name===table)?.columns.filter(c=>!c.identity && !c.nullable && !c.has_default) || [];
+    const examples={integer:'1',real:'1.5',text:'Example',boolean:'true',bytes:'01ff'};
+    const values=Object.fromEntries(required.map(c=>[c.name,examples[c.type]]));
+    const payload=actions.value==='catalog'?{}:actions.value==='rows'?{table,limit:10}:
+      {table,changes:[{op:'insert',values}]};
+    body.value=JSON.stringify(payload,null,2);
+    run.disabled=actions.value==='save';
+    output.textContent=run.disabled?'Use the table editor to review writes or send this request from your backend. Supply each value as a string or null.':'Response will appear here.';
+    sample();
+  }
+  tables.onchange=actions.onchange=reset;body.oninput=sample;reset();
+  const key=button('Copy data key',()=>copy(state.session.key),'','copy');
+  screenBody.replaceChildren(el('div','sheet',el('h1','','Data API'),
+    el('p','','Connect a local backend to this database over HTTP. The data key can read every table and write application rows until Studio stops. Use Assets for image uploads and deletions. Keep the key out of browser code and version control.'),
+    row(el('code','',endpoint),key),el('small','','Set HC_DATA_KEY in your backend environment. Requests from other browser origins are blocked.'),
+    row(el('strong','','POST'),actions,tables),body,row(run,button('Copy curl',()=>copy(snippet.textContent),'','copy')),
+    snippet,el('h2','','Response'),output));
+}
+function sqlEditor() {
+  const editor=el('textarea','sql');
+  editor.setAttribute('aria-label','SQL statement');
+  editor.spellcheck=false;
+  editor.value=state.sql ?? (state.table?'SELECT * FROM '+quote(state.table.name)+' LIMIT 50;':'SELECT 1 AS ready;');
+  editor.oninput=()=>{state.sql=editor.value;};
+  const results=el('div','stack');
+  const history=select([['','Query history'],...(state.history||[]).map(q=>[q,q.slice(0,60)])],'','Query history');
+  history.onchange=()=>{if(history.value) state.sql=editor.value=history.value;};
+  const run=button('Run query',async()=>{
+    if(run.disabled)return;
+    const sql=editor.value;
+    run.disabled=true;
+    results.replaceChildren(el('p','','Running…'));
+    try {
+      const result=await request('query',{sql});
+      state.history=[sql,...(state.history||[]).filter(s=>s!==sql)].slice(0,20);
+      history.length=1;
+      for(const q of state.history) history.add(new Option(q.slice(0,60),q));
+      results.replaceChildren(row(el('strong','',result.rows.length+' rows'),spacer(),
+        button('Export CSV',()=>download(result,'query'),'','download')),grid(result));
+    } catch(err) {results.replaceChildren(el('div','error',err.message));}
+    finally{run.disabled=false;}
+  },'primary','run','run-query');
+  editor.onkeydown=e=>{if(e.key==='Enter' && (e.metaKey||e.ctrlKey))run.click();};
+  screenBody.replaceChildren(el('div','sheet',row(el('h1','','SQL editor'),el('span','badge','Read only')),
+    el('p','','Run a single SELECT or SHOW COLUMNS. Use LIMIT to keep results below the server’s 1 MiB limit.'),
+    editor,row(run,el('small','','Ctrl / ⌘ + Enter'),spacer(),history),results));
+  editor.focus();
+}
+
+async function boot() {
+  for(const b of document.querySelectorAll('[data-icon]')) b.prepend(icon(b.dataset.icon));
+  try {
+    state.session=await request('session');
+    byId('project').textContent=state.session.project;
+    byId('project').title=state.session.database;
+    document.title=state.session.project+' · Vampiric Studio';
+    byId('search').oninput=tableMenu;
+    byId('connect').onclick=connection;
+    for (const key of ['editor','sql','api','assets']) byId(key).onclick=()=>go(key);
+    byId('new-table').onclick=newTable;
+    await catalog();
+  } catch(err) {
+    byId('status').textContent='Disconnected';
+    notice(err.message);
+    screenBody.replaceChildren(el('div','empty',el('h2','','Studio could not load'),
+      el('p','',state.session?'Check that the server supports SHOW COLUMNS and is still running.':'Use the private link from vamp db studio.'),
+      button('Retry',()=>location.reload(),'','refresh')));
+  }
+}
+window.addEventListener('beforeunload',event=>{
+  if (state.drafts.length) {event.preventDefault();event.returnValue=true;}
+});
+boot();
+
+function download(result, name) {
+  // Quote all literals. Only the unquoted marker represents a database null.
+  function cell(value) {
+    if (value===null) return '\\N';
+    return '"'+value.replaceAll('"','""')+'"';
+  }
+  const csv=[result.columns,...result.rows].map(r=>r.map(cell).join(',')).join('\r\n');
+  const a=el('a');
+  a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));
+  a.download=name+'.csv';
+  a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+}
+async function exportCsv() {
+  const table=state.table.name, body={...pageBody(),limit:100};
+  const result={columns:state.result.columns,rows:[]};
+  try {
+    if (state.result.total>10000) throw Error('Filter the export to at most 10,000 rows.');
+    if (!confirm('Export committed rows as raw CSV? Spreadsheet apps may interpret cell text as formulas.'))return;
+    do {
+      body.offset=result.rows.length;
+      const page=await readPage(body);
+      if (page.total>10000 || (!page.rows.length && page.total>result.rows.length)) throw Error('Data changed. Refresh before exporting.');
+      result.rows.push(...page.rows);
+      if (result.rows.length>=page.total) break;
+    } while (true);
+    download(result,table);
+  } catch(err) {notice(err.message);}
+}
+function parseCsv(text) {
+  const rows=[];
+  let i=0;
+  while (i<text.length) {
+    const record=[];
+    while(true) {
+      let value='';
+      const quoted=text[i]==='"';
+      if (quoted) {
+        i++;
+        while (true) {
+          if (i===text.length) throw Error('Missing closing quote.');
+          if (text[i++]!=='"') value+=text[i-1];
+          else if (text[i]==='"') {value+='"';i++;}
+          else break;
+        }
+      } else {
+        const start=i;
+        while (i<text.length && !',\r\n"'.includes(text[i]))i++;
+        value=text.slice(start,i);
+      }
+      record.push(!quoted && value==='\\N'?null:value);
+      if (record.length>512) throw Error('Too many columns.');
+      if (i===text.length) break;
+      const stop=text[i++];
+      if (stop===',')continue;
+      if (stop==='\r' && text[i]==='\n')i++;
+      if (stop!=='\r' && stop!=='\n') throw Error('Invalid CSV quotation.');
+      break;
+    }
+    rows.push(record);
+    if (rows.length>101) throw Error('Import at most 100 rows at once.');
+  }
+  return rows;
+}
+function importCsv() {
+  const file=input(); file.type='file'; file.accept='.csv,text/csv';
+  const preview=el('div','stack');
+  let inserts=[];
+  const box=modal('Import CSV','Queue inserts','import',()=>{
+    state.drafts.push(...inserts);dialog.close();showDrafts();review();
+  });
+  box.content.append(el('p','','First row must contain exact column names. Omit identity columns to use defaults. Use unquoted \\N for NULL. Maximum 100 rows.'),file,preview);
+  box.submit.disabled=true;
+  file.onchange=async()=>{
+    box.submit.disabled=true;
+    preview.replaceChildren();
+    const selected=file.files[0];
+    if (!selected)return;
+    try {
+      if (selected.size>1048576)throw Error('Choose a CSV under 1 MiB.');
+      const [columns,...rows]=parseCsv(new TextDecoder('utf-8',{fatal:true}).decode(await selected.arrayBuffer()));
+      if (selected!==file.files[0])return;
+      if (!rows.length || rows.length+state.drafts.length>100)throw Error('A batch must contain 1–100 rows in total.');
+      if (new Set(columns).size!==columns.length || columns.some(name=>!state.table.columns.some(c=>c.name===name)))throw Error('Check CSV column names and remove duplicates.');
+      inserts=rows.map((r,i)=>{
+        if (r.length!==columns.length)throw Error('Wrong number of fields in record '+(i+1));
+        return {op:'insert',values:Object.fromEntries(columns.map((c,j)=>[c,r[j]]))};
+      });
+      preview.append(el('strong','',rows.length+' rows · Preview of first 5'),grid({columns,rows:rows.slice(0,5)}));
+      box.submit.disabled=false;
+    } catch(err) {preview.replaceChildren(el('p','error',err.message));}
+  };
+}
+"###
