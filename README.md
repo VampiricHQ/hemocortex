@@ -90,6 +90,8 @@ In the [new comparison with the public app builds](https://github.com/VampiricHQ
 
 Both Hemocortex modes completed all 600 actions without retries on [Coven](https://github.com/VampiricHQ/vampiric.dev/tree/0d2e4d07f95a2fca93e2f5e230f0b661e540dfcb/benchmarks/database/results/communities-v1#coven) and [Fangmates](https://github.com/VampiricHQ/vampiric.dev/tree/0d2e4d07f95a2fca93e2f5e230f0b661e540dfcb/benchmarks/database/results/communities-v1#fangmates). We verified 260,120 and 260,186 records respectively after reopening. SQLite and PostgreSQL had the lowest p95 in their groups. The linked archives include every attempted database, the exclusions and commands to verify the measurements offline. These fixed loads tell us how quickly the apps responded at ten actions per second. Maximum throughput remains unmeasured.
 
+In a [separate test on Fangmates](https://github.com/VampiricHQ/vampiric.dev/tree/823fd5bfb2df8ad81ed12d2692c095085e7f7346/benchmarks/database/results/joins-v1/), the planner used the visitor handle index before checking room access. Whole-app p95 improved by 1.63× and 1.64× embedded and 1.57× and 1.63× on the server. Each measurement included 180 decisions, including six simultaneous pairs of likes. All eight runs verified the same 260,186 records after reopening. The updated build still needs a full comparison against the other databases.
+
 ## Contributing
 
 Use Blood for implementation, tests and tooling. Include a small reproducer, the exact compiler and host versions, and output from the checks above. Keep fixtures fictional and exclude database files and secrets. See [the license](LICENSE).
