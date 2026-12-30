@@ -1,0 +1,121 @@
+namespace summarizer
+
+priv const HEADER: str = "sample,total_ns,journal_sync_ns,head_sync_ns,directory_sync_ns,remaining_ns"
+
+priv fn parse_sample(line: str, index: u64) -> Vec<i64> fails { std.sys.IoError } {
+    let parts = std.text.split(line, ",")
+    if parts.len() != 6 || parts[0] != "$index" { fail std.sys.io(.Invalid, line) }
+    let values = Vec.new<i64>()
+    for k in 1u64..6 {
+        let value = std.num.parse_i64(parts[k]) ?? fail std.sys.io(.Invalid, line)
+        if value < 0 || value > 60_000_000_000 || "$value" != parts[k] { fail std.sys.io(.Invalid, line) }
+        values.push(value)
+    }
+    if values[0] != values[1] + values[2] + values[3] + values[4] ||
+        values[1] == 0 || values[2] != 0 || values[3] == 0 { fail std.sys.io(.Invalid, line) }
+    move values
+}
+
+priv fn sample(round: u64, kind: str, component: u64) -> Vec<i64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "raw/$round-$kind.csv"
+    let raw = std.sys.Fs.read_text(path) ?? fail std.sys.io(.Invalid, path)
+    let lines = std.text.split(raw.trim(), "\n")
+    if lines.len() != 65 || lines[0] != HEADER { fail std.sys.io(.Invalid, path) }
+    let values = Vec.new<i64>()
+    for k in 0u64..64 {
+        let row = parse_sample(lines[k+1], k)?
+        values.push(row[component])
+    }
+    values.sort()
+    move values
+}
+
+priv fn total(values: [i64]) -> i64 {
+    let n = 0i64
+    for v in values { n += v }
+    n
+}
+
+priv fn stats(values: [i64]) -> Vec<i64> {
+    let len = values.len()
+    let n = len.to_i64()
+    [(total(values)+n/2)/n, values[(len-1)/2], values[(len*95-1)/100]]
+}
+
+priv fn median(values: [i64]) -> i64 {
+    (values[values.len()/2-1] + values[values.len()/2])/2
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let rows = "component,metric,pair,order,base_ns,grow_ns,grow_minus_base_ns\n"
+    let effects = "component,metric,base_round_median_ns,grow_round_median_ns,paired_delta_median_ns,faster_pairs,slower_pairs,abba_delta_median_ns,abba_low4_ns,abba_high13_ns,ab_delta_median_ns,ba_delta_median_ns\n"
+    let summary = "version,component,samples,mean_ns,p50_ns,p95_ns,total_ns\n"
+    let names = ["total", "journal_sync", "head_sync", "directory_sync", "remaining"]
+    let metrics = ["mean", "p50", "p95"]
+    for c in 0u64..5 {
+        let name = names[c]
+        let base = Vec.new<Vec<i64>>()
+        let grow = Vec.new<Vec<i64>>()
+        let all_a = Vec.new<i64>()
+        let all_b = Vec.new<i64>()
+        for r in 1u64..33 {
+            let a = sample(r,"base",c)?
+            let b = sample(r,"grow",c)?
+            base.push(stats(a))
+            grow.push(stats(b))
+            for v in a { all_a.push(v) }
+            for v in b { all_b.push(v) }
+        }
+        all_a.sort()
+        all_b.sort()
+        let sa = stats(all_a)
+        let sb = stats(all_b)
+        summary.push("base,$name,2048,${sa[0]},${sa[1]},${sa[2]},${total(all_a)}\n")
+        summary.push("grow,$name,2048,${sb[0]},${sb[1]},${sb[2]},${total(all_b)}\n")
+        for m in 0u64..3 {
+            let metric = metrics[m]
+            let a = Vec.new<i64>()
+            let b = Vec.new<i64>()
+            let d = Vec.new<i64>()
+            let blocks = Vec.new<i64>()
+            let ab = Vec.new<i64>()
+            let ba = Vec.new<i64>()
+            let faster = 0u64
+            let slower = 0u64
+            for j in 0u64..32 {
+                let first = if j % 2 == 0 { "AB" } else { "BA" }
+                let x = base[j][m]
+                let y = grow[j][m]
+                let delta = y-x
+                a.push(x)
+                b.push(y)
+                d.push(delta)
+                if j % 2 == 0 { ab.push(delta) }
+                else { ba.push(delta); blocks.push((d[j-1]+d[j])/2) }
+                if delta < 0 { faster += 1 }
+                if delta > 0 { slower += 1 }
+                rows.push("$name,$metric,${j+1},$first,$x,$y,$delta\n")
+            }
+            a.sort()
+            b.sort()
+            d.sort()
+            ab.sort()
+            ba.sort()
+            blocks.sort()
+            effects.push("$name,$metric,${median(a)},${median(b)},${median(d)},$faster,$slower,${median(blocks)},${blocks[3]},${blocks[12]},${median(ab)},${median(ba)}\n")
+        }
+    }
+    std.sys.write_text("rounds.csv", rows)?
+    std.sys.write_text("effects.csv", effects)?
+    std.sys.write_text("summary.csv", summary)?
+    std.sys.Stdio.write_out(summary)?
+    std.sys.Stdio.write_out(effects)?
+}
+
+test "v2 requires two timed barriers, no replacement-file sync and exact component accounting" {
+    assert parse_sample("0,10,4,0,5,1",0)?[0] == 10
+    for bad in ["1,10,4,0,5,1", "0,10,0,0,5,5", "0,10,4,1,4,1", "0,10,4,0,0,6", "0,10,4,0,5,0"] {
+        assert (try parse_sample(bad,0)) is .Err(_)
+    }
+    assert stats([1, 2, 3, 10]) == [4,2,10]
+}

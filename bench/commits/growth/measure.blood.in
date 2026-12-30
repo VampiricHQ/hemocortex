@@ -1,0 +1,146 @@
+namespace hc_commits
+
+priv const HEADER: str = "sample,total_ns,journal_sync_ns,head_sync_ns,directory_sync_ns,remaining_ns"
+priv const WINDOW: u64 = 65_536
+
+// The tested journal is fresh, append-only, and has no concurrent writers.
+// Zero disables growth. Arming with 1 charges the first timed write for
+// extension. No backing space is reserved by increasing the logical EOF.
+priv fn extension(reserved: u64, end: u64) -> u64 {
+    if reserved == 0 || end <= reserved { return 0 }
+    ((end - 1) / WINDOW + 1) * WINDOW
+}
+
+test "grow only past the reserved EOF and never during seeding" {
+    assert extension(0, 11_720) == 0
+    assert extension(1, 11_752) == WINDOW
+    assert extension(WINDOW, WINDOW) == 0
+    assert extension(WINDOW, WINDOW+1) == 2*WINDOW
+    assert extension(WINDOW, 3*WINDOW) == 3*WINDOW
+}
+
+// Measure only the stable flushes inside each autocommit. The underlying
+// filesystem still performs every operation, with the original durability.
+priv shareable service Times {
+    fn arm()
+    fn extend(end: u64) -> u64
+    fn reset()
+    fn read() -> (u64, u64, u64)
+    fn record(elapsed: u64)
+    fn record_dir(elapsed: u64)
+}
+
+priv layer Counters: Times {
+    let limit: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn arm() { limit.store(1, .SeqCst) }
+    fn extend(end: u64) -> u64 {
+        let next = extension(limit.load(.SeqCst), end)
+        if next > 0 { limit.store(next, .SeqCst) }
+        next
+    }
+    let wal: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let head: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let directory: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn reset() {
+        wal.store(0, .SeqCst)
+        head.store(0, .SeqCst)
+        directory.store(0, .SeqCst)
+    }
+    fn read() -> (u64, u64, u64) {
+        (wal.load(.SeqCst), head.load(.SeqCst), directory.load(.SeqCst))
+    }
+    fn record(elapsed: u64) {
+        if wal.load(.SeqCst) == 0 { wal.store(elapsed, .SeqCst) }
+        else { let _ = head.fetch_add(elapsed, .SeqCst) }
+    }
+    fn record_dir(elapsed: u64) { let _ = directory.fetch_add(elapsed, .SeqCst) }
+}
+
+priv layer Profile: std.sys.Fs needs { std.sys.Fs, std.sys.Clock, Times } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let next = Times.extend(at + bytes.len())
+        if next != 0 {
+            if std.sys.Fs.size(fd)? >= next { fail std.sys.io(.Invalid, "expected extension") }
+            std.sys.Fs.truncate(fd, next)?
+        }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let start = std.sys.Clock.now()
+        std.sys.Fs.sync(fd, how)?
+        let elapsed = std.sys.Clock.now() - start
+        if !(how is .Stable) || elapsed == 0 { fail std.sys.io(.Invalid, "stable sync") }
+        Times.record(elapsed)
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        let start = std.sys.Clock.now()
+        std.sys.Fs.sync_dir_os(dir)?
+        Times.record_dir(std.sys.Clock.now() - start)
+    }
+    ..
+}
+
+priv fn seed() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE stories (id BIGINT PRIMARY KEY, score BIGINT NOT NULL)")?
+    for b in 0u64..8 {
+        let text = "INSERT INTO stories VALUES "
+        for i in 0u64..128 {
+            let n = b * 128 + i
+            if i != 0 { text.push(",") }
+            text.push("($n,${n*3})")
+        }
+        let _ = sql.exec(text, [])?
+    }
+}
+
+priv fn run() -> str needs { sql.Db, Times, std.sys.Clock } fails { sql.Error } {
+    let out = "$HEADER\n"
+    for k in 0i64..64 {
+        let id = k * 431 % 1024
+        let score = 50_000 + k
+        Times.reset()
+        let start = std.sys.Clock.now()
+        if sql"UPDATE stories SET score=$score WHERE id=$id".exec()? != 1 { fail .Internal }
+        let total = std.sys.Clock.now() - start
+        let (wal, head, directory) = Times.read()
+        if wal == 0 || directory == 0 || total < wal + head + directory { fail .Internal }
+        out.push("$k,$total,$wal,$head,$directory,${total-wal-head-directory}\n")
+    }
+    move out
+}
+
+priv fn verify() needs { sql.Db } fails { sql.Error } {
+    let expected = Vec.new<i64>()
+    for i in 0i64..1024 { expected.push(3 * i) }
+    for i in 0u64..64 { expected[i * 431 % 1024] = 50_000 + i.to_i64() }
+    if sql"SELECT COUNT(*) FROM stories".scalar<i64>()? != 1024 { fail sql.Error.Decode }
+    for id in 0i64..1024 {
+        if sql"SELECT score FROM stories WHERE id=$id".scalar<i64>()? != expected[id.to_u64()] {
+            fail sql.Error.Decode
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { sql.Error, std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() == 2 && args[0] == "--summarize" {
+        summarize(args[1])?
+        return 0
+    }
+    if args.len() != 2 || (args[0] != "base" && args[0] != "grow") { return 2 }
+    let path = args[1]
+    let grow = args[0] == "grow"
+    if std.sys.Fs.exists(path)? { return 2 }
+    let rows = provide { Counters, Profile, hemocortex.Open(path) } {
+        seed()?
+        if grow { Times.arm() }
+        run()?
+    }
+    let before = std.sys.Fs.lstat(path)?.len
+    if before != (if grow { WINDOW } else { 18_760u64 }) { return 1 }
+    provide { hemocortex.Open(path) } { verify()? }
+    if std.sys.Fs.lstat(path)?.len != 18_760 { return 1 }
+    std.sys.Stdio.write_out(rows)?
+    0
+}
