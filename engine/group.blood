@@ -1,0 +1,179 @@
+namespace hemocortex
+
+// The owner already has the requests. Never wait for another writer.
+// Bound both the number of edits and the encoded bytes per lock hold.
+priv const MAX_GROUP: u64 = 8
+priv const GROUP_BYTES: u64 = 256 * 1024
+
+priv struct GroupWrite {
+    payload: std.bytes.Bytes
+    edits: Vec<TableEdit> = []
+    moves: Vec<PointMove> = []
+}
+
+// Sparse appends still copy column definitions and check expressions.
+// Charge the variable-sized defaults and literals before staging an edit.
+priv fn charge_append_schema(t: HcTable, mut remaining: u64) fails { sql.Error } {
+    let cost = 0u64
+    for col in t.columns {
+        cost += 64 + col.name.len()
+        if col.fallback is .Some(value) { hc_charge(mut cost, value)? }
+        if cost > remaining { fail .Usage }
+    }
+    for check in t.checks {
+        cost += 64 * check.steps.len()
+        if cost > remaining { fail .Usage }
+        for step in check.steps {
+            if step is .Literal(value) { hc_charge(mut cost, value)? }
+            if cost > remaining { fail .Usage }
+        }
+    }
+    remaining -= cost
+}
+
+priv fn group_write(mut visible: Catalog, op: sql.BatchOp, mut remaining: u64)
+    -> (sql.BatchOut, GroupWrite) fails { sql.Error } {
+    if op.kind != .Exec || op.sql.len() > remaining { fail .Usage }
+    let cost = op.sql.len() + 7
+    for value in op.params {
+        hc_charge(mut cost, value)?
+        if cost > remaining { fail .Usage }
+    }
+    if cost > remaining { fail .Usage }
+    remaining -= cost
+    let tree = hc_parse(.Exec, op.sql, op.params)?
+    if tree is .Insert(insert) {
+        if !append_only(insert) || insert.values.len() != 1 { fail .Usage }
+        let slot = hc_table(visible, insert.name)?
+        let t = visible.tables[slot]
+        let n = t.rows.len()
+        if n == 0 || t.max_row_bytes > GROUP_BYTES || t.orders.is_empty() ||
+            t.orders.any(|o: HcOrder| o.rows.len() != n) { fail .Usage }
+        charge_append_schema(t, mut remaining)?
+        let tx = Working { id: 0, owner: 0, mode: .Immediate, base: 0, partial: true,
+            snapshot: empty_catalog(), journal: std.bytes.Bytes.new() }
+        let out = stage_writer(mut tx, mut visible, .Exec, op.sql, op.params, move tree)?
+        if tx.edits.len() != 1 || !tx.edits[0].borrow_orders || tx.edits[0].table.max_row_bytes > GROUP_BYTES {
+            fail .Usage
+        }
+        return (move out, GroupWrite { payload: move tx.journal, edits: move tx.edits })
+    }
+    let .Update(change) = move tree else { fail sql.Error.Usage }
+    let bound = hc_bind_change(visible, move change)?
+    let t = visible.tables[bound.id]
+    if t.max_row_bytes > GROUP_BYTES ||
+        !can_stage_point(update_targets(t, bound.updates), update_candidates(t, bound.predicate)?) { fail .Usage }
+    let payload = encode_mutation(.Exec, op.sql, op.params)?
+    let (out, edit) = prepare_autocommit(visible, bound)?
+    let .Row { table, ordinal, next, widest, moves } = move edit else { fail sql.Error.Usage }
+    if widest != t.max_row_bytes { fail .Usage }
+    let saved = HcTable { name: "", rows: [move next] }
+    let change_row = TableEdit { slot: table, rows: .Saved(ordinal), table: move saved }
+    (move out, GroupWrite { payload, edits: [move change_row], moves })
+}
+
+priv fn apply_group_write(mut visible: Catalog, mut write: GroupWrite) {
+    let slot = write.edits[0].slot
+    if write.edits[0].rows is .Saved(at) {
+        apply_point_moves(mut visible.tables[slot], at, write.moves)
+    }
+    attach_edits(mut visible, mut write.edits)
+}
+
+priv fn undo_group_write(mut visible: Catalog, mut write: GroupWrite) {
+    let slot = write.edits[0].slot
+    detach_edits(mut visible, mut write.edits)
+    if write.edits[0].rows is .Saved(at) {
+        // Each move affects a distinct order. Reverse its direction to
+        // restore the old ordinal, then retain the original plan for redo.
+        apply_point_moves(mut visible.tables[slot], at, write.moves, true)
+    }
+}
+
+// Execute in request order under the mutex, including uniqueness checks,
+// identity counters and dependencies on earlier rows. Reverse *all* edits
+// before I/O or fallback. Even a failure on the last request is harmless.
+priv fn stage_group(mut visible: Catalog, ops: [sql.BatchOp], mut writes: Vec<GroupWrite>)
+    -> Vec<sql.BatchOut> fails { sql.Error } {
+    let results = Vec.with_capacity<sql.BatchOut>(ops.len())
+    let remaining = GROUP_BYTES
+    defer {
+        let n = writes.len()
+        while n > 0 {
+            n -= 1
+            undo_group_write(mut visible, mut writes[n])
+        }
+    }
+    for op in ops {
+        let (out, write) = group_write(mut visible, op, mut remaining)?
+        apply_group_write(mut visible, mut write)
+        writes.push(move write)
+        results.push(move out)
+    }
+    move results
+}
+
+priv fn durable_group(fd: std.os.Fd, path: str, start: Position, writes: [GroupWrite])
+    -> Position needs { std.sys.Fs } fails { sql.Error } {
+    let next = start
+    for write in writes { next = append_frame(fd, next, write.payload.view_of())? }
+    std.sys.Fs.sync(fd, .Stable) ?? fail .Connection
+    publish_synced(path, start, next)?
+    next
+}
+
+priv fn commit_group_locked(fd: std.os.Fd, mut db: Database, ops: [sql.BatchOp])
+    -> Option<Vec<sql.BatchOut>> needs { std.sys.Fs } fails { sql.Error } {
+    if db.poisoned { fail .Connection }
+    if !db.active.is_empty() { return .None }
+    let writes = Vec.with_capacity<GroupWrite>(ops.len())
+    let results = stage_group(mut db.visible, ops, mut writes) ?? return .None
+    // From the first file operation onward a failure has unknown outcome.
+    // No caller may fall back to re-execution after this point.
+    db.position = match try durable_group(fd, db.path, db.position, writes) {
+        .Ok(next) => next,
+        .Err(_) => { db.poisoned = true; fail sql.Error.Connection },
+    }
+    db.plans.truncate(0)
+    db.next_id += ops.len()
+    for write in mut writes { apply_group_write(mut db.visible, mut write) }
+    .Some(move results)
+}
+
+/// Attempt 2–8 independent autocommit writes, preserving one journal frame
+/// per request. None means no write was attempted. On Connection, close
+/// the owner and reconcile before retrying any member of the group.
+pub fn Store.try_commit_group(store: Store, ops: [sql.BatchOp])
+    -> Option<Vec<sql.BatchOut>> needs { std.sys.Fs } fails { sql.Error } {
+    if ops.len() < 2 || ops.len() > MAX_GROUP { return .None }
+    let result = std.sync.Mutex.with<Database, Result<Option<Vec<sql.BatchOut>>, sql.Error>>(
+        store.state, |mut db: Database| -> Result<Option<Vec<sql.BatchOut>>, sql.Error> {
+            try commit_group_locked(store.fd, mut db, ops)
+        })
+    result?
+}
+
+/// Preserve sql.Db.run_batch's order and first-error behavior. A declined
+/// group runs serially, including the successful prefix before any error.
+/// No failed publication can take the serial path.
+pub fn Store.run_batch(store: Store, tx: sql.TxScope, ops: [sql.BatchOp])
+    -> Vec<sql.BatchOut> needs { std.sys.Fs } fails { sql.Error } {
+    let results = Vec.new<sql.BatchOut>()
+    let i = 0u64
+    while i < ops.len() {
+        let end = i + 1
+        if tx == .Auto && ops[i].kind == .Exec {
+            while end < ops.len() && end - i < MAX_GROUP && ops[end].kind == .Exec { end += 1 }
+            if end > i + 1 && store.try_commit_group(ops[i..end])? is .Some(group) {
+                results.append_move(move group)
+                i = end
+                continue
+            }
+        }
+        while i < end {
+            results.push(store.run(tx, ops[i].kind, ops[i].sql, ops[i].params)?)
+            i += 1
+        }
+    }
+    move results
+}

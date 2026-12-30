@@ -1,5 +1,9 @@
 # Performance investigation log
 
+## 30 December 2026 · Sharing durable flushes
+
+The [group commit study](../bench/commits/sync/) compares the same writes under both builds. Eight eligible embedded autocommits share one stable journal sync and one directory sync. In the final six alternating pairs, pooled p99 for all eight writes fell from 24.204 to 4.342 ms. Time in sync calls at p99 fell from 21.650 to 3.942 ms. With eight simultaneous clients, server reply p99 fell from 20.322 to 6.032 ms. Single-client results varied. One embedded write took 4.320 ms at p99, up from 4.014 ms. An individual flush can still stall. See the [publication rules](format.md#group-commit) and [process death tests](../engine/journal_process_tests.blood).
+
 ## 30 December 2026 · Write latency under long reads
 
 The [controlled comparison](../bench/commits/tails/) records 29,440 durable writes in two schedules. In the longer schedule, p99 for a fixed-width update with a reader open fell from 10.659 to 1.637 ms. The slowest observed write across five workloads fell from 68.535 to 45.875 ms. Individual maxima for ordinary inserts and ranked updates increased. The [reliability checks](write-reliability.md) cover disk exhaustion, process termination, snapshot isolation and remaining risks.

@@ -1,0 +1,134 @@
+namespace hc_server
+
+// Count only groups the journal actually published. Losing the confirmation
+// after publication must never send these writes down the fallback path.
+priv service GroupTrace { fn observed() -> u64 }
+
+priv layer ObserveGroups(lose: bool): hemocortex.CommitGroup, GroupTrace needs { hemocortex.CommitGroup } {
+    let widths: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn observed() -> u64 { widths.load(.SeqCst) }
+    fn try_commit_group(ops: [sql.BatchOp]) -> Option<Vec<sql.BatchOut>> fails { sql.Error } {
+        let outputs = hemocortex.CommitGroup.try_commit_group(ops)? ?? return .None
+        widths.store(10 * widths.load(.SeqCst) + ops.len(), .SeqCst)
+        if lose { fail .Connection }
+        .Some(move outputs)
+    }
+}
+
+priv fn read_event(token: u64, error: bool = false) -> std.sys.PollEvent {
+    .{ token: .{ raw: token }, readable: true, writable: false, hangup: false, error }
+}
+
+// Feed one frame from an independently connected, already greeted peer.
+// Controlling event order avoids depending on the OS to wake two clients
+// together. Each client uses a different connection-local request number.
+priv fn feed(listener: std.os.Fd, mut peers: Vec<Peer>, mut poll: std.sys.Poller, mut pending: PendingWrites,
+    number: u64, statement: str, kind: sql.BatchKind = .Exec, read_only: bool = false)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, sql.Db, hemocortex.CommitGroup }
+    fails { sql.Error, std.sys.IoError } {
+    let addr = hc_client.wire.loopback(std.sys.Net.local_port(listener)?)
+    let client = std.sys.Net.connect(addr, .Some(.{ sec: 1, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move client)
+    let id = number + 1
+    let event = read_event(number)
+    std.sys.Net.send(client, hc_client.wire.run_frame(id, .Auto, kind, statement, [])?)?
+    let fd = std.sys.Net.accept(listener)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), event.token, std.sys.Interest.of(.Readable))?
+    peers.push(Peer { fd: move fd, token: event.token, next: id, deadline: std.sys.Clock.now() + IO_NS,
+        state: State { session: hemocortex.Session.open(read_only) } })
+    loop {
+        handle_peer(mut peers, mut poll, mut pending, event)
+        let i = peer_index(peers, event.token) ?? break
+        if peers[i].next != id || peers[i].sending { break }
+    }
+}
+
+priv fn buffered(peers: [Peer], number: u64) -> hc_client.wire.Reply fails { sql.Error } {
+    let i = peer_index(peers, .{ raw: number }) ?? fail sql.Error.Internal
+    if !peers[i].sending { fail .Internal }
+    hc_client.wire.decode_reply(peers[i].buffer, number + 1)?
+}
+
+priv const INCREASE: str = "UPDATE scores SET score=score+1 WHERE id=1"
+priv const SCORE: str = "SELECT score FROM scores WHERE id=1"
+priv const INITIAL: str = "CREATE TABLE scores(id INT PRIMARY KEY,score INT); INSERT INTO scores VALUES (1,0)"
+
+test "one poll turn groups eight at most, preserves replies and flushes before a read or rejected command" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.SystemProcess, hemocortex.Open("groups.hcx") } {
+        let listener = std.sys.Net.listen(hc_client.wire.loopback(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let poll = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poll) }
+        let peers = Vec.new<Peer>()
+        defer drain(move peers, mut poll)
+        let pending = PendingWrites {}
+        sql.exec_script(INITIAL)?
+        provide { ObserveGroups(false) } {
+            let insert = "INSERT INTO scores VALUES (2,10) ON CONFLICT(id) DO NOTHING"
+            feed(listener, mut peers, mut poll, mut pending, 1, insert)?
+            handle_peer(mut peers, mut poll, mut pending, read_event(1))
+            feed(listener, mut peers, mut poll, mut pending, 2, insert)?
+            assert pending.ops.len() == 2 && !peers[0].sending && !peers[1].sending
+            feed(listener, mut peers, mut poll, mut pending, 3, "SELECT score FROM scores WHERE id=2", .Query)?
+            assert GroupTrace.observed() == 2 && pending.ops.is_empty()
+            assert buffered(peers, 1)? == .Output(.Exec { changes: 1 })
+            assert buffered(peers, 2)? == .Output(.Exec { changes: 0 })
+            assert buffered(peers, 3)? == .Output(.Rows { rows: .{ columns: ["score"], items: [.{ vals: [.Int(10)] }] } })
+            for i in 4u64..13 { feed(listener, mut peers, mut poll, mut pending, i, INCREASE)? }
+            assert GroupTrace.observed() == 28 && pending.ops.len() == 1
+            assert sql.scalar<i64>(SCORE, [])? == 8
+            feed(listener, mut peers, mut poll, mut pending, 13, INCREASE, .Exec, true)?
+            assert buffered(peers, 13)? == .Error(.Usage)
+            assert GroupTrace.observed() == 28 && pending.ops.is_empty()
+            assert sql.scalar<i64>(SCORE, [])? == 9
+            // Two individually eligible frames cannot exceed the byte cap
+            // together. Flush the first, then account for the second alone.
+            let padded = INCREASE.clone()
+            padded.push(std.text.repeat(" ", PENDING_BYTES / 2))
+            feed(listener, mut peers, mut poll, mut pending, 14, padded)?
+            let bytes = pending.bytes
+            assert bytes > PENDING_BYTES / 2 && bytes <= PENDING_BYTES
+            feed(listener, mut peers, mut poll, mut pending, 15, padded)?
+            assert pending.bytes == bytes && pending.ops.len() == 1
+            assert buffered(peers, 14)? == .Output(.Exec { changes: 1 })
+            flush_writes(mut peers, mut poll, mut pending)
+            assert pending.bytes == 0 && sql.scalar<i64>(SCORE, [])? == 11
+            assert GroupTrace.observed() == 28
+        }
+    }
+}
+
+test "an uncertain group is never retried and stale peers cannot receive or publish another token's write" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.SystemProcess, hemocortex.Open("uncertain-group.hcx") } {
+        let listener = std.sys.Net.listen(hc_client.wire.loopback(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let poll = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poll) }
+        let peers = Vec.new<Peer>()
+        defer drain(move peers, mut poll)
+        let pending = PendingWrites {}
+        sql.exec_script(INITIAL)?
+        provide { ObserveGroups(true) } {
+            for i in 1u64..3 { feed(listener, mut peers, mut poll, mut pending, i, INCREASE)? }
+            flush_writes(mut peers, mut poll, mut pending)
+            assert GroupTrace.observed() == 2 && sql.scalar<i64>(SCORE, [])? == 2
+            for i in 1u64..3 { assert buffered(peers, i)? == .Error(.Connection) }
+            for i in 3u64..6 { feed(listener, mut peers, mut poll, mut pending, i, INCREASE)? }
+            handle_peer(mut peers, mut poll, mut pending, read_event(3, true))
+            let late = peer_index(peers, .{ raw: 4 }) ?? fail sql.Error.Internal
+            peers[late].deadline = 0
+            flush_writes(mut peers, mut poll, mut pending)
+            assert GroupTrace.observed() == 2 && sql.scalar<i64>(SCORE, [])? == 3
+            assert peers.len() == 3 && buffered(peers, 5)? == .Output(.Exec { changes: 1 })
+        }
+        provide { SerialCommits } {
+            for i in 6u64..8 { feed(listener, mut peers, mut poll, mut pending, i, INCREASE)? }
+            flush_writes(mut peers, mut poll, mut pending)
+            assert sql.scalar<i64>(SCORE, [])? == 5
+            for i in 6u64..8 { assert buffered(peers, i)? == .Output(.Exec { changes: 1 }) }
+        }
+    }
+}

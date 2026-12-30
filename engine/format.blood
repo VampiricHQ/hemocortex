@@ -160,7 +160,9 @@ priv fn seal_recovery(fd: std.os.Fd, pos: Position, end: u64)
     std.sys.Fs.sync(fd, .Stable) ?? fail .Connection
 }
 
-priv fn append_commit(fd: std.os.Fd, pos: Position, payload: [u8])
+// Only the publication paths below may advance the on-disk boundary.
+// Writing a complete frame alone does not make it committed.
+priv fn append_frame(fd: std.os.Fd, pos: Position, payload: [u8])
     -> Position needs { std.sys.Fs } fails { sql.Error } {
     let size = payload.len()
     if size == 0 || size > MAX_BODY { fail .Usage }
@@ -170,8 +172,14 @@ priv fn append_commit(fd: std.os.Fd, pos: Position, payload: [u8])
     write_exact_at(fd, pos.offset, head.view_of())?
     write_exact_at(fd, pos.offset + PREFIX, payload)?
     write_exact_at(fd, pos.offset + PREFIX + size, tail.view_of())?
-    std.sys.Fs.sync(fd, .Stable) ?? fail .Connection
     advanced(pos, size, checksum)
+}
+
+priv fn append_commit(fd: std.os.Fd, pos: Position, payload: [u8])
+    -> Position needs { std.sys.Fs } fails { sql.Error } {
+    let next = append_frame(fd, pos, payload)?
+    std.sys.Fs.sync(fd, .Stable) ?? fail .Connection
+    next
 }
 
 // Both versions bind a durable boundary to the exact journal prefix.
@@ -252,9 +260,7 @@ priv fn committed_tip(path: str, size: u64) -> Position needs { std.sys.Fs } fai
     decode_tip(bytes.view_of(), size, .Legacy)?
 }
 
-priv fn durable_commit(fd: std.os.Fd, path: str, pos: Position, payload: [u8])
-    -> Position needs { std.sys.Fs } fails { sql.Error } {
-    let next = append_commit(fd, pos, payload)?
+priv fn publish_synced(path: str, pos: Position, next: Position) needs { std.sys.Fs } fails { sql.Error } {
     if pos.version == .Legacy {
         publish_tip(path, next)?
     } else {
@@ -262,5 +268,11 @@ priv fn durable_commit(fd: std.os.Fd, path: str, pos: Position, payload: [u8])
         std.sys.Fs.rename("$dir/${marker_name(pos)}", "$dir/${marker_name(next)}") ?? fail .Connection
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) ?? fail .Connection
     }
+}
+
+priv fn durable_commit(fd: std.os.Fd, path: str, pos: Position, payload: [u8])
+    -> Position needs { std.sys.Fs } fails { sql.Error } {
+    let next = append_commit(fd, pos, payload)?
+    publish_synced(path, pos, next)?
     next
 }

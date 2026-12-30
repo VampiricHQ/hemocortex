@@ -1,0 +1,196 @@
+namespace hemocortex
+
+priv fn grouped_exec(s: str) -> sql.BatchOp {
+    sql.BatchOp { kind: .Exec, sql: s.clone(), params: [] }
+}
+
+priv fn label_group() -> Vec<sql.BatchOp> {
+    [
+        grouped_exec("INSERT INTO labels(label,score) VALUES ('new',8)"),
+        grouped_exec("UPDATE labels SET score=score+5 WHERE id=2"),
+        grouped_exec("UPDATE labels SET score=score+5 WHERE id=1"),
+        grouped_exec("INSERT INTO labels(label,score) VALUES ('base',1) ON CONFLICT(label) DO NOTHING"),
+        grouped_exec("INSERT INTO labels(label,score) VALUES ('last',13)"),
+        grouped_exec("UPDATE labels SET score=score+18 WHERE id=2"),
+    ]
+}
+
+priv fn label_state() needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    let .Rows { rows } = sql.Db.run(.Auto, .Query,
+        "SELECT id,score FROM labels ORDER BY score,id", [], 0)? else { fail sql.Error.Internal }
+    assert rows.items == [.{ vals: [.Int(4),.Int(13)] }, .{ vals: [.Int(1),.Int(15)] },
+        .{ vals: [.Int(2),.Int(31)] }]
+    assert suffix_number(.Auto, "SELECT id FROM labels WHERE label='new'")? == 2
+}
+
+test "group commit exposes the serial identity, rank and conflict outcome and exactly the same journal" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        for version in [JournalVersion.Legacy, JournalVersion.Marker] {
+            let serial = tmp.join("serial-$version.hcx")?
+            let group = tmp.join("group-$version.hcx")?
+            let ops = label_group()
+            let expected = Vec.new<sql.BatchOut>()
+            for path in [serial.clone(), group.clone()] {
+                close_file(acquire(path, version)?)
+                provide { Open(path) } {
+                    suffix_seed()?
+                    if path == serial {
+                        for op in ops { expected.push(sql.Db.run(.Auto, op.kind, op.sql, op.params, 0)?) }
+                    } else {
+                        let .Some(actual) = CommitGroup.try_commit_group(ops)? else { fail sql.Error.Internal }
+                        assert actual == expected
+                    }
+                    label_state()?
+                }
+                provide { Open(path) } {
+                    label_state()?
+                    assert sql"INSERT INTO labels(label,score) VALUES ('next',-2)".exec()? == 1
+                    assert suffix_number(.Auto, "SELECT id FROM labels WHERE label='next'")? == 5
+                }
+            }
+            let bytes = std.sys.Fs.read(serial)?
+            assert bytes == std.sys.Fs.read(group)?
+            let tip = committed_tip(group, bytes.len())?
+            assert tip == committed_tip(serial, bytes.len())? && tip.sequence == 8
+        }
+    }
+}
+
+test "late group rejection undoes every edit before ordinary batch short circuit" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        {
+            provide { Open("reject.hcx") } {
+                suffix_seed()?
+                let ops = label_group()
+                ops.push(grouped_exec("INSERT INTO labels(label,score) VALUES ('base',99)"))
+                ops.push(grouped_exec("INSERT INTO labels(label,score) VALUES ('unreachable',99)"))
+                let before = std.sys.Fs.read("reject.hcx")?
+                assert CommitGroup.try_commit_group(ops)? is .None
+                assert std.sys.Fs.read("reject.hcx")? == before
+                assert suffix_number(.Auto, "SELECT COUNT(*) FROM labels")? == 1
+                assert suffix_number(.Auto, "SELECT id FROM labels WHERE score=10")? == 1
+                assert (try sql.Db.run_batch(.Auto, ops)) is .Err(.UniqueViolation)
+                label_state()?
+            }
+        }
+        std.sim.Disk.crash(7)
+        provide { Open("reject.hcx") } { label_state()? }
+    }
+}
+
+test "explicit batches retain rollback and active readers keep their original view" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        provide { Open("pinned-batch.hcx") } {
+            suffix_seed()?
+            let ops = label_group()
+            let writer = sql.Db.begin(.Immediate)?
+            assert CommitGroup.try_commit_group(ops)? is .None
+            let _ = sql.Db.run_batch(.In(writer), ops)?
+            assert suffix_number(.In(writer), "SELECT COUNT(*) FROM labels")? == 3
+            sql.Db.rollback(writer)?
+            let old = sql.Db.begin(.ReadOnly)?
+            assert CommitGroup.try_commit_group(ops)? is .None
+            let _ = sql.Db.run_batch(.Auto, ops)?
+            assert suffix_number(.In(old), "SELECT COUNT(*) FROM labels")? == 1
+            assert suffix_number(.In(old), "SELECT id FROM labels WHERE score=10")? == 1
+            sql.Db.commit(old)?
+            label_state()?
+        }
+    }
+}
+
+priv layer ShortGroup: std.sys.Fs needs { std.sys.Fs } {
+    let writes: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        // Frame one is complete. Only one byte of the next payload lands.
+        if writes.fetch_add(1, .SeqCst) == 4 { return std.sys.Fs.write_at(fd, at, bytes[0..1])? }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+priv fn fault_batch(db: Store, trace: std.sync.Atomic<u64>, fault: u64)
+    needs { std.sys.Fs } fails { sql.Error } {
+    provide { ObserveCommit(trace, fault) } {
+        if fault == 4 {
+            provide { ShortGroup } { let _ = db.run_batch(.Auto, label_group())? }
+        } else { let _ = db.run_batch(.Auto, label_group())? }
+    }
+}
+
+test "grouped short writes and sync failures poison the owner and never trigger automatic replay" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        for version in [JournalVersion.Legacy, JournalVersion.Marker] {
+            for fault in 0u64..5 {
+                let path = tmp.join("poison-$version-$fault.hcx")?
+                close_file(acquire(path, version)?)
+                provide { Open(path) } { suffix_seed()? }
+                let trace = std.sync.Atomic.new<u64>(0)
+                {
+                    let db = Store.open(path)?
+                    defer Store.close(move db)
+                    let outcome = try fault_batch(db, trace, fault)
+                    if fault == 0 {
+                        assert outcome is .Ok(_)
+                        assert trace.load(.SeqCst) == (if version == .Legacy { 1123u64 } else { 123u64 })
+                    } else {
+                        assert outcome is .Err(.Connection)
+                        assert (try db.begin(.ReadOnly)) is .Err(.Connection)
+                        assert (try db.run_batch(.Auto, label_group())) is .Err(.Connection)
+                    }
+                }
+                // On the still-running kernel a completed rename remains
+                // visible even when the directory sync failed.
+                for _ in 0u64..2 {
+                    provide { Open(path) } {
+                        if fault == 0 || fault == 3 { label_state()? }
+                        else {
+                            assert suffix_number(.Auto, "SELECT COUNT(*) FROM labels")? == 1
+                            assert suffix_number(.Auto, "SELECT id FROM labels WHERE score=10")? == 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "small inserts with large schema defaults decline before staging and still execute serially" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, Open("defaults.hcx") } {
+        let literal = std.text.repeat("x", GROUP_BYTES)
+        sql.exec_script("CREATE TABLE big(id INT PRIMARY KEY,note TEXT DEFAULT '$literal');INSERT INTO big VALUES(1,NULL)")?
+        let ops = [grouped_exec("INSERT INTO big VALUES(2,NULL)"), grouped_exec("INSERT INTO big VALUES(3,NULL)")]
+        assert CommitGroup.try_commit_group(ops)? is .None
+        assert suffix_number(.Auto, "SELECT COUNT(*) FROM big")? == 1
+        assert sql.Db.run_batch(.Auto, ops)?.len() == 2
+        assert suffix_number(.Auto, "SELECT COUNT(*) FROM big")? == 3
+    }
+}
+
+test "over-limit groups decline cleanly and the embedded batch handles boundaries and reads" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        provide { Open("limits.hcx") } {
+            suffix_seed()?
+            let ops = Vec.new<sql.BatchOp>()
+            for _ in 0u64..9 { ops.push(grouped_exec("UPDATE labels SET score=score+1 WHERE id=1")) }
+            assert CommitGroup.try_commit_group(ops)? is .None
+            assert CommitGroup.try_commit_group(ops[0..1])? is .None
+            let large = grouped_exec("INSERT INTO labels(label,score) VALUES (?,0)")
+            large.params.push(.Text(std.text.repeat("x", GROUP_BYTES)))
+            assert CommitGroup.try_commit_group([ops[0].clone(), move large])? is .None
+            assert suffix_number(.Auto, "SELECT score FROM labels WHERE id=1")? == 10
+            ops.push(.{ kind: .Query, sql: "SELECT score FROM labels WHERE id=1", params: [] })
+            ops.push(grouped_exec("UPDATE labels SET score=score+1 WHERE id=1"))
+            assert CommitGroup.try_commit_group(ops[8..11])? is .None
+            let out = sql.Db.run_batch(.Auto, ops)?
+            assert out.len() == 11
+            let .Rows { rows } = out[9] else { fail sql.Error.Internal }
+            assert rows.items == [.{ vals: [.Int(19)] }]
+            assert suffix_number(.Auto, "SELECT score FROM labels WHERE id=1")? == 20
+        }
+    }
+}

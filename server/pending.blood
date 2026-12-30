@@ -1,0 +1,124 @@
+namespace hc_server
+
+priv const PENDING_BYTES: u64 = 256 * 1024
+
+// Only fully decoded commands from this poll turn can share a flush.
+// Keep tokens, not vector offsets. A disconnect can move another peer.
+priv struct PendingWrites {
+    tokens: Vec<std.sys.Token> = []
+    ops: Vec<sql.BatchOp> = []
+    bytes: u64 = 0
+}
+
+priv fn peer_index(peers: [Peer], token: std.sys.Token) -> Option<u64> {
+    for i in 0u64..peers.len() {
+        if peers[i].token == token { return .Some(i) }
+    }
+    .None
+}
+
+priv fn remove_peer(mut peers: Vec<Peer>, mut poll: std.sys.Poller, token: std.sys.Token)
+    needs { std.sys.Net, std.sys.Poll, sql.Db } {
+    let .Some(i) = peer_index(peers, token) else { return }
+    if (try peers.swap_remove(i)) is .Ok(peer) { disconnect(move peer, mut poll) }
+}
+
+priv fn respond(mut peers: Vec<Peer>, mut poll: std.sys.Poller, i: u64, reply: hc_client.wire.Reply)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, sql.Db } {
+    let id = peers[i].next - 1
+    if (try queue(mut peers[i], mut poll, id, reply)) is .Err(_) {
+        let token = peers[i].token
+        remove_peer(mut peers, mut poll, token)
+    }
+}
+
+priv fn try_writes(peers: [Peer], pending: PendingWrites)
+    -> Option<Vec<sql.BatchOut>> needs { std.sys.Clock, hemocortex.CommitGroup } fails { sql.Error } {
+    if pending.ops.len() < 2 { return .None }
+    let now = std.sys.Clock.now()
+    for token in pending.tokens {
+        let i = peer_index(peers, token) ?? return .None
+        if expired(peers[i], now) { return .None }
+    }
+    let results = hemocortex.CommitGroup.try_commit_group(pending.ops)? ?? return .None
+    // A malformed result may still follow a durable write. Never replay it.
+    if results.len() != pending.ops.len() || results.any(|out: sql.BatchOut| !(out is .Exec { .. })) {
+        fail .Connection
+    }
+    .Some(move results)
+}
+
+priv fn flush_writes(mut peers: Vec<Peer>, mut poll: std.sys.Poller, mut pending: PendingWrites)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, sql.Db, hemocortex.CommitGroup } {
+    if pending.ops.is_empty() { return }
+    let outcome = try try_writes(peers, pending)
+    for k in 0u64..pending.tokens.len() {
+        let token = pending.tokens[k]
+        let i = peer_index(peers, token) ?? continue
+        let reply: hc_client.wire.Reply = match outcome {
+            .Ok(.Some(outputs)) => .Output(outputs[k].clone()),
+            .Err(_) => .Error(.Connection),
+            .Ok(.None) => {
+                // Only None guarantees that no publication was attempted.
+                if expired(peers[i], std.sys.Clock.now()) {
+                    remove_peer(mut peers, mut poll, token)
+                    continue
+                }
+                let op = pending.ops[k]
+                try { hc_client.wire.Reply.Output(peers[i].state.session.run(.Auto, .Exec, op.sql, op.params)?) }
+                    catch { e => .Error(e) }
+            },
+        }
+        respond(mut peers, mut poll, i, reply)
+    }
+    pending.ops.truncate(0)
+    pending.tokens.truncate(0)
+    pending.bytes = 0
+}
+
+priv fn handle_peer(mut peers: Vec<Peer>, mut poll: std.sys.Poller, mut pending: PendingWrites,
+    event: std.sys.PollEvent, can_group: bool = true)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, sql.Db, hemocortex.CommitGroup } {
+    let token = event.token
+    let i = peer_index(peers, token) ?? return
+    // Some pollers report separate read and write events for one token.
+    // A queued peer already consumed its frame and cannot send another yet.
+    if pending.tokens.contains(token) {
+        if event.error { remove_peer(mut peers, mut poll, token) }
+        return
+    }
+    let command = match try pump(mut peers[i], mut poll, event) {
+        .Ok(.None) => return,
+        .Ok(.Some(cmd)) => move cmd,
+        .Err(_) => {
+            // Preserve ordering with rollback of a disconnected writer.
+            flush_writes(mut peers, mut poll, mut pending)
+            remove_peer(mut peers, mut poll, token)
+            return
+        },
+    }
+    // A single ready event cannot share a publication. Dispatch it directly
+    // without allocating queues or validating its session twice.
+    let bytes = peers[i].buffer.len()
+    let eligible = can_group && bytes <= PENDING_BYTES && command is .Run { tx: .Auto, kind: .Exec, .. } &&
+        (try peers[i].state.session.validate_run(.Auto, .Exec)) is .Ok(_)
+    match move command {
+        .Run { statement, params, .. } if eligible => {
+            if pending.bytes + bytes > PENDING_BYTES { flush_writes(mut peers, mut poll, mut pending) }
+            pending.bytes += bytes
+            pending.tokens.push(token)
+            pending.ops.push(sql.BatchOp { kind: .Exec, sql: move statement, params })
+            if pending.ops.len() == 8 { flush_writes(mut peers, mut poll, mut pending) }
+        },
+        other => {
+            flush_writes(mut peers, mut poll, mut pending)
+            let at = peer_index(peers, token) ?? return
+            if expired(peers[at], std.sys.Clock.now()) {
+                remove_peer(mut peers, mut poll, token)
+                return
+            }
+            let reply: hc_client.wire.Reply = try { dispatch(mut peers[at].state, other)? } catch { e => .Error(e) }
+            respond(mut peers, mut poll, at, reply)
+        },
+    }
+}

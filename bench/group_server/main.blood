@@ -1,0 +1,86 @@
+namespace hc_group_server
+
+priv fn ready(mut child: std.sys.IoChild) -> u16 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail std.sys.io(.TimedOut, "server readiness") }
+        let n = child.read_stdout_within(mut data, deadline - now)?
+        if n == 0 || data.len() > 512 { fail std.sys.io(.Invalid, "server readiness") }
+        if data.byte(data.len() - 1) == 10 { break }
+    }
+    let line = data.to_str() ?? fail std.sys.io(.Invalid, "server greeting")
+    let parts = std.text.split(line.trim(), " ")
+    if parts.len() != 4 || parts[0] != "READY" || parts[2] != "0.0.1" || parts[3] != "${child.pid()}" {
+        fail std.sys.io(.Invalid, "server identity")
+    }
+    let endpoint = std.text.split(parts[1], ":")
+    if endpoint.len() != 2 || endpoint[0] != "127.0.0.1" { fail std.sys.io(.Invalid, "listener") }
+    std.num.parse_u16(endpoint[1]) ?? fail std.sys.io(.Invalid, "port")
+}
+
+priv fn seed(port: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let conn = hc_client.Connection.open(port)?
+    defer hc_client.Connection.close(move conn)
+    conn.exec_script("CREATE TABLE stories (id BIGINT PRIMARY KEY, score BIGINT NOT NULL)")?
+    for n in 0u64..(ROWS / 128) {
+        let text = "INSERT INTO stories VALUES "
+        for i in 0u64..128 {
+            if i != 0 { text.push(",") }
+            text.push("(${n*128+i},0)")
+        }
+        if conn.run(.Auto, .Exec, text, [])? != (.Exec { changes: 128 }) { fail .Decode }
+    }
+}
+
+priv fn audit(out: sql.BatchOut, expected: [i64]) fails { sql.Error } {
+    let .Rows { rows } = out else { fail sql.Error.Decode }
+    if rows.columns != ["id","score"] || rows.items.len() != expected.len() { fail .Decode }
+    for id in 0u64..expected.len() {
+        if rows.items[id].vals != [.Int(id.to_i64()), .Int(expected[id])] { fail .Decode }
+    }
+}
+
+priv fn owner(exe: str, path: str, mut scores: Vec<i64>, restart: bool) -> str
+    needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    let cmd = std.sys.command(exe)
+    cmd.args = [path.clone(), "0"]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    defer child.abort()
+    let port = ready(mut child)?
+    if port == 0 { fail sql.Error.Connection }
+    if restart {
+        let conn = hc_client.Connection.open_read_only(port)?
+        defer hc_client.Connection.close(move conn)
+        let out = conn.run(.Auto, .Query, "SELECT id,score FROM stories ORDER BY id", [])?
+        audit(out, scores)?
+    }
+    if !restart {
+        seed(port)?
+        let csv = exercise(port, child.pid(), mut scores)?
+        std.sys.Process.kill(child.pid().to_u64(), std.sys.SIGKILL) ?? fail sql.Error.Connection
+        if !(child.wait_within(5_000_000_000)? is .Some(.Signal { number: 9 })) { fail sql.Error.Connection }
+        return move csv
+    }
+    std.sys.Process.kill(child.pid().to_u64(), std.os.SIGTERM) ?? fail sql.Error.Connection
+    if child.wait_within(5_000_000_000)? != .Some(.Code(0)) { fail sql.Error.Connection }
+    ""
+}
+
+// Never open an existing database. Withhold the entire report until every
+// acknowledgement has been checked against the restarted server's state.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll,
+    std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() != 2 || !args[0].starts_with("/") || !args[1].starts_with("/") ||
+       std.sys.Fs.exists(args[1])? || std.sys.Fs.exists("${args[1]}.head")? {
+        std.sys.Stdio.eprintln("usage: hc_group_server /absolute/hc_server /absolute/new.hcx")
+        return 2
+    }
+    let scores = Vec.filled<i64>(ROWS, 0)
+    let csv = owner(args[0], args[1], mut scores, false)?
+    let _ = owner(args[0], args[1], mut scores, true)?
+    std.sys.Stdio.write_out(csv)?
+    0
+}

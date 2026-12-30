@@ -36,17 +36,27 @@ priv fn expired(peer: Peer, now: u64) -> bool {
 }
 
 priv fn pump(mut peer: Peer, mut poll: std.sys.Poller, event: std.sys.PollEvent)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, sql.Db } fails { sql.Error } {
+    -> Option<hc_client.wire.Command> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
     if event.error || expired(peer, std.sys.Clock.now()) { fail .Connection }
-    if peer.sending { write_frame(mut peer, mut poll)? }
-    else { read_frame(mut peer, mut poll)? }
+    if peer.sending { write_frame(mut peer, mut poll)?; return .None }
+    read_frame(mut peer, mut poll)?
 }
 
-/// Serve one already recovered, exclusively owned database. The listener
-/// multiplexes bounded sessions. Engine calls themselves run serially.
+// Custom and page providers keep the ordinary one-call-per-request path.
+priv layer SerialCommits: hemocortex.CommitGroup {
+    fn try_commit_group(_ops: [sql.BatchOp]) -> Option<Vec<sql.BatchOut>> fails { sql.Error } { .None }
+}
+
+/// Serve one already recovered, exclusively owned database.
 pub fn serve(port: u16)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio, sql.Db }
     fails { std.sys.IoError } {
+    provide { SerialCommits } { serve_loop(port)? }
+}
+
+priv fn serve_loop(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio,
+            sql.Db, hemocortex.CommitGroup } fails { std.sys.IoError } {
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { let _ = try std.sys.Signals.close(move signals) }
     let listener = std.sys.Net.listen(hc_client.wire.loopback(port), .{})?
@@ -64,20 +74,16 @@ pub fn serve(port: u16)
     loop {
         if std.sys.Signals.try_recv(signals)? is .Some(_) { flush_replies(mut peers, mut poll); return }
         let _ = std.sys.Poll.wait(mut poll, mut events, .Some(100_000_000))?
+        let pending = PendingWrites {}
         for event in events {
             if event.token.raw == 0 {
                 admit(listener, mut peers, mut poll, .{ raw: next })?
                 next += 1
                 continue
             }
-            for i in 0u64..peers.len() {
-                if peers[i].token != event.token { continue }
-                if (try pump(mut peers[i], mut poll, event)) is .Err(_) {
-                    if (try peers.swap_remove(i)) is .Ok(peer) { disconnect(move peer, mut poll) }
-                }
-                break
-            }
+            handle_peer(mut peers, mut poll, mut pending, event, events.len() > 1)
         }
+        flush_writes(mut peers, mut poll, mut pending)
         let now = std.sys.Clock.now()
         let i = peers.len()
         while i > 0 {

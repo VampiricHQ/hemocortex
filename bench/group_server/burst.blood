@@ -1,0 +1,146 @@
+namespace hc_group_server
+
+priv const WIDTH: u64 = 8
+priv const ROUNDS: u64 = 128
+priv const ROWS: u64 = WIDTH * ROUNDS
+priv const SQL: str = "UPDATE stories SET score=score+? WHERE id=?"
+
+priv struct Request {
+    number: u64
+    bytes: std.bytes.Bytes
+    sent: u64 = 0
+    done: u64 = 0
+    goal: u64 = hc_client.wire.HEADER
+    response: std.bytes.Bytes
+}
+
+priv fn request(number: u64, move bytes: std.bytes.Bytes) -> Request {
+    Request { number, bytes: move bytes, response: std.bytes.Bytes.new() }
+}
+
+priv fn send_frame(fd: std.os.Fd, bytes: std.bytes.Bytes, deadline: u64)
+    needs { std.sys.Net, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    let n = 0u64
+    while n < bytes.len() {
+        if std.sys.Clock.now() >= deadline { fail sql.Error.Timeout }
+        // One small frame per idle socket. Abort a blocked trial without
+        // replaying any request or waiting to form a larger group.
+        let sent = std.sys.Net.send_from(fd, bytes, n)?
+        if sent == 0 { fail sql.Error.Connection }
+        n += sent
+    }
+}
+
+priv fn receive(fd: std.os.Fd, mut req: Request, pid: u32)
+    -> bool needs { std.sys.Net, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    loop {
+        let left = req.goal - req.response.len()
+        match try std.sys.Net.recv_upto(fd, mut req.response, left) {
+            .Ok(0) => fail sql.Error.Connection,
+            .Ok(_) => {},
+            .Err(e) if e.kind is .WouldBlock => return false,
+            .Err(e) => fail e,
+        }
+        if req.response.len() < req.goal { continue }
+        if req.goal == hc_client.wire.HEADER {
+            req.goal = hc_client.wire.frame_size(req.response)?
+            continue
+        }
+        match hc_client.wire.decode_reply(req.response, req.number)? {
+            .Hello { version, pid: id } if req.number == 1 && pid == id && version == "0.0.1" => {},
+            .Output(.Exec { changes: 1 }) if req.number > 1 => {},
+            .Error(e) => fail e,
+            _ => fail sql.Error.Decode
+        }
+        req.done = std.sys.Clock.now()
+        return true
+    }
+}
+
+// One poller across all bursts. Complete requests in observed readiness order,
+// never waiting for a specific client ahead of another ready response.
+priv fn exchange(fds: [std.os.Fd], mut poll: std.sys.Poller, mut batch: Vec<Request>, pid: u32)
+    -> (u64, u64, u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    let events = Vec.with_capacity<std.sys.PollEvent>(WIDTH)
+    let pending = batch.len()
+    let start = std.sys.Clock.now()
+    let deadline = start + 5_000_000_000
+    for slot in 0u64..batch.len() {
+        batch[slot].sent = std.sys.Clock.now()
+        send_frame(fds[slot], batch[slot].bytes, deadline)?
+    }
+    let flushed = std.sys.Clock.now()
+    let finish = 0u64
+    while pending > 0 {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail sql.Error.Timeout }
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(deadline - now))?
+        for event in events {
+            let slot = event.token.raw
+            if event.error || event.hangup || slot >= batch.len() || batch[slot].done != 0 {
+                fail sql.Error.Connection
+            }
+            if event.readable && receive(fds[slot], mut batch[slot], pid)? {
+                pending -= 1
+                finish = batch[slot].done
+            }
+        }
+    }
+    (start, flushed, finish)
+}
+
+// The burst writes every row exactly once over all 128 rounds. The control
+// increments a disjoint field of the same score on 128 distinct rows.
+priv fn target(round: u64, width: u64, slot: u64) -> (u64, i64) {
+    let ordinal = if width == 1 { round * WIDTH + 9 } else { round * WIDTH + slot }
+    let amount = if width == 1 { (round + 1) * 1_048_576 } else { ordinal + 1 }
+    ((ordinal * 431) % ROWS, amount.to_i64())
+}
+
+priv fn measure(fds: [std.os.Fd], mut poll: std.sys.Poller, pid: u32, round: u64, width: u64,
+    mut numbers: Vec<u64>, mut scores: Vec<i64>, mut csv: str)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    let batch = Vec.with_capacity<Request>(width)
+    for slot in 0u64..width {
+        let (id, amount) = target(round, width, slot)
+        numbers[slot] += 1
+        let frame = hc_client.wire.run_frame(numbers[slot], .Auto, .Exec, SQL, [.Int(amount), .Int(id.to_i64())])?
+        batch.push(request(numbers[slot], move frame))
+    }
+    let (start, flushed, finish) = exchange(fds, mut poll, mut batch, pid)?
+    for slot in 0u64..width {
+        let (id, amount) = target(round, width, slot)
+        scores[id] += amount
+        let req = batch[slot]
+        if req.sent < start || req.sent > flushed || req.done < flushed || req.done > finish ||
+            req.done <= req.sent { fail sql.Error.Internal }
+        csv.push("$round,$width,$slot,${req.number},$id,${req.sent-start},${flushed-start},")
+        csv.push("${req.done-req.sent},${finish-start}\n")
+    }
+}
+
+priv fn exercise(port: u16, pid: u32, mut scores: Vec<i64>) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    let fds = Vec.new_linear<std.os.Fd>()
+    defer { for fd in move fds { std.sys.Net.close_quiet(move fd) } }
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    let hello = Vec.new<Request>()
+    for i in 0u64..WIDTH {
+        let fd = std.sys.Net.connect(hc_client.wire.loopback(port), .Some(.{sec: 3, nsec: 0}))?
+        fds.push_linear(move fd)
+        std.sys.Net.set_nonblocking(fds[i], true)?
+        std.sys.Poll.register_fd(mut poll, fds[i].borrow(), .{raw: i}, std.sys.Interest.of(.Readable))?
+        hello.push(request(1, hc_client.wire.request(1, .Hello)?))
+    }
+    let _ = exchange(fds, mut poll, mut hello, pid)?
+    let numbers = Vec.filled<u64>(WIDTH, 1)
+    let csv = "round,width,slot,request_id,row_id,send_offset_ns,all_sent_ns,response_ns,burst_ns\n"
+    for round in 0u64..ROUNDS {
+        let first = if round % 2 == 0 { 1u64 } else { WIDTH }
+        for width in [first, WIDTH + 1 - first] {
+            measure(fds, mut poll, pid, round, width, mut numbers, mut scores, mut csv)?
+        }
+    }
+    move csv
+}

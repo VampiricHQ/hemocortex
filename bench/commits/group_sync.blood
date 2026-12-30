@@ -1,0 +1,100 @@
+namespace hc_commits
+
+// Keep wall time, both flush intervals and both counts from the same
+// request. The provider forwards every operation to the real filesystem.
+priv shareable service FlushMeter {
+    fn reset()
+    fn sample(directory: bool, ns: u64)
+    fn read() -> (u64, u64, u64, u64)
+}
+
+priv layer Meter: FlushMeter {
+    let files: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let dirs: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let wal: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let directory: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn reset() {
+        files.store(0, .SeqCst)
+        dirs.store(0, .SeqCst)
+        wal.store(0, .SeqCst)
+        directory.store(0, .SeqCst)
+    }
+    fn sample(dir: bool, ns: u64) {
+        if dir {
+            let _ = dirs.fetch_add(1, .SeqCst)
+            let _ = directory.fetch_add(ns, .SeqCst)
+        } else {
+            let _ = files.fetch_add(1, .SeqCst)
+            let _ = wal.fetch_add(ns, .SeqCst)
+        }
+    }
+    fn read() -> (u64, u64, u64, u64) {
+        (files.load(.SeqCst), dirs.load(.SeqCst), wal.load(.SeqCst), directory.load(.SeqCst))
+    }
+}
+
+priv layer FlushProfile: std.sys.Fs needs { std.sys.Fs, std.sys.Clock, FlushMeter } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if !(how is .Stable) { fail std.sys.io(.Invalid, "stable sync") }
+        let start = std.sys.Clock.now()
+        std.sys.Fs.sync(fd, how)?
+        FlushMeter.sample(false, std.sys.Clock.now() - start)
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        let start = std.sys.Clock.now()
+        std.sys.Fs.sync_dir_os(dir)?
+        FlushMeter.sample(true, std.sys.Clock.now() - start)
+    }
+    ..
+}
+
+priv fn group_trial(path: str, grouped: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let csv = "round,width,elapsed_ns,stable_count,dir_count,stable_ns,dir_ns,other_ns\n"
+    let scores = Vec.filled<i64>(1024, 0)
+    let seq = 0u64
+    provide { Meter, FlushProfile, hemocortex.Open(path) } {
+        seed()?
+        sql.exec_script("CREATE INDEX leaders ON stories(score,id)")?
+        for id in 0u64..1024 { scores[id] = 3 * id.to_i64() }
+        let widths = [1u64, 2u64, 4u64, 8u64]
+        for round in 0u64..128 {
+            for index in 0u64..4 {
+                let width = widths[(round + index) % 4]
+                let ops = Vec.new<sql.BatchOp>()
+                for _ in 0u64..width {
+                    let id = seq * 431 % 1024
+                    let score = 50_000 + seq.to_i64()
+                    scores[id] = score
+                    ops.push(.{ kind: .Exec, sql: "UPDATE stories SET score=? WHERE id=?",
+                        params: [.Int(score), .Int(id.to_i64())] })
+                    seq += 1
+                }
+                FlushMeter.reset()
+                let start = std.sys.Clock.now()
+                let out = sql.Db.run_batch(.Auto, ops)?
+                let elapsed = std.sys.Clock.now() - start
+                let (files, dirs, wal, directory) = FlushMeter.read()
+                let expected = if grouped { 1u64 } else { width }
+                if out.len() != width || files != expected || dirs != expected ||
+                   wal == 0 || directory == 0 || wal+directory > elapsed { fail sql.Error.Internal }
+                for result in out {
+                    if !(result is .Exec { changes: 1 }) { fail .Internal }
+                }
+                csv.push("$round,$width,$elapsed,$files,$dirs,$wal,$directory,${elapsed-wal-directory}\n")
+            }
+        }
+        if sql"SELECT COUNT(*) FROM stories".scalar<i64>()? != 1024 { fail .Decode }
+        for i in 0u64..1024 {
+            let score = scores[i]
+            if sql"SELECT id FROM stories WHERE score=$score".scalar<i64>()? != i.to_i64() { fail .Decode }
+        }
+    }
+    provide { hemocortex.Open(path) } {
+        if sql"SELECT COUNT(*) FROM stories".scalar<i64>()? != 1024 { fail .Decode }
+        for id in 0i64..1024 {
+            if sql"SELECT score FROM stories WHERE id=$id".scalar<i64>()? != scores[id.to_u64()] { fail .Decode }
+        }
+    }
+    std.sys.Stdio.write_out(csv)?
+}

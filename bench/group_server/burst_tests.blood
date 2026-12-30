@@ -1,0 +1,48 @@
+namespace hc_group_server
+
+test "eight-way updates cover every row once and each control has a distinct target" {
+    let burst = Set.new<u64>()
+    let control = Set.new<u64>()
+    let scores = Vec.filled<i64>(ROWS, 0)
+    for round in 0u64..ROUNDS {
+        let (id, amount) = target(round, 1, 0)
+        assert id < ROWS && control.insert(id)
+        assert amount > 0 && amount % 1_048_576 == 0
+        scores[id] += amount
+        for slot in 0u64..WIDTH {
+            let (row, delta) = target(round, WIDTH, slot)
+            assert row < ROWS && row != id && burst.insert(row)
+            assert delta > 0 && delta < 1_048_576
+            scores[row] += delta
+        }
+    }
+    assert control.len() == ROUNDS && burst.len() == ROWS
+    for id in 0u64..ROWS {
+        assert scores[id] % 1_048_576 > 0
+        assert (scores[id] >= 1_048_576) == control.contains(id)
+    }
+}
+
+test "requests are separate autocommits and acknowledgements match connection-local IDs" {
+    let frame = hc_client.wire.run_frame(17, .Auto, .Exec, SQL, [.Int(123), .Int(4)])?
+    let .Run { tx: .Auto, kind: .Exec, statement, params } =
+        hc_client.wire.decode_request(frame, 17)? else { fail sql.Error.Decode }
+    assert statement == SQL && params == [.Int(123), .Int(4)]
+    let ack = hc_client.wire.reply(17, .Output(.Exec { changes: 1 }))?
+    assert hc_client.wire.decode_reply(ack, 17)? == .Output(.Exec { changes: 1 })
+    assert (try hc_client.wire.decode_reply(ack, 18)) == .Err(.Decode)
+}
+
+test "restart audit checks every ID and catches missing, reordered and duplicated changes" {
+    let row0 = sql.Record { vals: [.Int(0), .Int(10)] }
+    let row1 = sql.Record { vals: [.Int(1), .Int(78)] }
+    let out = sql.BatchOut.Rows { rows: .{ columns: ["id", "score"], items: [row0.clone(), row1.clone()] } }
+    audit(out, [10,78])?
+    assert (try audit(out, [10])) == .Err(.Decode)
+    assert (try audit(out, [10,78,0])) == .Err(.Decode)
+    assert (try audit(out, [10,39])) == .Err(.Decode)
+    assert (try audit(out, [78,10])) == .Err(.Decode)
+    assert (try audit(.Exec { changes: 2 }, [10,78])) == .Err(.Decode)
+    let swapped = sql.BatchOut.Rows { rows: .{ columns: ["id", "score"], items: [row1, row0] } }
+    assert (try audit(swapped, [78,10])) == .Err(.Decode)
+}

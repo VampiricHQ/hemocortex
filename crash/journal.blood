@@ -4,6 +4,8 @@ namespace hc_cut_child
 // write, after the syncs needed to open an existing database.
 priv layer JournalCuts(target: str): std.sys.Fs needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let writing: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let cut: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let synced: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
     fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
         if !writing.load(.SeqCst) {
             writing.store(true, .SeqCst)
@@ -13,13 +15,30 @@ priv layer JournalCuts(target: str): std.sys.Fs needs { std.sys.Fs, std.sys.Cloc
                 stop_at("partial", target)
                 return n
             }
+            // Cut by the physical HCX1 boundary even if a group arrives
+            // in a single write. The first complete frame is unpublished.
+            if target == "between" || target == "next-byte" {
+                if bytes.len() < 32 || bytes[0..4] != b"HCX1" { fail std.sys.io(.Invalid, target) }
+                let first_end = at + 32 + std.bytes.load_u64_le(bytes, 12) + 16
+                cut.store(if target == "between" { first_end } else { first_end + 1 }, .SeqCst)
+            }
+        }
+        let end = cut.load(.SeqCst)
+        if at < end && end - at <= bytes.len() {
+            let n = std.sys.Fs.write_at(fd, at, bytes[0..end - at])?
+            if at + n == end { stop_at(target, target) }
+            return n
         }
         std.sys.Fs.write_at(fd, at, bytes)?
     }
     fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
         if writing.load(.SeqCst) { stop_at("append", target) }
         std.sys.Fs.sync(fd, how)?
-        if writing.load(.SeqCst) { stop_at("sync", target) }
+        if writing.load(.SeqCst) {
+            if synced.load(.SeqCst) { stop_at("head-sync", target) }
+            else { stop_at("sync", target) }
+            synced.store(true, .SeqCst)
+        }
     }
     fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
         if writing.load(.SeqCst) { stop_at("rename", target) }
@@ -82,7 +101,8 @@ priv fn ranked_journal(op: str, path: str, target: str) -> u8
         return 0
     }
     let append = op == "journal-ranked-append"
-    if !append && op != "journal-ranked-update" { return 2 }
+    let group = op == "journal-ranked-group"
+    if !append && !group && op != "journal-ranked-update" { return 2 }
     if ranked_state(db, .Auto)? != "seed" { fail sql.Error.Decode }
     let one = sql.BatchOut.Exec { changes: 1 }
     let reader: Option<u64> = if append {
@@ -91,14 +111,24 @@ priv fn ranked_journal(op: str, path: str, target: str) -> u8
         if ranked_state(db, .In(old))? != "seed" || ranked_state(db, .Auto)? != "one" { fail sql.Error.Decode }
         .Some(old)
     } else { .None }
-    // Arm only around the target write. The first append is already
-    // durable and the same reader must stay pinned across both commits.
-    let statement = if append { "INSERT INTO stories VALUES (3,6,1)" } else { "UPDATE stories SET score=9 WHERE id=1" }
+    // Arm only around the target write. In the pinned case the first
+    // append is already durable. The group starts from the seed instead.
+    let insert = "INSERT INTO stories VALUES (3,6,1)"
     provide { JournalCuts(target) } {
-        if db.run(.Auto, .Exec, statement, [])? != one { fail sql.Error.Internal }
+        if group {
+            let ops: Vec<sql.BatchOp> = [
+                .{ kind: .Exec, sql: "INSERT INTO stories VALUES (0,9,1)", params: [] },
+                .{ kind: .Exec, sql: insert, params: [] },
+            ]
+            let .Some(replies) = db.try_commit_group(ops)? else { fail sql.Error.Internal }
+            if replies != [one.clone(), one.clone()] { fail sql.Error.Internal }
+        } else {
+            let statement = if append { insert } else { "UPDATE stories SET score=9 WHERE id=1" }
+            if db.run(.Auto, .Exec, statement, [])? != one { fail sql.Error.Internal }
+        }
     }
     if reader is .Some(old) && ranked_state(db, .In(old))? != "seed" { fail sql.Error.Decode }
-    let expected = if append { "both" } else { "moved" }
+    let expected = if append || group { "both" } else { "moved" }
     if ranked_state(db, .Auto)? != expected { fail sql.Error.Decode }
     std.sys.Stdio.write_out("ACK 2\n")?
     stop_at("reply", target)

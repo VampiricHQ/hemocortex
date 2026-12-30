@@ -1,0 +1,138 @@
+namespace hc_commits
+
+priv const SYNC_PIN: str = "2b2dbade1875706c187b29a86746ba84b436399a0df6a5a5e41325386980e0b5"
+
+priv fn sample_numbers(line: str, count: u64) -> Vec<u64> fails { sql.Error } {
+    let cells = line.split(",")
+    if cells.len() != count { fail .Decode }
+    let numbers = Vec.new<u64>()
+    for cell in cells {
+        let n = std.num.parse_u64(cell) ?? fail sql.Error.Decode
+        if "$n" != cell || n > 60_000_000_000 { fail .Decode }
+        numbers.push(n)
+    }
+    move numbers
+}
+
+priv fn verify_embedded(raw: str, grouped: bool, mut values: Vec<Vec<u64>>) fails { sql.Error } {
+    let lines = raw.split("\n")
+    if lines.len() != 514 || !lines[513].is_empty() ||
+        lines[0] != "round,width,elapsed_ns,stable_count,dir_count,stable_ns,dir_ns,other_ns" { fail .Decode }
+    for k in 0u64..512 {
+        let cells = sample_numbers(lines[k+1], 8)?
+        let idx = (k/4 + k%4) % 4
+        let width = [1u64,2u64,4u64,8u64][idx]
+        let count = if grouped { 1u64 } else { width }
+        let syncs = cells[5] + cells[6]
+        if cells[0] != k/4 || cells[1] != width || cells[3] != count || cells[4] != count ||
+            cells[5] == 0 || cells[6] == 0 || cells[2] != syncs + cells[7] { fail .Decode }
+        values[3*idx].push(cells[2])
+        values[3*idx+1].push(syncs)
+        values[3*idx+2].push(cells[7])
+    }
+}
+
+priv fn verify_loopback(raw: str, mut values: Vec<Vec<u64>>) fails { sql.Error } {
+    let lines = raw.split("\n")
+    if lines.len() != 1154 || !lines[1153].is_empty() ||
+        lines[0] != "round,width,slot,request_id,row_id,send_offset_ns,all_sent_ns,response_ns,burst_ns" {
+        fail .Decode
+    }
+    let ids = Vec.filled<u64>(8, 1)
+    let k = 1u64
+    for round in 0u64..128 {
+        for j in 0u64..2 {
+            let single = round%2 == j
+            let width = if single { 1u64 } else { 8u64 }
+            let index = if single { 0u64 } else { 2u64 }
+            let elapsed = 0u64
+            let sent = 0u64
+            let last = 0u64
+            let latest = 0u64
+            for slot in 0u64..width {
+                let cells = sample_numbers(lines[k], 9)?
+                k += 1
+                ids[slot] += 1
+                let ordinal = round*8 + if single { 9u64 } else { slot }
+                if slot == 0 { elapsed = cells[8]; sent = cells[6] }
+                let done = cells[5] + cells[7]
+                if cells[0] != round || cells[1] != width || cells[2] != slot || cells[3] != ids[slot] ||
+                    cells[4] != (ordinal*431)%1024 || cells[5] < last || cells[5] > sent ||
+                    cells[6] != sent || cells[7] == 0 || done < sent || cells[8] != elapsed { fail .Decode }
+                last = cells[5]
+                latest = std.num.max(latest, done)
+                values[index+1].push(cells[7])
+            }
+            if latest != elapsed { fail .Decode }
+            values[index].push(elapsed)
+        }
+    }
+}
+
+priv fn sync_statistics(mut csv: str, mode: str, build: str, round: u64, data: [Vec<u64>]) {
+    for i in 0u64..data.len() {
+        let values = data[i].clone()
+        let n = values.len()
+        let width = if mode == "embedded" { [1u64,2u64,4u64,8u64][i/3] }
+            else if i < 2 { 1u64 } else { 8u64 }
+        let phase = if mode == "embedded" { ["batch","syncs","other"][i%3] }
+            else if i%2 == 0 { "burst" } else { "reply" }
+        let sum = 0u64
+        let slow = 0u64
+        for v in values {
+            sum += v
+            if v > 10_000_000 { slow += 1 }
+        }
+        values.sort()
+        csv.push("$mode,$build,$round,$width,$phase,$n,$sum,")
+        for p in [50u64,95u64,99u64,100u64] { csv.push("${values[(n*p-1)/100]},") }
+        csv.push("$slow\n")
+    }
+}
+
+priv fn sync_report(dir: str, pin: str, pilot: bool = false) -> str needs { std.sys.Fs } fails { sql.Error } {
+    let csv = "mode,build,pair,width,phase,samples,sum_ns,p50_ns,p95_ns,p99_ns,max_ns,over_10ms\n"
+    let manifest = ""
+    let seen = Set.new<str>()
+    let root = if pilot { "$dir/pilot" } else { dir.clone() }
+    for mode in ["embedded","server"] {
+        let phases = if mode == "embedded" { 12u64 } else { 4u64 }
+        let totals = Vec.new<Vec<Vec<u64>>>()
+        for _ in 0u64..2 { totals.push(Vec.filled<Vec<u64>>(phases, [])) }
+        for round in 1u64..7 {
+            for (index, build) in [(0u64,"after"),(1u64,"before")] {
+                let file = "$mode/$round-$build.csv"
+                let source = if mode == "server" { root } else { dir }
+                let raw = std.sys.Fs.read_text("$source/$file") ?? fail sql.Error.Decode
+                let hash = std.enc.hex_32(std.crypto.sha256(raw))
+                if !seen.insert(hash.clone()) { fail .Decode }
+                manifest.push("$hash  $file\n")
+                let samples = Vec.filled<Vec<u64>>(phases, [])
+                if mode == "embedded" { verify_embedded(raw, index == 0, mut samples)? }
+                else { verify_loopback(raw, mut samples)? }
+                sync_statistics(mut csv, mode, build, round, samples)
+                for i in 0u64..phases {
+                    totals[index][i].append_move(std.mem.take(mut samples[i]))
+                }
+            }
+        }
+        sync_statistics(mut csv, mode, "before", 0, totals[1])
+        sync_statistics(mut csv, mode, "after", 0, totals[0])
+    }
+    if std.enc.hex_32(std.crypto.sha256(manifest)) != pin ||
+       (std.sys.Fs.read_text("$root/SHA256SUMS") ?? "") != manifest { fail .Decode }
+    move csv
+}
+
+test "recheck every embedded sync count and every loopback reply before ranking" {
+    provide { std.sys.SystemFs } {
+        let dir = for base in [".","..","../.."] {
+            if std.sys.Fs.exists("$base/bench/commits/sync/SHA256SUMS")? {
+                break "$base/bench/commits/sync"
+            }
+        } else { fail sql.Error.Decode }
+        assert sync_report(dir, SYNC_PIN)? == std.sys.Fs.read_text("$dir/summary.csv")?
+        let pilot = "710a45e0ad1e8c0fd992d779a2ff2163f334609bd1114d1ff7db69ee6ac1e2cd"
+        assert sync_report(dir, pilot, true)? == std.sys.Fs.read_text("$dir/pilot/summary.csv")?
+    }
+}

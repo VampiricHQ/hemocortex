@@ -1,0 +1,74 @@
+namespace hemocortex
+
+priv const GROUP_CUT_PATH: str = "group-cut.hcx"
+
+// Three ordinary autocommits. Each one crosses the other story in the
+// ranking. The third must read the score produced by the first.
+priv fn commit_cut_group(store: Store) needs { std.sys.Fs } fails { sql.Error } {
+    let stmt = "UPDATE stories SET score=score+?, prior=score WHERE id=?"
+    let ops: Vec<sql.BatchOp> = [
+        .{ kind: .Exec, sql: stmt.clone(), params: [.Int(2),.Int(1)] },
+        .{ kind: .Exec, sql: stmt.clone(), params: [.Int(3),.Int(2)] },
+        .{ kind: .Exec, sql: stmt.clone(), params: [.Int(8),.Int(1)] },
+    ]
+    let .Some(out) = store.try_commit_group(ops)? else { fail sql.Error.Internal }
+    if out != [.Exec { changes: 1 }, .Exec { changes: 1 }, .Exec { changes: 1 }] { fail sql.Error.Internal }
+}
+
+priv fn seed_cut_group(version: JournalVersion) needs { std.sys.Fs } fails { sql.Error } {
+    close_file(acquire(GROUP_CUT_PATH, version)?)
+    let store = Store.open(GROUP_CUT_PATH)?
+    defer Store.close(move store)
+    seed_update(store, true)?
+}
+
+// Reject even a complete, well-formed first or second transaction when
+// the only valid publication boundaries are before and after the group.
+priv fn recovered_group(version: JournalVersion) -> u64 needs { std.sys.Fs } fails { sql.Error } {
+    let store = Store.open(GROUP_CUT_PATH)?
+    defer Store.close(move store)
+    let size = std.sys.Fs.size(store.fd) ?? fail sql.Error.Connection
+    let tip = committed_tip(GROUP_CUT_PATH, size)?
+    if tip.version != version || tip.offset != size || !valid_live_orders(store) { fail sql.Error.Decode }
+    let query = "SELECT id,score,prior FROM stories ORDER BY score DESC"
+    let .Rows { rows } = store.run(.Auto, .Query, query, [])? else { fail sql.Error.Internal }
+    if tip.sequence == 1 && rows.items == [
+        .{ vals: [.Int(2),.Int(6),.Null] }, .{ vals: [.Int(1),.Int(5),.Int(2)] },
+    ] { return 1 }
+    if tip.sequence == 4 && rows.items == [
+        .{ vals: [.Int(1),.Int(15),.Int(7)] }, .{ vals: [.Int(2),.Int(9),.Int(6)] },
+    ] { return 4 }
+    fail sql.Error.Decode
+}
+
+priv layer GroupCuts(version: JournalVersion): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    let ack: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn setup() fails { std.sys.IoError } {
+        ack.store(false, .SeqCst)
+        seed_cut_group(version) ?? fail cut_error()
+    }
+    fn run() fails { std.sys.IoError } {
+        let store = Store.open(GROUP_CUT_PATH) ?? fail cut_error()
+        defer Store.close(move store)
+        commit_cut_group(store) ?? fail cut_error()
+        ack.store(true, .SeqCst)
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let first = recovered_group(version) ?? return false
+        if ack.load(.SeqCst) && first != 4 { return false }
+        (recovered_group(version) ?? return false) == first
+    }
+}
+
+test "grouped ranked updates survive simulated loss at each write and publication edge" {
+    for version in [JournalVersion.Legacy, JournalVersion.Marker] {
+        provide { std.sim.SimDisk(), std.sys.SimFs, GroupCuts(version), std.sys.SystemStdio } {
+            let sweep = std.sim.sim_fs_cut_sweep()?
+            std.sys.Stdio.write_out("$version grouped writes edges=${sweep.edges()} checks=${sweep.checks()}\n")?
+            assert sweep.baseline() && sweep.edges() >= 12
+            assert sweep.checks() == (2 * sweep.edges() + 1) * 16
+            std.r#test.assert_eq("first failed grouped write cut ($version)", sweep.first_bad(), (0u64, false))
+            assert sweep.passed()
+        }
+    }
+}

@@ -2,7 +2,7 @@
 
 A database consists of a local journal and a sibling path with the suffix `.head`. Keep the pair together. The journal owner holds a nonblocking exclusive advisory lock on the journal for the lifetime of the provider. Close the owner before copying, renaming or replacing any part of a database.
 
-| Journal version | Example journal | Committed boundary | Syncs per nonempty transaction |
+| Journal version | Example journal | Committed boundary | Syncs per publication |
 | --- | --- | --- | ---: |
 | 1, existing databases | `demo.hcx` | 32-byte file `demo.hcx.head` | 3 |
 | 2, new databases | `demo.hcx` | Directory `demo.hcx.head/` with one empty file named for the boundary | 2 |
@@ -54,13 +54,25 @@ The empty position is (16, 0, 0). In version 1 the boundary is the complete cont
 
 Version 2 encodes all 32 bytes as 64 lowercase hexadecimal characters in the name of a zero-length regular file. Creation syncs the journal header, creates a private `.head` directory and syncs the empty marker file once. It then syncs the directory and its parent. The marker file's contents stay empty for the lifetime of the database.
 
-For each version 2 commit the [owner](../engine/format.blood) performs these operations in order.
+For each version 2 publication the [owner](../engine/format.blood) performs these operations in order.
 
-1. Append the complete transaction and sync the journal with `Stable`.
+1. Append the complete transaction frames in sequence and sync the journal with `Stable`.
 2. Atomically rename the existing marker from the old boundary name to the new one within the same directory.
 3. Sync the `.head` directory. Only then can the owner expose the result and acknowledge the commit.
 
 A crash before the rename leaves the previous boundary in force. Between the rename and directory sync, either name can survive. The journal already contains all data for either outcome. A publication error stops further work on that owner. Close it, reopen and reconcile using an application identity before retrying. See the [native operation traces and simulated crash results](crash-evidence.md).
+
+## Group commit
+
+An embedded `sql.Db.run_batch(.Auto, ops)` or the journal server can share a publication across 2–8 independent, already available `.Exec` requests. No timer waits for more work. Each accepted statement keeps its own sequence, CRC chain, parameters and trailer. The marker advances directly from the old position to the end of the last frame. Existing readers can replay the file without a format change. Version 1 still syncs its replacement head before the rename.
+
+The [engine](../engine/group.blood) holds the owner mutex. It stages the requests in order, so later requests see earlier changes to data, indexes and identity counters. It reverses those changes before any file I/O. After the last required sync succeeds it installs the staged edits in order and releases the results. Recovery can observe either the previous group boundary or the complete published group, including after a crash between two frames. A client may receive only some replies. Reconcile any missing replies by application identity.
+
+Eligible requests include a single-row append on a populated indexed table, possibly with `DO NOTHING`, and a fixed-width update of one row found through a unique lookup. The update must leave unique keys, local foreign keys and identity columns alone. The total admission budget is 256 KiB, charging SQL bytes, framing and a conservative allowance per binding. Appends also charge column definitions, default values and check expression steps and literals before staging. The server independently caps queued wire frames at 256 KiB per group. A table whose row-width estimate exceeds 256 KiB also falls back. Any active transaction, an unsupported operation or a constraint failure during staging makes the group ineligible.
+
+Only a decline before I/O permits ordinary serial execution. Embedded batches preserve successful statements before the first SQL error and skip the remainder. On the server each peer remains independent. A storage error during publication poisons the owner and all affected requests receive an uncertain outcome. There is no automatic replay. Use an explicit transaction when the application requires all statements to succeed together.
+
+See [group tests](../engine/group_tests.blood), [simulated interruptions](../engine/group_crash_tests.blood) and [native process stops](../engine/journal_process_tests.blood).
 
 ## Recovery and filesystem requirements
 

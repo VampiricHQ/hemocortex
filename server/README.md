@@ -2,6 +2,8 @@
 
 Run from the workspace root with Blood 0.0.24.
 
+The journal listener can [share a durable publication](../spec/format.md#group-commit) across eligible autocommit writes that are ready in the same poll turn. It checks session permissions before grouping, queues at most eight writes and 256 KiB of wire data, and flushes before a read or transaction command. A single ready event goes directly to dispatch. No wire change or intentional delay is required. Custom `serve` providers and the page server continue to dispatch serially. See the [loopback comparison](../bench/commits/sync/).
+
 ```sh
 blood build hc_server.main --release -o ./hc_server
 ./hc_server --version
