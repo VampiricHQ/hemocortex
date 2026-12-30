@@ -8,7 +8,7 @@
 
 ## Current status
 
-**Local app measurements.** Hemocortex Server completed 600 actions in one minute on each of [Nightwire](https://github.com/VampiricHQ/vampiric.dev/tree/22f4d297b65753224447ad0f7769c43091c42597/benchmarks/database/results/writer-v1/), [Coven and Fangmates](https://github.com/VampiricHQ/vampiric.dev/tree/0d2e4d07f95a2fca93e2f5e230f0b661e540dfcb/benchmarks/database/results/communities-v1/). The app and its database shared one CPU and 512 MiB. Embedded Hemocortex finished on Coven and Fangmates and hit the memory limit on Nightwire. These exploratory tests use development builds. The release below predates those changes.
+**Local app measurements.** Both modes have completed 600 actions in one minute on [Nightwire](https://github.com/VampiricHQ/vampiric.dev/tree/7a2519f4f468c0acea7aefae2df5cff3f76b6437/benchmarks/database/results/appends-v1/), [Coven and Fangmates](https://github.com/VampiricHQ/vampiric.dev/tree/0d2e4d07f95a2fca93e2f5e230f0b661e540dfcb/benchmarks/database/results/communities-v1/). The app and its database shared one CPU and 512 MiB. Embedded Nightwire ran out of memory twice on the earlier writer. The new writer finished twice, peaking at 263.7 and 264.5 MiB during the timed minutes. These exploratory runs used different development revisions. The release below predates those changes.
 
 **New in the source tree.** [Offline backup, verification and restore](docs/operations.md) cover both logical journal formats and the experimental SQL page store. The [application replays](bench/journeys/RESTORE.md) check records and permissions after restoring the same file into both modes. [Full-disk trials](docs/pressure.md) cover six resource configurations. Build the maintenance tool from source.
 

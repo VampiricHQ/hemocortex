@@ -146,6 +146,10 @@ The [Fangmates follow-up](https://github.com/VampiricHQ/vampiric.dev/tree/823fd5
 
 The [MySQL follow-up](https://github.com/VampiricHQ/vampiric.dev/tree/c68ba14e6a2cc9d73b45558660070d8bcc03a20e/benchmarks/database/results/mysql-v1/) reproduced memory pressure during import on all three apps. With Performance Schema disabled, MySQL retained the 128 MiB pool, commit flush and binary log sync. Each app finished 600 actions under 512 MiB and verified every record after restart. All 18 small recovery checks passed on the same app revisions. Keep the earlier exclusions visible. The new one-minute trials establish that this MySQL configuration can handle the fixed load. B04 still requires isolated pilots and balanced rounds before comparing capacity.
 
+The [Nightwire append experiment](https://github.com/VampiricHQ/vampiric.dev/tree/7a2519f4f468c0acea7aefae2df5cff3f76b6437/benchmarks/database/results/appends-v1/) changed the writer and kept the load generator fixed. The earlier embedded build ran out of memory twice. Both updated attempts completed with the usual allocator. On the server, reply p95 improved by factors of 1.99 and 1.69. Vote latency moved in the other direction. Profile the indexed score update and keep the slower votes and second-pair p99 visible.
+
+The [driver controls](https://github.com/VampiricHQ/vampiric.dev/tree/7a2519f4f468c0acea7aefae2df5cff3f76b6437/benchmarks/database/results/client-pool-v1/) exercise the revised 16–64 client pool. Neither the quick controls nor the single-rate app measurements count as B04 pilots. Confirm driver headroom on the isolated host before starting the full study.
+
 ## What counts as a win
 
 Test the same user journeys with Hemocortex embedded, Hemocortex server, SQLite, PostgreSQL, MySQL and MongoDB. Count the app and its database together under **1 core / 512 MB**, **1 core / 1 GB** and **2 cores / 4 GB**. A machine that cannot finish a trial earns a published explanation.
