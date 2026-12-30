@@ -82,7 +82,7 @@ Clone one of the repositories below. Each guide uses Git and Blood 0.0.24 on Lin
 - [Coven](https://github.com/VampiricHQ/coven#run-locally) exercises friendship changes and post visibility.
 - [Fangmates](https://github.com/VampiricHQ/fangmates#run-locally) exercises mutual likes and exactly one match per pair.
 
-The setup guides above select embedded Hemocortex explicitly. Each app runs on your computer and listens on loopback. SQLite remains the framework default. [All 18 local browser and restart journeys](bench/journeys/) passed with embedded Hemocortex, Hemocortex server, SQLite, PostgreSQL, MySQL and MongoDB.
+The setup guides above select embedded Hemocortex explicitly. Each app runs on your computer and listens on loopback. SQLite remains the framework default. The [tested revisions](releases/candidates/bc7a0a4/) passed [18 browser journeys and 18 process-crash checks](https://github.com/VampiricHQ/vampiric.dev/tree/602e1088c0b4556a87a3a7fcd63e2f37df74b763/benchmarks/database/results/qualification-v2) across embedded Hemocortex, Hemocortex server, SQLite, PostgreSQL, MySQL and MongoDB.
 
 The [earlier six-provider comparison](https://github.com/VampiricHQ/vampiric.dev/tree/6117ec8acbd8e6e37e1df54aab7f5794cbef2b6a/benchmarks/database/results/snapshots-v1) shows which Nightwire runs passed at 512 MiB. In a [separate development build](https://github.com/VampiricHQ/vampiric.dev/tree/6117ec8acbd8e6e37e1df54aab7f5794cbef2b6a/benchmarks/database/results/seek-v1), embedded Hemocortex completed all 600 actions with one glibc arena and verified 260,174 records on reopen. With the normal allocator the service ran out of memory. Both server attempts returned two HTTP errors.
 
