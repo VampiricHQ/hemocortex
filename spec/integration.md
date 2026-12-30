@@ -6,6 +6,22 @@ The [Blood runner and reproduction guide](../bench/journeys/) cover all three ap
 
 The [first run](../bench/journeys/results/initial.csv) returned one conflict when two votes arrived together on MongoDB. A bounded wait after definite write aborts corrected that case. The complete rerun retained both requests and the one-vote invariant. The database comparison remains a separate experiment.
 
+## Independent restart tutorials
+
+The [Examples page source](https://github.com/VampiricHQ/vampiric.dev/blob/e5b7c91de9cc85d592d0aa9546c9848979d2cfde/site/pages/examples.html) documents two paths. On December 29, 2026 we replayed each path on Linux x86-64 with Blood 0.0.24. Keep the same browser cookies when restarting and use a fresh profile when changing databases.
+
+| Independent tutorial | After an embedded reopen and after a standalone database restart |
+| --- | --- |
+| [Nightwire](https://github.com/VampiricHQ/nightwire/blob/5a010e5fbb7238973e2158aba21d5bcda0fff040/test/tutorial_tests.blood) | Sol voted twice for story 42. It stayed first with one vote. |
+| [Coven](https://github.com/VampiricHQ/coven/blob/8388b21acce67c0015d8699b1111b36be6ccc1f8/test/tutorial_tests.blood) | Sol went from a 404 to reading Mira’s note 42 after accepting her invitation. Sol could still read the note after restart. |
+| [Fangmates](https://github.com/VampiricHQ/fangmates/blob/f03d67304fb030112d0afcb934bdcb42f4c1e72d/test/tutorial_tests.blood) | Mira and Sol kept one match and one note. Ren could not open their conversation. |
+
+Clean Git checkouts verified 18 packages with `blood pkg fetch` and unchanged locks. Each applied four migrations per mode. The real web apps returned 200 on both `/ready` and `/`. The independent test command is `blood test --frozen --engine native test/tutorial_tests.blood`. A first Fangmates run failed because the SQLite fixture compared a boolean column to the number 1. Using the same TRUE literal as the model passed in both Hemocortex modes and SQLite.
+
+We also verified the [Vamp CLI 0.0.2 Linux x64 release](https://github.com/VampiricHQ/cli/releases/tag/v0.0.2) with the published checksum. Its pre-live examples share a 17-package lock. With an empty package cache the installer failed at a frozen check before fetching bsqlite. The [one-time setup](https://github.com/VampiricHQ/vampiric.dev/blob/e5b7c91de9cc85d592d0aa9546c9848979d2cfde/site/pages/examples.html#L83) fetches dependencies from a checksum-verified source archive. Each generated app applied four migrations and had none pending on a second pass. The vote on story 7, friendship and match with a note survived real HTTP and database restarts in both modes.
+
+Site checks passed with 22 native tests, zero lint findings, 40 exported pages and all 15 pinned app source links resolved. Building these static instructions starts no public database or web service.
+
 ## Two-reader live views
 
 On December 29, 2026, three [two-profile browser tests](https://github.com/VampiricHQ/web/blob/4078f6e4d177091d2cf69d66cebbaa313a64cfcc/framework/test/browser/live_demo_tests.blood) passed six local workflows. Each app ran twice, once embedded and once against a separate Hemocortex process. The two profiles exchanged roles between runs. Both used Chromium and ChromeDriver 159.0.8154.112 on Linux with scripts disabled. One profile used the desktop layout, the other Chromium's 390 × 844 mobile viewport and touch emulation. These runs did not use an Android or iOS device.
