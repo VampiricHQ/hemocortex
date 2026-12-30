@@ -125,3 +125,57 @@ Run `(cd mongodb/replica && blood run replica.main --frozen)` from each checkout
 From clean public revisions with disposable PostgreSQL 18.6 and MySQL 8.4.13 enabled, all 115 tests passed natively with no skips. A separate private-session runner exercised all 12 combinations of three apps with embedded Hemocortex, standalone Hemocortex, SQLite and PostgreSQL. It checked the resulting pages again after restart. PostgreSQL readback showed one vote and two replies, one post and one friendship, and one match and one message. MySQL exercised real HTTP in the native suites.
 
 The first harness attempts omitted a PostgreSQL playground fixture and expected two migrations. The revised harness provisions a distinct database for the playground case and requires the third migration. Every case above used a new database. Hosts must explicitly opt in and configure a separate moderator key. The operator can pause the playground separately from private mode. Public shared hosting remains closed.
+
+## Generated Vampiric provider
+
+V03 was verified in the local Vampiric Web working tree based on
+`6358b3f12ecaee5fc05bef94d78c4d011d2a7100`, with the [adapter at 80f44d0](https://github.com/maplepreneur/vamp_hemocortex/tree/80f44d0c6e953e8eaf6f032cc5328f6141d9adb7) and the [journal engine at 860d7cd](https://github.com/maplepreneur/hemocortex/tree/860d7cdb43cec4db24e9a4a384fb1182da647bab).
+The generator changes are local pending integration. Check `vamp help new` for
+`--hemocortex` before trying these commands with a different checkout.
+
+The tested native provider smoke case generated an opt-in full-stack app,
+generated a Post scaffold twice, prepared the database twice, seeded from the
+CLI and ran two HTTP workers. It exercised readiness, editor submission,
+a read from a distinct worker, restart, a named count task and the job list
+against both embedded and standalone targets. A second embedded owner was
+refused. An independent client could query server status. Invalid endpoints
+failed without creating an SQLite file. The unmodified SQLite generation
+smoke case also passed. The generator preserves SQLite as the default.
+Normal requests use a restricted application layer. The server itself has
+no user authentication or role isolation. Keep it on trusted loopback.
+
+From the framework workspace that includes the local edits, use
+`VAMP_TEST_HEMOCORTEX_SERVER=/absolute/path/to/hc_server blood test --engine native test/provider_smoke_tests.blood`.
+The test builds its own CLI and puts the app and its databases in a temporary
+directory. The CLI installation, help, generation and database checks passed
+32 native cases with the local Git installation check enabled. Both sets of
+adapter tests passed 14/14.
+
+## Application checks with journal version 2
+
+| Application | Public revision | Native tests passed |
+| --- | --- | ---: |
+| Nightwire | [cf3f4c3](https://github.com/maplepreneur/nightwire/tree/cf3f4c3314bd0bc1f29e4f82d24cb9750ce25642) | 39 |
+| Coven | [33a3018](https://github.com/maplepreneur/coven/tree/33a30180aace2123883c55f78f766579a411d53e) | 40 |
+| Fangmates | [981faef](https://github.com/maplepreneur/fangmates/tree/981faef537284ad8bd0698fb66dbc705b7d86fe2) | 49 |
+
+The three independent app checkouts share the adapter and engine revisions
+above. With PostgreSQL 18.6 and MySQL 8.4.13 enabled, all 128 native tests
+passed with zero skips. These versions include migration 004 for rotating
+isolated demo generations. The demo lifecycle work awaits the complete A07
+application matrix.
+
+The first rerun of the separate HTTP harness rejected new journals because
+its file check required version 1. The updated check requires the version 2
+header, exactly one canonical empty marker, the expected magic, a valid
+checksum and a committed offset matching the closed journal. All 12 local
+HTTP and restart journeys then passed across embedded and standalone
+Hemocortex, SQLite and PostgreSQL. Independent PostgreSQL reads found one
+vote and two comments, one post and one friendship, one match and one message.
+
+Nine separate one-second controls paired each application with SQLite,
+Hemocortex embedded and Hemocortex server, with the application group
+limited to one CPU and 536,870,912 bytes and swap disabled. All 90 scheduled
+actions succeeded, every final state passed and no timeouts, retries or
+memory events were reported. These small functional checks cannot establish
+sustained capacity or qualify for the full application benchmarks.
