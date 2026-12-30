@@ -4,7 +4,11 @@ namespace hemocortex
 // A receipt and a logical event are ordinary rows in this test database.
 priv const RECOVERY_FILE: str = "fangmates.hcx"
 
-priv fn recovery_setup(path: str) needs { std.sys.Fs } fails { sql.Error } {
+priv fn recovery_setup(path: str, version: JournalVersion = .Marker) needs { std.sys.Fs } fails { sql.Error } {
+    if version == .Legacy {
+        let fd = acquire(path, .Legacy)?
+        close_file(move fd)
+    }
     provide { Open(path) } {
         sql.exec_script("
             CREATE TABLE members (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER NOT NULL);
@@ -92,7 +96,7 @@ priv service RecoveryCounts {
     fn outcomes() -> (u64, u64, u64)
 }
 
-priv layer PairCrashTarget: std.sim.CutSweepTarget, RecoveryCounts needs { std.sys.Fs } {
+priv layer PairCrashTarget(version: JournalVersion): std.sim.CutSweepTarget, RecoveryCounts needs { std.sys.Fs } {
     let ack: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
     let old: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     let lost: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
@@ -102,7 +106,7 @@ priv layer PairCrashTarget: std.sim.CutSweepTarget, RecoveryCounts needs { std.s
     }
     fn setup() fails { std.sys.IoError } {
         ack.store(false, .SeqCst)
-        recovery_setup(RECOVERY_FILE) ?? fail cut_error()
+        recovery_setup(RECOVERY_FILE, version) ?? fail cut_error()
     }
     fn run() fails { std.sys.IoError } {
         let inserted = submit_sol(RECOVERY_FILE) ?? fail cut_error()
@@ -123,16 +127,18 @@ priv layer PairCrashTarget: std.sim.CutSweepTarget, RecoveryCounts needs { std.s
 }
 
 test "Fangmates recovery sweeps the SQL commit and reconciles both retries after a crash" {
-    provide { std.sim.SimDisk(), std.sys.SimFs, PairCrashTarget, std.sys.SystemStdio } {
-        let sweep = std.sim.sim_fs_cut_sweep()?
-        assert sweep.baseline()
-        assert sweep.edges() >= 4 && sweep.checks() == (2 * sweep.edges() + 1) * 16
-        std.r#test.assert_eq("first failed SQL crash cut", sweep.first_bad(), (0u64, false))
-        assert sweep.passed()
-        let (old, lost, success) = RecoveryCounts.outcomes()
-        std.sys.Stdio.write_out("Fangmates ran ${sweep.checks()} checks across ${sweep.edges()} edges, $old rolled back, $lost committed without reply, $success acknowledged\n")?
-        assert old > 0 && lost > 0 && success == 16
-        assert old + lost + success == sweep.checks()
+    for version in [JournalVersion.Legacy, JournalVersion.Marker] {
+        provide { std.sim.SimDisk(), std.sys.SimFs, PairCrashTarget(version), std.sys.SystemStdio } {
+            let sweep = std.sim.sim_fs_cut_sweep()?
+            assert sweep.baseline()
+            assert sweep.edges() >= 4 && sweep.checks() == (2 * sweep.edges() + 1) * 16
+            std.r#test.assert_eq("first failed SQL crash cut", sweep.first_bad(), (0u64, false))
+            assert sweep.passed()
+            let (old, lost, success) = RecoveryCounts.outcomes()
+            std.sys.Stdio.write_out("Fangmates $version ran ${sweep.checks()} checks across ${sweep.edges()} edges, $old rolled back, $lost committed without reply, $success acknowledged\n")?
+            assert old > 0 && lost > 0 && success == 16
+            assert old + lost + success == sweep.checks()
+        }
     }
 }
 
@@ -153,11 +159,16 @@ test "Fangmates recovery rejects a false acknowledgement and an isolated recipro
 // a corrupt committed offset. An early truncate here would discard evidence.
 priv fn refuse_damaged_pair(path: str) needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
     let journal = std.sys.Fs.read(path)?
-    let head = std.sys.Fs.read("$path.head")?
+    let head = "$path.head"
+    let kind = std.sys.Fs.lstat(head)?.kind
+    let bytes: Vec<u8> = if kind == .File { std.sys.Fs.read(head)? } else { [] }
+    let entries: Vec<std.sys.DirEntry> = if kind == .Dir { std.sys.Fs.list(head)? } else { [] }
     for _ in 0..2 {
         assert (try recovered_pair(path)) is .Err(.Decode)
         assert std.sys.Fs.read(path)? == journal
-        assert std.sys.Fs.read("$path.head")? == head
+        assert std.sys.Fs.lstat(head)?.kind == kind
+        if kind == .File { assert std.sys.Fs.read(head)? == bytes }
+        if kind == .Dir { assert std.sys.Fs.list(head)? == entries }
     }
 }
 
@@ -165,26 +176,28 @@ test "Fangmates recovery refuses committed SQL damage without trimming the journ
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.r#test.TempDir.new()?
         defer dir.close_quiet()
-        let path = dir.join(RECOVERY_FILE)?
-        recovery_setup(path)?
-        let baseline = std.sys.Fs.read(path)?.len()
-        assert submit_sol(path)?
-        let journal = std.sys.Fs.read(path)?
-        let head = std.sys.Fs.read("$path.head")?
-        // Damage the first and second transaction bodies, then the last marker.
-        for at in [16u64 + PREFIX, baseline + PREFIX, journal.len() - TRAILER] {
-            let broken = journal.clone()
-            broken[at] = broken[at] ^ 1u8
-            std.sys.Fs.write(path, broken)?
+        for version in [JournalVersion.Legacy, JournalVersion.Marker] {
+            let path = dir.join("damage-$version.hcx")?
+            recovery_setup(path, version)?
+            let baseline = std.sys.Fs.read(path)?.len()
+            assert submit_sol(path)?
+            let journal = std.sys.Fs.read(path)?
+            let head = committed_tip(path, journal.len())?
+            // Damage the first and second transaction bodies, then the last marker.
+            for at in [16u64 + PREFIX, baseline + PREFIX, journal.len() - TRAILER] {
+                let broken = journal.clone()
+                broken[at] = broken[at] ^ 1u8
+                std.sys.Fs.write(path, broken)?
+                refuse_damaged_pair(path)?
+            }
+            let short = journal.clone()
+            short.truncate(journal.len() - 1)
+            std.sys.Fs.write(path, short)?
             refuse_damaged_pair(path)?
+            std.sys.Fs.write(path, journal)?
+            assert committed_tip(path, journal.len())? == head
+            assert recovered_pair(path)? == .Matched
         }
-        let short = journal.clone()
-        short.truncate(journal.len() - 1)
-        std.sys.Fs.write(path, short)?
-        refuse_damaged_pair(path)?
-        std.sys.Fs.write(path, journal)?
-        assert std.sys.Fs.read("$path.head")? == head
-        assert recovered_pair(path)? == .Matched
     }
 }
 
@@ -193,7 +206,7 @@ test "Fangmates recovery refuses a damaged or inconsistent head without discardi
         let dir = std.r#test.TempDir.new()?
         defer dir.close_quiet()
         let path = dir.join(RECOVERY_FILE)?
-        recovery_setup(path)?
+        recovery_setup(path, .Legacy)?
         let baseline = std.sys.Fs.read(path)?.len()
         assert submit_sol(path)?
         let journal = std.sys.Fs.read(path)?
@@ -211,10 +224,91 @@ test "Fangmates recovery refuses a damaged or inconsistent head without discardi
         refuse_damaged_pair(path)?
         // The boundary checksum is valid here. The shorter prefix does not
         // reproduce the boundary's claimed sequence and final payload CRC.
-        publish_tip(path, Position { offset: baseline, sequence: tip.sequence, previous: tip.previous })?
+        publish_tip(path, Position { version: .Legacy, offset: baseline, sequence: tip.sequence, previous: tip.previous })?
         refuse_damaged_pair(path)?
         std.sys.Fs.write("$path.head", head)?
         assert std.sys.Fs.read(path)? == journal
         assert recovered_pair(path)? == .Matched
+    }
+}
+
+test "Fangmates recovery rejects a malformed marker or one inconsistent with committed data" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join(RECOVERY_FILE)?
+        recovery_setup(path)?
+        let baseline = std.sys.Fs.read(path)?.len()
+        assert submit_sol(path)?
+        let journal = std.sys.Fs.read(path)?
+        let tip = committed_tip(path, journal.len())?
+        let head = "$path.head"
+        let leaf = std.sys.Fs.list(head)?[0].name
+        let name = "$head/$leaf"
+        let bytes = std.enc.hex_decode_vec(leaf)?
+        for at in [0u64, 8, 16, 24, 28] {
+            let broken = bytes.clone()
+            broken[at] = broken[at] ^ 1u8
+            let changed = "$head/${std.enc.hex_str(broken.view_of())}"
+            std.sys.Fs.rename(name, changed)?
+            refuse_damaged_pair(path)?
+            std.sys.Fs.rename(changed, name)?
+        }
+        let stale = marker_name(Position { offset: baseline, sequence: tip.sequence, previous: tip.previous })
+        let legacy = marker_name(Position { version: .Legacy, offset: tip.offset, sequence: tip.sequence, previous: tip.previous })
+        for invalid in [stale, legacy, leaf[0..63].clone(), std.enc.hex_str_in(bytes.view_of(), .Upper), std.text.repeat("z", 64)] {
+            std.sys.Fs.rename(name, "$head/$invalid")?
+            refuse_damaged_pair(path)?
+            std.sys.Fs.rename("$head/$invalid", name)?
+        }
+        // Do not guess between two valid, independently checksummed names.
+        let older = "$head/${marker_name(Position {})}"
+        std.sys.Fs.write(older, [])?
+        refuse_damaged_pair(path)?
+        std.sys.Fs.remove(older)?
+        std.sys.Fs.write(name, [1u8])?
+        refuse_damaged_pair(path)?
+        assert std.sys.Fs.read(name)?.len() == 1 && std.sys.Fs.read(name)?[0] == 1
+        std.sys.Fs.write(name, [])?
+        std.sys.Fs.rename(name, "$path.hold")?
+        refuse_damaged_pair(path)?
+        std.sys.Fs.rename("$path.hold", name)?
+        assert std.sys.Fs.read(path)? == journal
+        assert recovered_pair(path)? == .Matched
+    }
+}
+
+test "Fangmates recovery rejects substituted marker paths and mismatched journal versions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join(RECOVERY_FILE)?
+        let prior = dir.join("v1.hcx")?
+        recovery_setup(path)?
+        recovery_setup(prior, .Legacy)?
+        assert submit_sol(path)?
+        assert submit_sol(prior)?
+        let head = "$path.head"
+        let name = "$head/${std.sys.Fs.list(head)?[0].name}"
+        for source in [name, head.clone(), "$prior.head"] {
+            let saved = dir.join("saved")?
+            std.sys.Fs.rename(source, saved)?
+            std.sys.Fs.symlink(saved, source)?
+            refuse_damaged_pair(if source == "$prior.head" { prior } else { path })?
+            assert std.sys.Fs.read_link(source)? == saved
+            std.sys.Fs.remove(source)?
+            std.sys.Fs.rename(saved, source)?
+        }
+        // Even a compatible prefix and matching boundary cannot change
+        // formats by swapping or renaming the companion objects.
+        std.sys.Fs.rename(head, "$path.hold")?
+        std.sys.Fs.rename("$prior.head", head)?
+        std.sys.Fs.rename("$path.hold", "$prior.head")?
+        refuse_damaged_pair(path)?
+        refuse_damaged_pair(prior)?
+        std.sys.Fs.rename("$prior.head", "$path.hold")?
+        std.sys.Fs.rename(head, "$prior.head")?
+        std.sys.Fs.rename("$path.hold", head)?
+        assert recovered_pair(path)? == .Matched && recovered_pair(prior)? == .Matched
     }
 }

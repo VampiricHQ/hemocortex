@@ -24,8 +24,8 @@ test "one writer owns a database and an existing empty file is not reinitialized
     }
 }
 
-priv fn test_end(fd: std.os.Fd, end: u64) -> Position needs { std.sys.Fs } fails { sql.Error } {
-    let pos = Position {}
+priv fn test_end(fd: std.os.Fd, end: u64, version: JournalVersion = .Marker) -> Position needs { std.sys.Fs } fails { sql.Error } {
+    let pos = Position { version }
     while (next_commit(fd, mut pos, end)?) is .Some(_) { }
     pos
 }
@@ -67,5 +67,85 @@ test "damaged frames fail closed without discarding the remaining history" {
             let _ = std.sys.Fs.write_at(fd, at, [value])?
         }
         assert test_end(fd, last.offset)? == last
+    }
+}
+
+// Record the order of successful operations on real storage for one
+// transaction, outside creation and recovery. File sync = 1, rename = 2,
+// directory sync = 3. Ordered file syncs are never valid in either format.
+priv layer ObserveCommit(trace: std.sync.Atomic<u64>, fault: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if !(how is .Stable) || fault == 1 { fail cut_error() }
+        std.sys.Fs.sync(fd, how)?
+        trace.store(trace.load(.SeqCst) * 10 + 1, .SeqCst)
+    }
+    fn rename(path: str, to: str) fails { std.sys.IoError } {
+        if fault == 2 { fail cut_error() }
+        std.sys.Fs.rename(path, to)?
+        trace.store(trace.load(.SeqCst) * 10 + 2, .SeqCst)
+    }
+    fn rename_os(path: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if fault == 2 { fail cut_error() }
+        std.sys.Fs.rename_os(path, to)?
+        trace.store(trace.load(.SeqCst) * 10 + 2, .SeqCst)
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if fault == 3 { fail cut_error() }
+        std.sys.Fs.sync_dir_os(dir)?
+        trace.store(trace.load(.SeqCst) * 10 + 3, .SeqCst)
+    }
+    ..
+}
+
+priv fn traced_write(trace: std.sync.Atomic<u64>, store: Store) needs { std.sys.Fs } fails { sql.Error } {
+    provide { ObserveCommit(trace, 0) } {
+        store.exec_script("INSERT INTO likes VALUES(22,11); INSERT INTO matches VALUES(11,22)")?
+    }
+}
+
+test "native SQL journal publication uses three syncs in v1 and two in v2" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        for version in [JournalVersion.Legacy, JournalVersion.Marker] {
+            let path = dir.join("trace-$version.hcx")?
+            recovery_setup(path, version)?
+            let before = committed_tip(path, std.sys.Fs.read(path)?.len())?
+            assert before.version == version && before.sequence == 1
+            let store = Store.open(path)?
+            defer Store.close(move store)
+            let trace = std.sync.Atomic.new<u64>(0)
+            traced_write(trace, store)?
+            let order = trace.load(.SeqCst)
+            std.sys.Stdio.write_out("$version commit operations $order (1=stable file sync, 2=rename, 3=directory sync)\n")?
+            assert order == (if version == .Legacy { 1123 } else { 123 })
+            let after = committed_tip(path, std.sys.Fs.read(path)?.len())?
+            assert after.version == version && after.sequence == 2
+        }
+    }
+}
+
+test "native marker publication faults stop this owner and require reconciliation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        for fault in 1u64..4 {
+            let path = dir.join("fault-$fault.hcx")?
+            recovery_setup(path)?
+            {
+                let store = Store.open(path)?
+                defer Store.close(move store)
+                provide { ObserveCommit(std.sync.Atomic.new<u64>(0), fault) } {
+                    assert (try store.exec_script("INSERT INTO likes VALUES(22,11)")) is .Err(.Connection)
+                }
+                assert (try store.exec_script("INSERT INTO likes VALUES(33,11)")) is .Err(.Connection)
+            }
+            // A rename is already visible to a fresh process after a
+            // directory-sync error. A power cut can retain either version.
+            provide { Open(path) } {
+                assert sql"SELECT COUNT(*) FROM likes".scalar<i64>()? == (if fault == 3 { 2 } else { 1 })
+                assert sql"SELECT COUNT(*) FROM likes WHERE actor=33".scalar<i64>()? == 0
+            }
+        }
     }
 }

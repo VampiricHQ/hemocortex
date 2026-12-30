@@ -5,10 +5,15 @@ namespace hemocortex
 priv const MAX_BODY: u64 = 16_777_216
 priv const PREFIX: u64 = 32
 priv const TRAILER: u64 = 16
-priv const HEADER: str = "HEMOCORTEX\0\x01WAL\n"
+priv const V1_HEADER: str = "HEMOCORTEX\0\x01WAL\n"
+priv const V2_HEADER: str = "HEMOCORTEX\0\x02WAL\n"
+
+@derive(Copy, Eq, Show)
+priv enum JournalVersion { Legacy, Marker }
 
 @derive(Copy, Eq, Show)
 priv struct Position {
+    version: JournalVersion = .Marker
     offset: u64 = 16
     sequence: u64 = 0
     previous: u32 = 0
@@ -35,7 +40,7 @@ priv fn trailer(position: Position, checksum: u32) -> std.bytes.Bytes {
 }
 
 priv fn advanced(position: Position, size: u64, crc: u32) -> Position {
-    Position { offset: position.offset + PREFIX + size + TRAILER,
+    Position { version: position.version, offset: position.offset + PREFIX + size + TRAILER,
         sequence: position.sequence + 1, previous: crc }
 }
 
@@ -61,7 +66,7 @@ priv fn close_file(move fd: std.os.Fd) needs { std.sys.Fs } {
     std.sys.Fs.close_quiet(move fd)
 }
 
-priv fn initialize_file(fd: std.os.Fd, path: str, created: bool)
+priv fn initialize_file(fd: std.os.Fd, path: str, created: bool, format: JournalVersion)
     needs { std.sys.Fs } fails { sql.Error } {
     if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Err(reason) {
         if reason.kind == .WouldBlock { fail .Busy }
@@ -70,20 +75,32 @@ priv fn initialize_file(fd: std.os.Fd, path: str, created: bool)
     if created {
         if std.sys.Fs.exists("$path.head") ?? fail sql.Error.Connection { fail .Decode }
         let header = std.bytes.Bytes.new()
-        header.push_str(HEADER)
+        header.push_str(if format == .Legacy { V1_HEADER } else { V2_HEADER })
         std.sys.Fs.write_all(fd, header.view_of()) ?? fail .Connection
         std.sys.Fs.sync(fd, .Stable) ?? fail .Connection
     }
     let buf = std.bytes.Bytes.new()
     let n = std.sys.Fs.read_at(fd, 0, 16, mut buf) ?? fail .Connection
-    if n != 16 || (buf.to_str() ?? fail .Decode) != HEADER { fail .Decode }
+    if n != 16 { fail .Decode }
+    let header = buf.to_str() ?? fail sql.Error.Decode
+    if header != V1_HEADER && header != V2_HEADER { fail .Decode }
+    let dir = "$path.head"
+    if header == V2_HEADER {
+        if created { create_marker(dir)? }
+        if (std.sys.Fs.lstat(dir) ?? fail sql.Error.Connection).kind != .Dir { fail .Decode }
+        // A previous rename may have reached the namespace but failed to
+        // sync. Seal the observed decision before trimming a single byte.
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) ?? fail .Connection
+    } else if !created && (std.sys.Fs.lstat(dir) ?? fail sql.Error.Connection).kind != .File {
+        fail .Decode
+    }
     // Also sync the parent on a retry following an earlier sync failure.
     let parent = std.path.parent(path) ?? "."
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent)) ?? fail .Connection
-    if created { publish_tip(path, Position {})? }
+    if created && header == V1_HEADER { publish_tip(path, Position { version: .Legacy })? }
 }
 
-priv fn acquire(path: str) -> std.os.Fd needs { std.sys.Fs } fails { sql.Error } {
+priv fn acquire(path: str, create_as: JournalVersion = .Marker) -> std.os.Fd needs { std.sys.Fs } fails { sql.Error } {
     if path.is_empty() || path.contains("\0") { fail .Usage }
     let created = false
     let fd = match try std.sys.Fs.open(path, .ReadWriteCreateNew) {
@@ -93,7 +110,7 @@ priv fn acquire(path: str) -> std.os.Fd needs { std.sys.Fs } fails { sql.Error }
             std.sys.Fs.open(path, .ReadWriteNoFollow) ?? fail .Connection
         },
     }
-    if (try initialize_file(fd, path, created)) is .Err(reason) {
+    if (try initialize_file(fd, path, created, create_as)) is .Err(reason) {
         close_file(move fd)
         fail reason
     }
@@ -157,16 +174,35 @@ priv fn append_commit(fd: std.os.Fd, pos: Position, payload: [u8])
     advanced(pos, size, checksum)
 }
 
-// A durable, atomically replaced boundary distinguishes an uncommitted
-// sector of zeroes after a crash from damage inside committed history.
-priv fn publish_tip(path: str, pos: Position) needs { std.sys.Fs } fails { sql.Error } {
-    let bytes = std.bytes.Bytes.new()
-    bytes.push_str("HCXHEAD1")
+// Both versions bind a durable boundary to the exact journal prefix.
+priv fn encode_tip(pos: Position) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.with_capacity(32)
+    bytes.push_str(if pos.version == .Legacy { "HCXHEAD1" } else { "HCXHEAD2" })
     bytes.push_u64_le(pos.offset)
     bytes.push_u64_le(pos.sequence)
     bytes.push_u32_le(pos.previous)
     let crc = std.hash.crc32c(bytes.view_of())
     bytes.push_u32_le(crc)
+    move bytes
+}
+
+priv fn decode_tip(bytes: [u8], size: u64, version: JournalVersion) -> Position fails { sql.Error } {
+    let magic = if version == .Legacy { "HCXHEAD1" } else { "HCXHEAD2" }
+    if bytes.len() != 32 || !matching_start(magic, bytes) ||
+        std.hash.crc32c(bytes[0..28]) != std.bytes.load_u32_le(bytes, 28) { fail .Decode }
+    let pos = Position {
+        version,
+        offset: std.bytes.load_u64_le(bytes, 8),
+        sequence: std.bytes.load_u64_le(bytes, 16),
+        previous: std.bytes.load_u32_le(bytes, 24),
+    }
+    if pos.offset < 16 || pos.offset > size { fail .Decode }
+    pos
+}
+
+// Legacy databases retain atomic replacement of the 32-byte head file.
+priv fn publish_tip(path: str, pos: Position) needs { std.sys.Fs } fails { sql.Error } {
+    let bytes = encode_tip(pos)
     let file = std.sys.AtomicFile.create("$path.head", 384) ?? fail .Connection
     if (try file.write_all(bytes.view_of())) is .Err(_) {
         file.abort()
@@ -175,25 +211,56 @@ priv fn publish_tip(path: str, pos: Position) needs { std.sys.Fs } fails { sql.E
     file.commit_durable(.Stable) ?? fail .Connection
 }
 
+priv fn marker_name(pos: Position) -> str {
+    let bytes = encode_tip(pos)
+    std.enc.hex_str(bytes.view_of())
+}
+
+// Create and sync this inode only once. All future changes are same-directory
+// renames of the existing empty file, with no dirty file data to flush.
+priv fn create_marker(dir: str) needs { std.sys.Fs } fails { sql.Error } {
+    std.sys.Fs.create_dir_mode(dir, 448) ?? fail .Connection
+    let path = std.path.OsPath.from_str("$dir/${marker_name(Position {})}")
+    let fd = std.sys.Fs.open_mode_os(path, .ReadWriteCreateNew, 384) ?? fail .Connection
+    if (try std.sys.Fs.sync(fd, .Stable)) is .Err(_) {
+        close_file(move fd)
+        fail .Connection
+    }
+    std.sys.Fs.close(move fd) ?? fail .Connection
+}
+
+priv fn read_marker(dir: str, size: u64) -> Position needs { std.sys.Fs } fails { sql.Error } {
+    let listing = std.sys.Fs.list_lossless(dir) ?? fail sql.Error.Connection
+    if !listing.invalid.is_empty() || listing.entries.len() != 1 { fail .Decode }
+    let leaf = listing.entries[0].name
+    if leaf.len() != 64 || !std.enc.is_lower_hex(leaf) { fail .Decode }
+    let stat = std.sys.Fs.lstat("$dir/$leaf") ?? fail sql.Error.Connection
+    if stat.kind != .File || stat.len != 0 { fail .Decode }
+    let bytes = std.enc.hex_decode_vec(leaf) ?? fail sql.Error.Decode
+    decode_tip(bytes.view_of(), size, .Marker)?
+}
+
 priv fn committed_tip(path: str, size: u64) -> Position needs { std.sys.Fs } fails { sql.Error } {
-    let fd = std.sys.Fs.open("$path.head", .ReadNonBlockNoFollow) ?? fail .Connection
+    let head = "$path.head"
+    let stat = std.sys.Fs.lstat(head) ?? fail sql.Error.Connection
+    if stat.kind == .Dir { return read_marker(head, size)? }
+    if stat.kind != .File || stat.len != 32 { fail .Decode }
+    let fd = std.sys.Fs.open(head, .ReadNonBlockNoFollow) ?? fail .Connection
     defer close_file(move fd)
     if (std.sys.Fs.size(fd) ?? fail sql.Error.Connection) != 32 { fail .Decode }
     let bytes = read_block(fd, 0, 32)?
-    if (bytes.to_str_range(0, 8) ?? fail sql.Error.Decode) != "HCXHEAD1" ||
-        std.hash.crc32c(bytes.view_range(0, 28)) != std.bytes.load_u32_le(bytes.view_of(), 28) { fail .Decode }
-    let pos = Position {
-        offset: std.bytes.load_u64_le(bytes.view_of(), 8),
-        sequence: std.bytes.load_u64_le(bytes.view_of(), 16),
-        previous: std.bytes.load_u32_le(bytes.view_of(), 24),
-    }
-    if pos.offset < 16 || pos.offset > size { fail .Decode }
-    pos
+    decode_tip(bytes.view_of(), size, .Legacy)?
 }
 
 priv fn durable_commit(fd: std.os.Fd, path: str, pos: Position, payload: [u8])
     -> Position needs { std.sys.Fs } fails { sql.Error } {
     let next = append_commit(fd, pos, payload)?
-    publish_tip(path, next)?
+    if pos.version == .Legacy {
+        publish_tip(path, next)?
+    } else {
+        let dir = "$path.head"
+        std.sys.Fs.rename("$dir/${marker_name(pos)}", "$dir/${marker_name(next)}") ?? fail .Connection
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) ?? fail .Connection
+    }
     next
 }

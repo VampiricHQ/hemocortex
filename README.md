@@ -6,9 +6,9 @@
 
 ## Current status
 
-The native library and loopback server share one SQL parser, catalog, transaction manager and durable journal. An [ordered index](spec/sql.md#ordered-indexes) accelerates matching equality filters, joins and reference checks. Other queries scan in-memory rows. Writes copy snapshots and serialize publication. Restart replays the entire logical journal. There is no stable file format or production release. Use disposable fictional data.
+The native library and loopback server share one SQL parser, catalog, transaction manager and durable journal. An [ordered index](spec/sql.md#ordered-indexes) accelerates matching equality filters, joins and reference checks. Eligible unique-key UPDATE statements prepare a single replacement row. Other writes use private snapshots. The engine serializes publication. Restart replays the entire logical journal. There is no stable file format or production release. Use disposable fictional data.
 
-All three example apps passed [HTTP and restart checks](spec/integration.md) with both Hemocortex modes, SQLite and PostgreSQL. In [368 simulated interruptions](spec/crash-evidence.md), every acknowledged match survived. A separate [4 KiB page store](spec/wal.md) supports atomic batches of up to 64 pages, [checkpoints](spec/format.md#checkpoint-generations) and pinned readers. See the [process crash matrix](spec/failure-matrix.md) and [session protocol](spec/protocol.md). SQL still uses the logical journal.
+All three example apps passed [HTTP and restart checks](spec/integration.md) with both Hemocortex modes, SQLite and PostgreSQL. In [672 simulated recoveries](spec/crash-evidence.md), every acknowledged match survived. A separate [4 KiB page store](spec/wal.md) supports atomic batches of up to 64 pages, [checkpoints](spec/format.md#checkpoint-generations) and pinned readers. See the [process crash matrix](spec/failure-matrix.md) and [session protocol](spec/protocol.md). SQL still uses the logical journal.
 
 The [ordered page tree](spec/ordered-tree.md) supports point lookups, range scans, atomic batches, page reuse and an independent consistency check. [Concurrent transactions](spec/isolation.md) validate reads, ranges and staged edits before publication. The [crash tests](engine/tree_crash_tests.blood) cover root splits and retired-page reuse.
 
@@ -34,13 +34,13 @@ tmp/hc_example tmp/demo.hcx reply
 tmp/hc_example tmp/demo.hcx read
 ```
 
-The [embedded program](examples/main.blood) opens and closes the database on each invocation. On a fresh database the first like yields `likes=1 matches=0`. Sol’s reply and its retry both yield `likes=2 matches=1`. A composite primary key protects the pair across restarts. Keep the journal and its `.head` file together.
+The [embedded program](examples/main.blood) opens and closes the database on each invocation. On a fresh database the first like yields `likes=1 matches=0`. Sol’s reply and its retry both yield `likes=2 matches=1`. A composite primary key protects the pair across restarts. Keep the journal and its entire `.head` directory together. Version 1 databases retain their original `.head` file. Older builds cannot open new databases.
 
 Start the [server](server/README.md) on the same closed store with `tmp/hc_server tmp/demo.hcx 0`. It prints the loopback port once recovery succeeds. Use a trusted machine. Any local client with access to that port can run SQL. Stop it with Ctrl+C before opening the database directly again.
 
 Both `hemocortex.Open(path)` and `hc_client.Open(port)` provide Blood’s `sql.Db`. The client only depends on Blood’s SQL interfaces. The engine uses the Postgres dialect setting for placeholder generation. It implements a subset of SQL and a separate binary protocol. See [SQL examples](engine/sql_engine_tests.blood), [transaction tests](engine/contracts_tests.blood), [fault injection](engine/crash_tests.blood) and [process tests](server/process_tests.blood).
 
-Each transaction has a private catalog snapshot. A conflicting writer receives `Busy` and must roll back. Read-only transactions reject writes. Use savepoints for partial rollback. A lost commit confirmation requires a fresh connection and a lookup by a durable application key. See [outcomes](spec/outcomes.md).
+Each explicit transaction has a private catalog snapshot. A conflicting writer receives `Busy` and must roll back. Read-only transactions reject writes. Use savepoints for partial rollback. A lost commit confirmation requires a fresh connection and a lookup by a durable application key. See [outcomes](spec/outcomes.md).
 
 ## Check the project
 

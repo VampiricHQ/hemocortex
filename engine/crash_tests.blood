@@ -4,13 +4,13 @@ priv fn cut_error() -> std.sys.IoError {
     std.sys.IoError { kind: .Other { code: 91 }, path: "cut.hcx" }
 }
 
-priv fn record_cut(start: bool) needs { std.sys.Fs } fails { sql.Error } {
-    let fd = acquire("cut.hcx")?
+priv fn record_cut(start: bool, version: JournalVersion = .Marker) needs { std.sys.Fs } fails { sql.Error } {
+    let fd = acquire("cut.hcx", version)?
     defer close_file(move fd)
     let physical = std.sys.Fs.size(fd) ?? fail .Connection
     let tip = committed_tip("cut.hcx", physical)?
     let end = tip.offset
-    let pos = test_end(fd, end)?
+    let pos = test_end(fd, end, tip.version)?
     if start {
         let _ = durable_commit(fd, "cut.hcx", pos, [11u8, 22])?
     } else {
@@ -24,7 +24,7 @@ priv fn valid_cut(acknowledged: bool) -> bool needs { std.sys.Fs } fails { sql.E
     let physical = std.sys.Fs.size(fd) ?? fail .Connection
     let tip = committed_tip("cut.hcx", physical)?
     let end = tip.offset
-    let pos = Position {}
+    let pos = Position { version: tip.version }
     let .Some(first) = next_commit(fd, mut pos, end)? else { return false }
     if first.len() != 2 || first.byte(0) != 11 || first.byte(1) != 22 { return false }
     if next_commit(fd, mut pos, end)? is .Some(second) {
@@ -32,14 +32,14 @@ priv fn valid_cut(acknowledged: bool) -> bool needs { std.sys.Fs } fails { sql.E
     } else if acknowledged { return false }
     if pos != tip { return false }
     seal_recovery(fd, pos, physical)?
-    test_end(fd, std.sys.Fs.size(fd) ?? fail .Connection)? == pos
+    test_end(fd, std.sys.Fs.size(fd) ?? fail .Connection, tip.version)? == pos
 }
 
-priv layer CrashTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
+priv layer CrashTarget(version: JournalVersion): std.sim.CutSweepTarget needs { std.sys.Fs } {
     let ack: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
     fn setup() fails { std.sys.IoError } {
         ack.store(false, .SeqCst)
-        record_cut(true) ?? fail cut_error()
+        record_cut(true, version) ?? fail cut_error()
     }
     fn run() fails { std.sys.IoError } {
         record_cut(false) ?? fail cut_error()
@@ -51,49 +51,60 @@ priv layer CrashTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
 }
 
 test "simulated loss before and after every mutation respects acknowledgements" {
-    provide { std.sim.SimDisk(), std.sys.SimFs, CrashTarget } {
-        let sweep = std.sim.sim_fs_cut_sweep()?
-        assert sweep.baseline()
-        assert sweep.edges() >= 4 && sweep.checks() >= 144
-        std.r#test.assert_eq("first failed crash cut", sweep.first_bad(), (0u64, false))
-        assert sweep.passed()
+    for version in [JournalVersion.Legacy, JournalVersion.Marker] {
+        provide { std.sim.SimDisk(), std.sys.SimFs, CrashTarget(version) } {
+            let sweep = std.sim.sim_fs_cut_sweep()?
+            assert sweep.baseline()
+            assert sweep.edges() >= 4 && sweep.checks() >= 144
+            std.r#test.assert_eq("first failed crash cut", sweep.first_bad(), (0u64, false))
+            assert sweep.passed()
+        }
     }
 }
 
 test "short writes, exhausted space and failed sync cannot publish a partial transaction" {
     provide { std.sim.SimDisk(), std.sys.SimFs } {
-        // The simulator counts operations from reset, including setup.
-        let scenarios: Vec<std.sim.SimFsFaults> = [.{space: 110, eio_at: 0}]
-        for i in 7u64..11 { scenarios.push(.{space: 0, eio_at: 0, short_write_at: i}) }
-        for i in 14u64..22 { scenarios.push(.{space: 0, eio_at: i, drop_dirty_on_sync_eio: true}) }
-        for faults in scenarios {
-            let _ = std.sim.Disk.run(.Reset)?
-            record_cut(true)?
-            std.sim.Disk.faults(faults)
-            let result = try record_cut(false)
-            std.sim.Disk.faults(.{ space: 0, eio_at: 0 })
-            assert result is .Err(.Connection)
-            std.sim.Disk.crash(11)
-            assert valid_cut(false)?
-            if faults.eio_at != 21 { assert committed_tip("cut.hcx", 1024)?.sequence == 1 }
+        // Fault indices include setup. Legacy writes one additional buffer
+        // for the replacement file. Both finish by syncing the directory.
+        for version in [JournalVersion.Legacy, JournalVersion.Marker] {
+            let first_write = if version == .Legacy { 7u64 } else { 5u64 }
+            let after_writes = if version == .Legacy { 11u64 } else { 8u64 }
+            let first_sync = if version == .Legacy { 14u64 } else { 11u64 }
+            let final_sync = if version == .Legacy { 21u64 } else { 17u64 }
+            let scenarios: Vec<std.sim.SimFsFaults> = [.{space: 110, eio_at: 0}]
+            for i in first_write..after_writes { scenarios.push(.{space: 0, eio_at: 0, short_write_at: i}) }
+            for i in first_sync..(final_sync + 1) { scenarios.push(.{space: 0, eio_at: i, drop_dirty_on_sync_eio: true}) }
+            for faults in scenarios {
+                let _ = std.sim.Disk.run(.Reset)?
+                record_cut(true, version)?
+                std.sim.Disk.faults(faults)
+                let result = try record_cut(false)
+                std.sim.Disk.faults(.{ space: 0, eio_at: 0 })
+                assert result is .Err(.Connection)
+                std.sim.Disk.crash(11)
+                assert valid_cut(false)?
+                if faults.eio_at != final_sync { assert committed_tip("cut.hcx", 1024)?.sequence == 1 }
+            }
         }
     }
 }
 
 test "a second crash during tail cleanup preserves the original decision" {
     provide { std.sim.SimDisk(), std.sys.SimFs } {
-        for seed in 0u64..16 {
-            let _ = std.sim.Disk.run(.Reset)?
-            record_cut(true)?
-            let fd = acquire("cut.hcx")?
-            defer close_file(move fd)
-            let size = std.sys.Fs.size(fd)?
-            let _ = std.sys.Fs.write_at(fd, size, [0u8, 0, 0, 0])?
-            std.sys.Fs.sync(fd, .Stable)?
-            std.sys.Fs.truncate(fd, size)?
-            std.sim.Disk.crash(seed)
-            assert valid_cut(false)?
-            assert committed_tip("cut.hcx", 1024)?.sequence == 1
+        for version in [JournalVersion.Legacy, JournalVersion.Marker] {
+            for seed in 0u64..16 {
+                let _ = std.sim.Disk.run(.Reset)?
+                record_cut(true, version)?
+                let fd = acquire("cut.hcx")?
+                defer close_file(move fd)
+                let size = std.sys.Fs.size(fd)?
+                let _ = std.sys.Fs.write_at(fd, size, [0u8, 0, 0, 0])?
+                std.sys.Fs.sync(fd, .Stable)?
+                std.sys.Fs.truncate(fd, size)?
+                std.sim.Disk.crash(seed)
+                assert valid_cut(false)?
+                assert committed_tip("cut.hcx", 1024)?.sequence == 1
+            }
         }
     }
 }

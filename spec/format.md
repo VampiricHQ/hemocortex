@@ -1,8 +1,17 @@
-# HCX journal format 1
+# HCX SQL journal formats 1 and 2
 
-A database consists of a local journal and a sibling file with the suffix `.head`. Keep them together. A process opens the journal for reading and writing and takes a nonblocking exclusive advisory lock for the lifetime of the provider. Never rename, copy over or unlink either file while open. Creation syncs the header, its parent directory and an initial boundary. An existing empty or unrecognized journal, or a missing boundary, is an error.
+A database consists of a local journal and a sibling path with the suffix `.head`. Keep the pair together. The journal owner holds a nonblocking exclusive advisory lock on the journal for the lifetime of the provider. Close the owner before copying, renaming or replacing any part of a database.
 
-All integers use little-endian byte order. The first 16 bytes are the ASCII string `HEMOCORTEX`, a zero byte, version byte 1, then `WAL` followed by LF. Each subsequent frame contains one transaction. The maximum payload size is 16 MiB.
+| Journal version | Example journal | Committed boundary | Syncs per nonempty transaction |
+| --- | --- | --- | ---: |
+| 1, existing databases | `demo.hcx` | 32-byte file `demo.hcx.head` | 3 |
+| 2, new databases | `demo.hcx` | Directory `demo.hcx.head/` with one empty file named for the boundary | 2 |
+
+The engine reads and writes version 1 in place. Opening an existing database never changes its format. A version 1 reader rejects a version 2 journal. Tools that move, back up or remove a closed database must handle the entire version 2 directory, including the empty file and its exact name. Keep other files out of that directory.
+
+## Journal frames
+
+All integers use little-endian byte order. The first 16 bytes are the ASCII string `HEMOCORTEX`, a zero byte, version byte 1 or 2, then `WAL` followed by LF. Both versions use the same frame layout and `HCX1` frame magic. Each frame contains one transaction. The maximum payload size is 16 MiB.
 
 | Offset | Length in bytes | Field |
 | --- | ---: | --- |
@@ -19,11 +28,37 @@ All integers use little-endian byte order. The first 16 bytes are the ASCII stri
 
 Each mutation starts with kind 1 for execution or 2 for a returning write, a length-prefixed UTF-8 statement, then a 16-bit parameter count. Value tags 0, 1 and 2 represent null, false and true. Tags 3 and 4 carry 64-bit signed integers and IEEE 754 doubles. Tags 5 and 6 carry UTF-8 text and raw bytes. All string and byte lengths are unsigned 32-bit byte counts.
 
-The 32-byte boundary contains the ASCII magic `HCXHEAD1`, the 64-bit committed end offset, the 64-bit sequence, the final 32-bit payload checksum, then a CRC32C over its first 28 bytes. The empty position is (16, 0, 0). The owner syncs the complete frame, writes and syncs a replacement boundary, atomically renames it and syncs its parent before acknowledging. An error during publication requires closing, reopening and reconciling by application identity.
+## Committed boundary
 
-Recovery validates every frame up to the committed offset, checks the resulting position against the boundary, then truncates and syncs any extra bytes. A torn uncommitted append may contain arbitrary bytes. Damage within the committed prefix stops recovery. The checks cover accidental damage. They cannot detect a deliberate change or replacement of both files with an older pair. Only use trusted database files on a filesystem that honors file locks, atomic rename and sync.
+| Offset | Length in bytes | Field |
+| --- | ---: | --- |
+| 0 | 8 | ASCII `HCXHEAD1` or `HCXHEAD2`, matching the journal version |
+| 8 | 8 | Committed end offset in the journal |
+| 16 | 8 | Last committed sequence |
+| 24 | 4 | Last committed payload CRC32C |
+| 28 | 4 | CRC32C over the first 28 bytes |
 
-This first format logs deterministic mutations with bound values. Replay depends on the engine version. The page images, checkpoints and bounded page cache in the roadmap are future work. Keep the entire journal and reopen with the same build.
+The empty position is (16, 0, 0). In version 1 the boundary is the complete content of the `.head` file. For each transaction the owner syncs the journal, writes and syncs a new boundary file, atomically renames the file over the old one and syncs its parent directory before acknowledging.
+
+Version 2 encodes all 32 bytes as 64 lowercase hexadecimal characters in the name of a zero-length regular file. Creation syncs the journal header, creates a private `.head` directory and syncs the empty marker file once. It then syncs the directory and its parent. The marker file's contents stay empty for the lifetime of the database.
+
+For each version 2 commit the [owner](../engine/format.blood) performs these operations in order.
+
+1. Append the complete transaction and sync the journal with `Stable`.
+2. Atomically rename the existing marker from the old boundary name to the new one within the same directory.
+3. Sync the `.head` directory. Only then can the owner expose the result and acknowledge the commit.
+
+A crash before the rename leaves the previous boundary in force. Between the rename and directory sync, either name can survive. The journal already contains all data for either outcome. A publication error stops further work on that owner. Close it, reopen and reconcile using an application identity before retrying. See the [native operation traces and simulated crash results](crash-evidence.md).
+
+## Recovery and filesystem requirements
+
+Use a trusted local filesystem that honors exclusive locks, stable file sync, crash-atomic same-directory rename and directory sync. The directory names must be durable after a successful directory sync. A crash during a rename must leave exactly the old or new name. Do not allow another process to change directory entries while the owner is running.
+
+Reopening syncs the relevant directories again in case a previous sync failed. An empty or unrecognized journal, a missing boundary, a symbolic link in place of the boundary or marker, a mismatched version or an invalid checksum stops recovery. A version 2 directory with zero, multiple or malformed entries also stops recovery. The owner never guesses a winning marker.
+
+Recovery validates every frame through the committed offset and requires the replayed position to match the complete boundary. Only then does it truncate any unpublished suffix and sync the journal. Such a suffix may contain arbitrary bytes. Damage inside the committed prefix stops recovery without discarding evidence.
+
+The checks cover accidental damage. They cannot detect deliberate edits or the substitution of a valid older boundary matching a journal prefix. Both formats log deterministic mutations with bound values. Replay depends on the engine version. Keep the entire journal and reopen with the same build.
 
 ## Experimental page store
 
