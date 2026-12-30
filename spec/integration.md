@@ -165,6 +165,18 @@ directory. The CLI installation, help, generation and database checks passed
 32 native cases with the local Git installation check enabled. Both sets of
 adapter tests passed 14/14.
 
+## Installing the adapter and examples
+
+The [experimental v0.0.1 adapter](https://github.com/maplepreneur/vamp_hemocortex/tree/v0.0.1) resolves to `80f44d0c6e953e8eaf6f032cc5328f6141d9adb7` and pins the engine and client to `860d7cdb43cec4db24e9a4a384fb1182da647bab`. Follow the [installation guide](https://github.com/maplepreneur/vamp_hemocortex/blob/0292f1329c5fe9a8958b402a3f156f5e102b51f5/README.md#add-to-an-existing-project). Both test engines passed all 14 adapter tests from a fresh public clone.
+
+Blood refused the initial package command when the transitive grants were missing and left the application unchanged. With both grants in place first, a fresh full-stack consumer installed the tag and passed all 12 native tests. The development CLI also accepts the verified tag and matching commit together. Adding the starter twice preserved the hashes of the package manifest, lockfile, workspace and main source. A different tag or stale resolution fails.
+
+The local Vampiric CLI based on `6358b3f12ecaee5fc05bef94d78c4d011d2a7100` installed the [three pinned app revisions](../bench/journeys/) outside the source trees. It checked each downloaded archive digest before extraction, kept each package name, and matched 608 original files across the three checkouts. Offline previews, repeated installs, local edit conflicts, unavailable sources and corrupt archives are covered by the CLI tests. The application default control prepared a SQLite file.
+
+The generated apps ran the same HTTP forms in both modes. Changing the development target selected an embedded journal or a loopback server while keeping the testing target separate. Each app applied four migrations, then zero on restart. Repeating the requests with the same cookie and checking the journal boundary passed in both modes. Nightwire used 22 requests per mode, Coven 29 and Fangmates 33.
+
+The development CLI and website catalog changes are local. The public adapter and independent repositories are available now. CLI distribution and the Hemocortex release decision remain separate. The local website build produced 40 pages and both test engines passed all 20 checks, including the order of permissions and the tagged package command.
+
 ## Application checks with journal version 2
 
 | Application | Public revision | Native tests passed |
