@@ -38,6 +38,9 @@ mkdir -p tmp
 blood build hc_commits.main --frozen --release -o tmp/commit-probe
 taskset -c 8 tmp/commit-probe --append tmp/bulk.hcx
 taskset -c 8 tmp/commit-probe tmp/single.hcx
+(cd bench/commits/append/chart && blood run --frozen --) > tmp/append.svg
 ```
 
-The first invocation prints load, commit and reopen nanoseconds. The second prints a row per update. To reconstruct the four builds, put this revision's `bench/commits/main.blood` and `bench/commits/append.blood` into four clean copies of d15838d. Use its unchanged engine for `before`. For `refs`, copy the new `engine/sql_catalog.blood` and `engine/sql_writes.blood`. For `index`, copy the new `engine/index.blood`. For `combined`, copy all three. Build each with the same command. Rotate the starting build one position per round in the order shown in the table. For 16 values take the arithmetic mean of sorted positions 8 and 9. Keep all samples.
+The first probe invocation prints load, commit and reopen nanoseconds. The second prints a row per update. The [chart generator](chart/) validates all 64 rows of the published CSV and renders the before and after medians.
+
+To reconstruct the four builds, put this revision's `bench/commits/main.blood` and `bench/commits/append.blood` into four clean copies of d15838d. Use its unchanged engine for `before`. For `refs`, copy the new `engine/sql_catalog.blood` and `engine/sql_writes.blood`. For `index`, copy the new `engine/index.blood`. For `combined`, copy all three. Build each with the same command. Rotate the starting build one position per round in the order shown in the table. For 16 values take the arithmetic mean of sorted positions 8 and 9. Keep all samples.
