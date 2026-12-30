@@ -1,0 +1,136 @@
+namespace hemocortex
+
+priv fn delta_table() -> HcTable fails { sql.Error } {
+    let db = empty_catalog()
+    let _ = hc_test_exec(mut db, "CREATE TABLE entries(id INTEGER PRIMARY KEY,
+        room INTEGER, code TEXT, UNIQUE(room,code))", [])?
+    let _ = hc_test_exec(mut db, "CREATE INDEX room_idx ON entries(room)", [])?
+    db.tables[0].clone()
+}
+
+priv fn delta_record(key: i64) -> sql.Record {
+    let room: sql.Val = if key % 7 == 0 { .Null } else { .Int(key % 5) }
+    let code: sql.Val = if key % 9 == 0 { .Null }
+        else if room is .Null { .Text("repeated") } else { .Text("key$key") }
+    sql.Record { vals: [.Int(key), move room, move code] }
+}
+
+priv fn compare_delta(mut table: HcTable, first: u64)
+    needs { std.r#test.Asserts } fails { sql.Error } {
+    let rebuilt = table.clone()
+    hc_refresh(mut rebuilt, 0)?
+    hc_refresh(mut table, first)?
+    assert table.max_row_bytes == rebuilt.max_row_bytes
+    assert table.orders.len() == 3
+    for i in 0u64..table.orders.len() {
+        assert table.orders[i].rows == rebuilt.orders[i].rows
+        check_backup_order(table, table.orders[i])?
+    }
+}
+
+test "appended orders match a rebuild for disjoint, overlapping and unsorted tails" {
+    for shape in ["ascending","descending","interleaved","shuffled"] {
+        let table = delta_table()?
+        for count in [17u64, 1, 32, 33, 128, 46] {
+            let first = table.rows.len()
+            for i in first..(first + count) {
+                let key = match shape {
+                    "ascending" => i,
+                    "descending" => 256 - i,
+                    "interleaved" => (i * 2) % 257,
+                    _ => (i * 137) % 257,
+                }
+                table.rows.push(delta_record(key.to_i64()))
+            }
+            compare_delta(mut table, first)?
+        }
+        let primary = for order in table.orders {
+            if order.slots == [0u64] { break order.clone() }
+        } else { fail sql.Error.Internal }
+        for i in 0u64..257 {
+            assert table.rows[primary.rows[i]].vals[0] == .Int(i.to_i64())
+        }
+    }
+}
+
+test "equal null keys retain row order and a missing prefix triggers a full rebuild" {
+    let table = delta_table()?
+    for n in [4u64, 64, 123] {
+        let first = table.rows.len()
+        if n == 123 { table.orders[1].rows.truncate(first - 1) }
+        for i in first..(first + n) {
+            table.rows.push(sql.Record { vals: [.Int(i.to_i64()), .Int(7), .Null] })
+        }
+        compare_delta(mut table, first)?
+        for order in table.orders {
+            for i in 0u64..table.rows.len() { assert order.rows[i] == i }
+        }
+    }
+}
+
+test "invalid prefix ordinals and incompatible appended values fail closed" {
+    let table = delta_table()?
+    for i in 0i64..8 { table.rows.push(delta_record(i)) }
+    hc_refresh(mut table, 0)?
+    table.orders[0].rows[7] = 8
+    assert (try check_backup_order(table, table.orders[0])) is .Err(.Decode)
+    for i in 8i64..72 { table.rows.push(delta_record(i)) }
+    assert (try hc_refresh(mut table, 8)) is .Err(.Internal)
+    hc_refresh(mut table, 0)?
+    let prefix = table.orders[0].rows.clone()
+    for i in 72i64..110 { table.rows.push(delta_record(i)) }
+    // A non-null composite slot with an incompatible type must surface the
+    // comparator's error, even if the remainder would be strictly ordered.
+    let slot = table.orders[0].slots[0]
+    table.rows[72].vals[slot] = .Bytes([1u8])
+    assert (try hc_refresh(mut table, 72)) is .Err(.Constraint)
+    assert table.orders[0].rows == prefix
+}
+
+priv fn delta_batch(base: i64, conflict: str = "") -> str {
+    let text = "INSERT INTO items(id,room,code) VALUES "
+    for i in 0i64..64 {
+        if i > 0 { text.push(",") }
+        let key = base + i
+        let code = if conflict == "tail" && i == 45 { base + 5 }
+            else if conflict == "existing" && i == 40 { 13i64 }
+            else { key }
+        text.push("($key,1,$code)")
+    }
+    move text
+}
+
+test "a large duplicate fails atomically across a boundary, inside a tail and during merge" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let file = tmp.join("index-delta.hcx")?
+        provide { Open(file) } {
+            sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY, room INTEGER, code INTEGER, UNIQUE(room,code));
+                             INSERT INTO items VALUES (1,1,13),(2,1,7)")?
+            assert (try sql.exec(delta_batch(2), [])) is .Err(.UniqueViolation)
+            assert (try sql.exec(delta_batch(13), [])) is .Err(.UniqueViolation)
+            assert (try sql.exec(delta_batch(100, "tail"), [])) is .Err(.UniqueViolation)
+            assert (try sql.exec(delta_batch(100, "existing"), [])) is .Err(.UniqueViolation)
+            assert sql"SELECT COUNT(*) FROM items".scalar<i64>()? == 2
+            let tx = sql.Db.begin(.Immediate)?
+            let _ = sql.Db.run(.In(tx), .Exec, delta_batch(200), [], 0)?
+            assert (try sql.Db.run(.In(tx), .Exec, delta_batch(100, "existing"), [], 0)) is .Err(.UniqueViolation)
+            sql.Db.run_savepoint(tx, .Save, 1)?
+            let _ = sql.Db.run(.In(tx), .Exec, delta_batch(100), [], 0)?
+            sql.Db.run_savepoint(tx, .Rollback, 1)?
+            sql.Db.run_savepoint(tx, .Release, 1)?
+            sql.Db.commit(tx)?
+            let undo = sql.Db.begin(.Immediate)?
+            let _ = sql.Db.run(.In(undo), .Exec, delta_batch(100), [], 0)?
+            sql.Db.rollback(undo)?
+        }
+        provide { Open(file) } {
+            assert sql"SELECT COUNT(*) FROM items".scalar<i64>()? == 66
+            assert sql"SELECT COUNT(*) FROM items WHERE id=100".scalar<i64>()? == 0
+            assert sql"SELECT id FROM items WHERE room=1 AND code=13".scalar<i64>()? == 1
+            assert sql"SELECT id FROM items WHERE room=1 AND code=263".scalar<i64>()? == 263
+            assert sql.exec(delta_batch(100), [])? == 64
+        }
+    }
+}

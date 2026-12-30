@@ -1,0 +1,63 @@
+namespace hc_commits
+
+// Compare bulk INSERT and journal replay on the same logical rows. Keep SQL
+// construction and the final row-by-row audit outside the measured intervals.
+priv fn statements() -> Vec<str> {
+    let batches = Vec.new<str>()
+    for batch in 0u64..64 {
+        let text = "INSERT INTO replies VALUES "
+        for offset in 0u64..128 {
+            let id = batch * 128 + offset
+            if offset != 0 { text.push(",") }
+            text.push("($id,${(id * 43) % 128})")
+        }
+        batches.push(move text)
+    }
+    batches
+}
+
+priv fn prepare_append() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE threads (id BIGINT PRIMARY KEY);
+        CREATE TABLE replies (id BIGINT PRIMARY KEY, thread BIGINT NOT NULL REFERENCES threads(id));
+        CREATE INDEX by_thread ON replies(thread, id)")?
+    let text = "INSERT INTO threads VALUES "
+    for i in 0u64..128 {
+        if i != 0 { text.push(",") }
+        text.push("($i)")
+    }
+    if sql.exec(text, [])? != 128 { fail .Internal }
+}
+
+priv fn append_benchmark(path: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { sql.Error, std.sys.IoError } {
+    let batches = statements()
+    let (load_ns, commit_ns) = provide { hemocortex.Open(path) } {
+        prepare_append()?
+        let start = std.sys.Clock.now()
+        let tx = sql.Db.begin(.Immediate)?
+        for text in batches {
+            let result = sql.Db.run(.In(tx), .Exec, text, [], 0)?
+            if !(result is .Exec { changes: 128 }) { fail sql.Error.Internal }
+        }
+        let loaded = std.sys.Clock.now()
+        sql.Db.commit(tx)?
+        (loaded - start, std.sys.Clock.now() - loaded)
+    }
+    let reopen = std.sys.Clock.now()
+    let ready_ns = provide { hemocortex.Open(path) } {
+        if sql"SELECT COUNT(*) FROM replies".scalar<i64>()? != 8192 { fail sql.Error.Decode }
+        let elapsed = std.sys.Clock.now() - reopen
+        let .Rows { rows } = sql.Db.run(.Auto, .Query, "SELECT id,thread FROM replies ORDER BY id", [], 0)?
+            else { fail sql.Error.Decode }
+        if rows.items.len() != 8192 { fail sql.Error.Decode }
+        for i in 0u64..8192 {
+            let id = i.to_i64()
+            if rows.items[i].vals != [.Int(id), .Int((id * 43) % 128)] { fail sql.Error.Decode }
+        }
+        if !((try sql"INSERT INTO replies VALUES (8192,128)".exec()) is .Err(.ForeignKeyViolation)) {
+            fail sql.Error.Decode
+        }
+        elapsed
+    }
+    std.sys.Stdio.write_out("$load_ns,$commit_ns,$ready_ns\n")?
+}

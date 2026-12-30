@@ -53,8 +53,66 @@ priv fn hc_span(rows: [sql.Record], order: HcOrder, key: [sql.Val])
     (hc_bound(rows, order, key, false)?, hc_bound(rows, order, key, true)?)
 }
 
-// Dense rewrites invalidate row ordinals. For append-only statements
-// insert into the old order, or sort once when loading a large batch.
+priv fn hc_sort_ordinals(rows: [sql.Record], slots: [u64], mut ids: Vec<u64>) fails { sql.Error } {
+    ids.sort_by(|a: u64, b: u64| -> Ordering {
+        let cmp = hc_key_cmp(rows[a], rows[b], slots)?
+        if cmp == .Equal { a.cmp(b) } else { cmp }
+    })?
+}
+
+// The prefix is the validated order from before this append. Already ordered
+// batches need no scratch space. Otherwise sort only the new ordinals and
+// merge backwards into the enlarged order, never copying records or keys.
+priv fn hc_merge_append(rows: [sql.Record], first: u64, mut order: HcOrder) fails { sql.Error } {
+    let previous = order.rows[first - 1]
+    if previous >= first { fail .Internal }
+    let ordered = for i in first..rows.len() {
+        let cmp = hc_key_cmp(rows[previous], rows[i], order.slots)?
+        if cmp == .Greater { break false }
+        if order.unique && cmp == .Equal && hc_same_key(rows[previous], order.slots, rows[i], order.slots) {
+            fail .UniqueViolation
+        }
+        previous = i
+    } else { true }
+    if ordered {
+        for i in first..rows.len() { order.rows.push(i) }
+        return
+    }
+
+    let tail = Vec.with_capacity<u64>(rows.len() - first)
+    for i in first..rows.len() { tail.push(i) }
+    hc_sort_ordinals(rows, order.slots, mut tail)?
+    if order.unique {
+        for i in 1u64..tail.len() {
+            if hc_same_key(rows[tail[i-1]], order.slots, rows[tail[i]], order.slots) { fail .UniqueViolation }
+        }
+    }
+    for i in first..rows.len() { order.rows.push(i) }
+    let left = first
+    let right = tail.len()
+    while right > 0 {
+        let at = left + right - 1
+        let fresh = tail[right-1]
+        if left > 0 {
+            let old = order.rows[left-1]
+            if old >= first { fail .Internal }
+            let cmp = hc_key_cmp(rows[old], rows[fresh], order.slots)?
+            if cmp == .Greater {
+                order.rows[at] = old
+                left -= 1
+                continue
+            }
+            if order.unique && cmp == .Equal && hc_same_key(rows[old], order.slots, rows[fresh], order.slots) {
+                fail .UniqueViolation
+            }
+        }
+        // Equal keys go in ordinal order. The later row fills the later slot.
+        order.rows[at] = fresh
+        right -= 1
+    }
+}
+
+// Dense rewrites and changed index definitions still require a full rebuild.
 priv fn hc_refresh(mut table: HcTable, first: u64) fails { sql.Error } {
     if first == 0 { table.max_row_bytes = 64 }
     if !table.orders.is_empty() {
@@ -67,18 +125,17 @@ priv fn hc_refresh(mut table: HcTable, first: u64) fails { sql.Error } {
     for order in mut table.orders {
         let rows = table.rows
         let slots = order.slots.clone()
-        if first == 0 || first != order.rows.len() || rows.len() - first > 32 {
+        if first == 0 || first != order.rows.len() || first > rows.len() {
             order.rows.clear()
             for i in 0u64..rows.len() { order.rows.push(i) }
-            order.rows.sort_by(|a: u64, b: u64| -> Ordering {
-                let cmp = hc_key_cmp(rows[a], rows[b], slots)?
-                if cmp == .Equal { a.cmp(b) } else { cmp }
-            })?
+            hc_sort_ordinals(rows, slots, mut order.rows)?
             if order.unique {
                 for i in 1u64..rows.len() {
                     if hc_same_key(rows[order.rows[i-1]], slots, rows[order.rows[i]], slots) { fail .UniqueViolation }
                 }
             }
+        } else if rows.len() - first > 32 {
+            hc_merge_append(rows, first, mut order)?
         } else {
             for i in first..rows.len() {
                 let low = 0u64

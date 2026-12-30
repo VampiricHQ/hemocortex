@@ -1,5 +1,7 @@
 # Cost of a durable score update
 
+The [bulk insert and recovery experiment](append/) measured a different workload. Maintaining indexes and references incrementally reduced time to commit an 8,192-row load and to reopen its journal. The separate one-row update control showed no improvement.
+
 Two further experiments kept the durability protocol intact. [Combining three small writes into one](coalescing/) won only 8 of 32 paired rounds. [Growing the file in 64 KiB steps](growth/) won 18 of 32 median comparisons and 16 of 32 p95 comparisons. The apparent benefit depended on run order. We retained the existing path.
 
 Use `hc_commits` to time the [preview](../preview/) workload inside the embedded engine. It intercepts the filesystem calls for timing only. The real filesystem performs each operation. Use a new file on the target volume. The command refuses an existing path, seeds 1,024 rows, commits 64 separate updates and checks every row after reopening. It writes the CSV only after verification.
