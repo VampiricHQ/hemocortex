@@ -6,6 +6,27 @@ The [Blood runner and reproduction guide](../bench/journeys/) cover all three ap
 
 The [first run](../bench/journeys/results/initial.csv) returned one conflict when two votes arrived together on MongoDB. A bounded wait after definite write aborts corrected that case. The complete rerun retained both requests and the one-vote invariant. The database comparison remains a separate experiment.
 
+## Local HTTPS release rehearsal
+
+We ran the packaged applications behind HAProxy on Linux with Blood 0.0.24. Each passed the [two-reader workflow](#two-reader-live-views) with embedded Hemocortex and again with the separate server. The six runs used disposable browser profiles, fictional accounts and databases outside the release directories. Each browser trusted the one-day test certificate only in its temporary profile.
+
+| Release and recovery guide | SHA-256 of the tested `release.json` |
+| --- | --- |
+| [Nightwire](https://github.com/VampiricHQ/nightwire/blob/fd98fd399722ad8a64e6ce8ae073441b27a273fc/ops/demo.md) | `db6d1282a0240d0b5c6215674f283b51b0f0035cbbd2607bfae5b9773ba0b79a` |
+| [Coven](https://github.com/VampiricHQ/coven/blob/2a3d79329d833d85566ccbe4631551b46e0db8e7/ops/demo.md) | `3f9529d62119e10a50050376068ee50b5066221f2f64d11acc75cd33c48de861` |
+| [Fangmates](https://github.com/VampiricHQ/fangmates/blob/50dfd09b2b988c65f7453e09ad92ec7054b0f1ca/ops/demo.md) | `e960f7511f8889fca09873efb31ca0c6073428d313b9391512c74e3cfb59b26e` |
+
+All three used the same `demo_db` executable with SHA-256 `5cd345077cecf9011129e6774ec23d945bf4ed951c333cc793189230e95e3fb2`. Follow the [bundle and proxy setup](https://github.com/VampiricHQ/web/blob/e38c1751260770c6a3099d518d26ad26d68beb7b/framework/live/README.md#replay-packaged-releases-behind-local-https), then run from the framework directory.
+
+```sh
+VAMP_LIVE_ROOT=/absolute/parent/of/bundles VAMP_LIVE_HTTPS=1 \
+  BLOOD_NO_VERDICT_CACHE=1 blood test --frozen --engine native test/browser/live_demo_tests.blood
+```
+
+Both health endpoints returned 200 through the proxy. Editor and moderator requests returned 403. The browser checked Secure and HttpOnly on the session cookie, returned to a private view and reset it. Separate outage tests stopped the database. Liveness stayed at 200 while readiness dropped to 503. Draining the web processes and restarting the previous compatible bundle preserved the saved application data.
+
+The adjacent releases had identical app binaries and the same schema. This demonstrates a process rollback only. A schema downgrade, restoration on a different host and recovery under public traffic remain unverified. The public examples page links to source and walkthroughs. D06 still requires a durable native host, public HTTPS, moderation and an independent check of each public workflow before adding a launch link.
+
 ## Independent restart tutorials
 
 The [Examples page source](https://github.com/VampiricHQ/vampiric.dev/blob/e5b7c91de9cc85d592d0aa9546c9848979d2cfde/site/pages/examples.html) documents two paths. On December 29, 2026 we replayed each path on Linux x86-64 with Blood 0.0.24. Keep the same browser cookies when restarting and use a fresh profile when changing databases.

@@ -111,6 +111,8 @@ For code changes, check unfamiliar APIs with `blood show`. In each affected Bloo
 - [x] R01 [Experimental release 0.0.1](releases/0.0.1/) passed the recovery suites and all 18 browser journeys. A second Linux environment recovered the same joined rows and verified all three apps with both server launchers. A fresh download replayed both modes with the [published manifest](releases/0.0.1/manifest.json). SQLite remains the default.
 - [x] R02 [Offline recovery](docs/operations.md) verified both journal formats, the SQL page store, upgrades on copies, 15 process interruptions and 3,824 simulated storage checks. [Restored app fixtures](bench/journeys/RESTORE.md) passed in both modes. [Six full-disk trials](docs/pressure.md) recovered and resumed writes. The longer endurance runs are proposed and remain unmeasured.
 
+The [D06 local HTTPS rehearsal](spec/integration.md#local-https-release-rehearsal) passed six packaged browser workflows. Public deployment and verification of each live link remain open.
+
 ## What counts as a win
 
 Test the same user journeys with Hemocortex embedded, Hemocortex server, SQLite, PostgreSQL, MySQL and MongoDB. Count the app and its database together under **1 core / 512 MB**, **1 core / 1 GB** and **2 cores / 4 GB**. A machine that cannot finish a trial earns a published explanation.
