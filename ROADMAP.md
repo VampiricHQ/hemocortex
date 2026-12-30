@@ -154,6 +154,10 @@ The [driver controls](https://github.com/VampiricHQ/vampiric.dev/tree/7a2519f4f4
 
 The [30 December recovery checks](https://github.com/VampiricHQ/vampiric.dev/tree/32aee2c2172b7ba8baca4eb289979621f5925fd7/benchmarks/database/results/qualification-v1/) tie the public app revisions to [4e07c23](https://github.com/VampiricHQ/hemocortex/tree/4e07c238b1190094b04fd7dcc5ac42a7da5bd6d0). All 18 browser journeys, six simultaneous-like checks, three worker handoffs and 18 process-crash checks passed. Run [Nightwire](https://github.com/VampiricHQ/nightwire#run-locally), [Coven](https://github.com/VampiricHQ/coven#run-locally) and [Fangmates](https://github.com/VampiricHQ/fangmates#run-locally) on your own machine. B04 still needs a new run on an isolated host. The [driver](https://github.com/VampiricHQ/vampiric.dev/blob/7ca7eca84d4638e4ef896ce79d00de56a1308209/benchmarks/database/host/CAMPAIGN.md) checks the builds before reserving a measurement and records missed performance criteria by round. B05 and R04 remain unproven.
 
+The [duplicate vote investigation](spec/performance.md) resolved the earlier simultaneous vote slowdown in two paired server comparisons. With a reader already active, the median duplicate commit fell from 1.633 to 0.926 ms while keeping both syncs. The complete paired action improved by factors of 1.70 and 1.60. The overall p95 and CPU results were mixed. These development runs cover Nightwire on one budget. They cannot replace the isolated B04 trials or establish eligibility for adoption.
+
+The [updated app revisions](bench/journeys/results/readers/) now use that engine in both builds. Six local browser journeys, two simultaneous-like checks and six restores passed. Each repository includes its own local run instructions and optional systemd setup.
+
 ## What counts as a win
 
 Test the same user journeys with Hemocortex embedded, Hemocortex server, SQLite, PostgreSQL, MySQL and MongoDB. Count the app and its database together under **1 core / 512 MB**, **1 core / 1 GB** and **2 cores / 4 GB**. A machine that cannot finish a trial earns a published explanation.
