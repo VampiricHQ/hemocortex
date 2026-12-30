@@ -16,6 +16,13 @@ priv struct Working {
     saves: Vec<Save> = []
 }
 
+// Readers of the current sequence use visible directly. A committing
+// writer moves the old catalog here only if readers still need it.
+priv struct Retained {
+    sequence: u64
+    catalog: Catalog
+}
+
 priv struct Database {
     path: str
     visible: Catalog
@@ -23,6 +30,7 @@ priv struct Database {
     position: Position
     next_id: u64 = 1
     active: Vec<Working> = []
+    retained: Vec<Retained> = []
     poisoned: bool = false
 }
 
@@ -76,9 +84,51 @@ priv fn reserve_tx(mut db: Database, mode: sql.TxMode) -> u64 fails { sql.Error 
 
 priv fn start_tx(mut db: Database, mode: sql.TxMode) -> u64 fails { sql.Error } {
     let id = reserve_tx(mut db, mode)?
+    let snapshot = if mode == .ReadOnly { empty_catalog() } else { db.visible.clone() }
     db.active.push(Working { id, owner: std.tasks.job_id(), mode,
-        base: db.position.sequence, snapshot: db.visible.clone(), journal: std.bytes.Bytes.new() })
+        base: db.position.sequence, snapshot, journal: std.bytes.Bytes.new() })
     id
+}
+
+priv fn pinned(db: Database, sequence: u64) -> bool {
+    for tx in db.active {
+        if tx.mode == .ReadOnly && tx.base == sequence { return true }
+    }
+    false
+}
+
+priv fn discard_tx(mut db: Database, i: u64) fails { sql.Error } {
+    let done = db.active.swap_remove(i) ?? fail sql.Error.Transaction
+    if done.mode != .ReadOnly || done.base == db.position.sequence || pinned(db, done.base) { return }
+    for k in 0..db.retained.len() {
+        if db.retained[k].sequence == done.base {
+            let _ = db.retained.swap_remove(k) ?? fail sql.Error.Internal
+            return
+        }
+    }
+    fail .Internal
+}
+
+// Called under the database mutex only after persistence succeeds. At
+// most one retained catalog per distinct active read sequence can exist.
+priv fn publish_catalog(mut db: Database, previous: u64, move snapshot: Catalog) {
+    let old = std.mem.replace(mut db.visible, move snapshot)
+    if pinned(db, previous) {
+        db.retained.push(Retained { sequence: previous, catalog: move old })
+    }
+}
+
+priv fn read_pinned(db: Database, sequence: u64, move tree: HcStatement) -> sql.BatchOut fails { sql.Error } {
+    let .Select(select) = move tree else { fail sql.Error.Usage }
+    if sequence == db.position.sequence {
+        return hc_select(db.visible, hc_bind_select(db.visible, move select)?)?
+    }
+    for version in db.retained {
+        if version.sequence == sequence {
+            return hc_select(version.catalog, hc_bind_select(version.catalog, move select)?)?
+        }
+    }
+    fail .Internal
 }
 
 priv fn persist_tx(fd: std.os.Fd, path: str, pos: Position, journal: [u8], mut poisoned: bool)
@@ -98,12 +148,12 @@ priv fn finish_tx(fd: std.os.Fd, mut db: Database, id: u64, commit: bool)
     needs { std.sys.Fs } fails { sql.Error } {
     let i = find_tx(db, id)?
     if !commit {
-        let _ = db.active.swap_remove(i) ?? fail .Transaction
+        discard_tx(mut db, i)?
         return
     }
     if db.poisoned { fail .Connection }
     if db.active[i].journal.is_empty() {
-        let _ = db.active.swap_remove(i) ?? fail .Transaction
+        discard_tx(mut db, i)?
         return
     }
     // Conservative serializable validation. Even an unrelated intervening
@@ -115,7 +165,7 @@ priv fn finish_tx(fd: std.os.Fd, mut db: Database, id: u64, commit: bool)
     db.position = persist_tx(fd, db.path, db.position, db.active[i].journal.view_of(), mut db.poisoned)?
     let done = db.active.swap_remove(i) ?? fail .Internal
     db.plans.truncate(0)
-    db.visible = move done.snapshot
+    publish_catalog(mut db, done.base, move done.snapshot)
 }
 
 priv fn stage(mut tx: Working, kind: sql.BatchKind, s: str, params: [sql.Val], move tree: HcStatement, discard_on_error: bool)
@@ -156,6 +206,10 @@ priv fn run_statement(fd: std.os.Fd, mut db: Database, scope: sql.TxScope, kind:
     let tree = hc_parse(kind, s, params)?
     if scope is .In(id) {
         let i = find_tx(db, id)?
+        if db.active[i].mode == .ReadOnly {
+            if kind != .Query { fail .Usage }
+            return read_pinned(db, db.active[i].base, move tree)?
+        }
         return stage(mut db.active[i], kind, s, params, move tree, false)?
     }
     for other in db.active {

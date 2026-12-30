@@ -12,8 +12,23 @@ priv fn read_candidates(t: HcTable, expr: HcExpr, outer: sql.Record, lookup: Opt
     limits: ReadLimits, mut source: SourcePlan) -> Option<Vec<u64>> fails { sql.Error } {
     source.probes += 1
     let .Some(seek) = lookup else { return .None }
+    if t.rows.is_empty() { return .Some([]) }
     read_operands(expr, outer, limits.workspace_bytes)?
     let order = t.orders[seek.order]
+    // Copy a composite prefix only once per outer row. In particular, an
+    // adjacent text or byte-string key need not be cloned per integer.
+    let key = Vec.with_capacity<sql.Val>(seek.equal.len() + 1)
+    let position = 0u64
+    for at in seek.equal {
+        if seek.list is .Some(list) && at == list.first {
+            position = key.len()
+            key.push(.Null)
+            continue
+        }
+        let v = seek_value(expr, at, outer)?
+        if v is .Null { return .Some([]) }
+        key.push(move v)
+    }
     if seek.list is .Some(list) {
         let seen = Vec.new<i64>()
         let hits = Vec.new<u64>()
@@ -23,7 +38,8 @@ priv fn read_candidates(t: HcTable, expr: HcExpr, outer: sql.Record, lookup: Opt
             let .Int(value) = v else { fail sql.Error.Internal }
             if seen.contains(value) { continue }
             seen.push(value)
-            let (start, end) = seek_interval(t, expr, outer, seek, at, mut source.index_steps)?
+            key[position] = .Int(value)
+            let (start, end) = seek_interval(t, expr, outer, seek, mut key, mut source.index_steps)?
             // Disjoint index intervals keep the combined hits within the
             // same one-ordinal-per-table-row budget as a single seek.
             if start < end {
@@ -33,7 +49,7 @@ priv fn read_candidates(t: HcTable, expr: HcExpr, outer: sql.Record, lookup: Opt
         hits.sort()
         return .Some(move hits)
     }
-    let (start, end) = seek_interval(t, expr, outer, seek, 0, mut source.index_steps)?
+    let (start, end) = seek_interval(t, expr, outer, seek, mut key, mut source.index_steps)?
     if start >= end { return .Some([]) }
     let hits = order.rows[start..end].to_vec()
     // The reference executor uses ordinal order, including ties and LIMIT.
@@ -42,15 +58,8 @@ priv fn read_candidates(t: HcTable, expr: HcExpr, outer: sql.Record, lookup: Opt
 }
 
 priv fn seek_interval(t: HcTable, expr: HcExpr, outer: sql.Record, seek: IndexSeek,
-    alternative: u64, mut steps: u64) -> (u64, u64) fails { sql.Error } {
+    mut key: Vec<sql.Val>, mut steps: u64) -> (u64, u64) fails { sql.Error } {
     let order = t.orders[seek.order]
-    let key = Vec.new<sql.Val>()
-    for at in seek.equal {
-        let operand = if seek.list is .Some(list) && at == list.first { alternative } else { at }
-        let v = seek_value(expr, operand, outer)?
-        if v is .Null { return (0, 0) }
-        key.push(move v)
-    }
     let start = 0u64
     if seek.lower is .Some(edge) {
         let v = seek_value(expr, edge.at, outer)?
@@ -69,6 +78,7 @@ priv fn seek_interval(t: HcTable, expr: HcExpr, outer: sql.Record, seek: IndexSe
         if v is .Null { return (0, 0) }
         key.push(move v)
         end = measured_bound(t.rows, order, key, edge.inclusive, mut steps)?
+        key.truncate(seek.equal.len())
     } else if !key.is_empty() {
         end = measured_bound(t.rows, order, key, true, mut steps)?
     }

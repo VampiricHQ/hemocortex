@@ -1,0 +1,166 @@
+namespace hemocortex
+
+// Count retained catalogs directly. Two readers of one sequence should
+// never create two copies, even when later writers publish repeatedly.
+priv fn retained_count(store: Store) -> u64 {
+    std.sync.Mutex.with<Database, u64>(store.state, |mut db: Database| -> u64 {
+        for tx in db.active {
+            if tx.mode == .ReadOnly && !tx.snapshot.tables.is_empty() { return 100 }
+        }
+        db.retained.len()
+    })
+}
+
+test "only outstanding read sequences retain a displaced catalog" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let store = Store.open("retained.hcx")?
+        defer Store.close(move store)
+        store.exec_script("CREATE TABLE cards (id INT PRIMARY KEY); INSERT INTO cards VALUES (1)")?
+        let a = store.begin(.ReadOnly)?
+        let b = store.begin(.ReadOnly)?
+        assert retained_count(store) == 0
+        store.exec_script("INSERT INTO cards VALUES (2)")?
+        assert retained_count(store) == 1
+        let c = store.begin(.ReadOnly)?
+        store.exec_script("INSERT INTO cards VALUES (3)")?
+        store.exec_script("INSERT INTO cards VALUES (4)")?
+        assert retained_count(store) == 2
+        store.rollback(a)?
+        assert retained_count(store) == 2
+        store.commit(b)?
+        assert retained_count(store) == 1
+        store.rollback(c)?
+        assert retained_count(store) == 0
+    }
+}
+
+priv fn pinned_score(scope: sql.TxScope) -> i64 needs { sql.Db } fails { sql.Error } {
+    let result = sql.Db.run(scope, .Query, "SELECT points FROM stories WHERE id=?", [.Int(7)], 0)?
+    let .Rows { rows } = result else { fail sql.Error.Internal }
+    if rows.items.len() != 1 { fail .Internal }
+    let .Int(score) = rows.items[0].vals[0] else { fail sql.Error.Internal }
+    score
+}
+
+priv fn pinned_seed() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE stories(id INT PRIMARY KEY,points INT NOT NULL);
+        INSERT INTO stories VALUES(7,10)")?
+}
+
+test "readers pin rows and schema at BEGIN across overlapping versions and out of order releases" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("versions.hcx")?
+        provide { Open(path) } {
+            let empty = sql.Db.begin(.ReadOnly)?
+            pinned_seed()?
+            let first = sql.Db.begin(.ReadOnly)?
+            assert pinned_score(.In(first))? == 10
+            let writer = sql.Db.begin(.Immediate)?
+            let _ = sql.Db.run(.In(writer), .Exec, "UPDATE stories SET points=20 WHERE id=7", [], 0)?
+            let _ = sql.Db.run(.In(writer), .Exec, "CREATE TABLE labels(id INT PRIMARY KEY)", [], 0)?
+            assert pinned_score(.In(writer))? == 20 && pinned_score(.In(first))? == 10
+            // No query on this handle until after the writer has committed.
+            let peer = sql.Db.begin(.ReadOnly)?
+            sql.Db.commit(writer)?
+            let middle = sql.Db.begin(.ReadOnly)?
+            assert pinned_score(.In(peer))? == 10 && pinned_score(.In(middle))? == 20
+            assert (try sql.Db.run(.In(peer), .Query, "SELECT id FROM labels", [], 0)) is .Err(.NotFound)
+            let _ = sql.Db.run(.In(middle), .Query, "SELECT id FROM labels", [], 0)?
+            assert sql"UPDATE stories SET points=30 WHERE id=7".exec()? == 1
+            let latest = sql.Db.begin(.ReadOnly)?
+            assert pinned_score(.Auto)? == 30 && pinned_score(.In(latest))? == 30
+            assert (try pinned_score(.In(empty))) is .Err(.NotFound)
+            assert pinned_score(.In(first))? == 10 && pinned_score(.In(middle))? == 20
+            sql.Db.commit(first)?
+            sql.Db.rollback(middle)?
+            sql.Db.commit(empty)?
+            assert (try pinned_score(.In(first))) is .Err(.Transaction)
+            assert (try pinned_score(.In(middle))) is .Err(.Transaction)
+            assert sql"UPDATE stories SET points=40 WHERE id=7".exec()? == 1
+            assert pinned_score(.In(peer))? == 10 && pinned_score(.In(latest))? == 30
+            sql.Db.rollback(peer)?
+            sql.Db.commit(latest)?
+            assert pinned_score(.Auto)? == 40
+        }
+        provide { Open(path) } {
+            assert pinned_score(.Auto)? == 40
+            assert sql"SELECT COUNT(*) FROM labels".scalar<i64>()? == 0
+        }
+    }
+}
+
+priv fn rejected_reader_operations(id: u64) needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    assert (try sql.Db.run(.In(id), .Exec, "DELETE FROM stories", [], 0)) is .Err(.Usage)
+    assert (try sql.Db.run(.In(id), .Returning, "UPDATE stories SET points=0 RETURNING id", [], 0)) is .Err(.Usage)
+    for op in [sql.SavepointOp.Save, .Rollback, .Release] {
+        assert (try sql.Db.run_savepoint(id, op, 1)) is .Err(.Usage)
+    }
+    assert (try sql.Db.run(.In(id), .Query, "SELECT 1/(points-10) FROM stories", [], 0)) is .Err(.Constraint)
+    assert pinned_score(.In(id))? == 10
+}
+
+test "failed statements preserve a reader before and after publication and a writer rollback" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, Open("errors.hcx") } {
+        pinned_seed()?
+        let read = sql.Db.begin(.ReadOnly)?
+        rejected_reader_operations(read)?
+        let writer = sql.Db.begin(.Immediate)?
+        let _ = sql.Db.run(.In(writer), .Exec, "UPDATE stories SET points=17", [], 0)?
+        assert (try sql.Db.run(.In(writer), .Exec, "INSERT INTO stories VALUES(7,0)", [], 0)) is .Err(.UniqueViolation)
+        assert pinned_score(.In(writer))? == 17 && pinned_score(.In(read))? == 10
+        sql.Db.rollback(writer)?
+        assert pinned_score(.Auto)? == 10
+        assert sql"UPDATE stories SET points=22 WHERE id=7".exec()? == 1
+        rejected_reader_operations(read)?
+        sql.Db.commit(read)?
+        assert pinned_score(.Auto)? == 22
+    }
+}
+
+test "disconnect rolls back only the closing reader and restores exclusive admission after the last reader" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, Open("disconnect.hcx") } {
+        pinned_seed()?
+        let client = Session.open(true)
+        defer Session.dispose(move client)
+        let closing = client.begin(.ReadOnly)?
+        let survivor = sql.Db.begin(.ReadOnly)?
+        assert sql"UPDATE stories SET points=25 WHERE id=7".exec()? == 1
+        client.close()?
+        assert client.is_closed() && client.active() == .None
+        assert (try pinned_score(.In(closing))) is .Err(.Transaction)
+        assert (try sql.Db.begin(.Exclusive)) is .Err(.Busy)
+        assert pinned_score(.In(survivor))? == 10
+        sql.Db.rollback(survivor)?
+        let exclusive = sql.Db.begin(.Exclusive)?
+        assert pinned_score(.In(exclusive))? == 25
+        sql.Db.rollback(exclusive)?
+    }
+}
+
+test "a failed journal append permits rollback of both current and historical readers" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        provide { Open("append.hcx") } {
+            pinned_seed()?
+            let old = sql.Db.begin(.ReadOnly)?
+            assert sql"UPDATE stories SET points=19 WHERE id=7".exec()? == 1
+            let current = sql.Db.begin(.ReadOnly)?
+            let writer = sql.Db.begin(.Immediate)?
+            let _ = sql.Db.run(.In(writer), .Exec, "UPDATE stories SET points=31", [], 0)?
+            // Cap the disk below its existing size so the append fails before publication.
+            std.sim.Disk.faults(.{ space: 1, eio_at: 0 })
+            let result = try sql.Db.commit(writer)
+            std.sim.Disk.faults(.{ space: 0, eio_at: 0 })
+            assert result is .Err(.Connection)
+            assert (try pinned_score(.In(old))) is .Err(.Connection)
+            assert (try sql.Db.commit(current)) is .Err(.Connection)
+            sql.Db.rollback(old)?
+            sql.Db.rollback(current)?
+            sql.Db.rollback(writer)?
+        }
+        provide { Open("append.hcx") } {
+            assert pinned_score(.Auto)? == 19
+        }
+    }
+}
