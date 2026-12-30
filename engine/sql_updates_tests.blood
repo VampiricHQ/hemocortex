@@ -1,0 +1,117 @@
+namespace hemocortex
+
+priv fn update_fixture() -> Catalog fails { sql.Error } {
+    let db = empty_catalog()
+    let _ = hc_test_exec(mut db, "CREATE TABLE notes(room INT,id INT,slug TEXT UNIQUE,
+        score INT NOT NULL,prior INT,note TEXT,extra BYTEA,PRIMARY KEY(room,id))", [])?
+    let _ = hc_test_exec(mut db, "CREATE INDEX by_room ON notes(room,slug)", [])?
+    let _ = hc_test_exec(mut db, "INSERT INTO notes(room,id,slug,score,note) VALUES
+        (2,1,'B',12,'wide row'),(1,3,NULL,4,'short'),(1,2,'A',8,NULL),(3,2,NULL,2,NULL)", [])?
+    move db
+}
+
+priv fn update_hits(t: HcTable, condition: str) -> Option<Vec<u64>> fails { sql.Error } {
+    let .Update(stmt) = hc_parse(.Exec, "UPDATE notes SET score=1 WHERE $condition", [])? else { fail .Internal }
+    hc_bind(mut stmt.predicate, hc_fields(t, t.name))?
+    update_candidates(t, stmt.predicate)?
+}
+
+test "UPDATE complete unique probes use original row ordinals and reject unsafe pruning" {
+    let db = update_fixture()?
+    let t = db.tables[0]
+    assert update_hits(t, "id=2 AND 1=room")? == .Some([2u64])
+    assert update_hits(t, "slug='B' AND score=0")? == .Some([0u64])
+    assert update_hits(t, "slug=NULL")? == .Some([])
+    assert update_hits(t, "room=3 AND id=4")? == .Some([])
+    for condition in ["room=1", "slug='B' OR id=2", "slug='B' AND id='2'", "slug='B' AND score/0=2"] {
+        assert update_hits(t, condition)?.is_none()
+    }
+    let copy = db.clone()
+    assert hc_test_exec(mut copy, "UPDATE notes SET score=score/0 WHERE slug='B' AND score=0", [])? == 0
+    assert (try hc_test_exec(mut copy, "UPDATE notes SET score=2 WHERE slug='missing' AND score/0=2", [])) is .Err(.Constraint)
+    assert (try hc_test_exec(mut copy, "UPDATE notes SET score=2 WHERE slug='missing' AND id='2'", [])) is .Err(.Constraint)
+}
+
+priv fn same_updated_table(t: HcTable, reference: HcTable) {
+    assert t.rows == reference.rows
+    assert t.max_row_bytes == reference.max_row_bytes
+    assert t.orders.len() == reference.orders.len()
+    for i in 0u64..t.orders.len() { assert t.orders[i].rows == reference.orders[i].rows }
+}
+
+test "UPDATE point and multirow edits match forced scans with full index rebuilds" {
+    let db = update_fixture()?
+    let scan = db.clone()
+    // The extra identity assignment forces a rebuild of the composite
+    // primary key. OR FALSE forces a scan without changing SQL nulls.
+    for condition in ["room=1 AND id=2", "'B'=slug", "slug=NULL", "id=2 AND room=1 AND room=2",
+        "slug='B' AND score BETWEEN 10 AND 14", "room=1", "id=2", "slug IS NULL", "room>0"] {
+        let set = "UPDATE notes n SET score=score+5, prior=n.score"
+        let out = "RETURNING room,id,score,prior"
+        let fast = hc_test_return(mut db, "$set WHERE $condition $out", [])?
+        let slow = hc_test_return(mut scan, "$set,id=id WHERE ($condition) OR FALSE $out", [])?
+        assert fast == slow
+        same_updated_table(db.tables[0], scan.tables[0])
+    }
+    // Swap unique keys as a set. Neither uniqueness nor the index order
+    // should be checked against a partially updated relation.
+    assert hc_test_exec(mut db, "UPDATE notes SET id=5-id WHERE room=1", [])? == 2
+    assert hc_test_read(mut db, "SELECT slug FROM notes WHERE room=1 AND id=3", [])?.items ==
+        [.{ vals: [.Text("A")] }]
+    assert hc_test_exec(mut db, "UPDATE notes SET slug='C' WHERE slug='A'", [])? == 1
+    assert hc_test_read(mut db, "SELECT id FROM notes WHERE slug='C'", [])?.items == [.{ vals: [.Int(3)] }]
+}
+
+test "UPDATE tracks row width through growth, shrinkage and RETURNING charges" {
+    let db = update_fixture()?
+    let scan = db.clone()
+    let note = ""
+    for k in 0u64..5000 { note.push("x") }
+    for value in [sql.Val.Text(note), .Text("small"), .Null] {
+        let fast = "UPDATE notes SET note=? WHERE slug='A' RETURNING note,note"
+        let slow = "UPDATE notes SET note=?,id=id WHERE slug='A' OR FALSE RETURNING note,note"
+        assert hc_test_return(mut db, fast, [value.clone()])? == hc_test_return(mut scan, slow, [value.clone()])?
+        same_updated_table(db.tables[0], scan.tables[0])
+    }
+    let bytes = sql.Val.Bytes([1,2,3,4,5,6,7,8,9,10])
+    for value in [bytes, .Null] {
+        assert hc_test_exec(mut db, "UPDATE notes SET extra=?", [value.clone()])? == 4
+        assert hc_test_exec(mut scan, "UPDATE notes SET extra=?,id=id", [value.clone()])? == 4
+        same_updated_table(db.tables[0], scan.tables[0])
+    }
+}
+
+test "UPDATE failures and savepoint rollback preserve earlier changes and references after reopening" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("updates.hcx")?
+        let query = "SELECT id,parent,score,slug FROM comments ORDER BY id"
+        let expected = sql.Rows { columns: ["id","parent","score","slug"], items: [
+            .{ vals: [.Int(1),.Null,.Int(8),.Text("root")] },
+            .{ vals: [.Int(2),.Int(1),.Int(3),.Text("child")] }] }
+        provide { Open(path) } {
+            sql.exec_script("CREATE TABLE comments(id INTEGER PRIMARY KEY,parent INTEGER REFERENCES comments(id),
+                score INT NOT NULL CHECK(score>=0),slug TEXT UNIQUE);
+                INSERT INTO comments VALUES (1,NULL,5,'root'),(2,1,3,'child')")?
+            let id = sql.Db.begin(.Immediate)?
+            let tx = sql.TxScope.In(id)
+            let _ = sql.Db.run(tx, .Exec, "UPDATE comments SET score=score+? WHERE id=?", [.Int(3),.Int(1)], 0)?
+            assert (try sql.Db.run(tx, .Exec, "UPDATE comments SET score=score-5", [], 0)) is .Err(.Constraint)
+            assert (try sql.Db.run(tx, .Exec, "UPDATE comments SET score=NULL WHERE id=1", [], 0)) is .Err(.Constraint)
+            assert (try sql.Db.run(tx, .Exec, "UPDATE comments SET parent=88 WHERE id=2", [], 0)) is .Err(.ForeignKeyViolation)
+            assert (try sql.Db.run(tx, .Exec, "UPDATE comments SET id=7 WHERE id=1", [], 0)) is .Err(.ForeignKeyViolation)
+            assert (try sql.Db.run(tx, .Exec, "UPDATE comments SET slug='child' WHERE id=1", [], 0)) is .Err(.UniqueViolation)
+            assert (try sql.Db.run(tx, .Returning, "UPDATE comments SET score=6 RETURNING 1/(2-id)", [], 0)) is .Err(.Constraint)
+            sql.Db.run_savepoint(id, .Save, 1)?
+            let _ = sql.Db.run(tx, .Exec, "UPDATE comments SET parent=NULL,score=10 WHERE slug='child'", [], 0)?
+            sql.Db.run_savepoint(id, .Rollback, 1)?
+            assert sql.Db.run(tx, .Query, query, [], 0)? == .Rows { rows: expected.clone() }
+            sql.Db.commit(id)?
+        }
+        provide { Open(path) } {
+            assert sql.Db.run(.Auto, .Query, query, [], 0)? == .Rows { rows: expected }
+            assert sql"SELECT score FROM comments WHERE slug='root'".scalar<i64>()? == 8
+        }
+    }
+}

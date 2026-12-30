@@ -56,7 +56,7 @@ priv fn find_tx(db: Database, id: u64) -> u64 fails { sql.Error } {
     fail .Transaction
 }
 
-priv fn start_tx(mut db: Database, mode: sql.TxMode) -> u64 fails { sql.Error } {
+priv fn reserve_tx(mut db: Database, mode: sql.TxMode) -> u64 fails { sql.Error } {
     if db.poisoned { fail .Connection }
     if db.active.len() >= 32 || (mode == .Exclusive && !db.active.is_empty()) { fail .Busy }
     for tx in db.active {
@@ -64,9 +64,27 @@ priv fn start_tx(mut db: Database, mode: sql.TxMode) -> u64 fails { sql.Error } 
     }
     let id = db.next_id
     db.next_id += 1
+    id
+}
+
+priv fn start_tx(mut db: Database, mode: sql.TxMode) -> u64 fails { sql.Error } {
+    let id = reserve_tx(mut db, mode)?
     db.active.push(Working { id, owner: std.tasks.job_id(), mode,
         base: db.position.sequence, snapshot: db.visible.clone(), journal: std.bytes.Bytes.new() })
     id
+}
+
+priv fn persist_tx(fd: std.os.Fd, path: str, pos: Position, journal: [u8], mut poisoned: bool)
+    -> Position needs { std.sys.Fs } fails { sql.Error } {
+    match try durable_commit(fd, path, pos, journal) {
+        .Ok(next) => next,
+        .Err(reason) => {
+            // Publication may have reached disk. Require reopen and
+            // reconciliation instead of retrying a possibly committed write.
+            poisoned = true
+            fail reason
+        },
+    }
 }
 
 priv fn finish_tx(fd: std.os.Fd, mut db: Database, id: u64, commit: bool)
@@ -87,16 +105,7 @@ priv fn finish_tx(fd: std.os.Fd, mut db: Database, id: u64, commit: bool)
     for other in db.active {
         if other.id != id && other.mode == .Immediate { fail .Busy }
     }
-    let result = try durable_commit(fd, db.path, db.position, db.active[i].journal.view_of())
-    match result {
-        .Ok(pos) => db.position = pos,
-        .Err(reason) => {
-            // Publication may have reached disk. Require reopen and
-            // reconciliation instead of retrying a possibly committed write.
-            db.poisoned = true
-            fail reason
-        },
-    }
+    db.position = persist_tx(fd, db.path, db.position, db.active[i].journal.view_of(), mut db.poisoned)?
     let done = db.active.swap_remove(i) ?? fail .Internal
     db.plans.truncate(0)
     db.visible = move done.snapshot
@@ -155,6 +164,19 @@ priv fn run_statement(fd: std.os.Fd, mut db: Database, scope: sql.TxScope, kind:
             }
         }
         return hc_select(db.visible, move query)?
+    }
+    // This mutex spans admission, planning, persistence and publication.
+    // With no other transaction the base cannot change under the plan.
+    if db.active.is_empty() && tree is .Update(_) {
+        let .Update(change) = move tree else { fail sql.Error.Internal }
+        let _ = reserve_tx(mut db, .Immediate)?
+        let journal = encode_mutation(kind, s, params)?
+        let bound = hc_bind_change(db.visible, move change)?
+        let (out, edit) = prepare_autocommit(db.visible, bound)?
+        db.position = persist_tx(fd, db.path, db.position, journal.view_of(), mut db.poisoned)?
+        db.plans.truncate(0)
+        install_update(mut db.visible, move edit)
+        return move out
     }
     let id = start_tx(mut db, .Immediate)?
     let n = db.active.len() - 1

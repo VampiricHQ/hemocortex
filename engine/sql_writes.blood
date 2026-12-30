@@ -83,14 +83,17 @@ priv fn hc_build_row(mut t: HcTable, supplied: [Option<sql.Val>]) -> sql.Record 
     sql.Record { vals }
 }
 
-priv fn hc_update_row(mut t: HcTable, updates: [HcAssignment], row: sql.Record, mut next: sql.Record) fails { sql.Error } {
+priv fn hc_assigned(col: HcColumn, expr: HcExpr, row: sql.Record) -> sql.Val fails { sql.Error } {
+    let value = if expr.steps.is_empty() { hc_default(col)? } else { hc_eval(expr, row)? }
+    hc_value(col, value)?
+}
+
+priv fn hc_update_row(mut columns: Vec<HcColumn>, updates: [HcAssignment], row: sql.Record, mut next: sql.Record) fails { sql.Error } {
     // All assignments read the same pre-update row.
     for update in updates {
         let i = update.slot
-        let v = if update.expr.steps.is_empty() { hc_default(t.columns[i])? }
-                else { hc_eval(update.expr, row)? }
-        next.vals[i] = hc_value(t.columns[i], v)?
-        hc_advance(mut t.columns[i], next.vals[i])
+        next.vals[i] = hc_assigned(columns[i], update.expr, row)?
+        hc_advance(mut columns[i], next.vals[i])
     }
 }
 
@@ -171,7 +174,7 @@ priv fn hc_insert(mut db: Catalog, move tree: HcInsert) -> sql.BatchOut fails { 
             if !hc_matches(rule.predicate, joined)? { continue }
             if touched.contains(index) { fail .Constraint }
             let next = db.tables[id].rows[index].clone()
-            hc_update_row(mut db.tables[id], rule.updates, joined, mut next)?
+            hc_update_row(mut db.tables[id].columns, rule.updates, joined, mut next)?
             hc_check_row(db.tables[id], next)?
             hc_charge_row(mut bytes, next.vals)?
             hc_emit(mut output, items, next, mut bytes)?
@@ -275,14 +278,35 @@ priv fn hc_parse_change(mut p: HcParser, params: [sql.Val], kind: sql.BatchKind,
     HcChange { name, alias, updates, predicate, returning }
 }
 
-priv fn hc_change(mut db: Catalog, move tree: HcChange, deleting: bool) -> sql.BatchOut fails { sql.Error } {
+priv struct BoundChange {
+    id: u64, updates: Vec<HcAssignment>, predicate: HcExpr, items: Vec<HcItem>
+}
+
+priv fn hc_bind_change(db: Catalog, move tree: HcChange) -> BoundChange fails { sql.Error } {
     let HcChange { name, alias, updates, predicate, returning } = move tree
     let id = hc_table(db, name)?
     let fields = hc_fields(db.tables[id], alias)
     hc_bind_assignments(mut updates, db.tables[id], fields)?
     hc_bind(mut predicate, fields)?
     let items = hc_expand(move returning, fields)?
+    BoundChange { id, updates, predicate, items }
+}
+
+priv fn hc_change(mut db: Catalog, move tree: HcChange, deleting: bool) -> sql.BatchOut fails { sql.Error } {
+    let bound = hc_bind_change(db, move tree)?
+    apply_change(mut db, bound, deleting)?
+}
+
+priv fn apply_change(mut db: Catalog, bound: BoundChange, deleting: bool) -> sql.BatchOut fails { sql.Error } {
+    let id = bound.id
+    let predicate = bound.predicate
+    let items = bound.items
     let output = sql.Rows { columns: hc_columns(items), items: [] }
+    if !deleting {
+        let (changed, references) = hc_update_table(mut db.tables[id], bound.updates, predicate, items, mut output)?
+        if references { hc_references(db, db.tables[id].name)? }
+        return hc_result(move output, changed)
+    }
     let changes = 0i64
     let kept = Vec.new<sql.Record>()
     let bytes = 0u64
@@ -294,23 +318,10 @@ priv fn hc_change(mut db: Catalog, move tree: HcChange, deleting: bool) -> sql.B
             continue
         }
         changes += 1
-        if deleting {
-            hc_emit(mut output, items, row, mut bytes)?
-            removed.push(move row)
-            continue
-        }
-        let next = row.clone()
-        hc_update_row(mut db.tables[id], updates, row, mut next)?
-        hc_check_row(db.tables[id], next)?
-        hc_charge_row(mut bytes, next.vals)?
-        hc_emit(mut output, items, next, mut bytes)?
-        kept.push(move next)
+        hc_emit(mut output, items, row, mut bytes)?
+        removed.push(move row)
     }
     db.tables[id].rows = move kept
-    if deleting { hc_cascade(mut db, id, move removed)? }
-    else {
-        hc_refresh(mut db.tables[id], 0)?
-        hc_references(db, name)?
-    }
+    hc_cascade(mut db, id, move removed)?
     hc_result(move output, changes)
 }

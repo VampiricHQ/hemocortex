@@ -1,0 +1,142 @@
+namespace hemocortex
+
+// Only prune on comparisons the read planner proved total. A predicate
+// with an error on an otherwise skipped row must still raise that error.
+// Use one complete unique key or visit every row in its original order.
+priv fn update_candidates(t: HcTable, predicate: HcExpr) -> Option<Vec<u64>> fails { sql.Error } {
+    let limits = ReadLimits {}
+    let lookup = choose_seek(t, predicate, [], 64, .Automatic, limits)?
+    let .Some(seek) = lookup else { return .None }
+    let order = t.orders[seek.order]
+    if !order.unique || seek.equal.len() != order.slots.len() { return .None }
+    let stats = SourcePlan { table: t.name.clone() }
+    read_candidates(t, predicate, sql.Record { vals: [] }, lookup, limits, mut stats)?
+}
+
+priv fn update_width(row: sql.Record) -> u64 fails { sql.Error } {
+    let width = 64u64
+    for value in row.vals { width += read_value_bytes(value)? }
+    width
+}
+
+@derive(Copy)
+priv struct UpdateTargets {
+    indexed: bool = false
+    local_key: bool = false
+    variable: bool = false
+    identity: bool = false
+}
+
+priv fn update_targets(t: HcTable, updates: [HcAssignment]) -> UpdateTargets {
+    let flags = UpdateTargets {}
+    for update in updates {
+        for order in t.orders { if order.slots.contains(update.slot) { flags.indexed = true } }
+        for fk in t.refs { if fk.local.contains(update.name) { flags.local_key = true } }
+        if t.columns[update.slot].kind is .Text | .Bytes { flags.variable = true }
+        if t.columns[update.slot].identity { flags.identity = true }
+    }
+    flags
+}
+
+// The working snapshot is private. Updates preserve row ordinals, even
+// when many rows match. Refresh orders only after all assignments to
+// indexed columns, so swaps validate against the final state.
+priv fn hc_update_table(mut t: HcTable, updates: [HcAssignment], predicate: HcExpr,
+    items: [HcItem], mut output: sql.Rows) -> (i64, bool) fails { sql.Error } {
+    let candidates = update_candidates(t, predicate)?
+    let count = if candidates is .Some(hits) { hits.len() } else { t.rows.len() }
+    let targets = update_targets(t, updates)
+    let track_width = !targets.indexed && targets.variable && !t.orders.is_empty()
+    let lost_max = false
+    let widest = 64u64
+    let changes = 0i64
+    let bytes = 0u64
+    for k in 0u64..count {
+        let i = if candidates is .Some(hits) { hits[k] } else { k }
+        if !hc_matches(predicate, t.rows[i])? { continue }
+        let next = t.rows[i].clone()
+        hc_update_row(mut t.columns, updates, t.rows[i], mut next)?
+        hc_check_row(t, next)?
+        let before = bytes
+        hc_charge_row(mut bytes, next.vals)?
+        if track_width {
+            widest = std.num.max(widest, 64 + bytes - before)
+            if widest < t.max_row_bytes && !lost_max && update_width(t.rows[i])? == t.max_row_bytes {
+                lost_max = true
+            }
+        }
+        hc_emit(mut output, items, next, mut bytes)?
+        t.rows[i] = move next
+        changes += 1
+    }
+    if changes == 0 { return (0, false) }
+    if targets.indexed { hc_refresh(mut t, 0)? }
+    else if track_width {
+        // Shrinking the old widest row can make a previously ineligible
+        // query fit the planner's memory bound. Restore the exact maximum.
+        if lost_max && widest < t.max_row_bytes {
+            for row in t.rows { widest = std.num.max(widest, update_width(row)?) }
+        }
+        t.max_row_bytes = if lost_max { widest } else { std.num.max(widest, t.max_row_bytes) }
+    }
+    // A referenced parent key always has a unique order. Child foreign
+    // keys can be unindexed, so check the local column list separately.
+    (changes, targets.indexed || targets.local_key)
+}
+
+// No active transaction may observe an intermediate row. Prepare the
+// complete result before durable_commit, including all fallible checks.
+// The only state publication after success is a move under the same lock.
+priv enum UpdateEdit {
+    Unchanged,
+    Row { table: u64, ordinal: u64, next: sql.Record, widest: u64 },
+    Snapshot(Catalog)
+}
+
+priv fn snapshot_update(db: Catalog, bound: BoundChange) -> (sql.BatchOut, UpdateEdit) fails { sql.Error } {
+    let snapshot = db.clone()
+    let out = apply_change(mut snapshot, bound, false)?
+    (move out, .Snapshot(move snapshot))
+}
+
+priv fn prepare_autocommit(db: Catalog, bound: BoundChange) -> (sql.BatchOut, UpdateEdit) fails { sql.Error } {
+    let table = bound.id
+    let t = db.tables[table]
+    let targets = update_targets(t, bound.updates)
+    // Parent keys are indexed. A child key or an identity can also require
+    // work outside the record itself, even with no order on that column.
+    if targets.indexed || targets.local_key || targets.identity { return snapshot_update(db, bound)? }
+    let .Some(hits) = update_candidates(t, bound.predicate)? else { return snapshot_update(db, bound)? }
+    if hits.len() > 1 { return snapshot_update(db, bound)? }
+    let output = sql.Rows { columns: hc_columns(bound.items), items: [] }
+    if hits.is_empty() || !hc_matches(bound.predicate, t.rows[hits[0]])? {
+        return (hc_result(move output, 0), .Unchanged)
+    }
+    let ordinal = hits[0]
+    let old = t.rows[ordinal]
+    let next = old.clone()
+    for update in bound.updates {
+        next.vals[update.slot] = hc_assigned(t.columns[update.slot], update.expr, old)?
+    }
+    hc_check_row(t, next)?
+    let bytes = 0u64
+    hc_charge_row(mut bytes, next.vals)?
+    let width = 64 + bytes
+    if targets.variable && width < t.max_row_bytes && update_width(old)? == t.max_row_bytes {
+        return snapshot_update(db, bound)?
+    }
+    let widest = std.num.max(width, t.max_row_bytes)
+    hc_emit(mut output, bound.items, next, mut bytes)?
+    (hc_result(move output, 1), .Row { table, ordinal, next, widest })
+}
+
+priv fn install_update(mut db: Catalog, move edit: UpdateEdit) {
+    match move edit {
+        .Unchanged => {},
+        .Snapshot(snapshot) => db = move snapshot,
+        .Row { table, ordinal, next, widest } => {
+            db.tables[table].rows[ordinal] = move next
+            db.tables[table].max_row_bytes = widest
+        },
+    }
+}

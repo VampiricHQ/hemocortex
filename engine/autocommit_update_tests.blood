@@ -1,0 +1,145 @@
+namespace hemocortex
+
+priv fn planned_edit(db: Catalog, s: str, params: [sql.Val]) -> UpdateEdit fails { sql.Error } {
+    let .Update(tree) = hc_parse(.Exec, s, params)? else { fail .Internal }
+    let (_, edit) = prepare_autocommit(db, hc_bind_change(db, move tree)?)?
+    move edit
+}
+
+test "UPDATE autocommit stages only eligible point replacements and leaves the original intact" {
+    let db = update_fixture()?
+    let copy = db.clone()
+    let point = "UPDATE notes SET score=score+1,prior=score WHERE id=? AND room=?"
+    let edit = planned_edit(db, point, [.Int(3), .Int(1)])?
+    assert edit is .Row { ordinal: 1, .. }
+    same_updated_table(db.tables[0], copy.tables[0])
+    install_update(mut db, move edit)
+    let row = hc_test_read(mut db, "SELECT score,prior FROM notes WHERE room=1 AND id=3", [])?
+    assert row.items == [.{ vals: [.Int(5),.Int(4)] }]
+    assert planned_edit(db, point, [.Int(7), .Int(1)])? is .Unchanged
+    assert planned_edit(db, "UPDATE notes SET score=1 WHERE slug='B' AND score=1", [])? is .Unchanged
+    for s in ["UPDATE notes SET score=1 WHERE room=1", "UPDATE notes SET score=2 WHERE slug='B' OR FALSE",
+        "UPDATE notes SET id=5 WHERE slug='A'", "UPDATE notes SET slug='C' WHERE slug='B'",
+        "UPDATE notes SET note=NULL WHERE slug='B'"] {
+        assert planned_edit(db, s, [])? is .Snapshot(_)
+    }
+    let grow = "UPDATE notes SET note='a much wider row' WHERE slug='A'"
+    let growth = planned_edit(db, grow, [])?
+    assert growth is .Row { .. }
+    install_update(mut db, move growth)
+    let _ = hc_test_exec(mut copy, grow, [])?
+    assert db.tables[0].max_row_bytes == copy.tables[0].max_row_bytes
+    let _ = hc_test_exec(mut db, "CREATE TABLE replies(id INT PRIMARY KEY,parent INT REFERENCES replies(id),revision SERIAL)", [])?
+    let _ = hc_test_exec(mut db, "INSERT INTO replies(id) VALUES(11),(12)", [])?
+    assert planned_edit(db, "UPDATE replies SET parent=11 WHERE id=12", [])? is .Snapshot(_)
+    assert planned_edit(db, "UPDATE replies SET revision=DEFAULT WHERE id=11", [])? is .Snapshot(_)
+}
+
+priv const UPDATE_READ: str = "SELECT score,prior FROM stories WHERE id=?"
+priv const UPDATE_POINT: str = "UPDATE stories SET score=score+?,prior=score WHERE id=? RETURNING score,prior"
+
+priv fn seed_update(store: Store) needs { std.sys.Fs } fails { sql.Error } {
+    store.exec_script("CREATE TABLE stories (id INT PRIMARY KEY,score INT NOT NULL CHECK(score>=0),prior INT);
+        INSERT INTO stories VALUES(2,9,NULL),(1,5,2)")?
+}
+
+priv fn update_state(store: Store, scope: sql.TxScope) -> i64 needs { std.sys.Fs } fails { sql.Error } {
+    let .Rows { rows } = store.run(scope, .Query, UPDATE_READ, [.Int(1)])? else { fail .Internal }
+    if rows.items == [.{ vals: [.Int(5),.Int(2)] }] { return 5 }
+    if rows.items == [.{ vals: [.Int(7),.Int(5)] }] { return 7 }
+    fail .Decode
+}
+
+test "UPDATE autocommit validates before publication and respects active snapshots and lock errors" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        {
+            let store = Store.open("test.hcx")?
+            defer Store.close(move store)
+            seed_update(store)?
+            assert update_state(store, .Auto)? == 5
+            let head = committed_tip("test.hcx", std.sys.Fs.size(store.fd)?)?
+            assert (try store.run(.Auto, .Returning, UPDATE_POINT, [.Int(-7),.Int(1)])) is .Err(.Constraint)
+            let fail_return = "UPDATE stories SET score=7 WHERE id=1 RETURNING 1/(score-7)"
+            assert (try store.run(.Auto, .Returning, fail_return, [])) is .Err(.Constraint)
+            assert (try store.run(.Auto, .Exec, "UPDATE stories SET score=3 WHERE id=99 AND score/0=1", [])) is .Err(.Constraint)
+            assert committed_tip("test.hcx", std.sys.Fs.size(store.fd)?)? == head && update_state(store, .Auto)? == 5
+            let absent = store.run(.Auto, .Returning, UPDATE_POINT, [.Int(7),.Int(88)])?
+            assert absent == .Rows { rows: .{ columns: ["score","prior"], items: [] } }
+            assert committed_tip("test.hcx", std.sys.Fs.size(store.fd)?)? != head
+            let tx = store.begin(.Immediate)?
+            assert (try store.run(.Auto, .Returning, UPDATE_POINT, [])) is .Err(.Usage)
+            assert (try store.run(.Auto, .Returning, UPDATE_POINT, [.Int(2),.Int(1)])) is .Err(.Busy)
+            let _ = store.run(.In(tx), .Returning, UPDATE_POINT, [.Int(2),.Int(1)])?
+            assert update_state(store, .In(tx))? == 7 && update_state(store, .Auto)? == 5
+            store.rollback(tx)?
+            assert update_state(store, .Auto)? == 5
+            let result = store.run(.Auto, .Returning, UPDATE_POINT, [.Int(2),.Int(1)])?
+            assert result == .Rows { rows: .{ columns: ["score","prior"], items: [.{vals: [.Int(7),.Int(5)]}] } }
+            assert update_state(store, .Auto)? == 7
+            let reader = store.begin(.ReadOnly)?
+            let _ = store.run(.Auto, .Exec, "UPDATE stories SET score=5,prior=2 WHERE id=1", [])?
+            assert update_state(store, .In(reader))? == 7 && update_state(store, .Auto)? == 5
+            store.rollback(reader)?
+        }
+        let reopened = Store.open("test.hcx")?
+        defer Store.close(move reopened)
+        assert update_state(reopened, .Auto)? == 5
+    }
+}
+
+test "UPDATE failed persistence poisons the store without publishing a prepared row" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let store = Store.open("failed.hcx")?
+        defer Store.close(move store)
+        seed_update(store)?
+        assert update_state(store, .Auto)? == 5
+        std.sim.Disk.faults(.{ space: 1, eio_at: 0 })
+        let result = try store.run(.Auto, .Returning, UPDATE_POINT, [.Int(2),.Int(1)])
+        std.sim.Disk.faults(.{ space: 0, eio_at: 0 })
+        assert result is .Err(.Connection)
+        assert (try update_state(store, .Auto)) is .Err(.Connection)
+        let old: bool = store.state.with { mut db =>
+            db.poisoned && db.position.sequence == 1 && db.visible.tables[0].rows[1].vals == [.Int(1),.Int(5),.Int(2)]
+        }
+        assert old
+    }
+}
+
+priv fn run_update_cut(seed: bool) needs { std.sys.Fs } fails { sql.Error } {
+    let store = Store.open("cut-update.hcx")?
+    defer Store.close(move store)
+    if seed { seed_update(store)?; return }
+    let _ = store.run(.Auto, .Returning, UPDATE_POINT, [.Int(2),.Int(1)])?
+}
+
+priv fn recover_update_cut() -> i64 needs { std.sys.Fs } fails { sql.Error } {
+    let store = Store.open("cut-update.hcx")?
+    defer Store.close(move store)
+    update_state(store, .Auto)?
+}
+
+priv layer UpdateCuts: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    let ack: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn setup() fails { std.sys.IoError } {
+        ack.store(false, .SeqCst)
+        run_update_cut(true) ?? fail cut_error()
+    }
+    fn run() fails { std.sys.IoError } {
+        run_update_cut(false) ?? fail cut_error()
+        ack.store(true, .SeqCst)
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let first = recover_update_cut() ?? return false
+        if ack.load(.SeqCst) && first != 7 { return false }
+        (recover_update_cut() ?? return false) == first
+    }
+}
+
+test "UPDATE interrupted autocommit survives two reopens without losing acknowledged replacements" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, UpdateCuts } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() >= 4 && sweep.checks() >= 144
+        std.r#test.assert_eq("first failed UPDATE cut", sweep.first_bad(), (0u64, false))
+        assert sweep.passed()
+    }
+}
