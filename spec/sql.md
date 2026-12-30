@@ -82,6 +82,12 @@ Primary keys, unique constraints and declared indexes each maintain a vector of 
 
 For a single row identified by a unique key, an update to a fixed-width ranking field can [move its ordinal](../engine/point_order.blood) in affected secondary indexes. The engine compares the previous and replacement keys before moving any entries. Equal keys stay in row order. Assignments affecting uniqueness, foreign keys, identity or variable widths use the general path. The [index tests](../engine/point_order_tests.blood) compare these moves against a full rebuild. Snapshot rollback restores rows and orders together. Recovery reconstructs the indexes from the logical journal.
 
+### Filtering the first table in a join
+
+For a two-table inner join on equal columns of the same type, the planner can use a bound from `WHERE` to seek the first table. For example, a lookup by visitor handle can read a single visitor and probe the room by ID. The executor still evaluates the original join and the complete filter, including room expiry. The [20,000-visitor fixture](../engine/join_seek_tests.blood) compares this path to the reference scan for both a hit and a miss.
+
+This requires maintained row size bounds for both tables, a conjunction of supported comparisons, and enough room for the full unfiltered product under the reference limits. An outer join, a potentially failing expression, or a product that cannot be proved to fit keeps the original first-table scan. The second table can still use its own index.
+
 ### Mixed sort directions
 
 For a query like the following, an index on `(board, points, id)` can find a single result deep in the ranking without sorting all matching stories.

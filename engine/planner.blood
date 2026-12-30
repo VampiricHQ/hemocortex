@@ -24,9 +24,9 @@ priv struct IndexSeek {
 }
 
 priv fn seek_term(expr: HcExpr, a: u64, b: u64, op: str, outer: [CatalogType],
-    t: HcTable, mut bounds: Vec<SeekColumn>) -> bool fails { sql.Error } {
+    t: HcTable, mut bounds: Vec<SeekColumn>, residual: [HcColumn]) -> bool fails { sql.Error } {
     let .Slot(slot) = expr.steps[a] else { return false }
-    if slot < outer.len() || slot >= outer.len() + t.columns.len() { return false }
+    if slot < outer.len() || slot >= outer.len() + t.columns.len() + residual.len() { return false }
     let k = slot - outer.len()
     let kind = match expr.steps[b] {
         .Literal(v) => catalog_literal(v)?,
@@ -35,6 +35,12 @@ priv fn seek_term(expr: HcExpr, a: u64, b: u64, op: str, outer: [CatalogType],
     }
     // Legacy in-memory SQL can defer type errors until evaluating a row.
     // Falling back for the whole predicate preserves those errors.
+    // A WHERE term on the second relation must be safe to skip, but
+    // cannot supply a key for the first relation.
+    if k >= t.columns.len() {
+        comparable_types(catalog_kind(residual[k - t.columns.len()]), kind) ?? return false
+        return true
+    }
     if (try comparable_types(catalog_kind(t.columns[k]), kind)) is .Err(_) { return false }
     if op == "=" { bounds[k].equal = .Some(b); return true }
     let edge = SeekEdge { at: b, inclusive: op == ">=" || op == "<=" }
@@ -68,7 +74,7 @@ priv fn seek_list(expr: HcExpr, i: u64, width: u64, t: HcTable, mut bounds: Vec<
 
 // Only ANDs of simple, total comparisons can prune candidates. The original
 // predicate, including any repeated or residual bounds, always runs again.
-priv fn seek_terms(expr: HcExpr, outer: [CatalogType], t: HcTable, mut bounds: Vec<SeekColumn>)
+priv fn seek_terms(expr: HcExpr, outer: [CatalogType], t: HcTable, mut bounds: Vec<SeekColumn>, residual: [HcColumn])
     -> bool fails { sql.Error } {
     let i = 0u64
     let terms = 0u64
@@ -83,12 +89,12 @@ priv fn seek_terms(expr: HcExpr, outer: [CatalogType], t: HcTable, mut bounds: V
                 "=" => "=", "<" => ">", "<=" => ">=", ">" => "<", ">=" => "<=",
                 _ => return false,
             }
-            if !seek_term(expr, i, i+1, op, outer, t, mut bounds)? &&
-               !seek_term(expr, i+1, i, reverse, outer, t, mut bounds)? { return false }
+            if !seek_term(expr, i, i+1, op, outer, t, mut bounds, residual)? &&
+               !seek_term(expr, i+1, i, reverse, outer, t, mut bounds, residual)? { return false }
             i += 3
         } else if i + 3 < expr.steps.len() && expr.steps[i+3] is .Between {
-            if !seek_term(expr, i, i+1, ">=", outer, t, mut bounds)? ||
-               !seek_term(expr, i, i+2, "<=", outer, t, mut bounds)? { return false }
+            if !seek_term(expr, i, i+1, ">=", outer, t, mut bounds, residual)? ||
+               !seek_term(expr, i, i+2, "<=", outer, t, mut bounds, residual)? { return false }
             i += 4
         } else if seek_list(expr, i, outer.len(), t, mut bounds) is .Some(next) {
             i = next
@@ -120,13 +126,14 @@ priv fn seek_fits(t: HcTable, expr: HcExpr, width: u64, left_max: u64, limits: R
     true
 }
 
-priv fn choose_seek(t: HcTable, expr: HcExpr, outer: [CatalogType], left_max: u64, path: ReadPath, limits: ReadLimits)
+priv fn choose_seek(t: HcTable, expr: HcExpr, outer: [CatalogType], left_max: u64, path: ReadPath, limits: ReadLimits,
+    residual: [HcColumn] = [])
     -> Option<IndexSeek> fails { sql.Error } {
     if path == .Reference || t.orders.is_empty() || expr.steps.len() < 3 ||
        t.rows.len() * 8 > limits.workspace_bytes { return .None }
     let bounds = Vec.with_capacity<SeekColumn>(t.columns.len())
     for _ in t.columns { bounds.push(SeekColumn {}) }
-    if !seek_terms(expr, outer, t, mut bounds)? { return .None }
+    if !seek_terms(expr, outer, t, mut bounds, residual)? { return .None }
     if !seek_fits(t, expr, outer.len(), left_max, limits)? { return .None }
     let best = IndexSeek { order: 0 }
     let score = 0u64

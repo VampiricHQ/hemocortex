@@ -62,6 +62,33 @@ priv fn hc_bind_sources(db: Catalog, move raw: Vec<HcSource>, mut fields: Vec<Hc
     sources
 }
 
+// Limit early pruning to a total inner equijoin. A scan can encounter
+// a rejected pair, an operand or an intermediate too large to admit.
+// Prove even the full product fits before skipping that work. Both
+// tables need maintained orders for their width bounds to be valid.
+priv fn join_start_seek(left: HcTable, right: HcTable, join: HcJoin, predicate: HcExpr,
+    limits: ReadLimits) -> Option<IndexSeek> fails { sql.Error } {
+    if join.left || join.predicate.steps.len() != 3 || predicate.steps.is_empty() ||
+       left.orders.is_empty() || right.orders.is_empty() ||
+       left.rows.is_empty() || right.rows.is_empty() ||
+       left.rows.len() > limits.rows / right.rows.len() { return .None }
+    let .Slot(a) = join.predicate.steps[0] else { return .None }
+    let .Slot(b) = join.predicate.steps[1] else { return .None }
+    if !(join.predicate.steps[2] is .Binary("=")) { return .None }
+    let width = left.columns.len()
+    let x = std.num.min(a, b)
+    let y = std.num.max(a, b)
+    if x >= width || y < width || y - width >= right.columns.len() ||
+       catalog_kind(left.columns[x]) != catalog_kind(right.columns[y - width]) { return .None }
+    let pairs = left.rows.len() * right.rows.len()
+    // limits.rows <= 100,000, so left rows + pairs is also below the
+    // reference executor's 4,000,000 logical probe ceiling.
+    if left.max_row_bytes + right.max_row_bytes - 64 > limits.workspace_bytes / pairs ||
+       !seek_fits(right, join.predicate, width, left.max_row_bytes, limits)? ||
+       !seek_fits(right, predicate, width, left.max_row_bytes, limits)? { return .None }
+    choose_seek(left, predicate, [], 64, .Automatic, limits, right.columns)?
+}
+
 // Bound each intermediate join. On a single relation the filter can run
 // before copying any row. Outer joins always apply WHERE after null extension.
 priv fn hc_scan(db: Catalog, sources: [HcJoin], predicate: HcExpr, path: ReadPath,
@@ -76,8 +103,13 @@ priv fn hc_scan(db: Catalog, sources: [HcJoin], predicate: HcExpr, path: ReadPat
         // Preserve the reference work ceiling and error order if a product
         // would exceed it. Visited still records only actual candidates.
         let oversized = !table.rows.is_empty() && rows.len() > (4_000_000 - logical_probes) / table.rows.len()
+        let first_join = sources.len() == 2 && plan.sources.is_empty() && path == .Automatic
         let lookup = if oversized { Option<IndexSeek>.None }
                      else if single { choose_seek(table, predicate, outer, left_max, path, limits)? }
+                     else if first_join {
+                         // A planning error must not make an empty join fail.
+                         join_start_seek(table, db.tables[sources[1].table], sources[1], predicate, limits) ?? .None
+                     }
                      else { choose_seek(table, source.predicate, outer, left_max, path, limits)? }
         let stats = describe_source(db, table, lookup)
         for column in table.columns { outer.push(catalog_kind(column)) }
@@ -86,7 +118,7 @@ priv fn hc_scan(db: Catalog, sources: [HcJoin], predicate: HcExpr, path: ReadPat
         left_max = 64
         for row in rows {
             let matched = false
-            let candidates = if single { read_candidates(table, predicate, row, lookup, limits, mut stats)? }
+            let candidates = if single || first_join { read_candidates(table, predicate, row, lookup, limits, mut stats)? }
                              else { read_candidates(table, source.predicate, row, lookup, limits, mut stats)? }
             let left_bytes = read_row_bytes(row, limits)?
             let count = if candidates is .Some(hits) { hits.len() } else { table.rows.len() }

@@ -1,0 +1,99 @@
+namespace hemocortex
+
+priv fn visitor_catalog() -> Catalog fails { sql.Error } {
+    let db = empty_catalog()
+    let _ = hc_test_exec(mut db, "CREATE TABLE visitors(handle TEXT PRIMARY KEY, room_id INTEGER, actor INTEGER)", [])?
+    let _ = hc_test_exec(mut db, "CREATE TABLE rooms(id INTEGER PRIMARY KEY, expires INTEGER)", [])?
+    let _ = hc_test_exec(mut db, "INSERT INTO rooms VALUES (1,90),(2,80)", [])?
+    let _ = hc_test_exec(mut db, "INSERT INTO visitors VALUES ('a',1,22),('b',1,11),('c',2,33),('d',NULL,11)", [])?
+    db
+}
+
+test "Q05 joined lookup seeks the first relation and still checks the room and expiry" {
+    let db = visitor_catalog()?
+    let from = "SELECT v.actor FROM visitors v JOIN rooms r ON r.id=v.room_id WHERE "
+    for filter in ["v.handle=? AND r.expires>80", "80<r.expires AND ?=v.handle", "v.handle=? AND r.id=1"] {
+        for handle in ["a", "b", "c", "d", "missing"] {
+            let r = compare_paths(db, "$from$filter", [.Text(handle.clone())])?
+            assert r.plan.sources[0].access == .PrimaryPoint
+            assert r.plan.sources[0].visited == (if handle == "missing" { 0 } else { 1 })
+            assert r.plan.rows_visited <= 2
+            assert r.rows.items.len() == (if handle == "a" || handle == "b" { 1 } else { 0 })
+        }
+    }
+    let none = compare_paths(db, "${from}v.handle=? AND r.expires>1", [.Null])?
+    assert none.rows.items.is_empty()
+    let range = compare_paths(db, "${from}v.handle<'d' AND r.expires>80")?
+    assert range.plan.sources[0].access == .Range
+    assert range.rows.items == [.{ vals: [.Int(22)] }, .{ vals: [.Int(11)] }]
+    let many = compare_paths(db, "SELECT v.handle FROM rooms r JOIN visitors v ON r.id=v.room_id
+        WHERE r.id IN (2,1,1) AND v.actor BETWEEN 11 AND 33")?
+    assert many.rows.items == [.{ vals: [.Text("a")] }, .{ vals: [.Text("b")] }, .{ vals: [.Text("c")] }]
+    assert many.plan.sources[0].access != .Scan
+}
+
+test "Q05 joined lookup falls back for unsafe clauses and reference work limits" {
+    let db = visitor_catalog()?
+    let from = "SELECT v.actor FROM visitors v JOIN rooms r ON r.id=v.room_id WHERE "
+    let one = "${from}v.handle='a' AND r.expires>80"
+    for path in [ReadPath.Automatic, ReadPath.Reference] {
+        assert (try db.inspect(one, [], path, .{ rows: 2 })) is .Err(.Usage)
+        assert (try db.inspect(one, [], path, .{ workspace_bytes: 900 })) is .Err(.Usage)
+        assert (try db.inspect("${from}v.handle='a' AND r.expires='x'", [], path)) is .Err(.Constraint)
+        assert (try db.inspect("${from}v.handle='missing' AND r.expires='x'", [], path)) is .Err(.Constraint)
+        assert (try db.inspect("${from}v.handle='a' AND 1/(v.actor-33)>0", [], path)) is .Err(.Constraint)
+        let broken = "SELECT v.actor FROM visitors v JOIN rooms r ON r.id=1/(v.actor-33) WHERE v.handle='a'"
+        assert (try db.inspect(broken, [], path)) is .Err(.Constraint)
+    }
+    // The product of eight candidate pairs exceeds these limits. The
+    // three actual matches fit, so a scan should still succeed.
+    let tight = ReadLimits { rows: 4, workspace_bytes: 2000 }
+    let reference = db.inspect(one, [], .Reference, tight)?
+    let scan = db.inspect(one, [], .Automatic, tight)?
+    assert scan.rows == reference.rows && scan.plan.sources[0].access == .Scan
+    for q in ["${from}v.handle='a' OR r.id=2", "${from}v.handle='a' AND r.expires+1>80",
+        "SELECT v.actor FROM visitors v LEFT JOIN rooms r ON r.id=v.room_id WHERE v.handle='d'"] {
+        assert compare_paths(db, q)?.plan.sources[0].access == .Scan
+    }
+    let _ = hc_test_exec(mut db, "INSERT INTO visitors VALUES (?,1,44)", [.Text(std.text.repeat("z", 600))])?
+    for path in [ReadPath.Automatic, ReadPath.Reference] {
+        assert (try db.inspect(one, [], path, .{ row_bytes: 512 })) is .Err(.Usage)
+    }
+}
+
+// Two independent handles per fictional member share the same room.
+// The reference scan must still check all 20,000 rows on an indexed miss.
+@timeout(ms: 120_000)
+test "Q05 joined lookup on 20000 visitors preserves the reference result at bounded cost" {
+    let db = empty_catalog()
+    let _ = hc_test_exec(mut db, "CREATE TABLE visitors(room_id INTEGER, handle TEXT PRIMARY KEY, token TEXT, actor INTEGER, seat INTEGER, playing INTEGER)", [])?
+    let _ = hc_test_exec(mut db, "CREATE TABLE rooms(id INTEGER PRIMARY KEY, expires INTEGER)", [])?
+    let _ = hc_test_exec(mut db, "INSERT INTO rooms VALUES (1,90)", [])?
+    for batch in 0i64..80 {
+        let args = Vec.new<sql.Val>()
+        let insert = "INSERT INTO visitors VALUES "
+        for j in 0i64..250 {
+            let id = batch * 250 + j
+            if j != 0 { insert.push(",") }
+            insert.push("(1,?,'fixture',?,NULL,0)")
+            args.push(.Text("visitor-$id"))
+            args.push(.Int(id % 10_000))
+        }
+        let _ = hc_test_exec(mut db, insert, args)?
+    }
+    let q = "SELECT v.actor FROM visitors v INNER JOIN rooms r ON r.id=v.room_id WHERE v.handle=? AND r.expires>?"
+    for name in ["visitor-12486", "absent"] {
+        let args: Vec<sql.Val> = [.Text(name.clone()), .Int(80)]
+        let scan = db.inspect(q, args, .Reference)?
+        let fast = db.inspect(q, args)?
+        assert scan.rows == fast.rows && scan.plan.rows_visited == 40_000
+        assert fast.plan.sources[0].access == .PrimaryPoint
+        assert fast.plan.sources[0].index_steps <= 32
+        if name == "absent" {
+            assert fast.rows.items.is_empty() && fast.plan.rows_visited == 0
+        } else {
+            assert fast.rows.items == [.{ vals: [.Int(2486)] }]
+            assert fast.plan.rows_visited == 2 && fast.plan.sources[1].access == .PrimaryPoint
+        }
+    }
+}
