@@ -113,6 +113,8 @@ For code changes, check unfamiliar APIs with `blood show`. In each affected Bloo
 
 The [D06 local HTTPS rehearsal](spec/integration.md#local-https-release-rehearsal) passed six packaged browser workflows. Public deployment and verification of each live link remain open.
 
+For B04, [twelve short controls](https://github.com/VampiricHQ/vampiric.dev/blob/b205dae8747a8aca9c781e59efb2f2f4e6003c09/benchmarks/database/host/CONTROLS.md#checks-after-a-clean-restart) replayed 1,200 actions on embedded and standalone Hemocortex, native SQLite and PostgreSQL. Each app recovered the same logical rows across all four configurations. Timing at scale, visibility during overlapping requests and combined resource accounting for MySQL and MongoDB remain open.
+
 ## What counts as a win
 
 Test the same user journeys with Hemocortex embedded, Hemocortex server, SQLite, PostgreSQL, MySQL and MongoDB. Count the app and its database together under **1 core / 512 MB**, **1 core / 1 GB** and **2 cores / 4 GB**. A machine that cannot finish a trial earns a published explanation.

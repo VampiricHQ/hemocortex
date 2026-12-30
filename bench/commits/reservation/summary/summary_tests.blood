@@ -1,0 +1,82 @@
+namespace summarizer
+
+priv fn manifest(end: u64, sequence: u64, payload: u32 = LAST_PAYLOAD_CRC) -> str {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("HCXHEAD2")
+    bytes.push_u64_le(end)
+    bytes.push_u64_le(sequence)
+    bytes.push_u32_le(payload)
+    let crc = std.hash.crc32c(bytes.view_of())
+    bytes.push_u32_le(crc)
+    let marker = std.enc.hex_str(bytes.view_of())
+    let log = "$MANIFEST\n"
+    for r in 1u64..33 {
+        let order = if r%2 == 1 { "base,reserve" } else { "reserve,base" }
+        log.push("$r,$order,$END,true,$marker\n")
+    }
+    move log
+}
+
+test "require 32 alternating, verified pairs with a common valid final marker" {
+    let log = manifest(END, 1033)
+    assert log.contains("1,base,reserve,126280,true,484358484541443248ed0100000000000904000000000000b0b533c2e21db99a\n")
+    verify_pairs(log)?
+    for bad in [log.replace("2,reserve,base", "2,base,reserve"), log.replace("true", "false"),
+                log.replace("32,reserve", "30,reserve"), log.replace("48435848", "48435849"),
+                log.replace("48435848", "x8435848"), manifest(END-1, 1033), manifest(END, 1032),
+                manifest(END, 1033, 1), log.replace("e21db99a", "e21db990")] {
+        assert (try verify_pairs(bad)) is .Err(_)
+    }
+}
+
+test "reject malformed timestamps, extra fields, wrong indices and unbalanced sync time" {
+    assert sample("0,10,4,0,5,1", 0, "test")? == [10,4,0,5,1]
+    for bad in ["1,10,4,0,5,1", "0,10,0,0,5,5", "0,10,4,1,4,1", "0,10,4,0,0,6", "0,10,4,0,5,0",
+                "0,010,4,0,5,1", "0,10,4,0,5,1,", "0,10,4,0,7,-1", "0,60000000001,60000000000,0,1,0"] {
+        assert (try sample(bad, 0, "test")) is .Err(_)
+    }
+    assert stats([1,2,3,10]) == [4,2,10]
+}
+
+priv fn trace(ns: u64) -> str {
+    let raw = "$HEADER\n"
+    for k in 0u64..1024 { raw.push("$k,$ns,${ns-2},0,1,1\n") }
+    move raw
+}
+
+test "require a complete 1024-row trace with its original header" {
+    let good = trace(100)
+    assert csv(good, "test", HEADER, SAMPLES)?.len() == 1025
+    for bad in [good.replace("total_ns", "total_us"), good.replace("1023,100,98,0,1,1\n", ""),
+                "$good\n", "${good}1024,100,98,0,1,1\n"] {
+        assert (try csv(bad, "test", HEADER, SAMPLES)) is .Err(_)
+    }
+}
+
+test "synthetic order effects use adjacent blocks, retain ties and distinguish pooled quantiles" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("study")?
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.create_dir("$root/raw")?
+        std.sys.write_text("$root/pairs.csv", manifest(END, 1033))?
+        let baseline = trace(100)
+        // AB deltas run from -40 to -10. BA deltas run from +20 to +50.
+        for r in 1u64..33 {
+            let ns = if r%2 == 1 { 60+r-1 } else { 120+r-2 }
+            std.sys.write_text("$root/raw/$r-base.csv", baseline)?
+            std.sys.write_text("$root/raw/$r-reserve.csv", trace(ns))?
+        }
+        let report = summarize(root)?
+        assert report.summary.contains("base,total,32768,100,100,100,3276800\n")
+        assert report.summary.contains("reserve,total,32768,105,90,148,3440640\n")
+        assert report.rows.contains("total,p50,1,AB,100,60,-40\ntotal,p50,2,BA,100,120,20\n")
+        assert report.effects.contains("total,p50,100,105,5,16,16,5,-4,14,-25,35\n")
+        assert report.effects.contains("head_sync,p50,0,0,0,0,0,0,0,0,0,0\n")
+        std.sys.write_text("$root/raw/33-base.csv", baseline)?
+        assert (try summarize(root)) is .Err(_)
+        std.sys.Fs.remove("$root/raw/1-base.csv")?
+        assert (try summarize(root)) is .Err(_)
+    }
+}

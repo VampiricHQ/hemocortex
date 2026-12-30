@@ -1,0 +1,73 @@
+namespace study
+
+test "the 64-update study fits the first window and 1024 updates cross into the second" {
+    assert SEED_END == 11_592 && FRAME == 112 && SEED_END + 64 * FRAME == 18_760
+    assert END == 126_280 && END > 65_536 && END < 131_072 && SEQUENCE == 1033
+    assert boundary(FINAL_CRC) == "484358484541443248ed0100000000000904000000000000b0b533c2e21db99a"
+    assert !valid_journal(b"HEMOCORTEX\0\x02WAL\n")
+}
+
+test "thirty-two adjacent pairs alternate order with fresh relative paths" {
+    let paths = Set.new<str>()
+    for round in 1u64..=PAIRS {
+        let (first, second) = order(round)
+        assert (if round % 2 == 1 { first == "base" && second == "reserve" }
+                else { first == "reserve" && second == "base" })
+        for kind in [first, second] {
+            let cmd = command(round, kind)
+            assert cmd.program == "taskset" && cmd.args == ["--cpu-list", "2", "./measure", kind.clone(), "raw/$round-$kind.hcx"]
+            assert paths.insert(cmd.args[4].clone())
+        }
+    }
+    assert paths.len() == 64
+}
+
+test "a process must return 1024 ordered samples with both stable barriers" {
+    let csv = "$HEADER\n"
+    for i in 0u64..1024 { csv.push("$i,10,4,0,5,1\n") }
+    assert valid_samples(csv)
+    assert !valid_samples(csv.replace("1023,10,4,0,5,1\n", ""))
+    for bad in ["1022,10,4,0,5,1", "1023,10,0,0,5,5", "1023,10,4,1,4,1", "1023,10,4,0,0,6",
+                "1023,10,4,0,5,2", "1023,10,4,0,5,1,0", "1023,18446744073709551615,4,0,5,1"] {
+        assert !valid_samples(csv.replace("1023,10,4,0,5,1", bad))
+    }
+}
+
+test "a stale result or unknown file prevents publication without overwriting evidence" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let raw = temp.join("raw")?
+        let pairs = temp.join("pairs.csv")?
+        save(pairs, "retained")?
+        assert (try save(pairs, "replacement")) is .Err(_)
+        assert (try begin(raw, pairs)) is .Err(_)
+        assert std.sys.Fs.read_text(pairs)? == "retained" && !std.sys.Fs.exists(raw)?
+        std.sys.Fs.remove(pairs)?
+        begin(raw, pairs)?
+        assert (try begin(raw, pairs)) is .Err(_)
+        check_inventory(raw, 0)?
+        save("$raw/unexpected", "")?
+        assert (try check_inventory(raw, 0)) is .Err(_)
+    }
+}
+
+test "the only valid marker is a single empty file matching the journal tail" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("trial.hcx")?
+        let dir = "$path.head"
+        std.sys.Fs.create_dir(dir)?
+        let expected = boundary(42)
+        assert (try check_marker(path, expected)) is .Err(_)
+        save("$dir/$expected", "")?
+        check_marker(path, expected)?
+        assert (try check_marker(path, boundary(43))) is .Err(_)
+        save("$dir/extra", "")?
+        assert (try check_marker(path, expected)) is .Err(_)
+        std.sys.Fs.remove("$dir/extra")?
+        std.sys.write_text("$dir/$expected", "x")?
+        assert (try check_marker(path, expected)) is .Err(_)
+    }
+}

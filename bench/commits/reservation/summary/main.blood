@@ -1,0 +1,183 @@
+namespace summarizer
+
+priv const PAIRS: u64 = 32
+priv const SAMPLES: u64 = 1_024
+// The fixed seed uses nine transactions. Each parameterized UPDATE
+// appends one 112-byte frame, regardless of physical reservation.
+priv const END: u64 = 11_592 + 112 * SAMPLES
+priv const LAST_PAYLOAD_CRC: u32 = 0xc233_b5b0
+priv const HEADER: str = "sample,total_ns,journal_sync_ns,head_sync_ns,directory_sync_ns,remaining_ns"
+priv const MANIFEST: str = "pair,first,second,bytes,verified_reopen_and_equal_journals,shared_marker"
+
+priv fn csv(raw: str, path: str, header: str, count: u64) -> Vec<str> fails { std.sys.IoError } {
+    if !raw.ends_with("\n") { fail std.sys.io(.Invalid, path) }
+    let lines = std.text.split(raw[0..raw.len()-1].clone(), "\n")
+    if lines.len() != count+1 || lines[0] != header { fail std.sys.io(.Invalid, path) }
+    move lines
+}
+
+// A is base and B is reserve. Check the actual run order before assigning
+// AB and BA labels. Both variants must have reopened the same journal.
+priv fn verify_pairs(raw: str) fails { std.sys.IoError } {
+    let lines = csv(raw, "pairs.csv", MANIFEST, PAIRS)?
+    let marker = ""
+    for pair in 1u64..(PAIRS+1) {
+        let fields = lines[pair].split(",")
+        let order = if pair % 2 == 1 { "base,reserve" } else { "reserve,base" }
+        if fields.len() != 6 || lines[pair] != "$pair,$order,$END,true,${fields[5]}" ||
+           fields[5].len() != 64 || !std.enc.is_lower_hex(fields[5]) {
+            fail std.sys.io(.Invalid, "pairs.csv pair $pair")
+        }
+        if pair == 1 { marker = fields[5].clone() }
+        if fields[5] != marker { fail std.sys.io(.Invalid, "pairs.csv marker $pair") }
+    }
+    let bytes = std.enc.hex_decode_vec(marker) ?? fail std.sys.io(.Invalid, "marker")
+    let b = bytes.view_of()
+    if b[0..8] != b"HCXHEAD2" || std.bytes.load_u64_le(b, 8) != END ||
+       std.bytes.load_u64_le(b, 16) != 9+SAMPLES || std.bytes.load_u32_le(b, 24) != LAST_PAYLOAD_CRC ||
+       std.hash.crc32c(b[0..28]) != std.bytes.load_u32_le(b, 28) {
+        fail std.sys.io(.Invalid, "invalid committed boundary")
+    }
+}
+
+priv fn sample(line: str, index: u64, path: str) -> Vec<i64> fails { std.sys.IoError } {
+    let parts = line.split(",")
+    if parts.len() != 6 || parts[0] != "$index" { fail std.sys.io(.Invalid, "$path sample $index") }
+    let v = Vec.new<i64>()
+    for k in 1u64..6 {
+        let n = std.num.parse_i64(parts[k]) ?? fail std.sys.io(.Invalid, "$path sample $index")
+        if n < 0 || n > 60_000_000_000 || "$n" != parts[k] {
+            fail std.sys.io(.Invalid, "$path sample $index")
+        }
+        v.push(n)
+    }
+    if v[1] == 0 || v[2] != 0 || v[3] == 0 || v[0] != v[1]+v[3]+v[4] {
+        fail std.sys.io(.Invalid, "$path time balance $index")
+    }
+    move v
+}
+
+priv fn total(values: [i64]) -> i64 {
+    let sum = 0i64
+    for v in values { sum += v }
+    sum
+}
+
+// Raw observations use nearest-rank p50 and p95. For the even-length
+// sets of pair and block statistics, average the two central values.
+priv fn stats(sorted: [i64]) -> Vec<i64> {
+    let len = sorted.len()
+    let n = len.to_i64()
+    [(total(sorted)+n/2)/n, sorted[(len-1)/2], sorted[(len*95-1)/100]]
+}
+
+priv fn median(sorted: [i64]) -> i64 {
+    let mid = sorted.len()/2
+    (sorted[mid-1]+sorted[mid])/2
+}
+
+priv struct Series {
+    pooled: Vec<i64> = [],
+    rounds: Vec<Vec<i64>> = [],
+}
+
+// Read each trace once. Keep round summaries in order until the adjacent
+// AB and BA pairs have been combined, independent of the pooled statistics.
+priv fn collect(dir: str, kind: str) -> Vec<Series> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let series = Vec.new<Series>()
+    for _ in 0u64..5 { series.push(Series {}) }
+    for pair in 1u64..(PAIRS+1) {
+        let path = "$dir/raw/$pair-$kind.csv"
+        let raw = std.sys.Fs.read_text(path) ?? fail std.sys.io(.Invalid, path)
+        let lines = csv(raw, path, HEADER, SAMPLES)?
+        let columns = Vec.new<Vec<i64>>()
+        for _ in 0u64..5 { columns.push(Vec.new<i64>()) }
+        for k in 0u64..SAMPLES {
+            let row = sample(lines[k+1], k, path)?
+            for c in 0u64..5 { columns[c].push(row[c]) }
+        }
+        for c in 0u64..5 {
+            columns[c].sort()
+            series[c].rounds.push(stats(columns[c]))
+            for v in columns[c] { series[c].pooled.push(v) }
+        }
+    }
+    for c in 0u64..5 { series[c].pooled.sort() }
+    move series
+}
+
+priv struct Report {
+    summary: str = "version,component,samples,mean_ns,p50_ns,p95_ns,total_ns\n",
+    rows: str = "component,metric,pair,order,base_ns,reserve_ns,reserve_minus_base_ns\n",
+    effects: str = "component,metric,base_round_median_ns,reserve_round_median_ns,paired_delta_median_ns,faster_pairs,slower_pairs,abba_delta_median_ns,abba_low4_ns,abba_high13_ns,ab_delta_median_ns,ba_delta_median_ns\n",
+}
+
+priv fn pooled(kind: str, component: str, values: [i64]) -> str {
+    let s = stats(values)
+    "$kind,$component,${values.len()},${s[0]},${s[1]},${s[2]},${total(values)}\n"
+}
+
+priv fn compare(mut report: Report, component: str, base: Series, reserve: Series) {
+    report.summary.push(pooled("base", component, base.pooled))
+    report.summary.push(pooled("reserve", component, reserve.pooled))
+    let metrics = ["mean", "p50", "p95"]
+    for m in 0u64..3 {
+        let metric = metrics[m]
+        let a = Vec.new<i64>()
+        let b = Vec.new<i64>()
+        let changes = Vec.new<i64>()
+        let ab = Vec.new<i64>()
+        let ba = Vec.new<i64>()
+        let blocks = Vec.new<i64>()
+        let faster = 0u64
+        let slower = 0u64
+        for j in 0u64..PAIRS {
+            let first = if j % 2 == 0 { "AB" } else { "BA" }
+            let x = base.rounds[j][m]
+            let y = reserve.rounds[j][m]
+            let delta = y-x
+            a.push(x)
+            b.push(y)
+            changes.push(delta)
+            if j % 2 == 0 { ab.push(delta) }
+            else { ba.push(delta); blocks.push((changes[j-1]+delta)/2) }
+            if delta < 0 { faster += 1 }
+            if delta > 0 { slower += 1 }
+            report.rows.push("$component,$metric,${j+1},$first,$x,$y,$delta\n")
+        }
+        a.sort()
+        b.sort()
+        changes.sort()
+        ab.sort()
+        ba.sort()
+        blocks.sort()
+        report.effects.push("$component,$metric,${median(a)},${median(b)},${median(changes)},$faster,$slower,${median(blocks)},${blocks[3]},${blocks[12]},${median(ab)},${median(ba)}\n")
+    }
+}
+
+priv fn summarize(dir: str) -> Report needs { std.sys.Fs } fails { std.sys.IoError } {
+    verify_pairs(std.sys.Fs.read_text("$dir/pairs.csv") ?? fail std.sys.io(.Invalid, "pairs.csv"))?
+    let files = 0u64
+    for entry in std.sys.Fs.list("$dir/raw")? {
+        if entry.name.ends_with(".csv") {
+            if entry.kind != .File { fail std.sys.io(.Invalid, "expected regular CSV") }
+            files += 1
+        }
+    }
+    if files != 2*PAIRS { fail std.sys.io(.Invalid, "expected exactly 64 raw CSVs") }
+    let base = collect(dir, "base")?
+    let reserve = collect(dir, "reserve")?
+    let report = Report {}
+    let names = ["total", "journal_sync", "head_sync", "directory_sync", "remaining"]
+    for c in 0u64..5 { compare(mut report, names[c], base[c], reserve[c]) }
+    move report
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let report = summarize(".")?
+    std.sys.write_text("rounds.csv", report.rows)?
+    std.sys.write_text("effects.csv", report.effects)?
+    std.sys.write_text("summary.csv", report.summary)?
+    std.sys.Stdio.write_out(report.summary)?
+    std.sys.Stdio.write_out(report.effects)?
+}
