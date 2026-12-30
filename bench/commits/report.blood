@@ -1,0 +1,52 @@
+namespace hc_commits
+
+priv fn parse_sample(line: str, index: u64, legacy: bool) -> Vec<u64> fails { sql.Error } {
+    let parts = std.text.split(line, ",")
+    if parts.len() != 6 || parts[0] != "$index" { fail .Decode }
+    let values = Vec.new<u64>()
+    for k in 1u64..6 {
+        let value = std.num.parse_u64(parts[k]) ?? fail sql.Error.Decode
+        if value > 60_000_000_000 || "$value" != parts[k] { fail .Decode }
+        values.push(value)
+    }
+    if values[0] != values[1] + values[2] + values[3] + values[4] ||
+        values[1] == 0 || values[3] == 0 || (values[2] != 0) != legacy { fail .Decode }
+    move values
+}
+
+// Report all samples, including stalls. The means decompose into the three
+// sync categories and remaining wall time. Component medians need not add up.
+priv fn summarize(dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let output = "version,component,samples,mean_ns,p50_ns,p95_ns,total_ns\n"
+    for version in ["v1", "v2"] {
+        let columns = Vec.new<Vec<u64>>()
+        for _ in 0u64..5 { columns.push(Vec.new<u64>()) }
+        for r in 1u64..10 {
+            let raw = std.sys.Fs.read_text("$dir/$r-$version.csv") ?? fail sql.Error.Decode
+            let lines = std.text.split(raw.trim(), "\n")
+            if lines.len() != 65 || lines[0] != HEADER { fail sql.Error.Decode }
+            for k in 0u64..64 {
+                let values = parse_sample(lines[k+1], k, version == "v1")?
+                for i in 0u64..5 { columns[i].push(values[i]) }
+            }
+        }
+        let names = ["total", "journal_sync", "head_sync", "directory_sync", "remaining"]
+        for i in 0u64..5 {
+            columns[i].sort()
+            let sum = 0u64
+            for value in columns[i] { sum += value }
+            output.push("$version,${names[i]},576,${(sum+288)/576},${columns[i][287]},${columns[i][547]},$sum\n")
+        }
+    }
+    std.sys.Stdio.write_out(output)?
+}
+
+test "reject mislabelled sync methods and incorrect time balances" {
+    let old = "0,50,10,20,15,5"
+    let new = "0,30,10,0,15,5"
+    assert parse_sample(old, 0, true)?[2] == 20
+    assert parse_sample(new, 0, false)?[2] == 0
+    assert (try parse_sample(old, 0, false)) is .Err(.Decode)
+    assert (try parse_sample(new, 1, false)) is .Err(.Decode)
+    assert (try parse_sample("0,29,10,0,15,5", 0, false)) is .Err(.Decode)
+}
