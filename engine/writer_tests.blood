@@ -13,6 +13,18 @@ priv fn writer_tables(store: Store, id: u64) -> u64 {
     })
 }
 
+priv fn private_rows(store: Store, id: u64) -> u64 {
+    std.sync.Mutex.with<Database, u64>(store.state, |mut db: Database| -> u64 {
+        for tx in db.active {
+            if tx.id != id || !tx.partial { continue }
+            let count = 0u64
+            for edit in tx.edits { count += edit.table.rows.len() }
+            return count
+        }
+        100
+    })
+}
+
 priv fn writer_count(store: Store, scope: sql.TxScope, table: str)
     -> i64 needs { std.sys.Fs } fails { sql.Error } {
     let .Rows { rows } = store.run(scope, .Query, "SELECT COUNT(*) FROM $table", [])? else { fail .Internal }
@@ -27,6 +39,32 @@ priv fn writer_seed(store: Store) needs { std.sys.Fs } fails { sql.Error } {
         INSERT INTO boards VALUES (1);
         INSERT INTO posts VALUES (1,1);
         INSERT INTO archive VALUES (7,'unchanged')")?
+}
+
+test "an append writer owns only new payloads between statements and restores each committed prefix" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let db = Store.open("tails.hcx")?
+        defer Store.close(move db)
+        writer_seed(db)?
+        let id = db.begin(.Immediate)?
+        let scope = sql.TxScope.In(id)
+        let _ = db.run(scope, .Exec, "INSERT INTO boards VALUES (4),(2)", [])?
+        assert private_rows(db, id) == 2
+        let _ = db.run(scope, .Exec, "INSERT INTO posts VALUES (5,2),(3,4)", [])?
+        assert (try db.run(scope, .Exec, "INSERT INTO posts VALUES (7,2),(9,8)", [])) is .Err(.ForeignKeyViolation)
+        assert private_rows(db, id) == 4
+        for name in ["boards", "posts"] {
+            assert writer_count(db, scope, name)? == 3
+            assert writer_count(db, .Auto, name)? == 1
+        }
+        let _ = db.run(scope, .Exec, "INSERT INTO boards VALUES (5)", [])?
+        let _ = db.run(scope, .Exec, "INSERT INTO posts VALUES (2,5)", [])?
+        assert private_rows(db, id) == 6
+        db.commit(id)?
+        assert writer_count(db, .Auto, "boards")? == 4
+        assert writer_count(db, .Auto, "posts")? == 4
+        assert (try db.run(.Auto, .Exec, "INSERT INTO posts VALUES (3,2)", [])) is .Err(.UniqueViolation)
+    }
 }
 
 test "an immediate writer owns only edited tables and restores committed state on all exits" {

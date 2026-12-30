@@ -43,9 +43,11 @@ Syntax errors carry a zero-based UTF-8 byte offset in the original statement or 
 
 ## Statement rollback inside a transaction
 
-On the logical journal path, an explicit immediate transaction reserves the single writer. The [writer](../engine/writer.blood) uses the committed catalog as a stable base and makes a private copy of each table on its first insert or update. Readers see only committed rows. The writer sees its earlier changes, including when validating a foreign key against another edited table. It restores the base before releasing the mutex after every statement.
+On the logical journal path, an immediate transaction reserves the single writer. The [writer](../engine/writer.blood) uses the committed catalog as a stable base. For a plain insert or `ON CONFLICT DO NOTHING`, it keeps the new rows, column counters and index orders privately between statements. Existing row payloads stay in the committed table. A standalone insert uses the same path. An update or a conflict rule that can replace a row requires a full private copy of the affected table.
 
-An error on the first write to a table discards that private copy. For later appends, the engine restores the row count, identity counters, largest row size and index orders. A subsequent update backs up its target table. Conflicts that rewrite an existing row may require a full statement copy.
+Under the mutex the writer temporarily joins each set of new rows to its committed records. This allows a foreign key to reference an earlier insert in the same transaction. On every exit it separates the new rows again and restores the original indexes and counters before unlocking. This saves the cost of cloning existing payloads, but long transactions can move the same pending rows many times. Index storage still scales with table size.
+
+An error on the first write to a table discards that private edit. For later appends, the engine restores the row count, identity counters, largest row size and index orders. A subsequent update backs up its target table. Conflicts that rewrite an existing row may require a full statement copy. The [append tests](../engine/writer_suffix_tests.blood) cover these transitions, disk-full failures and recovery.
 
 Before a savepoint, delete or schema change, the writer constructs a complete snapshot. If readers still hold the old version at commit, the writer prepares a complete new catalog before persistence. Otherwise it exchanges only the edited tables after the commit is durable. Deferred writers keep their original snapshots because another writer can publish before they finish. See the [isolation and reopen tests](../engine/writer_tests.blood).
 

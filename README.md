@@ -48,7 +48,7 @@ Start the [server](server/README.md) on the same closed store with `tmp/hc_serve
 
 Both `hemocortex.Open(path)` and `hc_client.Open(port)` provide Blood’s `sql.Db`. The client only depends on Blood’s SQL interfaces. The engine uses the Postgres dialect setting for placeholder generation. It implements a subset of SQL and a separate binary protocol. See [SQL examples](engine/sql_engine_tests.blood), [transaction tests](engine/contracts_tests.blood), [fault injection](engine/crash_tests.blood) and [process tests](server/process_tests.blood).
 
-Each transaction sees a stable snapshot. An [immediate writer](spec/sql.md#statement-rollback-inside-a-transaction) can copy just the tables it changes. A conflict at commit returns `Busy` and requires rollback. Read-only transactions reject writes. Use savepoints for partial rollback. A lost commit confirmation requires a fresh connection and a lookup by a durable application key. See [outcomes](spec/outcomes.md).
+Each transaction sees a stable snapshot. For plain inserts, an [immediate writer](spec/sql.md#statement-rollback-inside-a-transaction) can keep just the new rows and private index and schema state. A conflict at commit returns `Busy` and requires rollback. Read-only transactions reject writes. Use savepoints for partial rollback. A lost commit confirmation requires a fresh connection and a lookup by a durable application key. See [outcomes](spec/outcomes.md).
 
 ## Try the faster commit path on an older database
 

@@ -6,11 +6,55 @@ namespace hemocortex
 priv struct TableEdit {
     slot: u64
     table: HcTable
+    // A positive prefix borrows the first N immutable records from the
+    // committed table. Index ordinals already refer to the combined rows.
+    prefix: u64 = 0
 }
 
-priv fn exchange_edits(mut catalog: Catalog, mut edits: Vec<TableEdit>) {
+priv fn prepare_edit(mut tx: Working, slot: u64, mut base: HcTable, append: bool) {
+    for edit in mut tx.edits {
+        if edit.slot != slot { continue }
+        if edit.prefix > 0 && !append {
+            // UPDATE and conflict replacement may overwrite the prefix.
+            let rows = base.rows.clone()
+            rows.append_move(std.mem.take(mut edit.table.rows))
+            edit.table.rows = move rows
+            edit.prefix = 0
+        }
+        return
+    }
+    if append && !base.rows.is_empty() {
+        // Clone schema, counters and order vectors without cloning any
+        // payloads. No call into the evaluator while rows are detached.
+        let rows = std.mem.take(mut base.rows)
+        let table = base.clone()
+        base.rows = move rows
+        tx.edits.push(TableEdit { slot, table, prefix: base.rows.len() })
+    } else { tx.edits.push(TableEdit { slot, table: base.clone() }) }
+}
+
+// Reuse the committed vector under the mutex. A successful statement
+// already grew it to hold the suffix, so publication needs no index work.
+priv fn attach_edits(mut catalog: Catalog, mut edits: Vec<TableEdit>) {
     for edit in mut edits {
         std.mem.swap(mut catalog.tables[edit.slot], mut edit.table)
+        if edit.prefix == 0 { continue }
+        let tail = std.mem.take(mut catalog.tables[edit.slot].rows)
+        std.mem.swap(mut catalog.tables[edit.slot].rows, mut edit.table.rows)
+        catalog.tables[edit.slot].rows.append_move(move tail)
+    }
+}
+
+priv fn detach_edits(mut catalog: Catalog, mut edits: Vec<TableEdit>) {
+    for edit in mut edits {
+        std.mem.swap(mut catalog.tables[edit.slot], mut edit.table)
+        if edit.prefix == 0 { continue }
+        for k in edit.prefix..edit.table.rows.len() {
+            let row = std.mem.replace(mut edit.table.rows[k], sql.Record { vals: [] })
+            catalog.tables[edit.slot].rows.push(move row)
+        }
+        edit.table.rows.truncate(edit.prefix)
+        std.mem.swap(mut catalog.tables[edit.slot].rows, mut edit.table.rows)
     }
 }
 
@@ -20,11 +64,15 @@ priv fn materialize_writer(mut tx: Working, visible: Catalog) {
     let snapshot = empty_catalog()
     snapshot.indexes = visible.indexes.clone()
     for slot in 0u64..visible.tables.len() {
-        if tx.edits.any(|edit: TableEdit| edit.slot == slot) {
-            snapshot.tables.push(HcTable { name: "" })
-        } else { snapshot.tables.push(visible.tables[slot].clone()) }
+        let owned = for edit in tx.edits {
+            if edit.slot != slot { continue }
+            let rows = if edit.prefix > 0 { visible.tables[slot].rows.clone() } else { [] }
+            snapshot.tables.push(HcTable { name: "", rows })
+            break true
+        } else { false }
+        if !owned { snapshot.tables.push(visible.tables[slot].clone()) }
     }
-    exchange_edits(mut snapshot, mut tx.edits)
+    attach_edits(mut snapshot, mut tx.edits)
     tx.edits.truncate(0)
     tx.snapshot = move snapshot
     tx.partial = false
@@ -42,8 +90,9 @@ priv fn stage_writer(mut tx: Working, mut visible: Catalog, kind: sql.BatchKind,
         },
     }
     let before = tx.edits.len()
-    if target is .Some(slot) && !tx.edits.any(|edit: TableEdit| edit.slot == slot) {
-        tx.edits.push(TableEdit { slot, table: visible.tables[slot].clone() })
+    if target is .Some(slot) {
+        let append = tree is .Insert(insert) && append_only(insert)
+        prepare_edit(mut tx, slot, mut visible.tables[slot], append)
     }
     // The first statement on a table can discard its entire edit on error.
     // Later statements must preserve preceding writes to that table.
@@ -51,11 +100,11 @@ priv fn stage_writer(mut tx: Working, mut visible: Catalog, kind: sql.BatchKind,
     // The database mutex spans this scope. No provider or user callback
     // runs during evaluation. Restore committed state before unlocking,
     // including on bind, constraint, expression or journal size errors.
-    exchange_edits(mut visible, mut tx.edits)
+    attach_edits(mut visible, mut tx.edits)
     std.mem.swap(mut tx.snapshot, mut visible)
     defer {
         std.mem.swap(mut tx.snapshot, mut visible)
-        exchange_edits(mut visible, mut tx.edits)
+        detach_edits(mut visible, mut tx.edits)
     }
     let fresh = before < tx.edits.len()
     stage(mut tx, kind, statement, params, move tree, fresh)?

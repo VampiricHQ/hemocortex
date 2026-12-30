@@ -84,9 +84,9 @@ priv fn reserve_tx(mut db: Database, mode: sql.TxMode) -> u64 fails { sql.Error 
     id
 }
 
-priv fn start_tx(mut db: Database, mode: sql.TxMode, explicit: bool = false) -> u64 fails { sql.Error } {
+priv fn start_tx(mut db: Database, mode: sql.TxMode, allow_partial: bool = false) -> u64 fails { sql.Error } {
     let id = reserve_tx(mut db, mode)?
-    let partial = explicit && mode == .Immediate
+    let partial = allow_partial && mode == .Immediate
     let snapshot = if mode == .ReadOnly || partial { empty_catalog() } else { db.visible.clone() }
     db.active.push(Working { id, owner: std.tasks.job_id(), mode,
         base: db.position.sequence, snapshot, partial, journal: std.bytes.Bytes.new() })
@@ -173,7 +173,7 @@ priv fn finish_tx(fd: std.os.Fd, mut db: Database, id: u64, commit: bool)
     db.position = persist_tx(fd, db.path, db.position, db.active[i].journal.view_of(), mut db.poisoned)?
     let done = db.active.swap_remove(i) ?? fail .Internal
     db.plans.truncate(0)
-    if done.partial { exchange_edits(mut db.visible, mut done.edits) }
+    if done.partial { attach_edits(mut db.visible, mut done.edits) }
     else { publish_catalog(mut db, done.base, move done.snapshot) }
 }
 
@@ -245,10 +245,14 @@ priv fn run_statement(fd: std.os.Fd, mut db: Database, scope: sql.TxScope, kind:
         install_update(mut db.visible, move edit)
         return move out
     }
-    let id = start_tx(mut db, .Immediate)?
+    // A standalone append has the same immutable prefix as an explicit
+    // immediate writer. A pinned reader still gets its full predecessor.
+    let append = tree is .Insert(insert) && append_only(insert)
+    let id = start_tx(mut db, .Immediate, append)?
     let n = db.active.len() - 1
     errdefer { db.active.truncate(n) }
-    let out = stage(mut db.active[n], kind, s, params, move tree, true)?
+    let out = if append { stage_writer(mut db.active[n], mut db.visible, kind, s, params, move tree)? }
+              else { stage(mut db.active[n], kind, s, params, move tree, true)? }
     finish_tx(fd, mut db, id, true)?
     move out
 }
