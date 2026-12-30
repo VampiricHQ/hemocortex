@@ -179,3 +179,46 @@ limited to one CPU and 536,870,912 bytes and swap disabled. All 90 scheduled
 actions succeeded, every final state passed and no timeouts, retries or
 memory events were reported. These small functional checks cannot establish
 sustained capacity or qualify for the full application benchmarks.
+
+## Framework provider parity
+
+V04 used the local framework checkout described above, Blood 0.0.24 and
+PostgreSQL 18.7. The combined SQLite, PostgreSQL, journal and Hemocortex
+command passed 13/13 native tests with no refusals or skips. The opt-in
+Hemocortex fixture generated a disposable app and required four complete
+nested native cases, two per mode. An absent or partial verdict is rejected.
+
+The same adapter assertions covered generated IDs, exact 64-bit values,
+unique and foreign-key checks and nested writes. The Post model returned
+7 then 42 for tied titles. Withdrawing post 7 removed it from both count
+and detail. Nested rollback preserved the outer change, outer rollback sent
+no event, and after-commit observers saw the committed state. Both modes
+reconnected and checked the rows again. A first fixture failed compilation
+when a savepoint was inlined. A named helper preserved the assertions.
+The separate engine tests cover process death.
+
+The live command from the edited framework workspace was
+
+```sh
+VAMP_TEST_PG=1 VAMP_TEST_HEMOCORTEX_SERVER=/absolute/path/to/hc_server \
+  BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen \
+  web/database_pg_tests.blood web/database_tests.blood \
+  journal/test/query_tests.blood journal/test/transaction_tests.blood \
+  test/hemocortex_tests.blood
+```
+
+## Version 1 copy checks
+
+The [offline copy](format.md#offline-copy-from-version-1) was exercised
+on the previous benchmark build's first embedded database with 73 commits.
+The new copy returned the expected values for all 1,024 keys and both
+original file checksums stayed unchanged. A comparison of the frame region
+after the 16-byte header found no differences.
+
+With the three local demo owners active, each copy attempt failed before
+creating its destination. After stopping each process, we copied its
+closed journal, checked the original pair's SHA-256 digests, compared every
+frame, prepared the new database twice with zero pending migrations and
+restarted the matching application on the copy. Every readiness and home
+request returned HTTP 200. These are local fictional fixtures. They do
+not constitute a production restore or upgrade qualification.

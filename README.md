@@ -42,6 +42,16 @@ Both `hemocortex.Open(path)` and `hc_client.Open(port)` provide Blood’s `sql.D
 
 Each explicit transaction has a private catalog snapshot. A conflicting writer receives `Busy` and must roll back. Read-only transactions reject writes. Use savepoints for partial rollback. A lost commit confirmation requires a fresh connection and a lookup by a durable application key. See [outcomes](spec/outcomes.md).
 
+## Try the faster commit path on an older database
+
+Both modes use version 2 for new databases. An existing version 1 journal keeps its three-sync protocol. To try the two-sync protocol on a copy, stop the owner and choose a new directory in a trusted location.
+
+```sh
+tmp/hc_example --copy-v1 tmp/old.hcx tmp/upgraded
+```
+
+The [offline copy](spec/format.md#offline-copy-from-version-1) validates the committed history and returns `tmp/upgraded/database.hcx`. Verify your data there before switching. Keep the original file and its `.head` file intact. Subsequent writes to either copy are independent.
+
 ## Check the project
 
 Use Blood 0.0.24 from the checkout root.

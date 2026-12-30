@@ -9,6 +9,18 @@ A database consists of a local journal and a sibling path with the suffix `.head
 
 The engine reads and writes version 1 in place. Opening an existing database never changes its format. A version 1 reader rejects a version 2 journal. Tools that move, back up or remove a closed database must handle the entire version 2 directory, including the empty file and its exact name. Keep other files out of that directory.
 
+## Offline copy from version 1
+
+Stop the owner and keep both parent directories under your control for the duration of the copy. Use a fresh destination name. Symbolic links and `..` path components are refused. From the checkout root run
+
+```sh
+blood run hc_example.main -- --copy-v1 existing.hcx upgraded
+```
+
+[`copy_v1`](../engine/copy_v1.blood) takes an exclusive lock on the read-only source. It replays the committed history, leaves any unpublished suffix on the original and creates `upgraded/database.hcx` in a private directory. It syncs and replays the new journal before creating its single checked marker. It then syncs the marker directory, destination and parent. The command returns success only after checking the new boundary.
+
+After success, verify the copy before pointing the application at `upgraded/database.hcx`. Keep the original pair as a backup. A failed or interrupted attempt can leave a partial directory. Leave the application on the original and use a fresh destination for any retry.
+
 ## Journal frames
 
 All integers use little-endian byte order. The first 16 bytes are the ASCII string `HEMOCORTEX`, a zero byte, version byte 1 or 2, then `WAL` followed by LF. Both versions use the same frame layout and `HCX1` frame magic. Each frame contains one transaction. The maximum payload size is 16 MiB.

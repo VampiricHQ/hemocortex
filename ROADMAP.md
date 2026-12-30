@@ -91,6 +91,7 @@ For code changes, check unfamiliar APIs with `blood show`. In each affected Bloo
 - [x] V01 [SQL adapter](spec/integration.md#adapter-and-transaction-receipts) checks binding, ownership, result limits, error categories and non-retryable unknown outcomes.
 - [x] V02 [Migration and receipt tests](spec/integration.md#adapter-and-transaction-receipts) cover atomic DDL, checksums, savepoints, rollback and event claims.
 - [x] V03 [Generated provider verification](spec/integration.md#generated-vampiric-provider) covers boot, CLI, named tasks, jobs, two HTTP workers and restart in a local Vampiric checkout. SQLite remains the default.
+- [x] V04 [Framework provider parity](spec/integration.md#framework-provider-parity) passed the SQLite and PostgreSQL controls and four generated cases covering both Hemocortex transports in the local framework checkout.
 - [x] A01 [Independent app replays](spec/integration.md#application-fixtures) submit real forms with a fixed clock, verify the stored records and repeat the seed after restart and reset.
 - [x] A02 [Nightwire](spec/integration.md#concurrent-application-checks) covers article submissions, concurrent votes, ranking, nested replies and cross-story refusal.
 - [x] A03 [Coven](spec/integration.md#concurrent-application-checks) checks independent readers before and after rollback, removal and restart.

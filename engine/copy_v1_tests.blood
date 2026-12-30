@@ -1,0 +1,147 @@
+namespace hemocortex
+
+priv fn traced_copy(trace: std.sync.Atomic<u64>, src: str, dst: str) -> str needs { std.sys.Fs } fails { sql.Error } {
+    provide { ObserveCommit(trace, 0) } { copy_v1(src, dst)? }
+}
+
+test "copy v1 changes only the version byte, excludes a torn suffix and survives further writes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let src = dir.join("first.hcx")?
+        let dst = dir.join("copied")?
+        recovery_setup(src, .Legacy)?
+        assert submit_sol(src)?
+        let expected = std.sys.Fs.read(src)?
+        let head = std.sys.Fs.read("$src.head")?
+        {
+            let fd = acquire(src)?
+            defer close_file(move fd)
+            write_exact_at(fd, expected.len(), b"HCX1")?
+            assert (try copy_v1(src, dst)) is .Err(.Busy)
+            assert !std.sys.Fs.exists(dst)?
+        }
+        let original = std.sys.Fs.read(src)?
+        let trace = std.sync.Atomic.new<u64>(0)
+        let output = traced_copy(trace, src, dst)?
+        assert output == "$dst/database.hcx"
+        assert trace.load(.SeqCst) == 131333
+        assert std.sys.Fs.lstat(dst)?.mode & 511 == 448
+        assert std.sys.Fs.lstat(output)?.mode & 511 == 384
+        assert expected[11] == 1
+        expected[11] = 2
+        assert std.sys.Fs.read(output)? == expected
+        let tip = committed_tip(output, expected.len())?
+        assert tip.version == .Marker && tip.sequence == 2
+        assert recovered_pair(output)? == .Matched
+        assert (try copy_v1(src, dst)) is .Err(.Usage)
+        assert (try copy_v1(output, dir.join("third")?)) is .Err(.Decode)
+        assert std.sys.Fs.read(output)? == expected
+        provide { Open(output) } {
+            assert sql"UPDATE members SET age=age+1 WHERE id=11".exec()? == 1
+        }
+        provide { Open(output) } { assert sql"SELECT age FROM members WHERE id=11".scalar<i64>()? == 32 }
+        assert std.sys.Fs.read(src)? == original && std.sys.Fs.read("$src.head")? == head
+    }
+}
+
+test "copy v1 never creates a source or follows links and refuses existing destinations" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let src = dir.join("source.hcx")?
+        let dst = dir.join("copy")?
+        assert (try copy_v1(src, dst)) is .Err(_)
+        assert !std.sys.Fs.exists(src)? && !std.sys.Fs.exists(dst)?
+        recovery_setup(src, .Legacy)?
+        let alias = dir.join("alias")?
+        std.sys.Fs.symlink(dir.path(), alias)?
+        assert (try copy_v1("$alias/source.hcx", dst)) is .Err(.Usage)
+        assert (try copy_v1(src, "$alias/copy")) is .Err(.Usage)
+        for path in [src.clone(), "$src.head"] {
+            let old = "$path.saved"
+            std.sys.Fs.rename(path, old)?
+            std.sys.Fs.symlink(old, path)?
+            assert (try copy_v1(src, dst)) is .Err(_)
+            assert std.sys.Fs.read_link(path)? == old && !std.sys.Fs.exists(dst)?
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.rename(old, path)?
+        }
+        std.sys.Fs.symlink(dir.join("missing")?, dst)?
+        assert (try copy_v1(src, dst)) is .Err(.Usage)
+        assert !std.sys.Fs.exists(dir.join("missing")?)?
+        std.sys.Fs.remove(dst)?
+        std.sys.Fs.create_dir(dst)?
+        std.sys.Fs.write("$dst/database.hcx", [17u8])?
+        assert (try copy_v1(src, dst)) is .Err(.Usage)
+        assert std.sys.Fs.read("$dst/database.hcx")? == [17u8]
+    }
+}
+
+test "copy v1 validates committed framing and logical replay before reserving a destination" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let src = dir.join("broken.hcx")?
+        let dst = dir.join("copy")?
+        {
+            let fd = acquire(src, .Legacy)?
+            defer close_file(move fd)
+            let data = encode_mutation(.Exec, "INSERT INTO absent VALUES (1)", [])?
+            let _ = durable_commit(fd, src, Position { version: .Legacy }, data.view_of())?
+        }
+        let bytes = std.sys.Fs.read(src)?
+        assert (try copy_v1(src, dst)) is .Err(.Decode)
+        assert !std.sys.Fs.exists(dst)? && std.sys.Fs.read(src)? == bytes
+        bytes[50] ^= 1
+        std.sys.Fs.write(src, bytes)?
+        assert (try copy_v1(src, dst)) is .Err(.Decode)
+        assert !std.sys.Fs.exists(dst)? && std.sys.Fs.read(src)? == bytes
+        bytes.truncate(bytes.len()-1)
+        std.sys.Fs.write(src, bytes)?
+        assert (try copy_v1(src, dst)) is .Err(.Decode)
+        assert !std.sys.Fs.exists(dst)? && std.sys.Fs.read(src)? == bytes
+    }
+}
+
+test "copy v1 sync failures never publish an empty marker or resume an incomplete copy" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let src = dir.join("first.hcx")?
+        recovery_setup(src, .Legacy)?
+        let original = std.sys.Fs.read(src)?
+        let head = std.sys.Fs.read("$src.head")?
+        for fault in [1u64, 3] {
+            let dst = dir.join("copy-$fault")?
+            provide { ObserveCommit(std.sync.Atomic.new<u64>(0), fault) } {
+                assert (try copy_v1(src, dst)) is .Err(.Connection)
+            }
+            assert !std.sys.Fs.exists("$dst/database.hcx.head")?
+            assert (try copy_v1(src, dst)) is .Err(.Usage)
+            assert (try recovered_pair("$dst/database.hcx")) is .Err(_)
+            assert std.sys.Fs.read(src)? == original && std.sys.Fs.read("$src.head")? == head
+        }
+    }
+}
+
+test "copy v1 handles an empty journal and a typed value spanning copy blocks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let src = dir.join("legacy.hcx")?
+        let fd = acquire(src, .Legacy)?
+        close_file(move fd)
+        let empty = copy_v1(src, dir.join("empty")?)?
+        assert committed_tip(empty, 16)? == Position {}
+        let value = std.text.repeat("夜", 50_000)
+        provide { Open(src) } {
+            sql.exec_script("CREATE TABLE text_rows (id INT PRIMARY KEY, body TEXT)")?
+            assert sql"INSERT INTO text_rows VALUES (1,$value)".exec()? == 1
+        }
+        let out = copy_v1(src, dir.join("full")?)?
+        provide { Open(out) } {
+            assert sql"SELECT body FROM text_rows WHERE id=1".scalar<str>()? == value
+        }
+    }
+}

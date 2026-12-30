@@ -1,0 +1,78 @@
+namespace hemocortex
+
+// Offline operation on stable parent directories. Check each component
+// separately so a link to a directory never passes a final-entry check.
+priv fn copy_parent(path: str) -> str needs { std.sys.Fs } fails { sql.Error } {
+    if path.is_empty() || path.contains("\0") || path.contains("\\") || path.ends_with("/") { fail .Usage }
+    let parts = std.text.split(path, "/")
+    let parent = if path.starts_with("/") { "/" } else { "." }
+    for i in 0u64..parts.len() {
+        let part = parts[i]
+        if part == ".." { fail .Usage }
+        if i+1 == parts.len() {
+            if part == "." || part.is_empty() { fail .Usage }
+            break
+        }
+        if part.is_empty() || part == "." { continue }
+        parent = std.path.join(parent, part)
+        if (std.sys.Fs.lstat(parent) ?? fail sql.Error.Connection).kind != .Dir { fail .Usage }
+    }
+    move parent
+}
+
+priv fn copy_sync_dir(path: str) needs { std.sys.Fs } fails { sql.Error } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path)) ?? fail .Connection
+}
+
+/// Copy only the published v1 prefix into a new private directory.
+/// Return the path of its v2 journal. A failed attempt may leave an
+/// incomplete directory. Never continue or replace an earlier attempt.
+pub fn copy_v1(source: str, directory: str) -> str needs { std.sys.Fs } fails { sql.Error } {
+    let _ = copy_parent(source)?
+    let parent = copy_parent(directory)?
+    let original = std.sys.Fs.lstat(source) ?? fail sql.Error.Connection
+    if original.kind != .File { fail sql.Error.Usage }
+    let input = std.sys.Fs.open(source, .ReadNonBlockNoFollow) ?? fail sql.Error.Connection
+    defer close_file(move input)
+    lock_owner(input)?
+    let stat = std.sys.Fs.stat_fd(input) ?? fail sql.Error.Connection
+    if stat.kind != .File || stat.file_id() != original.file_id() { fail sql.Error.Usage }
+    if (std.sys.Fs.lstat("$source.head") ?? fail sql.Error.Connection).kind != .File { fail sql.Error.Decode }
+    let header = read_block(input, 0, 16)?
+    if (header.to_str() ?? fail sql.Error.Decode) != V1_HEADER { fail sql.Error.Decode }
+    let tip = committed_tip(source, std.sys.Fs.size(input) ?? fail sql.Error.Connection)?
+    if tip.version != .Legacy { fail sql.Error.Decode }
+    let _ = replay_committed(input, tip)?
+
+    // Atomic create-new is the only admission check. Do not clean up
+    // uncertain results by name, or expose a valid empty head on failure.
+    if (try std.sys.Fs.create_dir_mode(directory, 448)) is .Err(reason) {
+        if reason.kind == .Exists { fail sql.Error.Usage }
+        fail sql.Error.Connection
+    }
+    let path = std.path.join(directory, "database.hcx")
+    let output = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 384) ?? fail sql.Error.Connection
+    defer close_file(move output)
+    lock_owner(output)?
+    write_exact_at(output, 0, V2_HEADER)?
+    let at = 16u64
+    while at < tip.offset {
+        let size = std.num.min(tip.offset - at, 65_536u64)
+        let block = read_block(input, at, size)?
+        write_exact_at(output, at, block.view_of())?
+        at += size
+    }
+    std.sys.Fs.sync(output, .Stable) ?? fail sql.Error.Connection
+    copy_sync_dir(directory)?
+    tip.version = .Marker
+    let size = std.sys.Fs.size(output) ?? fail sql.Error.Connection
+    let copied = read_block(output, 0, 16)?
+    if size != tip.offset || (copied.to_str() ?? fail sql.Error.Decode) != V2_HEADER { fail sql.Error.Decode }
+    let _ = replay_committed(output, tip)?
+    create_marker("$path.head", tip)?
+    copy_sync_dir("$path.head")?
+    copy_sync_dir(directory)?
+    copy_sync_dir(parent)?
+    if committed_tip(path, size)? != tip { fail sql.Error.Decode }
+    move path
+}
