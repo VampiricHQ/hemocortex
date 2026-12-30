@@ -1,0 +1,95 @@
+namespace report
+
+@derive(Copy, Eq)
+priv struct Pair { p50: u64, p95: u64 }
+
+priv fn nearest(sorted: [u64], percent: u64) -> u64 {
+    sorted[(sorted.len() * percent + 99) / 100 - 1]
+}
+
+priv fn sample(line: str, provider: str, task: str, k: u64) -> u64 fails { std.Malformed } {
+    let cols = std.text.split(line, ",")
+    if cols.len() != 4 || cols[0] != provider || cols[1] != task || cols[2] != "$k" { fail std.Malformed { at: 0 } }
+    let n = std.num.parse_u64(cols[3]) ?? fail std.Malformed { at: 0 }
+    if n == 0 || "$n" != cols[3] { fail std.Malformed { at: 0 } }
+    n
+}
+
+priv fn parse_round(raw: str, provider: str) -> Vec<Pair> fails { std.Malformed } {
+    let lines = std.text.split(raw.trim(), "\n")
+    let extra = if provider == "postgres" || provider == "sqlite" { 1u64 } else { 0u64 }
+    if lines.len() != 3137 + 2 * extra || lines[lines.len()-1] != "verified,$provider,1024" {
+        fail std.Malformed { at: 0 }
+    }
+    if extra == 1 && (!lines[0].starts_with("version,$provider,") || lines[0] != lines[lines.len()-2]) {
+        fail std.Malformed { at: 0 }
+    }
+    let cursor = extra
+    let output = Vec.new<Pair>()
+    for task in ["hit", "miss", "range", "update"] {
+        let n = if task == "update" { 64u64 } else { 1024u64 }
+        let times = Vec.with_capacity<u64>(n)
+        for k in 0..n {
+            times.push(sample(lines[cursor], provider, task, k)?)
+            cursor += 1
+        }
+        times.sort()
+        output.push(Pair { p50: nearest(times, 50), p95: nearest(times, 95) })
+    }
+    move output
+}
+
+priv fn results(dir: str) -> Vec<Pair> needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed } {
+    let medians = Vec.new<Pair>()
+    let summary = "provider,operation,p50_ns,p95_ns,min_round_p50_ns,max_round_p50_ns,min_round_p95_ns,max_round_p95_ns\n"
+    for provider in ["embedded", "server", "sqlite", "postgres", "mongo"] {
+        let rounds = Vec.new<Vec<Pair>>()
+        for r in 1..6 {
+            let raw = std.sys.Fs.read_text("$dir/$r-$provider.csv")?
+            rounds.push(parse_round(raw, provider)?)
+        }
+        let i = 0u64
+        for task in ["hit", "miss", "range", "update"] {
+            let mid = Vec.new<u64>()
+            let high = Vec.new<u64>()
+            for round in rounds {
+                mid.push(round[i].p50)
+                high.push(round[i].p95)
+            }
+            mid.sort()
+            high.sort()
+            summary.push("$provider,$task,${mid[2]},${high[2]},${mid[0]},${mid[4]},${high[0]},${high[4]}\n")
+            medians.push(Pair { p50: mid[2], p95: high[2] })
+            i += 1
+        }
+    }
+    std.sys.Stdio.write_out(summary)?
+    move medians
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed } {
+    let dir = std.sys.Env.arg(0) ?? return 2
+    let data = results(dir)?
+    if std.sys.Env.arg(1) is .Some(out) {
+        std.sys.write_text("$out/lookups.svg", plot(data, 0)?)?
+        std.sys.write_text("$out/votes.svg", plot(data, 2)?)?
+    }
+    0
+}
+
+test "nearest rank never interpolates and handles the 64 update samples" {
+    let series = Vec.new<u64>()
+    for i in 1u64..1025 { series.push(i) }
+    assert nearest(series, 50) == 512 && nearest(series, 95) == 973
+    assert nearest(series[0..64], 50) == 32 && nearest(series[0..64], 95) == 61
+}
+
+test "reject missing verification, out of order samples, clock errors and wrong providers" {
+    assert (try parse_round("x", "server")) is .Err(_)
+    assert sample("server,hit,0,40", "server", "hit", 0)? == 40
+    for invalid in ["server,hit,0,0", "server,miss,0,40", "server,hit,1,40", "sqlite,hit,0,40"] {
+        assert (try sample(invalid, "server", "hit", 0)) is .Err(_)
+    }
+}

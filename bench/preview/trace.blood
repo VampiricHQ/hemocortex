@@ -1,0 +1,87 @@
+namespace hc_preview
+
+@derive(Copy, Eq, std.Json, sql.Row)
+priv struct Entry { id: i64, score: i64 }
+
+priv service Stories {
+    fn read(id: i64, count: u64) -> Vec<Entry> fails { sql.Error }
+    fn change(id: i64, score: i64) fails { sql.Error }
+}
+
+priv fn point(i: u64) -> i64 { (i * 431 % 1024).to_i64() }
+
+priv fn check_read(id: i64, count: u64, entries: [Entry]) fails { sql.Error } {
+    if id >= 1024 {
+        if !entries.is_empty() { fail .Decode }
+        return
+    }
+    if entries.len() != count { fail .Decode }
+    for j in 0..count {
+        let n = id + j.to_i64()
+        if entries[j].id != n || entries[j].score != n * 3 { fail .Decode }
+    }
+}
+
+priv fn verify_scores() needs { Stories } fails { sql.Error } {
+    let expected = Vec.new<i64>()
+    for i in 0i64..1024 { expected.push(3 * i) }
+    for i in 0u64..64 { expected[point(i).to_u64()] = 50_000 + i.to_i64() }
+    for k in 0u64..1024 {
+        let rows = Stories.read(k.to_i64(), 1)?
+        if rows.len() != 1 || rows[0].id != k.to_i64() || rows[0].score != expected[k] { fail .Decode }
+    }
+}
+
+priv fn exercise(provider: str, seed: bool)
+    needs { Stories, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    if !seed {
+        verify_scores()?
+        std.sys.Stdio.write_out("verified,$provider,1024\n")?
+        return
+    }
+    for i in 0u64..128 {
+        let id = point(i)
+        check_read(id, 1, Stories.read(id, 1)?)?
+        check_read(id + 1024, 1, Stories.read(id + 1024, 1)?)?
+        let start = id % 1015
+        check_read(start, 10, Stories.read(start, 10)?)?
+    }
+    for task in ["hit", "miss", "range", "update"] {
+        let count = if task == "update" { 64u64 } else { 1024u64 }
+        let samples = Vec.with_capacity<u64>(count)
+        for k in 0..count {
+            let id = point(k)
+            if task == "update" {
+                let score = 50_000 + k.to_i64()
+                let start = std.sys.Clock.now()
+                Stories.change(id, score)?
+                samples.push(std.sys.Clock.now() - start)
+            } else {
+                let width = if task == "range" { 10u64 } else { 1u64 }
+                let key = if task == "range" { id % 1015 } else if task == "miss" { id + 1024 } else { id }
+                let start = std.sys.Clock.now()
+                let rows = Stories.read(key, width)?
+                let elapsed = std.sys.Clock.now() - start
+                check_read(key, width, rows)?
+                samples.push(elapsed)
+            }
+        }
+        if samples.contains(0) { fail sql.Error.Internal }
+        let text = ""
+        for k in 0..count { text.push("$provider,$task,$k,${samples[k]}\n") }
+        std.sys.Stdio.write_out(text)?
+    }
+    verify_scores()?
+}
+
+test "the trace permutes every key and the checker rejects altered or missing rows" {
+    let seen = Vec.filled<bool>(1024, false)
+    for i in 0u64..1024 {
+        let k = point(i).to_u64()
+        assert !seen[k]
+        seen[k] = true
+    }
+    check_read(4, 1, [Entry { id: 4, score: 12 }])?
+    assert (try check_read(4, 1, [])) is .Err(.Decode)
+    assert (try check_read(4, 1, [Entry { id: 4, score: 13 }])) is .Err(.Decode)
+}

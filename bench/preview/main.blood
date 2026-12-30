@@ -1,0 +1,77 @@
+namespace hc_preview
+
+priv layer Relational: Stories needs { sql.Db } {
+    fn read(id: i64, count: u64) -> Vec<Entry> fails { sql.Error } {
+        let rows = if count == 1 {
+            sql"SELECT id,score FROM stories WHERE id=$id".query_as<Entry>()?
+        } else {
+            let end = id + 10
+            sql"SELECT id,score FROM stories WHERE id>=$id AND id<$end ORDER BY id LIMIT 10".query_as<Entry>()?
+        }
+        move rows
+    }
+    fn change(id: i64, score: i64) fails { sql.Error } {
+        if sql"UPDATE stories SET score=$score WHERE id=$id".exec()? != 1 { fail .Internal }
+    }
+}
+
+priv fn relational(label: str, seed: bool) needs { sql.Db, std.sys.Clock, std.sys.Stdio }
+    fails { sql.Error, std.sys.IoError } {
+    if seed {
+        sql.exec_script("CREATE TABLE stories (id BIGINT PRIMARY KEY, score BIGINT NOT NULL)")?
+        for b in 0u64..8 {
+            let text = "INSERT INTO stories VALUES "
+            for i in 0u64..128 {
+                let n = b * 128 + i
+                if i != 0 { text.push(",") }
+                text.push("($n,${n*3})")
+            }
+            let _ = sql.exec(text, [])?
+        }
+    }
+    if sql"SELECT COUNT(*) FROM stories".scalar<i64>()? != 1024 { fail sql.Error.Decode }
+    provide { Relational } { exercise(label, seed)? }
+}
+
+priv fn pg_preview(port: u16, seed: bool, database: str)
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Env,
+            std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { sql.Error, std.sys.IoError } {
+    let password = std.sys.Env.var("HC_PREVIEW_PG_PASSWORD") ?? fail sql.Error.Usage
+    let options = sql.pg.PoolConfig {
+        pg: .{ host: "127.0.0.1", user: "preview", database: database.clone(), password,
+            port, sslmode: .Disable, connect_timeout_ms: 5000 },
+        max_size: 1, acquire_timeout_ms: 3000, test_on_checkout: false,
+    }
+    provide { sql.pg.Open(options) } {
+        let version = sql"SELECT current_setting('server_version')".scalar<str>()?
+        if !version.starts_with("18.") || sql"SELECT current_setting('fsync')".scalar<str>()? != "on" ||
+           sql"SELECT current_setting('synchronous_commit')".scalar<str>()? != "on" ||
+           sql"SELECT current_setting('full_page_writes')".scalar<str>()? != "on" { fail sql.Error.Usage }
+        std.sys.Stdio.write_out("version,postgres,$version\n")?
+        relational("postgres", seed)?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll,
+    std.sys.Env, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { sql.Error, std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() != 4 || (args[0] != "time" && args[0] != "verify") { return 2 }
+    let seed = args[0] == "time"
+    let round = std.num.parse_u16(args[3]) ?? return 2
+    let name = "preview$round"
+    if args[1] == "embedded" {
+        if std.sys.Fs.exists(args[2])? == seed { return 2 }
+        provide { hemocortex.Open(args[2]) } { relational("embedded", seed)? }
+    } else if args[1] == "sqlite" {
+        provide { SQLite } { native_file(args[2], seed)? }
+    } else {
+        let port = std.num.parse_u16(args[2]) ?? return 2
+        if port == 0 { return 2 }
+        if args[1] == "postgres" { pg_preview(port, seed, name)? }
+        else if args[1] == "server" { provide { hc_client.Open(port) } { relational("server", seed)? } }
+        else if args[1] == "mongo" { provide { vamp_mongodb.Native } { mongo(port, name, seed)? } }
+        else { return 2 }
+    }
+    0
+}

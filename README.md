@@ -6,13 +6,15 @@ An experimental relational database written in Blood. Run the same engine inside
 
 ## Current status
 
-The native library and loopback server share one SQL parser, catalog, transaction manager and durable journal. An [ordered index](spec/sql.md#ordered-indexes) accelerates matching equality filters, joins and reference checks. Other queries scan in-memory rows. Writes copy snapshots and serialize publication. Restart replays the entire logical journal. There is no stable file format, production release or measured speed advantage. Use disposable fictional data.
+The native library and loopback server share one SQL parser, catalog, transaction manager and durable journal. An [ordered index](spec/sql.md#ordered-indexes) accelerates matching equality filters, joins and reference checks. Other queries scan in-memory rows. Writes copy snapshots and serialize publication. Restart replays the entire logical journal. There is no stable file format or production release. Use disposable fictional data.
 
 All three example apps passed [HTTP and restart checks](spec/integration.md) with both Hemocortex modes, SQLite and PostgreSQL. In [368 simulated interruptions](spec/crash-evidence.md), every acknowledged match survived. A separate [4 KiB page store](spec/wal.md) supports atomic batches of up to 64 pages, [checkpoints](spec/format.md#checkpoint-generations) and pinned readers. See the [process crash matrix](spec/failure-matrix.md) and [session protocol](spec/protocol.md). SQL still uses the logical journal.
 
 The [ordered page tree](spec/ordered-tree.md) supports point lookups, range scans, atomic batches, page reuse and an independent consistency check. [Concurrent transactions](spec/isolation.md) validate reads, ranges and staged edits before publication. The [crash tests](engine/tree_crash_tests.blood) cover root splits and retired-page reuse.
 
 The experimental [page catalog](spec/catalog.md) stores typed rows, schema and index order in that tree. It currently materializes at most 4,095 chunks for a catalog snapshot. Try [constrained SQL writes](spec/writes.md) and [indexed or reference reads](spec/reads.md) through [page-backed SQL in either mode](server/README.md#experimental-page-backed-sql). The default SQL provider still uses the logical journal described above.
+
+[First database measurements](bench/preview/README.md) cover 78,400 timed operations from a single Blood client. SQLite led all four medians. Among the three server configurations, Hemocortex returned reads fastest and took longest to commit a score change. The raw samples, graphs and Blood reducer are included. The full web application study remains open.
 
 The first [storage baseline](bench/storage/README.md) contains the reproduction command, enforced limits, measured timings and write volume. It exercises the experimental page store independently of the web applications.
 

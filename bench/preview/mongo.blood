@@ -1,0 +1,87 @@
+namespace hc_preview
+
+priv fn predicate(id: i64, count: u64) -> std.json.Value fails { sql.Error } {
+    let text = match count {
+        1 => "{\"value.id\":$id}",
+        10 => {
+            if id > std.i64.MAX - 10 { fail .Usage }
+            "{\"value.id\":{\"$$gte\":$id,\"$$lt\":${id+10}}}"
+        },
+        _ => fail sql.Error.Usage
+    }
+    std.json.decode<std.json.Value>(text) ?? fail sql.Error.Decode
+}
+
+// The driver uses the same checked-out client for every operation in the
+// trial. These are real MongoDB commands and include the Blood JSON codec.
+priv layer MongoStories(collection: str): Stories needs { vamp_mongodb.Session } {
+    fn read(id: i64, count: u64) -> Vec<Entry> fails { sql.Error } {
+        let filter = predicate(id, count)?
+        let rows = vamp_mongodb.Session.find(collection, filter, [.{field: "id"}], 0, count) ?? fail sql.Error.Connection
+        let entries = Vec.with_capacity<Entry>(count)
+        for row in rows {
+            entries.push(std.json.decode<Entry>(row) ?? fail sql.Error.Decode)
+        }
+        move entries
+    }
+
+    fn change(id: i64, score: i64) fails { sql.Error } {
+        let change = std.json.decode<std.json.Value>("{\"$$set\":{\"value.score\":$score}}") ?? fail sql.Error.Decode
+        vamp_mongodb.Session.update_one_checked(collection, predicate(id, 1)?, change) ?? fail sql.Error.Internal
+    }
+}
+
+priv fn prepare_mongo(collection: str, seed: bool) needs { vamp_mongodb.Session } fails { sql.Error } {
+    let info = vamp_mongodb.Session.info() ?? fail sql.Error.Connection
+    if info.replica != "vamp_preflight" || info.hosts != ["127.0.0.1:27017"] ||
+        info.primary != info.hosts[0] || info.wire_version != 25 ||
+        !info.majority || !info.journal || info.retry_writes || info.read_level != "majority" {
+        fail .Usage
+    }
+    if !seed { return }
+    let order: Vec<vamp_mongodb.Order> = [.{field: "id"}]
+    let all = std.json.decode<std.json.Value>("{}") ?? fail sql.Error.Decode
+    let found = vamp_mongodb.Session.find(collection, all, order, 0, 1) ?? fail sql.Error.Connection
+    if !found.is_empty() { fail .Usage }
+    vamp_mongodb.Session.index(collection, "story_id", order, true) ?? fail sql.Error.Internal
+}
+
+priv fn seed_mongo(collection: str) needs { vamp_mongodb.Session } fails { sql.Error } {
+    for id in 0i64..1024 {
+        let record = std.json.encode(Entry { id, score: id * 3 })
+        let value = std.json.decode<std.json.Value>(record) ?? fail sql.Error.Decode
+        vamp_mongodb.Session.insert(collection, "$id", value) ?? fail sql.Error.Internal
+    }
+    vamp_mongodb.Session.commit() ?? fail sql.Error.Internal
+}
+
+priv fn mongo(port: u16, collection: str, seed: bool)
+    needs { std.sys.Clock, std.sys.Stdio, vamp_mongodb.Native } fails { sql.Error, std.sys.IoError } {
+    if port == 0 { fail sql.Error.Usage }
+    let uri = "mongodb://127.0.0.1:$port/?directConnection=true&replicaSet=vamp_preflight&readConcernLevel=majority&w=majority&journal=true&retryWrites=false&serverSelectionTimeoutMS=5000&socketTimeoutMS=5000"
+    vamp_mongodb.initialize()
+    defer vamp_mongodb.shutdown()
+    try {
+        provide { vamp_mongodb.Pooled(uri, "hc_preview", 1) } {
+            provide { vamp_mongodb.Checkout(false) } { prepare_mongo(collection, seed)? }
+            if seed {
+                provide { vamp_mongodb.Checkout(true) } { seed_mongo(collection)? }
+            }
+            provide { vamp_mongodb.Checkout(false), MongoStories(collection) } {
+                exercise("mongo", seed)?
+            }
+        }
+    } catch {
+        vamp_mongodb.Error.Configuration | vamp_mongodb.Error.InvalidKey | vamp_mongodb.Error.Document |
+        vamp_mongodb.Error.TooLarge | vamp_mongodb.Error.Connection | vamp_mongodb.Error.Read | vamp_mongodb.Error.Write |
+        vamp_mongodb.Error.Busy | vamp_mongodb.Error.Transaction | vamp_mongodb.Error.UnknownCommit => fail sql.Error.Connection,
+        _ => ?,
+    }
+}
+
+test "MongoDB point and bounded range filters match the signed integer trace" {
+    assert std.json.encode(predicate(11, 1)?) == r#"{"value.id":11}"#
+    assert std.json.encode(predicate(11, 10)?) == r#"{"value.id":{"$gte":11,"$lt":21}}"#
+    assert (try predicate(0, 0)) is .Err(.Usage)
+    assert (try predicate(std.i64.MAX, 10)) is .Err(.Usage)
+}

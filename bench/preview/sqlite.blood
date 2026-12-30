@@ -1,0 +1,82 @@
+namespace hc_preview
+
+// Native SQLite from the system library on Linux LP64. Prepare all three
+// timing statements once and bind both integers on every range or update.
+priv extern service SQLite {
+    fn version() -> i32 = "sqlite3_libversion_number"
+    fn open(@ptr path: [u8], @ptr mut out: [u64], flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2"
+    fn close(db: u64) -> i32 = "sqlite3_close_v2"
+    fn exec(db: u64, @ptr sql: [u8], cb: u64, arg: u64, error: u64) -> i32 = "sqlite3_exec"
+    fn prepare(db: u64, @ptr sql: [u8], n: i32, @ptr mut out: [u64], tail: u64) -> i32 = "sqlite3_prepare_v2"
+    fn release(stmt: u64) -> i32 = "sqlite3_finalize"
+    fn step(stmt: u64) -> i32 = "sqlite3_step"
+    fn bind(stmt: u64, pos: i32, value: i64) -> i32 = "sqlite3_bind_int64"
+    fn integer(stmt: u64, index: i32) -> i64 = "sqlite3_column_int64"
+    fn kind(stmt: u64, index: i32) -> i32 = "sqlite3_column_type"
+    fn changes(db: u64) -> i32 = "sqlite3_changes"
+    fn reset(stmt: u64) -> i32 = "sqlite3_reset"
+}
+
+priv fn prepare(db: u64, statement: str) -> u64 needs { SQLite } fails { sql.Error } {
+    let handle = Vec.filled<u64>(1, 0)
+    if SQLite.prepare(db, "$statement\0", -1, mut handle, 0) != 0 || handle[0] == 0 { fail .Internal }
+    handle[0]
+}
+
+priv fn step_sqlite(stmt: u64, id: i64, count: u64) -> Vec<Entry> needs { SQLite } fails { sql.Error } {
+    defer { let _ = SQLite.reset(stmt) }
+    if SQLite.bind(stmt, 1, id) != 0 { fail .Usage }
+    if count != 1 && SQLite.bind(stmt, 2, id + count.to_i64()) != 0 { fail .Usage }
+    let results = Vec.with_capacity<Entry>(count)
+    loop {
+        let code = SQLite.step(stmt)
+        if code == 101 { break }
+        if code != 100 || SQLite.kind(stmt, 0) != 1 || SQLite.kind(stmt, 1) != 1 { fail .Decode }
+        results.push(Entry { id: SQLite.integer(stmt, 0), score: SQLite.integer(stmt, 1) })
+    }
+    move results
+}
+
+priv layer SQLiteStories(db: u64, hit: u64, span: u64, update: u64): Stories needs { SQLite } {
+    fn read(id: i64, count: u64) -> Vec<Entry> fails { sql.Error } {
+        step_sqlite(if count == 1 { hit } else { span }, id, count)?
+    }
+    fn change(id: i64, score: i64) fails { sql.Error } {
+        defer { let _ = SQLite.reset(update) }
+        if SQLite.bind(update, 1, score) != 0 || SQLite.bind(update, 2, id) != 0 ||
+            SQLite.step(update) != 101 || SQLite.changes(db) != 1 { fail .Internal }
+    }
+}
+
+priv fn native_file(path: str, seed: bool) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, SQLite }
+    fails { sql.Error, std.sys.IoError } {
+    if std.sys.Fs.exists(path)? == seed { fail sql.Error.Usage }
+    let out = Vec.filled<u64>(1, 0)
+    let status = SQLite.open("$path\0", mut out, if seed { 6 } else { 2 }, 0)
+    let db = out[0]
+    if db == 0 { fail sql.Error.Connection }
+    defer { let _ = SQLite.close(db) }
+    if status != 0 || SQLite.exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;\0", 0, 0, 0) != 0 {
+        fail sql.Error.Connection
+    }
+    let check = prepare(db, "SELECT (SELECT synchronous FROM pragma_synchronous)=2 AND (SELECT journal_mode FROM pragma_journal_mode)='wal'")?
+    if SQLite.step(check) != 100 || SQLite.integer(check, 0) != 1 {
+        let _ = SQLite.release(check)
+        fail sql.Error.Usage
+    }
+    let _ = SQLite.release(check)
+    if seed {
+        let setup = "CREATE TABLE stories (id INTEGER PRIMARY KEY, score INTEGER NOT NULL); BEGIN;"
+        for i in 0u64..1024 { setup.push("INSERT INTO stories VALUES ($i,${i*3});") }
+        setup.push("COMMIT; PRAGMA wal_checkpoint(TRUNCATE);\0")
+        if SQLite.exec(db, setup, 0, 0, 0) != 0 { fail sql.Error.Connection }
+    }
+    let hit = prepare(db, "SELECT id,score FROM stories WHERE id=?")?
+    defer { let _ = SQLite.release(hit) }
+    let span = prepare(db, "SELECT id,score FROM stories WHERE id>=? AND id<? ORDER BY id LIMIT 10")?
+    defer { let _ = SQLite.release(span) }
+    let update = prepare(db, "UPDATE stories SET score=? WHERE id=?")?
+    defer { let _ = SQLite.release(update) }
+    std.sys.Stdio.write_out("version,sqlite,${SQLite.version()}\n")?
+    provide { SQLiteStories(db, hit, span, update) } { exercise("sqlite", seed)? }
+}

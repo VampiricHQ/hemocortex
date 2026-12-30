@@ -4,7 +4,7 @@
 
 Build one relational engine from scratch in Blood. The first public prototype must support both a library embedded in a Vampiric app and a standalone database server. Both must recover committed data after a crash. The first test of that promise is a pair of likes that creates exactly one match.
 
-**Development in progress.** The library, loopback server, client, application traces and crash simulator are executable. The 49 cards specify the release criteria. See [verified work](#verified-work) for the subset with evidence. There are no comparative performance results yet.
+**Development in progress.** The library, loopback server, client, application traces and crash simulator are executable. The 49 cards specify the release criteria. See [verified work](#verified-work) for the subset with evidence. The [single-client comparison](bench/preview/README.md) is exploratory. The application study has no scores yet.
 
 ## What to prove first
 

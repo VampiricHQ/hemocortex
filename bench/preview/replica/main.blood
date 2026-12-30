@@ -1,0 +1,57 @@
+namespace replica
+
+// One-shot initiation for a new disposable replica, listening through a
+// loopback-only Docker mapping. The caller owns container creation and removal.
+priv extern service Admin {
+    priv fn init() = "mongoc_init"
+    priv fn cleanup() = "mongoc_cleanup"
+    priv fn client(@ptr uri: [u8]) -> u64 = "mongoc_client_new"
+    priv fn destroy(client: u64) = "mongoc_client_destroy"
+    priv fn doc(@ptr json: [u8], size: i64, error: u64) -> u64 = "bson_new_from_json"
+    priv fn release(doc: u64) = "bson_destroy"
+    priv fn command(client: u64, @ptr db: [u8], doc: u64, prefs: u64, reply: u64, error: u64) -> bool = "mongoc_client_command_simple"
+}
+
+priv fn initialize(port: u16) -> bool needs { Admin } {
+    let client = Admin.client("mongodb://127.0.0.1:$port/?directConnection=true&connectTimeoutMS=800&serverSelectionTimeoutMS=800&socketTimeoutMS=5000\0")
+    if client == 0 { return false }
+    defer Admin.destroy(client)
+    let json = r#"{"replSetInitiate":{"_id":"vamp_preflight","members":[{"_id":0,"host":"127.0.0.1:27017"}]}}"#
+    let doc = Admin.doc(json, json.len().to_i64(), 0)
+    if doc == 0 { return false }
+    defer Admin.release(doc)
+    Admin.command(client, b"admin\0", doc, 0, 0, 0)
+}
+
+priv fn local_port(args: [str]) -> Option<u16> {
+    if args.len() != 1 { return .None }
+    let port = std.num.parse_u16(args[0]) ?? return .None
+    if port == 0 || args[0] != "$port" { return .None }
+    .Some(port)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let args = std.os.args()
+    let port = local_port(args) ?? {
+        std.sys.Stdio.eprintln("Usage: replica PORT (new loopback MongoDB container only)")
+        return 2
+    }
+    provide { Admin } {
+        Admin.init()
+        defer Admin.cleanup()
+        for _ in 0..24 {
+            if initialize(port) { return 0 }
+            std.sys.Clock.sleep(std.time.millis(250))
+        }
+    }
+    std.sys.Stdio.eprintln("MongoDB replica initialization failed")
+    1
+}
+
+test "only a canonical numeric loopback port can be supplied" {
+    assert local_port(["32123"]) == .Some(32123)
+    assert local_port([]) is .None && local_port(["32123","other"]) is .None
+    for input in ["", "0", "01", "65536", "localhost:27017", "27017/db"] {
+        assert local_port([input.clone()]) is .None
+    }
+}
