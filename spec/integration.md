@@ -8,6 +8,10 @@ The [first run](../bench/journeys/results/initial.csv) returned one conflict whe
 
 ## Local HTTPS release rehearsal
 
+The [30 December development build](../releases/candidates/bc7a0a4/shared/) passed 12 local HTTPS runs. Each [self-run example](#self-run-examples) ran from both its README build and its Vamp package, first embedded and then with a separate database process. The archived inputs distinguish the two builds. The same app revisions passed 40 focused tests for moderation, isolation and lifecycle behavior and five restart tutorials.
+
+### Earlier package rehearsal
+
 We ran the packaged applications behind HAProxy on Linux with Blood 0.0.24. Each passed the [two-reader workflow](#two-reader-live-views) with embedded Hemocortex and again with the separate server. The six runs used disposable browser profiles, fictional accounts and databases outside the release directories. Each browser trusted the one-day test certificate only in its temporary profile.
 
 | Release and recovery guide | SHA-256 of the tested `release.json` |

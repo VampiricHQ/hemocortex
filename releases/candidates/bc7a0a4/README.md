@@ -16,6 +16,7 @@ This is a development snapshot. The [0.0.1 release](../../0.0.1/) and its origin
 
 The table covers small private fixtures. Each [local journey](recovery/manifest-replay.txt) checked the data again after reopening. Each backup restored into a fresh location, opened embedded and handed off to a server. Both [the app launcher](recovery/restore.csv) and [the standalone build](recovery/standalone.csv) read the same journal sizes, transaction positions and record counts. Timings are individual observations.
 
+- **Shared access.** [Twelve two-reader HTTPS runs](shared/) passed on the direct and packaged builds. The live view closed when a reader left the board, lost a friendship or was blocked. The three projects run locally.
 - **Committed records.** A [fresh consumer](consumer/) exercised bound queries, foreign keys, rollback, retry and exclusive ownership. Killing the server after commit and reopening returned the [same two joined rows](consumer/records.json) as the original release.
 - **Full disk.** In [six runs](pressure/), a partial append filled a 1 MiB filesystem. Both acknowledged commits survived. One retry produced one match and 40 messages. The third member saw none. We tested both modes at 512 MiB, 1 GiB and 4 GiB of memory.
 - **Second environment.** Two [offline Ubuntu replays](ubuntu/) ran all six app and mode combinations with different launchers. A third container confirmed that the verifier rejected a changed binary and an unexpected journal version. The containers shared the host kernel.
@@ -32,7 +33,7 @@ set -eu
 hc=$PWD
 evidence="$hc/releases/candidates/bc7a0a4"
 (cd "$evidence" && sha256sum -c SHA256SUMS)
-for group in consumer pressure ubuntu; do
+for group in consumer pressure ubuntu shared; do
   (cd "$evidence/$group" && sha256sum -c SHA256SUMS)
 done
 cmp "$evidence/consumer/records.json" releases/0.0.1/evidence/records.json
