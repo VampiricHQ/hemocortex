@@ -73,3 +73,14 @@ tmp/hc_probe
 ```
 
 The [probe](../probe/main.blood) creates two copies of 4,096 records and adds one secondary index to one copy. Six rounds alternate the order of two 128-query batches. Each query executes the same parameterized SQL and checks its result. The CSV includes elapsed nanoseconds for the whole batch, with parsing and result checks. Setup, index construction, durability, network and application costs are excluded. This measures the engine’s read path only. The [application benchmark protocol](../roadmap/07-benchmarks.md) has separate requirements.
+
+## Independent relational checks
+
+The [Q06 corpus](../test/corpus/README.md) compares deterministic histories with an independent ordered-vector model. The offline suite reopens Hemocortex after each operation and checks the failure reducer. An explicit provider job runs the same cases on real SQLite and a fresh loopback PostgreSQL 18 cluster. The [standalone runner](../test/reference/main.blood) owns every database it uses and requires both references to finish. The corpus documents the SQL translations, error classes, supported types and transaction differences.
+
+```sh
+blood test --engine native -k Q06
+blood run hc_reference.main -- --providers 606 32
+```
+
+[Catalog recovery](../engine/ddl_recovery_tests.blood) exercises a page-backed schema change and related writes through checkpoint under simulated cuts. It verifies the stored records and named index ordinals independently before checking the query results.

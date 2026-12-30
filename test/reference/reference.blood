@@ -1,0 +1,127 @@
+namespace hc_reference
+
+@derive(Copy, Eq, Show)
+priv enum Provider { Engine, SQLite, PostgreSQL }
+
+priv struct Target {
+    kind: Provider
+    path: str = ""
+    port: u16 = 0
+    password: str = ""
+    trial: u64 = 0
+}
+
+priv fn reference_command(db: Target) -> std.sys.Command fails { sql.Error } {
+    if db.kind == .Engine { fail .Usage }
+    let pg = db.kind == .PostgreSQL
+    let cmd = std.sys.command(if pg { "psql" } else { "sqlite3" })
+    cmd.timeout_ns = 10_000_000_000
+    if pg {
+        if db.port == 0 || db.password.is_empty() { fail .Usage }
+        cmd.args = ["-X", "-w", "-q", "-t", "-A", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose",
+                    "-h", "127.0.0.1", "-p", "${db.port}", "-U", "hc_q06", "-d", "hc_q06"]
+        cmd.env = .Some(["PGPASSWORD=${db.password}", "PGCONNECT_TIMEOUT=2", "PGSSLMODE=disable",
+                         "PGCLIENTENCODING=UTF8", "LC_ALL=C"])
+    } else {
+        cmd.args = ["-init", "/dev/null", "-batch", "-bail", "-json", db.path.clone()]
+        cmd.env = .Some(["LC_ALL=C"])
+    }
+    move cmd
+}
+
+// Only the declared error classes are comparable. An unexpected driver,
+// transport or syntax error must fail the run, even on a negative case.
+priv fn reference_error(provider: Provider, detail: str) -> sql.Error {
+    if provider == .PostgreSQL {
+        if detail.contains("23505:") { return .UniqueViolation }
+        if detail.contains("23503:") { return .ForeignKeyViolation }
+        if detail.contains("23514:") { return .Constraint }
+        if detail.contains("55P03:") { return .Busy }
+    } else {
+        if detail.contains("UNIQUE constraint failed") { return .UniqueViolation }
+        if detail.contains("FOREIGN KEY constraint failed") { return .ForeignKeyViolation }
+        if detail.contains("CHECK constraint failed") { return .Constraint }
+        if detail.contains("database is locked") { return .Busy }
+    }
+    .Connection
+}
+
+priv fn raw_reference(db: Target, s: str) -> str needs { std.sys.Process } fails { sql.Error } {
+    let cmd = reference_command(db)?
+    if db.kind == .PostgreSQL {
+        cmd.args.push("-c")
+        let schema = if db.trial == 0 { "" } else { "SET search_path=trial_${db.trial};" }
+        cmd.args.push("SET lock_timeout='250ms'; $schema $s")
+    } else { cmd.args.push("PRAGMA foreign_keys=ON; $s") }
+    let output = std.sys.Process.run_status(cmd) ?? fail sql.Error.Connection
+    if output.status != .Code(0) { fail reference_error(db.kind, output.stderr) }
+    output.stdout.trim().clone()
+}
+
+priv fn json_cell(value: std.json.Value) -> sql.Val fails { sql.Error } {
+    match value {
+        .Null => .Null,
+        .Number { value: n } => .Int(std.num.parse_i64(n.text) ?? fail sql.Error.Decode),
+        .Str { value: s } => .Text(s.clone()),
+        _ => fail .Decode,
+    }
+}
+
+priv fn decode_rows(text: str, columns: [str]) -> sql.Rows fails { sql.Error } {
+    let rows = sql.Rows { columns: columns.to_vec(), items: [] }
+    let data = std.json.decode<std.json.Value>(text) ?? fail sql.Error.Decode
+    let .List { items } = data else { fail sql.Error.Decode }
+    for k in 0..items.len() {
+        let .Object { keys, values } = items[k] else { fail sql.Error.Decode }
+        if keys.len() != columns.len() || values.len() != columns.len() { fail .Decode }
+        let row = sql.Record { vals: [] }
+        for i in 0..columns.len() {
+            if keys[i] != columns[i] { fail .Decode }
+            row.vals.push(json_cell(values[i])?)
+        }
+        rows.items.push(move row)
+    }
+    move rows
+}
+
+// Each call opens a new connection, including the engine's journal. SQLite
+// emits no JSON for zero rows. Every nonempty result checks ordered labels.
+priv fn target_read(db: Target, s: str, columns: [str])
+    -> sql.Rows needs { std.sys.Fs, std.sys.Process } fails { sql.Error } {
+    if db.kind == .Engine {
+        let store = hemocortex.Store.open(db.path)?
+        defer hemocortex.Store.close(move store)
+        let .Rows { rows } = store.run(.Auto, .Query, s, [])? else { fail sql.Error.Internal }
+        return rows
+    }
+    let query = if db.kind == .PostgreSQL { "SELECT COALESCE(json_agg(q), '[]') FROM ($s) q" }
+                else { s.clone() }
+    let text = raw_reference(db, query)?
+    if db.kind == .SQLite && text.is_empty() { return sql.Rows { columns: columns.to_vec(), items: [] } }
+    decode_rows(text, columns)?
+}
+
+priv fn target_ddl(db: Target, s: str) needs { std.sys.Fs, std.sys.Process } fails { sql.Error } {
+    if db.kind == .Engine {
+        let store = hemocortex.Store.open(db.path)?
+        defer hemocortex.Store.close(move store)
+        store.exec_script(s)?
+    } else { let _ = raw_reference(db, s)? }
+}
+
+priv fn target_write(db: Target, s: str) -> i64 needs { std.sys.Fs, std.sys.Process } fails { sql.Error } {
+    if db.kind == .Engine {
+        let store = hemocortex.Store.open(db.path)?
+        defer hemocortex.Store.close(move store)
+        let .Exec { changes } = store.run(.Auto, .Exec, s, [])? else { fail sql.Error.Internal }
+        return changes
+    }
+    if db.kind == .PostgreSQL {
+        let raw = raw_reference(db, "WITH applied AS ($s RETURNING 1) SELECT COUNT(*) FROM applied")?
+        return std.num.parse_i64(raw) ?? fail sql.Error.Decode
+    }
+    let rows = decode_rows(raw_reference(db, "$s; SELECT changes() AS n")?, ["n"])?
+    if rows.items.len() != 1 { fail .Decode }
+    let .Int(n) = rows.items[0].vals[0] else { fail sql.Error.Decode }
+    n
+}

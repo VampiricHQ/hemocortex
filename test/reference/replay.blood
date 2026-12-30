@@ -1,0 +1,81 @@
+namespace hc_reference
+
+@derive(Eq)
+priv struct Replay {
+    prefix: u64 = 0
+    accepted: u64 = 0
+    rejected: u64 = 0
+    invariant: str = ""
+}
+
+priv fn matches_state(db: Target, posts: [Post], observe: |sql.Rows| -> sql.Rows from { observe })
+    -> str needs { std.sys.Fs, std.sys.Process } {
+    let all = expected_posts(posts, false)
+    let filtered = expected_posts(posts, true)
+    let counts = expected_counts(posts)
+    if (try target_read(db, POSTS_QUERY, all.columns)) != .Ok(all) { return "ordered rows" }
+    let found = target_read(db, MEMBER_QUERY, filtered.columns) ?? return "member read error"
+    if observe(found) != filtered { return "member index" }
+    if (try target_read(db, COUNT_QUERY, counts.columns)) != .Ok(counts) { return "left join counts" }
+    ""
+}
+
+// Every step gets its own committed connection and three independently
+// reopened reads. Stop on the first mismatch to preserve the shortest prefix.
+priv fn check_history(db: Target, changes: [Change], observe: |sql.Rows| -> sql.Rows from { observe })
+    -> Replay needs { std.sys.Fs, std.sys.Process } fails { sql.Error } {
+    target_ddl(db, "$MEMBERS; $POSTS; $BY_MEMBER; $AUTHORS")?
+    let posts = Vec.new<Post>()
+    let result = Replay {}
+    for change in changes {
+        result.prefix += 1
+        let expected = try apply_model(mut posts, change)
+        let found = try target_write(db, statement(change))
+        if found != expected { result.invariant = "write count or error expected=$expected observed=$found" }
+        else { result.invariant = matches_state(db, posts, observe) }
+        if !result.invariant.is_empty() { break }
+        if found is .Ok(_) { result.accepted += 1 } else { result.rejected += 1 }
+    }
+    move result
+}
+
+// Reduce failures in new files or schemas owned by the fixture. Retry from
+// the start after every deletion. Stop when every single omission either
+// changes the first invariant or makes the discrepancy disappear.
+priv fn minimize(db: Target, prefix: [Change], invariant: str, observe: |sql.Rows| -> sql.Rows from { observe })
+    -> Vec<Change> needs { std.sys.Fs, std.sys.Process } fails { sql.Error } {
+    let reduced = prefix.to_vec()
+    let trial = 0u64
+    let at = 0u64
+    while at < reduced.len() && reduced.len() > 1 {
+        let smaller = reduced.clone()
+        let _ = smaller.remove(at) ?? fail sql.Error.Internal
+        trial += 1
+        let fresh = db.clone()
+        if db.kind == .PostgreSQL {
+            target_ddl(db, "CREATE SCHEMA trial_$trial")?
+            fresh.trial = trial
+        } else { fresh.path = "${db.path}-trial-$trial" }
+        let check = check_history(fresh, smaller, observe)?
+        if check.invariant == invariant {
+            smaller.truncate(check.prefix)
+            reduced = move smaller
+            at = 0
+        } else { at += 1 }
+    }
+    move reduced
+}
+
+priv fn play_history(db: Target, seed: u64, count: u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    if count == 0 || count > 128 { fail sql.Error.Usage }
+    let changes = history(seed, count)
+    let result = check_history(db, changes, |r: sql.Rows| -> sql.Rows { r.clone() })?
+    if !result.invariant.is_empty() {
+        std.sys.Stdio.write_err_bytes("${db.kind} seed=$seed prefix=${result.prefix} invariant=${result.invariant}\n")?
+        let trace = minimize(db, changes[0..result.prefix], result.invariant, |r: sql.Rows| -> sql.Rows { r.clone() })?
+        for change in trace { std.sys.Stdio.write_err_bytes("${statement(change)};\n")? }
+        fail sql.Error.Internal
+    }
+    std.sys.Stdio.write_out("${db.kind} seed=$seed steps=$count accepted=${result.accepted} rejected=${result.rejected} reopened_reads=${count*3}\n")?
+}

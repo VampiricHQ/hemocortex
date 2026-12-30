@@ -1,0 +1,139 @@
+namespace hc_reference
+
+priv const HISTORY_SEED: u64 = 606
+priv const HISTORY_LENGTH: u64 = 32
+priv const MEMBERS: str = "CREATE TABLE members (id BIGINT PRIMARY KEY, name TEXT NOT NULL)"
+priv const POSTS: str = "CREATE TABLE posts (id BIGINT PRIMARY KEY, member BIGINT NOT NULL REFERENCES members(id),
+    title TEXT NOT NULL UNIQUE, score BIGINT CHECK(score >= 0))"
+priv const BY_MEMBER: str = "CREATE INDEX by_member ON posts(member, id)"
+priv const AUTHORS: str = "INSERT INTO members VALUES (1,'Mira'),(2,'Søl'),(3,'Ren')"
+priv const POSTS_QUERY: str = "SELECT id, member, title, score FROM posts ORDER BY id"
+priv const MEMBER_QUERY: str = "SELECT id, member, title, score FROM posts WHERE member=1 ORDER BY id"
+priv const COUNT_QUERY: str = "SELECT m.id AS author, COUNT(*) AS pairs, COUNT(p.id) AS stories,
+    COUNT(p.score) AS scores FROM members m LEFT JOIN posts p ON p.member=m.id GROUP BY m.id ORDER BY m.id"
+
+priv struct Post {
+    id: i64
+    member: i64
+    title: str
+    score: Option<i64> = .None
+}
+
+priv enum Change {
+    Add(Post),
+    Remove(i64),
+    Edit { id: i64, score: Option<i64> },
+    Restrict,
+}
+
+// The text vocabulary is entirely fixture-owned. No user-supplied SQL,
+// credentials, table names or connection strings enter this generator.
+priv fn score_text(score: Option<i64>) -> str {
+    if score is .Some(n) { return "$n" }
+    "NULL"
+}
+
+priv fn statement(change: Change) -> str {
+    match change {
+        .Add(p) => "INSERT INTO posts VALUES (${p.id},${p.member},'${p.title}',${score_text(p.score)})",
+        .Remove(id) => "DELETE FROM posts WHERE id=$id",
+        .Edit { id, score } => "UPDATE posts SET score=${score_text(score)} WHERE id=$id",
+        .Restrict => "DELETE FROM members WHERE id=1",
+    }
+}
+
+// A fixed adversarial prefix guarantees all supported rejection classes
+// occur. A reproducible tail varies order, nullable scores and absent rows.
+priv fn history(seed: u64, count: u64) -> Vec<Change> {
+    let trace: Vec<Change> = [
+        .Add(.{ id: 7, member: 1, title: "Søl" }),
+        .Add(.{ id: 3, member: 2, title: "Moon", score: .Some(0) }),
+        .Add(.{ id: 7, member: 2, title: "Collision" }),
+        .Add(.{ id: 5, member: 1, title: "Moon" }),
+        .Add(.{ id: 5, member: 9, title: "Orphan" }),
+        .Add(.{ id: 5, member: 1, title: "Eclipse", score: .Some(-1) }),
+        .Restrict,
+        .Edit { id: 7, score: .Some(14) },
+        .Edit { id: 7, score: .Some(-3) },
+        .Edit { id: 3, score: .None },
+        .Remove(4), .Remove(3),
+    ]
+    let state = seed % 2147483647
+    while trace.len() < count {
+        state = (state * 48271 + 17) % 2147483647
+        let id = (state % 9 + 1).to_i64()
+        let score: Option<i64> = if state % 5 == 0 { .None } else { .Some((state % 17).to_i64()) }
+        if state % 4 == 0 { trace.push(.Remove(id)) }
+        else if state % 4 == 1 { trace.push(.Edit { id, score }) }
+        else {
+            let member = ((state / 19) % 2 + 1).to_i64()
+            trace.push(.Add(.{ id, member, title: "Post $id", score }))
+        }
+    }
+    trace.truncate(count)
+    move trace
+}
+
+// Independent model. A small ordered vector implements the handful of
+// transitions directly, without SQL, engine indexes or aggregate helpers.
+priv fn apply_model(mut posts: Vec<Post>, change: Change) -> i64 fails { sql.Error } {
+    match change {
+        .Restrict => {
+            for p in posts { if p.member == 1 { fail .ForeignKeyViolation } }
+            fail .Internal
+        },
+        .Add(p) => {
+            if p.member < 1 || p.member > 3 { fail .ForeignKeyViolation }
+            if p.score is .Some(n) && n < 0 { fail .Constraint }
+            let position = 0u64
+            for row in posts {
+                if p.id == row.id || p.title == row.title { fail .UniqueViolation }
+                if p.id > row.id { position += 1 }
+            }
+            posts.insert(position, p.clone()) ?? fail .Internal
+            1
+        },
+        .Edit { id, score } => {
+            for row in mut posts {
+                if row.id != id { continue }
+                if score is .Some(n) && n < 0 { fail .Constraint }
+                row.score = score
+                return 1
+            }
+            0
+        },
+        .Remove(id) => {
+            for i in 0..posts.len() {
+                if posts[i].id != id { continue }
+                let _ = posts.remove(i) ?? fail sql.Error.Internal
+                return 1
+            }
+            0
+        },
+    }
+}
+
+priv fn expected_posts(posts: [Post], member_only: bool) -> sql.Rows {
+    let rows = sql.Rows { columns: ["id", "member", "title", "score"], items: [] }
+    for p in posts {
+        if member_only && p.member != 1 { continue }
+        let score: sql.Val = if p.score is .Some(n) { .Int(n) } else { .Null }
+        rows.items.push(.{ vals: [.Int(p.id), .Int(p.member), .Text(p.title.clone()), score] })
+    }
+    move rows
+}
+
+priv fn expected_counts(posts: [Post]) -> sql.Rows {
+    let rows = sql.Rows { columns: ["author", "pairs", "stories", "scores"], items: [] }
+    for id in 1i64..4 {
+        let n = 0i64
+        let scored = 0i64
+        for p in posts {
+            if p.member != id { continue }
+            n += 1
+            if p.score.is_some() { scored += 1 }
+        }
+        rows.items.push(.{ vals: [.Int(id), .Int(if n == 0 { 1 } else { n }), .Int(n), .Int(scored)] })
+    }
+    move rows
+}

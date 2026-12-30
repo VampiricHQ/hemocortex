@@ -1,0 +1,88 @@
+namespace hc_reference
+
+// Never use an existing cluster, a configured Docker context or a supplied
+// database URL. The only accepted endpoint is the published loopback port
+// of a new Docker container that this process created and will remove.
+priv fn local_docker(args: [str], password: str = "")
+    -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("docker")
+    cmd.args = ["--host", "unix:///var/run/docker.sock"]
+    for part in args { cmd.args.push(part.clone()) }
+    cmd.env = .Some(["POSTGRES_PASSWORD=$password", "HOME=/nonexistent", "LC_ALL=C"])
+    cmd.timeout_ns = 30_000_000_000
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status != .Code(0) { fail std.sys.io(.Invalid, "local docker ${args[0]} failed") }
+    result.stdout.trim().clone()
+}
+
+priv fn fresh_postgres(id: str, password: str) -> Target
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
+    let _ = local_docker(["start", id.clone()])?
+    let endpoint = local_docker(["port", id.clone(), "5432/tcp"])?
+    let parts = std.text.split(endpoint, ":")
+    if parts.len() != 2 || parts[0] != "127.0.0.1" { fail sql.Error.Usage }
+    let port = std.num.parse_u16(parts[1]) ?? fail sql.Error.Usage
+    let target = Target { kind: .PostgreSQL, port, password: password.clone() }
+    let deadline = std.sys.Clock.now() + 30_000_000_000
+    while std.sys.Clock.now() < deadline {
+        if (try raw_reference(target, "SELECT 606")) == .Ok("606") { return move target }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail sql.Error.Timeout
+}
+
+priv fn compare_postgres(seed: u64, count: u64)
+    needs { std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, sql.Error } {
+    let password = std.text.to_hex(std.sys.Random.bytes(24) ?? fail sql.Error.Connection)
+    let id = local_docker(["create", "--pull=never", "--rm", "--publish", "127.0.0.1::5432",
+        "--tmpfs", "/var/lib/postgresql:rw,nosuid,nodev,size=256m", "--env", "POSTGRES_USER=hc_q06",
+        "--env", "POSTGRES_DB=hc_q06", "--env", "POSTGRES_PASSWORD", "postgres:18"], password)?
+    if id.len() != 64 { fail sql.Error.Connection }
+    errdefer {
+        if (try local_docker(["rm", "-f", id.clone()])) is .Err(_) {
+            let _ = try std.sys.Stdio.write_err_bytes("Check disposal of owned PostgreSQL container $id\n")
+        }
+    }
+    let db = fresh_postgres(id, password)?
+    let version = raw_reference(db, "SELECT current_setting('server_version_num')")?
+    let v = std.num.parse_u64(version) ?? fail sql.Error.Decode
+    if v < 180000 || v >= 190000 { fail sql.Error.Connection }
+    for option in ["fsync", "synchronous_commit", "full_page_writes"] {
+        if raw_reference(db, "SELECT current_setting('$option')")? != "on" { fail sql.Error.Connection }
+    }
+    std.sys.Stdio.write_out("PostgreSQL server_version_num=$version fsync=on synchronous_commit=on full_page_writes=on\n")?
+    compare_target(db, seed, count)?
+    let _ = local_docker(["rm", "-f", id.clone()])?
+}
+
+priv fn compare_sqlite(path: str, seed: u64, count: u64)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, sql.Error } {
+    let db = Target { kind: .SQLite, path: path.clone() }
+    let version = target_read(db, "SELECT sqlite_version() AS version", ["version"])?
+    if version.items.len() != 1 { fail sql.Error.Connection }
+    let .Text(v) = version.items[0].vals[0] else { fail sql.Error.Decode }
+    if !v.starts_with("3.") { fail sql.Error.Connection }
+    let fk = target_read(db, "SELECT foreign_keys AS enabled FROM pragma_foreign_keys", ["enabled"])?
+    if fk.items != [.{ vals: [.Int(1)] }] { fail sql.Error.Connection }
+    std.sys.Stdio.write_out("SQLite version=$v foreign_keys=on\n")?
+    compare_target(db, seed, count)?
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, sql.Error } {
+    let mode = std.sys.Env.arg(0) ?? ""
+    if (mode != "--providers" && mode != "--replay") || std.sys.Env.arg(3).is_some() {
+        fail std.sys.io(.Invalid, "expected --providers or --replay and optional integer seed and prefix length")
+    }
+    let seed = if std.sys.Env.arg(1) is .Some(s) { std.num.parse_u64(s) ?? fail sql.Error.Usage } else { HISTORY_SEED }
+    let count = if std.sys.Env.arg(2) is .Some(n) { std.num.parse_u64(n) ?? fail sql.Error.Usage } else { HISTORY_LENGTH }
+    let dir = std.r#test.TempDir.new()?
+    defer dir.close_quiet()
+    compare_target(.{ kind: .Engine, path: dir.join("engine.hcx")? }, seed, count)?
+    if mode == "--providers" {
+        compare_sqlite(dir.join("control.sqlite")?, seed, count)?
+        compare_postgres(seed, count)?
+        std.sys.Stdio.write_out("Q06 complete providers=2 SQLite PostgreSQL\n")?
+    }
+}

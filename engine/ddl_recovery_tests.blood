@@ -1,0 +1,172 @@
+namespace hemocortex
+
+priv const DDL_SEED: str = "CREATE TABLE members (id BIGINT PRIMARY KEY)"
+priv const DDL_ALTER: str = "ALTER TABLE members ADD COLUMN nick BIGINT"
+priv const DDL_POSTS: str = "CREATE TABLE posts (id BIGINT PRIMARY KEY, member BIGINT REFERENCES members(id))"
+priv const DDL_INDEX: str = "CREATE INDEX by_member ON posts(member)"
+
+priv fn prepare_ddl_cut() needs { std.sys.Fs } fails { sql.Error } {
+    let tree = PageTree.create("ddl-cut", 606, 1, 6)?
+    defer PageTree.close(move tree)
+    let tx = PageCatalog.begin(mut tree)?
+    let _ = tx.run(.Exec, DDL_SEED, [])?
+    let _ = tx.run(.Exec, "INSERT INTO members VALUES (1)", [])?
+    PageCatalog.commit(move tx, mut tree)?
+}
+
+priv fn staged_ddl_cut(mut tree: PageTree) -> PageCatalog needs { std.sys.Fs } fails { sql.Error } {
+    let tx = PageCatalog.begin(mut tree)?
+    for s in [DDL_ALTER, DDL_POSTS, DDL_INDEX, "INSERT INTO members VALUES (2,20)",
+              "INSERT INTO posts VALUES (7,2),(9,1),(8,1)"] {
+        let _ = tx.run(.Exec, s, [])?
+    }
+    move tx
+}
+
+// This fixture fits every blob in one chunk. Read the durable byte order,
+// record payloads and named index ordinals without the catalog decoder.
+priv fn verify_ddl_bytes(entries: [TreeEntry], published: bool) -> bool {
+    let defs: Vec<str> = if published { [DDL_SEED, DDL_ALTER, DDL_POSTS, DDL_INDEX] } else { [DDL_SEED] }
+    let tables = if published { 2u64 } else { 1u64 }
+    let rows = if published { 5u64 } else { 1u64 }
+    if entries.len() != (if published { 13 } else { 4 }) { return false }
+    for i in 0..entries.len() {
+        let key = entries[i].key
+        let bytes = entries[i].value
+        if key.len() != 23 || key[0..4] != b"HCC1" || key[21] != 0 || key[22] != 0 ||
+           bytes.len() < 4 || std.bytes.load_u32_le(bytes, 0).to_u64() + 4 != bytes.len() { return false }
+        let tag = key[4]
+        let root = std.bytes.load_u64_be(key, 5)
+        let row = std.bytes.load_u64_be(key, 13)
+        if i == 0 {
+            if tag != 0 || root != 0 || row != 0 || bytes.len() != 36 || bytes[4..12] != b"HCXCAT01" ||
+               std.bytes.load_u64_le(bytes, 12) != defs.len() || std.bytes.load_u64_le(bytes, 20) != tables ||
+               std.bytes.load_u64_le(bytes, 28) != tables - 1 { return false }
+        } else if i <= defs.len() {
+            if tag != 1 || root != i || row != 0 || (std.bytes.to_str(bytes[4..]) ?? return false) != defs[i-1] { return false }
+        } else if i <= defs.len() + tables {
+            let id = i - defs.len()
+            let n = if id == 1 { tables } else { 3u64 }
+            if tag != 2 || root != id || row != 0 || bytes.len() < 32 || std.bytes.load_u64_le(bytes, 4) != id ||
+               std.bytes.load_u64_le(bytes, 12) != 2 * id || std.bytes.load_u64_le(bytes, 20) != n { return false }
+        } else if i <= defs.len() + tables + rows {
+            let n = i - defs.len() - tables - 1
+            let ids: Vec<u64> = [1,2,7,9,8]
+            let values: Vec<u64> = [0,20,2,1,1]
+            if tag != 3 || root != (if n < 2 { 2 } else { 4 }) || row != (if n < 2 { n+1 } else { n-1 }) ||
+               bytes.len() != (if n == 0 { 19 } else { 27 }) || bytes[4..8] != b"HCR1" ||
+               std.bytes.load_u16_le(bytes, 8) != (if n == 0 { 1 } else { 2 }) || bytes[10] != 0 ||
+               std.bytes.load_u64_le(bytes, 11) != ids[n] ||
+               (n > 0 && std.bytes.load_u64_le(bytes, 19) != values[n]) { return false }
+        } else {
+            if tag != 4 || root != 3 || row != 0 || bytes.len() != 71 ||
+               std.bytes.load_u64_le(bytes, 4) != 1 || std.bytes.load_u64_le(bytes, 12) != 3 ||
+               std.bytes.load_u64_le(bytes, 20) != 2 || bytes[28] != 0 || std.bytes.load_u16_le(bytes, 29) != 1 ||
+               std.bytes.load_u64_le(bytes, 31) != 8589934594 || std.bytes.load_u64_le(bytes, 39) != 3 ||
+               std.bytes.load_u64_le(bytes, 47) != 2 || std.bytes.load_u64_le(bytes, 55) != 3 ||
+               std.bytes.load_u64_le(bytes, 63) != 1 { return false }
+        }
+    }
+    true
+}
+
+priv fn reopen_ddl_cut() -> (bool, u64) needs { std.sys.Fs } fails { sql.Error } {
+    let tree = PageTree.open("ddl-cut", 606, 1)?
+    defer PageTree.close(move tree)
+    let walk = tree.check()?
+    let entries = tree.range([], [], 14)?
+    let stats = tree.stats()
+    let published = stats.sequence == 3
+    if (!published && stats.sequence != 2) || walk.entries != entries.len() ||
+       walk.leaves != (if published { 4 } else { 1 }) || !verify_ddl_bytes(entries, published) { fail .Decode }
+    for entry in entries {
+        if tree.get(entry.key)? != .Some(entry.value.clone()) { fail .Decode }
+    }
+    let tx = PageCatalog.begin(mut tree)?
+    if published {
+        let rows = tx.read("SELECT id,nick FROM members ORDER BY id", [])?
+        if rows.items != [.{ vals: [.Int(1),.Null] }, .{ vals: [.Int(2),.Int(20)] }] { fail .Decode }
+        let query = "SELECT id FROM posts WHERE member=1 ORDER BY id"
+        let fast = tx.inspect(tx.bind(query, [])?)?
+        if fast.plan.sources[0].index != .Some("by_member") || fast.rows != tx.read(query, [], .Reference)? ||
+           fast.rows.items != [.{ vals: [.Int(8)] }, .{ vals: [.Int(9)] }] { fail .Decode }
+    } else if stats.generation != 1 || tx.table_count() != 1 || tx.index_count() != 0 ||
+              tx.table("members")?.columns.len() != 1 { fail .Decode }
+    (published, stats.generation)
+}
+
+priv service DdlCutCounts {
+    fn counts() -> (u64, u64, u64, u64)
+}
+
+priv layer DdlCuts: std.sim.CutSweepTarget, DdlCutCounts needs { std.sys.Fs } {
+    let reply: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let old: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let lost: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let applied: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let compacted: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn counts() -> (u64, u64, u64, u64) {
+        (old.load(.SeqCst), lost.load(.SeqCst), applied.load(.SeqCst), compacted.load(.SeqCst))
+    }
+    fn setup() fails { std.sys.IoError } {
+        reply.store(0, .SeqCst)
+        prepare_ddl_cut() ?? fail std.sys.io(.Invalid, "seed ddl")
+    }
+    fn run() fails { std.sys.IoError } {
+        let tree = PageTree.open("ddl-cut", 606, 1) ?? fail std.sys.io(.Invalid, "open ddl")
+        defer PageTree.close(move tree)
+        let tx = staged_ddl_cut(mut tree) ?? fail std.sys.io(.Invalid, "stage ddl")
+        PageCatalog.commit(move tx, mut tree) ?? fail std.sys.io(.Invalid, "publish ddl")
+        reply.store(1, .SeqCst)
+        tree.checkpoint() ?? fail std.sys.io(.Invalid, "checkpoint ddl")
+        reply.store(2, .SeqCst)
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let first = reopen_ddl_cut() ?? return false
+        if (reopen_ddl_cut() ?? return false) != first { return false }
+        let (published, generation) = first
+        let ack = reply.load(.SeqCst)
+        if ack >= 1 && !published || ack == 2 && generation != 2 { return false }
+        if !published { let _ = old.fetch_add(1, .SeqCst) }
+        else if ack == 0 { let _ = lost.fetch_add(1, .SeqCst) }
+        else if ack == 1 { let _ = applied.fetch_add(1, .SeqCst) }
+        else { let _ = compacted.fetch_add(1, .SeqCst) }
+        true
+    }
+}
+
+@timeout(ms: 240_000)
+test "Q06 DDL, index leaf split and two-table commit survive every simulated cut through checkpoint" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, DdlCuts, std.sys.SystemStdio } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        std.r#test.assert_eq("first bad catalog cut", sweep.first_bad(), (0u64, false))
+        assert sweep.baseline() && sweep.passed() && sweep.edges() >= 15
+        let (old, lost, committed, compacted) = DdlCutCounts.counts()
+        assert old > 0 && lost > 0 && committed > 0 && compacted == 16
+        assert old + lost + committed + compacted == sweep.checks()
+        assert sweep.checks() == (2 * sweep.edges() + 1) * 16
+        std.sys.Stdio.write_out("Q06 catalog ${sweep.checks()} checks, ${sweep.edges()} edges, old=$old lost_reply=$lost committed=$committed checkpoint=$compacted\n")?
+    }
+}
+
+test "Q06 appending the index blob really splits a leaf and the independent walk rejects a bad ordinal" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        prepare_ddl_cut()?
+        let tree = PageTree.open("ddl-cut", 606, 1)?
+        defer PageTree.close(move tree)
+        let staged = staged_ddl_cut(mut tree)?
+        let changes = staged.changes()?
+        let final = changes.len() - 1
+        // Only this disposable demonstration applies the changes separately.
+        // The sweep above sends every mutation in one catalog commit.
+        tree.apply(changes[0..final])?
+        assert tree.check()?.leaves == 3
+        tree.apply(changes[final..])?
+        assert tree.check()?.leaves == 4
+        let entries = tree.range([], [], 14)?
+        assert verify_ddl_bytes(entries, true)
+        entries[12].value[47] = 1
+        assert !verify_ddl_bytes(entries, true)
+        assert (try PageCatalog.from_entries(entries, 3, 606)) is .Err(.Decode)
+    }
+}

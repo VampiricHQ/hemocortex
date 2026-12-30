@@ -1,0 +1,41 @@
+namespace hc_reference
+
+test "Q06 replay a seeded relational history against an independent vector model after every reopen" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        for seed in [HISTORY_SEED, 42u64, 7357u64] {
+            let db = Target { kind: .Engine, path: dir.join("history-$seed.hcx")? }
+            compare_target(db, seed, HISTORY_LENGTH)?
+        }
+    }
+}
+
+// Model a stale secondary index after the score update. The full ordered
+// scan still sees post 7, but the lookup is missing that one entry.
+priv fn stale_lookup(rows: sql.Rows) -> sql.Rows {
+    let result = sql.Rows { columns: rows.columns.clone(), items: [] }
+    for row in rows.items {
+        if row.vals[0] == .Int(7) && row.vals[3] == .Int(14) { continue }
+        result.items.push(row.clone())
+    }
+    move result
+}
+
+test "Q06 replay preserves the first failing invariant and minimizes the stale-index witness" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let db = Target { kind: .Engine, path: dir.join("failure.hcx")? }
+        let changes = history(HISTORY_SEED, HISTORY_LENGTH)
+        let observed = check_history(db, changes, stale_lookup)?
+        assert observed.invariant == "member index" && observed.prefix == 8
+        let again = Target { kind: .Engine, path: dir.join("again.hcx")? }
+        assert check_history(again, history(HISTORY_SEED, observed.prefix), stale_lookup)? == observed
+        let short = minimize(db, changes[0..observed.prefix], observed.invariant, stale_lookup)?
+        assert short.len() == 2
+        assert statement(short[0]) == statement(changes[0]) && statement(short[1]) == statement(changes[7])
+        let repro = Target { kind: .Engine, path: dir.join("reduced.hcx")? }
+        assert check_history(repro, short, stale_lookup)?.invariant == observed.invariant
+    }
+}
