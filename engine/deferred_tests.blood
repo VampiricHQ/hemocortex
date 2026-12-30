@@ -1,0 +1,83 @@
+namespace hemocortex
+
+priv fn deferred_empty(store: Store, id: u64) -> bool {
+    std.sync.Mutex.with<Database, bool>(store.state, |mut db: Database| -> bool {
+        for tx in db.active {
+            if tx.id == id { return tx.snapshot.tables.is_empty() && tx.snapshot.indexes.is_empty() }
+        }
+        false
+    })
+}
+
+test "deferred reads pin the begin version without copying tables and indexes" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let db = Store.open("history.hcx")?
+        defer Store.close(move db)
+        writer_seed(db)?
+        let first = db.begin(.Deferred)?
+        let peer = db.begin(.Deferred)?
+        assert deferred_empty(db, first)
+        assert writer_count(db, .In(first), "boards")? == 1 && deferred_empty(db, first)
+        let _ = db.run(.Auto, .Exec, "INSERT INTO boards VALUES (2)", [])?
+        assert retained_count(db) == 1
+        assert writer_count(db, .In(peer), "boards")? == 1
+        let _ = db.run(.In(first), .Exec, "INSERT INTO boards VALUES (2),(3)", [])?
+        assert writer_count(db, .In(first), "boards")? == 3
+        assert writer_count(db, .In(peer), "boards")? == 1 && retained_count(db) == 1
+        assert (try db.commit(first)) is .Err(.Busy)
+        db.rollback(first)?
+        db.commit(peer)?
+        assert retained_count(db) == 0 && writer_count(db, .Auto, "boards")? == 2
+    }
+}
+
+test "a deferred savepoint detaches the old snapshot and releases its last pin" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let db = Store.open("save.hcx")?
+        defer Store.close(move db)
+        writer_seed(db)?
+        let tx = db.begin(.Deferred)?
+        let _ = db.run(.Auto, .Exec, "INSERT INTO boards VALUES (2)", [])?
+        assert retained_count(db) == 1
+        db.save(tx, .Save, 1)?
+        assert retained_count(db) == 0
+        let _ = db.run(.In(tx), .Exec, "INSERT INTO boards VALUES (2)", [])?
+        db.save(tx, .Rollback, 1)?
+        db.save(tx, .Release, 1)?
+        assert writer_count(db, .In(tx), "boards")? == 1
+        db.commit(tx)?
+        assert writer_count(db, .Auto, "boards")? == 2
+    }
+}
+
+test "reusing identical rows never advances a deferred writer's conflict boundary" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let db = Store.open("skip.hcx")?
+        defer Store.close(move db)
+        replay_votes(db)?
+        let tx = db.begin(.Deferred)?
+        let replay = duplicate_writer(db)?
+        db.commit(replay)?
+        assert retained_count(db) == 0 && deferred_empty(db, tx)
+        assert writer_count(db, .In(tx), "votes")? == 1
+        let _ = db.run(.In(tx), .Exec, "INSERT INTO votes VALUES (1,42,9)", [])?
+        assert (try db.commit(tx)) is .Err(.Busy)
+        db.rollback(tx)?
+        assert writer_count(db, .Auto, "votes")? == 1
+    }
+}
+
+test "a failed first deferred write leaves a private snapshot for subsequent statements" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let db = Store.open("retry.hcx")?
+        defer Store.close(move db)
+        writer_seed(db)?
+        let tx = db.begin(.Deferred)?
+        assert (try db.run(.In(tx), .Exec, "INSERT INTO boards VALUES (2),(1)", [])) is .Err(.UniqueViolation)
+        assert writer_count(db, .In(tx), "boards")? == 1
+        let _ = db.run(.In(tx), .Exec, "INSERT INTO boards VALUES (2)", [])?
+        assert writer_count(db, .Auto, "boards")? == 1
+        db.commit(tx)?
+        assert writer_count(db, .Auto, "boards")? == 2 && retained_count(db) == 0
+    }
+}

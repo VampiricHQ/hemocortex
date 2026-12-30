@@ -10,7 +10,10 @@ priv struct Working {
     id: u64
     owner: u64
     mode: sql.TxMode
+    // The conflict boundary never moves. A pin may follow an identical
+    // catalog through a durable no-op, even for a deferred transaction.
     base: u64
+    pin: Option<u64> = .None
     snapshot: Catalog
     journal: std.bytes.Bytes
     saves: Vec<Save> = []
@@ -18,8 +21,8 @@ priv struct Working {
     edits: Vec<TableEdit> = []
 }
 
-// Readers of the current sequence use visible directly. A committing
-// writer moves the old catalog here only if readers still need it.
+// Read-only and unwritten deferred transactions borrow the catalog at
+// BEGIN. A writer retains the old version only while it is still pinned.
 priv struct Retained {
     sequence: u64
     catalog: Catalog
@@ -87,29 +90,55 @@ priv fn reserve_tx(mut db: Database, mode: sql.TxMode) -> u64 fails { sql.Error 
 priv fn start_tx(mut db: Database, mode: sql.TxMode, allow_partial: bool = false) -> u64 fails { sql.Error } {
     let id = reserve_tx(mut db, mode)?
     let partial = allow_partial && mode == .Immediate
-    let snapshot = if mode == .ReadOnly || partial { empty_catalog() } else { db.visible.clone() }
+    let shared = mode == .ReadOnly || mode == .Deferred
+    let pin: Option<u64> = if shared { .Some(db.position.sequence) } else { .None }
+    let snapshot = if shared || partial { empty_catalog() } else { db.visible.clone() }
     db.active.push(Working { id, owner: std.tasks.job_id(), mode,
-        base: db.position.sequence, snapshot, partial, journal: std.bytes.Bytes.new() })
+        base: db.position.sequence, pin, snapshot, partial, journal: std.bytes.Bytes.new() })
     id
 }
 
 priv fn pinned(db: Database, sequence: u64) -> bool {
     for tx in db.active {
-        if tx.mode == .ReadOnly && tx.base == sequence { return true }
+        if tx.pin == .Some(sequence) { return true }
     }
     false
 }
 
-priv fn discard_tx(mut db: Database, i: u64) fails { sql.Error } {
-    let done = db.active.swap_remove(i) ?? fail sql.Error.Transaction
-    if done.mode != .ReadOnly || done.base == db.position.sequence || pinned(db, done.base) { return }
+priv fn retained_slot(db: Database, sequence: u64) -> u64 fails { sql.Error } {
     for k in 0..db.retained.len() {
-        if db.retained[k].sequence == done.base {
-            let _ = db.retained.swap_remove(k) ?? fail sql.Error.Internal
-            return
-        }
+        if db.retained[k].sequence == sequence { return k }
     }
     fail .Internal
+}
+
+priv fn discard_tx(mut db: Database, i: u64) fails { sql.Error } {
+    let done = db.active.swap_remove(i) ?? fail sql.Error.Transaction
+    let .Some(seq) = done.pin else { return }
+    if seq == db.position.sequence || pinned(db, seq) { return }
+    let slot = retained_slot(db, seq)?
+    let _ = db.retained.swap_remove(slot) ?? fail sql.Error.Internal
+}
+
+// Detach on the first mutation or savepoint, under the database mutex.
+// Never use a later catalog for a stale writer. When no peer still needs
+// an old version, transfer ownership instead of copying it.
+priv fn detach_deferred(mut db: Database, i: u64) fails { sql.Error } {
+    let .Some(seq) = db.active[i].pin else { return }
+    if db.active[i].mode != .Deferred { fail .Usage }
+    if seq == db.position.sequence {
+        db.active[i].snapshot = db.visible.clone()
+        db.active[i].pin = .None
+        return
+    }
+    let slot = retained_slot(db, seq)?
+    db.active[i].pin = .None
+    if pinned(db, seq) {
+        db.active[i].snapshot = db.retained[slot].catalog.clone()
+    } else {
+        let old = db.retained.swap_remove(slot) ?? fail sql.Error.Internal
+        db.active[i].snapshot = move old.catalog
+    }
 }
 
 // Called under the database mutex only after persistence succeeds. At
@@ -126,12 +155,8 @@ priv fn read_pinned(db: Database, sequence: u64, move tree: HcStatement) -> sql.
     if sequence == db.position.sequence {
         return hc_select(db.visible, hc_bind_select(db.visible, move select)?)?
     }
-    for version in db.retained {
-        if version.sequence == sequence {
-            return hc_select(version.catalog, hc_bind_select(version.catalog, move select)?)?
-        }
-    }
-    fail .Internal
+    let version = db.retained[retained_slot(db, sequence)?]
+    hc_select(version.catalog, hc_bind_select(version.catalog, move select)?)?
 }
 
 priv fn persist_tx(fd: std.os.Fd, path: str, pos: Position, journal: [u8], mut poisoned: bool)
@@ -176,10 +201,10 @@ priv fn finish_tx(fd: std.os.Fd, mut db: Database, id: u64, commit: bool)
     let done = db.active.swap_remove(i) ?? fail .Internal
     db.plans.truncate(0)
     if share {
-        // Advance only current readers after the durable commit. Older
-        // readers keep their snapshots and deferred writers stay stale.
+        // Advance only pins on the identical predecessor. Leave every
+        // transaction's conflict boundary at its original BEGIN sequence.
         for reader in mut db.active {
-            if reader.mode == .ReadOnly && reader.base == done.base { reader.base = db.position.sequence }
+            if reader.pin == .Some(done.base) { reader.pin = .Some(db.position.sequence) }
         }
         return
     }
@@ -219,9 +244,9 @@ priv fn run_statement(fd: std.os.Fd, mut db: Database, scope: sql.TxScope, kind:
     let tree = hc_parse(kind, s, params)?
     if scope is .In(id) {
         let i = find_tx(db, id)?
-        if db.active[i].mode == .ReadOnly {
-            if kind != .Query { fail .Usage }
-            return read_pinned(db, db.active[i].base, move tree)?
+        if db.active[i].pin is .Some(seq) {
+            if kind == .Query { return read_pinned(db, seq, move tree)? }
+            detach_deferred(mut db, i)?
         }
         if db.active[i].partial {
             return stage_writer(mut db.active[i], mut db.visible, kind, s, params, move tree)?
@@ -274,6 +299,7 @@ priv fn savepoint(mut db: Database, id: u64, op: sql.SavepointOp, seq: u64) fail
     let count = db.active[i].saves.len()
     if op is .Save {
         if count >= 16 { fail .Usage }
+        detach_deferred(mut db, i)?
         if db.active[i].partial { materialize_writer(mut db.active[i], db.visible) }
         let item = Save { token: seq, snapshot: db.active[i].snapshot.clone(), bytes: db.active[i].journal.len() }
         db.active[i].saves.push(move item)
