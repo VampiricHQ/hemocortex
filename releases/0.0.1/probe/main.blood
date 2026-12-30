@@ -1,0 +1,90 @@
+namespace hc_release_probe
+
+priv fn ready(mut child: std.sys.IoChild) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    let end = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= end { fail std.sys.io(.TimedOut, "server readiness") }
+        let n = child.read_stdout_within(mut data, end - now)?
+        if n == 0 || data.len() > 512 { fail std.sys.io(.Invalid, "server readiness") }
+        if data.byte(data.len() - 1) == 10 { break }
+    }
+    let line = data.to_str() ?? fail std.sys.io(.Invalid, "server greeting")
+    let parts = line.trim().split(" ")
+    if parts.len() != 4 || parts[0] != "READY" || parts[2] != vamp_hemocortex.version() || parts[3] != "${child.pid()}" {
+        fail std.sys.io(.Invalid, "unexpected server identity or version")
+    }
+    let url = "hc://${parts[1]}"
+    if (try vamp_hemocortex.target(url)) is .Ok(.Server(_)) { return url }
+    fail std.sys.io(.Invalid, "expected loopback server")
+}
+
+priv fn reopen(file: str, expected: Vec<Entry>) -> Vec<Entry>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    provide { vamp_hemocortex.Open(file) } { verify(expected)? }
+}
+
+priv fn open_only(file: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    provide { vamp_hemocortex.Open(file) } { let _ = sql.Db.dialect() }
+}
+
+priv fn probe(exe: str) -> Vec<Entry> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
+    fails { sql.Error, std.sys.IoError } {
+    let dir = std.r#test.TempDir.new()?
+    defer dir.close_quiet()
+    let path = dir.join("journal.hcx")?
+    let cmd = std.sys.command(exe)
+    cmd.args = [path.clone(), "0"]
+    cmd.timeout_ns = 5_000_000_000
+    let first: Vec<Entry> = [embedded_note()]
+    let both: Vec<Entry> = [embedded_note(), server_note()]
+    provide { vamp_hemocortex.Open(path) } {
+        schema()?
+        exercise([], embedded_note())?
+        let denied = std.sys.Process.run_status(cmd)?
+        if denied.status != .Code(1) || !denied.stdout.is_empty() || !denied.stderr.contains("Busy") {
+            fail std.sys.io(.Invalid, "server did not report Busy for embedded owner")
+        }
+    }
+    let _ = reopen(path, first)?
+    for restarted in [false, true] {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer child.abort()
+        let target = ready(mut child)?
+        if (try open_only(path)) != .Err(.Busy) {
+            fail std.sys.io(.Invalid, "embedded open did not report Busy for server owner")
+        }
+        if !restarted {
+            provide { vamp_hemocortex.Open(target) } {
+                // Kill the owning process immediately after its commit reply.
+                // No intervening query, connection close or clean shutdown.
+                exercise(first, server_note())?
+                std.sys.Process.kill(child.pid().to_u64(), std.sys.SIGKILL) ?? fail std.sys.io(.Invalid, "server kill")
+                let status = child.wait_within(5_000_000_000)? ?? fail std.sys.io(.TimedOut, "server kill")
+                if status != (.Signal { number: 9 }) { fail std.sys.io(.Invalid, "expected SIGKILL") }
+            }
+        } else {
+            let _ = reopen(target, both)?
+            std.sys.Process.kill(child.pid().to_u64(), std.os.SIGTERM) ?? fail std.sys.io(.Invalid, "server termination")
+            if child.wait_within(5_000_000_000)? != .Some(.Code(0)) { fail std.sys.io(.Invalid, "unclean server shutdown") }
+        }
+    }
+    reopen(path, both)?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 1 || !args[0].starts_with("/") {
+        std.sys.Stdio.eprintln("usage: hc_release_probe /absolute/path/to/hc_server")
+        return 2
+    }
+    try {
+        let rows = probe(args[0])?
+        std.sys.Stdio.write_out("${std.json.encode(rows)}\n")?
+        0
+    } catch {
+        std.sys.IoError { path, kind, .. } => { std.sys.Stdio.eprintln("probe: $path ($kind)"); 1 },
+        err => { std.sys.Stdio.eprintln("probe: $err"); 1 },
+    }
+}

@@ -1,0 +1,27 @@
+# Experimental support in Hemocortex 0.0.1
+
+Use fictional, disposable data on a trusted Linux development machine. The [preview](../releases/0.0.1/) is opt-in. SQLite remains the default for Vampiric applications. There is no production support, stable file format or compatibility guarantee for a future release.
+
+| Path | What we tested | Limits |
+| --- | --- | --- |
+| Embedded | Blood 0.0.24, native Linux x86-64, local Btrfs | One exclusive owner per database. Close the provider before switching modes. |
+| Standalone | Same engine in a separate process, IPv4 loopback, [wire v1](protocol.md) | At most 32 peers. No authentication, remote listeners or TLS. Use only on a trusted host. |
+| Downloaded binaries | x86-64-v3 CPU, glibc 2.44 on the build host and glibc 2.43 in an Ubuntu 26.04.1 container | The container used overlayfs on the same Linux kernel. No other platforms or CPUs qualified. |
+| [Vampiric adapter](https://github.com/maplepreneur/vamp_hemocortex/tree/v0.0.1) | Both providers expose Blood `sql.Db`. The same model code and parameter binding work in both modes. | The extension pins engine and client `860d7cd`. The release server uses `387212a`. See the [handoff test](../releases/0.0.1/probe/). |
+| [Application workflows](../bench/journeys/) | Nightwire, Coven and Fangmates, private fixtures and restart | The comparison includes SQLite, PostgreSQL, MySQL and MongoDB. SurrealDB appears only in the [single-client measurements](../bench/preview/). |
+
+## Durability and switching modes
+
+The default provider keeps the catalog in memory and replays the full [logical journal](format.md) on open. A growing history increases startup cost. Keep the closed `.hcx` file and the entire sibling `.hcx.head` directory together. On version 1 the sibling is a file. Do not edit, remove or mix these pieces. Never copy an open journal. This preview has no qualified online backup or restore procedure.
+
+A new journal uses version 2. Hemocortex syncs the journal, renames an already synced marker inside its directory and syncs that directory before acknowledging success. This assumes durable file and directory sync, locking and atomic same-directory rename. Existing version 1 journals retain the three-sync protocol. See [process crashes](release-evidence.md) and [simulated storage failures](crash-evidence.md). Pulling power from physical hardware was outside these tests.
+
+Close one owner, then open the same path in the other mode. If a reply is lost or the outcome is unknown, reopen and check the logical result before retrying. For a definite conflict retry the entire transaction from a fresh snapshot. See [outcome rules](outcomes.md).
+
+## Sizing a disposable fixture
+
+- The [SQL subset](sql.md) accepts at most 1 MiB of SQL text and 65,536 tokens. Journal transactions have a 16 MiB body limit, up to 16 savepoints and at most 32 active transactions per database. Stale writes can return `Busy`.
+- Protocol v1 caps a body at 1 MiB, parameters or columns at 1,024, rows at 16,384 and cells at 65,536. Embedded page-backed SQL also applies these result limits.
+- [Page storage](catalog.md) uses a separate directory and identity. There is no automatic conversion from a logical journal. The catalog materializes at most 4,095 chunks, with blobs up to 65,536 bytes. A write may change at most 1,024 entries and 63 tree pages. Even disjoint writes can conflict when the catalog is read in full. [Page WAL](wal.md) batches hold up to 64 distinct 4 KiB pages including the root.
+
+The [single-operation timings](../bench/preview/) measure latency with one client. The application tests establish behavior. Neither establishes a request rate, a memory budget for deployment or a reason to change the default.

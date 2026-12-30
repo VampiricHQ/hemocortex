@@ -8,9 +8,11 @@
 
 ## Current status
 
+**[Try Hemocortex 0.0.1](releases/0.0.1/QUICKSTART.md)** on Linux x86-64-v3. The [experimental release](https://github.com/maplepreneur/hemocortex/releases/tag/v0.0.1) includes the server, an embedded example and a verifier that kills the server after a commit and checks the recovered rows. See [test evidence](releases/0.0.1/) and [support limits](spec/support.md). SQLite remains the Vampiric default.
+
 The native library and loopback server share one SQL parser, catalog, transaction manager and durable journal. An [ordered index](spec/sql.md#ordered-indexes) accelerates matching equality filters, joins and reference checks. Eligible unique-key UPDATE statements prepare a single replacement row. Other writes use private snapshots. The engine serializes publication. Restart replays the entire logical journal. There is no stable file format or production release. Use disposable fictional data.
 
-All three example apps passed [HTTP and restart checks](spec/integration.md) with both Hemocortex modes, SQLite and PostgreSQL. In [672 simulated recoveries](spec/crash-evidence.md), every acknowledged match survived. A separate [4 KiB page store](spec/wal.md) supports atomic batches of up to 64 pages, [checkpoints](spec/format.md#checkpoint-generations) and pinned readers. See the [process crash matrix](spec/failure-matrix.md) and [session protocol](spec/protocol.md). SQL still uses the logical journal.
+All three example apps passed [browser and restart checks](bench/journeys/) with both Hemocortex modes, SQLite, PostgreSQL, MySQL and MongoDB. In [672 simulated recoveries](spec/crash-evidence.md), every acknowledged match survived. A separate [4 KiB page store](spec/wal.md) supports atomic batches of up to 64 pages, [checkpoints](spec/format.md#checkpoint-generations) and pinned readers. See the [process crash matrix](spec/failure-matrix.md) and [session protocol](spec/protocol.md). SQL still uses the logical journal.
 
 The [ordered page tree](spec/ordered-tree.md) supports point lookups, range scans, atomic batches, page reuse and an independent consistency check. [Concurrent transactions](spec/isolation.md) validate reads, ranges and staged edits before publication. The [crash tests](engine/tree_crash_tests.blood) cover root splits and retired-page reuse.
 

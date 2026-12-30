@@ -1,0 +1,55 @@
+namespace hc_release_probe
+
+@derive(Eq, sql.Row, std.Json)
+priv struct Entry { id: i64, writer: i64, name: str, body: str }
+
+priv fn embedded_note() -> Entry {
+    Entry {id: 7, writer: 11, name: "Mira", body: "Mira's moonrise; $$1"}
+}
+
+priv fn server_note() -> Entry {
+    Entry {id: 42, writer: 22, name: "Sol", body: "Rendez-vous à minuit"}
+}
+
+priv fn schema() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("
+        CREATE TABLE writers (id BIGINT PRIMARY KEY, name TEXT NOT NULL);
+        CREATE TABLE notes (id BIGINT PRIMARY KEY, writer BIGINT NOT NULL REFERENCES writers(id), body TEXT NOT NULL)")?
+}
+
+// Check both base counts so an orphan or a rolled-back parent cannot hide behind the join.
+priv fn verify(expected: Vec<Entry>) -> Vec<Entry> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT n.id,n.writer,w.name,n.body FROM notes n
+        JOIN writers w ON w.id=n.writer ORDER BY n.id".query_as<Entry>()?
+    let writers = sql"SELECT COUNT(*) FROM writers".scalar<i64>()?
+    let notes = sql"SELECT COUNT(*) FROM notes".scalar<i64>()?
+    if rows != expected || writers != notes || writers != expected.len().to_i64() { fail .Internal }
+    move rows
+}
+
+priv fn insert(note: Entry) needs { sql.Db } fails { sql.Error } {
+    let id = note.id
+    let writer = note.writer
+    let name = note.name
+    let body = note.body
+    if sql"INSERT INTO writers VALUES ($writer,$name)".exec()? != 1 { fail .Internal }
+    if sql"INSERT INTO notes VALUES ($id,$writer,$body)".exec()? != 1 { fail .Internal }
+}
+
+priv fn exercise(before: Vec<Entry>, note: Entry) needs { sql.Db } fails { sql.Error } {
+    let _ = verify(before)?
+    let invalid = try sql"INSERT INTO notes VALUES (99,999,'orphan')".exec()
+    if invalid != .Err(.ForeignKeyViolation) { fail .Internal }
+    let after = before.clone()
+    after.push(note.clone())
+    let tx = sql.Db.begin(.Immediate)?
+    provide { sql.InTx(tx) } {
+        insert(note)?
+        let _ = verify(after)?
+    }
+    sql.Db.rollback(tx)?
+    let _ = verify(before)?
+    let commit = sql.Db.begin(.Immediate)?
+    provide { sql.InTx(commit) } { insert(note)? }
+    sql.Db.commit(commit)?
+}
