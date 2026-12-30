@@ -1,3 +1,5 @@
+<a href="https://hemocortex.com/brand/"><img src="hemocortex.svg" width="64" height="64" alt="Hemocortex brand kit"></a>
+
 # Hemocortex
 
 [Hemocortex](https://hemocortex.com/) is an experimental relational database written in Blood. Run the same engine inside an application or in a separate server process. We want to measure how much useful work a complete [Vampiric](https://github.com/maplepreneur/vampiric-web) app can do on 512 MB to 4 GB of memory.
