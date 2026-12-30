@@ -17,7 +17,8 @@ priv fn sample(line: str, provider: str, task: str, k: u64) -> u64 fails { std.M
 
 priv fn parse_round(raw: str, provider: str) -> Vec<Pair> fails { std.Malformed } {
     let lines = std.text.split(raw.trim(), "\n")
-    let extra = if provider == "postgres" || provider == "sqlite" { 1u64 } else { 0u64 }
+    let extra = if provider == "postgres" || provider == "sqlite" || provider == "mysql" ||
+                   provider == "surreal" { 1u64 } else { 0u64 }
     if lines.len() != 3137 + 2 * extra || lines[lines.len()-1] != "verified,$provider,1024" {
         fail std.Malformed { at: 0 }
     }
@@ -39,15 +40,24 @@ priv fn parse_round(raw: str, provider: str) -> Vec<Pair> fails { std.Malformed 
     move output
 }
 
-priv fn results(dir: str) -> Vec<Pair> needs { std.sys.Fs, std.sys.Stdio }
+// For an even number of rounds, round the central pair's midpoint up to
+// the nearest nanosecond. Use a difference to avoid adding two large times.
+priv fn middle(sorted: [u64]) -> u64 {
+    let a = sorted[(sorted.len()-1)/2]
+    let b = sorted[sorted.len()/2]
+    b - (b-a)/2
+}
+
+priv fn results(dir: str, providers: [str], count: u64) -> Vec<Pair> needs { std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed } {
     let medians = Vec.new<Pair>()
     let summary = "provider,operation,p50_ns,p95_ns,min_round_p50_ns,max_round_p50_ns,min_round_p95_ns,max_round_p95_ns\n"
-    for provider in ["embedded", "server", "sqlite", "postgres", "mongo"] {
+    for provider in providers {
         let rounds = Vec.new<Vec<Pair>>()
-        for r in 1..6 {
+        let expected = provider.strip_prefix("old-") ?? provider
+        for r in 1u64..count+1 {
             let raw = std.sys.Fs.read_text("$dir/$r-$provider.csv")?
-            rounds.push(parse_round(raw, provider)?)
+            rounds.push(parse_round(raw, expected)?)
         }
         let i = 0u64
         for task in ["hit", "miss", "range", "update"] {
@@ -59,8 +69,8 @@ priv fn results(dir: str) -> Vec<Pair> needs { std.sys.Fs, std.sys.Stdio }
             }
             mid.sort()
             high.sort()
-            summary.push("$provider,$task,${mid[2]},${high[2]},${mid[0]},${mid[4]},${high[0]},${high[4]}\n")
-            medians.push(Pair { p50: mid[2], p95: high[2] })
+            summary.push("$provider,$task,${middle(mid)},${middle(high)},${mid[0]},${mid[count-1]},${high[0]},${high[count-1]}\n")
+            medians.push(Pair { p50: middle(mid), p95: middle(high) })
             i += 1
         }
     }
@@ -71,7 +81,15 @@ priv fn results(dir: str) -> Vec<Pair> needs { std.sys.Fs, std.sys.Stdio }
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed } {
     let dir = std.sys.Env.arg(0) ?? return 2
-    let data = results(dir)?
+    if std.sys.Env.arg(2) is .Some(mode) {
+        let providers: Vec<str> = ["embedded", "sqlite", "server", "postgres", "mysql", "mongo", "old-embedded", "old-server"]
+        if mode == "--servers" { providers.push("surreal") }
+        else if mode != "--direct" { return 2 }
+        let data = results(dir, providers, providers.len())?
+        comparisons(data, std.sys.Env.arg(1) ?? return 2, providers.len())?
+        return 0
+    }
+    let data = results(dir, ["embedded", "server", "sqlite", "postgres", "mongo"], 5)?
     if std.sys.Env.arg(1) is .Some(out) {
         std.sys.write_text("$out/lookups.svg", plot(data, 0)?)?
         std.sys.write_text("$out/votes.svg", plot(data, 2)?)?
@@ -80,6 +98,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
 }
 
 test "nearest rank never interpolates and handles the 64 update samples" {
+    assert middle([5u64,8,11,15]) == 10 && middle([6u64,9,12]) == 9
     let series = Vec.new<u64>()
     for i in 1u64..1025 { series.push(i) }
     assert nearest(series, 50) == 512 && nearest(series, 95) == 973

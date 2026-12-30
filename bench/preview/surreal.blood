@@ -1,0 +1,164 @@
+namespace hc_preview
+
+// One WebSocket, one outstanding RPC, no retries or reconnects. Sending an
+// UPDATE and losing the reply invalidates the entire round.
+priv struct SurrealSession {
+    socket: http.WsConn
+    seq: u64 = 0
+}
+
+priv fn SurrealSession.request(mut session: SurrealSession, method: str, params: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    session.seq += 1
+    let request = "{\"id\":${session.seq},\"method\":\"$method\",\"params\":$params}"
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    session.socket.send_text(request, deadline) ?? fail sql.Error.Connection
+    loop {
+        let event = session.socket.next_event(deadline) ?? fail sql.Error.Connection
+        match move event {
+            .Some(.Message(.Text(body))) => return move body,
+            .Some(.Ping(_)) | .Some(.Pong(_)) | .Some(.Opened { .. }) => continue,
+            _ => fail sql.Error.Connection
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct SurrealResponse { id: u64, result: std.json.Value }
+
+priv fn SurrealSession.setup(mut session: SurrealSession, method: str, params: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let raw = session.request(method, params)?
+    let reply = std.json.decode<SurrealResponse>(raw) ?? fail sql.Error.Decode
+    if reply.id != session.seq { fail .Decode }
+    if method != "query" { return move reply.result }
+    if !reply.result.is_array() || reply.result.len() != 1 { fail .Decode }
+    let row = reply.result.at(0) ?? fail sql.Error.Decode
+    let status = row.get("status") ?? fail sql.Error.Decode
+    if status.as_str() != .Some("OK") { fail .Usage }
+    row.get("result") ?? fail sql.Error.Decode
+}
+
+priv fn SurrealSession.prepare(mut session: SurrealSession, statement: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    session.setup("query", "[${std.json.encode(statement)}]")?
+}
+
+priv fn SurrealSession.close(move session: SurrealSession)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let SurrealSession { socket, .. } = move session
+    http.WsConn.close(move socket, http.WsClose.normal(), 1000)
+}
+
+priv fn open_surreal(port: u16, database: str, seed: bool) -> std.sync.Mutex<SurrealSession>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots,
+            std.sys.Stdio, http.HostLookup } fails { sql.Error, std.sys.IoError } {
+    let password = std.sys.Env.var("HC_PREVIEW_SURREAL_PASSWORD") ?? fail sql.Error.Usage
+    if password.is_empty() || port == 0 { fail sql.Error.Usage }
+    let config = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 5000 }
+    let socket = http.WsConn.connect("ws://127.0.0.1:$port/rpc", [], .Some("json"), config) ?? fail sql.Error.Connection
+    let session = SurrealSession { socket: move socket }
+    errdefer SurrealSession.close(move session)
+    if session.socket.protocol_cloned() != .Some("json") { fail sql.Error.Connection }
+    let auth = session.setup("signin", "[{\"user\":\"preview\",\"pass\":${std.json.encode(password)}}]")?
+    if (auth.as_str() ?? "").is_empty() { fail sql.Error.Connection }
+    let version = session.setup("version", "[]")?.as_str() ?? fail sql.Error.Decode
+    if version != "surrealdb-4.1.5" { fail sql.Error.Usage }
+    std.sys.Stdio.write_out("version,surreal,${version[10..]}\n")?
+    if seed {
+        let _ = session.setup("use", "[\"main\",\"main\"]")?
+        // Without IF NOT EXISTS, a second time run cannot reuse the fixture.
+        let _ = session.prepare("DEFINE DATABASE $database")?
+    }
+    let _ = session.setup("use", "[\"main\",\"$database\"]")?
+    if seed {
+        let _ = session.prepare("DEFINE TABLE stories SCHEMAFULL")?
+        let _ = session.prepare("DEFINE FIELD score ON TABLE stories TYPE int")?
+        for batch in 0u64..8 {
+            let sql_text = "INSERT INTO stories ["
+            for j in 0u64..128 {
+                let id = batch * 128 + j
+                if j != 0 { sql_text.push(",") }
+                sql_text.push("{id:stories:$id,score:${3*id}}")
+            }
+            sql_text.push("] RETURN NONE")
+            let _ = session.prepare(sql_text)?
+        }
+    }
+    let count = session.prepare("SELECT count() AS n FROM stories GROUP ALL")?
+    let row = count.at(0) ?? fail sql.Error.Decode
+    let n = row.get("n") ?? fail sql.Error.Decode
+    if count.len() != 1 || n.as_u64() != .Some(1024) { fail sql.Error.Decode }
+    std.sync.Mutex.new(move session)
+}
+
+priv fn close_surreal(move lock: std.sync.Mutex<SurrealSession>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    SurrealSession.close(std.sync.Mutex.into_inner(move lock))
+}
+
+@derive(std.Json)
+priv struct SurrealRows { status: str, result: Vec<Entry> }
+
+@derive(std.Json)
+priv struct SurrealQueryReply { id: u64, result: Vec<SurrealRows> }
+
+priv fn surreal_rows(raw: str, seq: u64) -> Vec<Entry> fails { sql.Error } {
+    let reply = std.json.decode<SurrealQueryReply>(raw) ?? fail sql.Error.Decode
+    if reply.id != seq || reply.result.len() != 1 { fail .Decode }
+    let statement = reply.result.pop() ?? fail sql.Error.Decode
+    if statement.status != "OK" { fail .Decode }
+    move statement.result
+}
+
+priv fn surreal_read(id: i64, count: u64) -> str fails { sql.Error } {
+    if id < 0 { fail .Usage }
+    let select = "SELECT record::id(id) AS id,score FROM stories:$id"
+    if count == 1 { return move select }
+    if count != 10 || id > std.i64.MAX - 10 { fail .Usage }
+    select.push("..${id+10} ORDER BY id LIMIT 10")
+    move select
+}
+
+priv fn surreal_query(lock: std.sync.Mutex<SurrealSession>, query: str) -> Vec<Entry>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let result: Result<Vec<Entry>, sql.Error> = lock.with { mut session => try {
+        let raw = session.request("query", "[${std.json.encode(query)}]")?
+        surreal_rows(raw, session.seq)?
+    } }
+    result?
+}
+
+priv layer SurrealStories(port: u16, database: str, seed: bool): Stories
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots,
+            std.sys.Stdio, http.HostLookup } fails { sql.Error, std.sys.IoError } {
+    let lock: std.sync.Mutex<SurrealSession> = open_surreal(port, database, seed)?
+    defer close_surreal(move lock)
+
+    fn read(id: i64, count: u64) -> Vec<Entry> fails { sql.Error } {
+        surreal_query(lock, surreal_read(id, count)?)?
+    }
+    fn change(id: i64, score: i64) fails { sql.Error } {
+        let rows = surreal_query(lock, "UPDATE stories:$id SET score=$score RETURN record::id(id) AS id,score")?
+        if rows.len() != 1 || rows[0] != (Entry { id, score }) { fail .Decode }
+    }
+}
+
+test "SurrealDB bounds target a numeric record key or a half-open ordered record range" {
+    assert surreal_read(0, 1)? == "SELECT record::id(id) AS id,score FROM stories:0"
+    assert surreal_read(1014, 10)? == "SELECT record::id(id) AS id,score FROM stories:1014..1024 ORDER BY id LIMIT 10"
+    assert (try surreal_read(2, 0)) is .Err(.Usage)
+    assert (try surreal_read(std.i64.MAX, 10)) is .Err(.Usage)
+}
+
+test "SurrealDB replies must match the request and contain exactly one successful typed statement" {
+    let hit = r#"{"id":9,"result":[{"time":"83µs","status":"OK","result":[{"id":8,"score":24}],"type":null}]}"#
+    assert surreal_rows(hit, 9)? == [Entry { id: 8, score: 24 }]
+    assert (try surreal_rows(hit, 8)) is .Err(.Decode)
+    for invalid in [r#"{"id":9,"error":{"code":-1}}"#,r#"{"id":9,"result":[]}"#,
+        r#"{"id":9,"result":[{"status":"ERR","result":[]}]}"#,
+        r#"{"id":9,"result":[{"status":"OK","result":[]},{"status":"OK","result":[]}]}"#,
+        r#"{"id":9,"result":[{"status":"OK","result":[{"id":"stories:8","score":24}]}]}"#] {
+        assert (try surreal_rows(invalid, 9)) is .Err(.Decode)
+    }
+}

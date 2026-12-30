@@ -1,6 +1,6 @@
 # Hemocortex
 
-An experimental relational database written in Blood. Run the same engine inside an application or in a separate server process. We want to measure how much useful work a complete [Vampiric](https://github.com/maplepreneur/vampiric-web) app can do on 512 MB to 4 GB of memory.
+[Hemocortex](https://hemocortex.com/) is an experimental relational database written in Blood. Run the same engine inside an application or in a separate server process. We want to measure how much useful work a complete [Vampiric](https://github.com/maplepreneur/vampiric-web) app can do on 512 MB to 4 GB of memory.
 
 [Engineering roadmap](ROADMAP.md) · [Design brief](PLAN.md) · [Journal format](spec/format.md) · [SQL subset](spec/sql.md) · [Crash evidence](spec/crash-evidence.md)
 
@@ -14,7 +14,7 @@ The [ordered page tree](spec/ordered-tree.md) supports point lookups, range scan
 
 The experimental [page catalog](spec/catalog.md) stores typed rows, schema and index order in that tree. It currently materializes at most 4,095 chunks for a catalog snapshot. Try [constrained SQL writes](spec/writes.md) and [indexed or reference reads](spec/reads.md) through [page-backed SQL in either mode](server/README.md#experimental-page-backed-sql). The default SQL provider still uses the logical journal described above.
 
-[First database measurements](bench/preview/README.md) cover 78,400 timed operations from a single Blood client. SQLite led all four medians. Among the three server configurations, Hemocortex returned reads fastest and took longest to commit a score change. The raw samples, graphs and Blood reducer are included. The full web application study remains open.
+[Comparing embedded and server databases](bench/preview/README.md) covers nine rounds and 254,016 individual operations, including two previous-build controls. A median lookup took 0.351 µs embedded and 18.394 µs on the server. SQLite and PostgreSQL led their groups on single commits. Read the raw results and limitations before applying these numbers to a workload. The full web application study remains open.
 
 The first [storage baseline](bench/storage/README.md) contains the reproduction command, enforced limits, measured timings and write volume. It exercises the experimental page store independently of the web applications.
 
