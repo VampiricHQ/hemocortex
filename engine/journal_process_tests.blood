@@ -1,29 +1,49 @@
 namespace hemocortex
 
+priv fn journal_cuts(change: str, read: str, old_state: str, new_state: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.r#test.Asserts }
+    fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.new()?
+    defer dir.close_quiet()
+    let exe = dir.join("journal_child")?
+    let build = std.sys.command("blood")
+    build.args = ["build", "hc_cut_child.main", "--frozen", "--release", "--slot", "$change-cuts", "-o", exe.clone()]
+    build.timeout_ns = 180_000_000_000
+    let result = std.sys.Process.run_status(build)?
+    std.r#test.assert_eq(result.stderr, result.status, .Code(0))
+    for phase in ["before", "partial", "append", "sync", "rename", "published", "reply"] {
+        let path = dir.join("$phase.hcx")?
+        assert fresh_child(exe, "journal-seed", path)? == "ACK 1\n"
+        let acknowledged = stop_child(exe, change, path, phase)?
+        assert acknowledged == (phase == "reply")
+        // SIGKILL leaves the kernel running. A successful rename is
+        // visible to another process even before the directory sync.
+        let published = phase == "rename" || phase == "published" || acknowledged
+        let expected = if published { new_state } else { old_state }
+        let first = fresh_child(exe, read, path)?
+        std.r#test.assert_eq(phase, first, expected)
+        assert fresh_child(exe, read, path)? == first
+        std.sys.Stdio.write_out("phase=$phase acknowledged=$acknowledged $first")?
+    }
+}
+
 @timeout(ms: 240_000)
 test "single-row autocommit survives process death at every journal publication stage" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio } {
-        let dir = std.r#test.TempDir.new()?
-        defer dir.close_quiet()
-        let exe = dir.join("journal_child")?
-        let build = std.sys.command("blood")
-        build.args = ["build", "hc_cut_child.main", "--frozen", "--release", "--slot", "journal-cuts", "-o", exe.clone()]
-        build.timeout_ns = 180_000_000_000
-        let result = std.sys.Process.run_status(build)?
-        std.r#test.assert_eq(result.stderr, result.status, .Code(0))
-        for phase in ["before", "partial", "append", "sync", "rename", "published", "reply"] {
-            let path = dir.join("$phase.hcx")?
-            assert fresh_child(exe, "journal-seed", path)? == "ACK 1\n"
-            let acknowledged = stop_child(exe, "journal-change", path, phase)?
-            assert acknowledged == (phase == "reply")
-            // SIGKILL leaves the kernel running. A successful rename is
-            // visible to another process even before the directory sync.
-            let published = phase == "rename" || phase == "published" || acknowledged
-            let expected = if published { "score=50000\n" } else { "score=3\n" }
-            let first = fresh_child(exe, "journal-read", path)?
-            std.r#test.assert_eq(phase, first, expected)
-            assert fresh_child(exe, "journal-read", path)? == first
-            std.sys.Stdio.write_out("phase=$phase acknowledged=$acknowledged $first")?
-        }
+        journal_cuts("journal-change", "journal-read", "score=3\n", "score=50000\n")?
+    }
+}
+
+@timeout(ms: 240_000)
+test "immediate insert with a pinned reader survives process death at every journal publication stage" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio } {
+        journal_cuts("journal-insert", "journal-read-insert", "stories=2\n", "stories=4\n")?
+    }
+}
+
+@timeout(ms: 240_000)
+test "single indexed append with a pinned reader survives process death at every journal publication stage" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio } {
+        journal_cuts("journal-single", "journal-read-insert", "stories=2\n", "stories=3\n")?
     }
 }

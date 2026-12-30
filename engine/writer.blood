@@ -14,6 +14,30 @@ priv struct TableEdit {
     slot: u64
     table: HcTable
     rows: EditRows = .Full
+    // A first, single-row append can borrow the committed index vectors
+    // under the mutex. Record only where the new ordinal was inserted.
+    borrow_orders: bool = false
+    places: Vec<u64> = []
+}
+
+// The first execution has already checked uniqueness, compared keys and
+// made space for the ordinal. Reattach without a fallible comparison.
+priv fn apply_places(mut orders: Vec<HcOrder>, places: [u64]) {
+    for i in 0u64..places.len() {
+        let n = orders[i].rows.len()
+        insert_ordinal(mut orders[i].rows, places[i], n)
+    }
+}
+
+// A failed comparison can leave a strict prefix of the indexes updated.
+// The slots are independent, and each completed insertion is reversible.
+priv fn undo_places(mut orders: Vec<HcOrder>, places: [u64]) {
+    for i in 0u64..places.len() {
+        let at = places[i]
+        let n = orders[i].rows.len() - 1
+        if at < n { orders[i].rows.copy_within(at, at + 1, n - at) }
+        orders[i].rows.truncate(n)
+    }
 }
 
 // A detached append holds only the inserted suffix. An empty suffix
@@ -26,6 +50,18 @@ priv fn skipped_appends(edits: [TableEdit]) -> bool {
         for col in edit.table.columns {
             if col.identity { return false }
         }
+    }
+    true
+}
+
+// Readers move the suffix out and back for each statement. Keep this
+// bounded even when a bulk import spans multiple tables and statements.
+priv fn short_suffixes(edits: [TableEdit]) -> bool {
+    let remaining = 32u64
+    for edit in edits {
+        if !(edit.rows is .Append(_)) { continue }
+        if edit.table.rows.len() > remaining { return false }
+        remaining -= edit.table.rows.len()
     }
     true
 }
@@ -49,6 +85,14 @@ priv fn prepare_edit(mut tx: Working, slot: u64, mut visible: Catalog, tree: HcS
     let append = tree is .Insert(insert) && append_only(insert)
     for edit in mut tx.edits {
         if edit.slot != slot { continue }
+        if edit.borrow_orders {
+            // Further changes can invalidate the saved positions. Promote
+            // before evaluating them so failure still keeps the first row.
+            edit.table.orders = visible.tables[slot].orders.clone()
+            let places = std.mem.take(mut edit.places)
+            apply_places(mut edit.table.orders, places)
+            edit.borrow_orders = false
+        }
         if edit.rows is .Full || (append && edit.rows is .Append(_)) { return }
         // A second write may change a different row. Promote before
         // evaluating it, preserving the earlier edit even on failure.
@@ -67,19 +111,25 @@ priv fn prepare_edit(mut tx: Working, slot: u64, mut visible: Catalog, tree: HcS
         tx.edits.push(TableEdit { slot, table: visible.tables[slot].clone() })
         return
     }
-    // Keep independent schema and ordinal vectors. Both sparse cases
-    // refer to the original positions in the complete row vector.
+    let borrow_orders = rows is .Append(n) && tree is .Insert(s) && s.values.len() == 1 &&
+        !visible.tables[slot].orders.is_empty() &&
+        !visible.tables[slot].orders.any(|order: HcOrder| order.rows.len() != n)
+    // Both sparse cases refer to the original positions in the complete
+    // row vector. Multi-row statements still own their merged indexes.
     let records = std.mem.take(mut visible.tables[slot].rows)
+    let orders = if borrow_orders { std.mem.take(mut visible.tables[slot].orders) } else { [] }
     let table = visible.tables[slot].clone()
+    if borrow_orders { visible.tables[slot].orders = move orders }
     visible.tables[slot].rows = move records
     if rows is .Point(at) { table.rows.push(visible.tables[slot].rows[at].clone()) }
-    tx.edits.push(TableEdit { slot, table, rows })
+    tx.edits.push(TableEdit { slot, table, rows, borrow_orders })
 }
 
 // A point edit owns one row, its counterpart owns the whole vector.
 // Swapping the same ordinal twice restores both rows and both orders.
 priv fn exchange_table(mut live: HcTable, mut edit: TableEdit) {
     std.mem.swap(mut live, mut edit.table)
+    if edit.borrow_orders { std.mem.swap(mut live.orders, mut edit.table.orders) }
     if edit.rows is .Point(at) {
         std.mem.swap(mut live.rows, mut edit.table.rows)
         std.mem.swap(mut live.rows[at], mut edit.table.rows[0])
@@ -87,11 +137,12 @@ priv fn exchange_table(mut live: HcTable, mut edit: TableEdit) {
 }
 
 // Reuse the committed vector under the mutex. A successful statement
-// already grew it to hold the suffix, so publication needs no index work.
+// already grew it to hold the suffix, so publication needs no key lookups.
 priv fn attach_edits(mut catalog: Catalog, mut edits: Vec<TableEdit>) {
     for edit in mut edits {
         exchange_table(mut catalog.tables[edit.slot], mut edit)
         if !(edit.rows is .Append(_)) { continue }
+        if edit.borrow_orders { apply_places(mut catalog.tables[edit.slot].orders, edit.places) }
         let tail = std.mem.take(mut catalog.tables[edit.slot].rows)
         std.mem.swap(mut catalog.tables[edit.slot].rows, mut edit.table.rows)
         catalog.tables[edit.slot].rows.append_move(move tail)
@@ -102,6 +153,7 @@ priv fn detach_edits(mut catalog: Catalog, mut edits: Vec<TableEdit>) {
     for edit in mut edits {
         exchange_table(mut catalog.tables[edit.slot], mut edit)
         let .Append(prefix) = edit.rows else { continue }
+        if edit.borrow_orders { undo_places(mut catalog.tables[edit.slot].orders, edit.places) }
         for k in prefix..edit.table.rows.len() {
             let row = std.mem.replace(mut edit.table.rows[k], sql.Record { vals: [] })
             catalog.tables[edit.slot].rows.push(move row)
@@ -111,7 +163,7 @@ priv fn detach_edits(mut catalog: Catalog, mut edits: Vec<TableEdit>) {
     }
 }
 
-// Schema changes, cascades, savepoints and old readers need a complete
+// Schema changes, cascades and savepoints need a complete
 // catalog. Transfer owned tables instead of making a second copy of them.
 priv fn materialize_writer(mut tx: Working, visible: Catalog) {
     let snapshot = empty_catalog()
@@ -120,7 +172,8 @@ priv fn materialize_writer(mut tx: Working, visible: Catalog) {
         let owned = for edit in tx.edits {
             if edit.slot != slot { continue }
             let rows = if edit.rows is .Full { [] } else { visible.tables[slot].rows.clone() }
-            snapshot.tables.push(HcTable { name: "", rows })
+            let orders = if edit.borrow_orders { visible.tables[slot].orders.clone() } else { [] }
+            snapshot.tables.push(HcTable { name: "", rows, orders })
             break true
         } else { false }
         if !owned { snapshot.tables.push(visible.tables[slot].clone()) }

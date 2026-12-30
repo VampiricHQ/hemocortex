@@ -29,6 +29,21 @@ priv layer JournalCuts(target: str): std.sys.Fs needs { std.sys.Fs, std.sys.Cloc
     ..
 }
 
+// The new keys sort on either side of the original rows. Check every value
+// and reject a partial append before reporting either state to the parent.
+priv fn story_count(scope: sql.TxScope) -> u64 needs { sql.Db } fails { sql.Error } {
+    let .Rows { rows } = sql.Db.run(scope, .Query, "SELECT id,score FROM stories ORDER BY id", [], 0)?
+        else { fail sql.Error.Internal }
+    let original: Vec<sql.Record> = [.{ vals: [.Int(1), .Int(3)] }, .{ vals: [.Int(2), .Int(6)] }]
+    if rows.items == original { return 2 }
+    if rows.items == [.{ vals: [.Int(0), .Int(9)] }, original[0].clone(), original[1].clone()] { return 3 }
+    if rows.items != [.{ vals: [.Int(0), .Int(9)] }, original[0].clone(), original[1].clone(),
+        .{ vals: [.Int(3), .Int(12)] }] {
+        fail sql.Error.Decode
+    }
+    4
+}
+
 priv fn journal(op: str, path: str, target: str) -> u8
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
     provide { JournalCuts(target), hemocortex.Open(path) } {
@@ -41,6 +56,24 @@ priv fn journal(op: str, path: str, target: str) -> u8
             if sql"UPDATE stories SET score=$score WHERE id=$id".exec()? != 1 { fail .Internal }
             std.sys.Stdio.write_out("ACK 2\n")?
             stop_at("reply", target)
+        } else if op == "journal-insert" || op == "journal-single" {
+            let writer = sql.Db.begin(.Immediate)?
+            let single = op == "journal-single"
+            let expected = if single { 3u64 } else { 4u64 }
+            let stmt = if single { "INSERT INTO stories VALUES (0,9)" } else { "INSERT INTO stories VALUES (0,9),(3,12)" }
+            let out = sql.Db.run(.In(writer), .Exec, stmt, [], 0)?
+            if !(out is .Exec { changes } && changes == expected.to_i64()-2) { fail .Internal }
+            let reader = sql.Db.begin(.ReadOnly)?
+            if story_count(.In(reader))? != 2 || story_count(.In(writer))? != expected { fail .Internal }
+            sql.Db.commit(writer)?
+            // Leave the old version pinned through the acknowledgement.
+            if story_count(.In(reader))? != 2 || story_count(.Auto)? != expected { fail .Internal }
+            std.sys.Stdio.write_out("ACK 2\n")?
+            stop_at("reply", target)
+            sql.Db.commit(reader)?
+        } else if op == "journal-read-insert" {
+            let count = story_count(.Auto)?
+            std.sys.Stdio.write_out("stories=$count\n")?
         } else if op == "journal-read" {
             if sql"SELECT COUNT(*) FROM stories".scalar<i64>()? != 2 ||
                 sql"SELECT score FROM stories WHERE id=2".scalar<i64>()? != 6 { fail sql.Error.Decode }

@@ -1,5 +1,13 @@
 # Performance investigation log
 
+## 30 December 2026 · Fresh indexed posts
+
+The [insert comparison](../bench/commits/inserts/) isolates the work of adding a post when a reader still needs the old table. The earlier [HTTP investigation](https://github.com/VampiricHQ/vampiric.dev/tree/d3955694e7fad6bae2a774789944b19133d16c63/benchmarks/database/results/deferred-pages-v1) also found long pauses when a POST was the only outstanding action. The controlled experiment measures both schedules.
+
+A first append can now keep one insertion position per index. A short-lived reader can use the inverse edits of a committed writer. The [snapshot rules](sql.md#statement-rollback-inside-a-transaction) explain when the engine must still copy a complete version. Both changes leave the journal, sync ordering and acknowledgement rules intact. The [process tests](../engine/journal_process_tests.blood) stop the native release child at seven points each for an autocommit update, a single indexed insert and a two-row insert. Each insert holds the previous version open through acknowledgement.
+
+The median time spent by the writer fell in all six rounds for both schedules. With a reader active, the pooled median fell from 9.118 to 0.855 ms. Without an overlapping reader it fell from 1.439 to 0.857 ms. Disk waits remain variable. Even a much faster statement cannot eliminate a slow stable sync.
+
 ## 30 December 2026 · Nightwire duplicate votes
 
 [How to run Nightwire](https://github.com/VampiricHQ/nightwire#run-locally) · [Commit measurements](../bench/commits/duplicates/) · [HTTP trials, graph and replay commands](https://github.com/VampiricHQ/vampiric.dev/tree/f27d111a185531dda482ceb07afed42a8067c328/benchmarks/database/results/duplicates-v1/)

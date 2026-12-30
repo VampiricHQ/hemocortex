@@ -1,0 +1,207 @@
+namespace hemocortex
+
+// These counts measure the physical work independently of clock noise.
+priv fn retained_tables(db: Store) -> u64 {
+    std.sync.Mutex.with<Database, u64>(db.state, |mut state: Database| -> u64 {
+        let n = 0u64
+        for prior in state.retained { n += prior.catalog.tables.len() }
+        n
+    })
+}
+
+priv fn private_ordinals(db: Store, id: u64) -> u64 {
+    std.sync.Mutex.with<Database, u64>(db.state, |mut state: Database| -> u64 {
+        for tx in state.active {
+            if tx.id != id || !tx.partial || tx.edits.is_empty() { continue }
+            let n = 0u64
+            for edit in tx.edits {
+                for order in edit.table.orders { n += order.rows.len() }
+            }
+            return n
+        }
+        999
+    })
+}
+
+test "a reader overlapping a real mixed write retains only the inverse edits" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let db = Store.open("mixed.hcx")?
+        defer Store.close(move db)
+        writer_seed(db)?
+        seed_writer_points(db)?
+        let tx = db.begin(.Immediate)?
+        let _ = db.run(.In(tx), .Exec, "INSERT INTO posts VALUES (2,1),(3,1)", [])?
+        let _ = db.run(.In(tx), .Exec, CHANGE_RANK, [.Int(3),.Int(1)])?
+        let old = db.begin(.Deferred)?
+        let peer = db.begin(.ReadOnly)?
+        db.commit(tx)?
+        assert retained_count(db) == 1 && retained_tables(db) == 0
+        assert_leader(db, .In(old), 2, 4)?
+        assert writer_count(db, .In(peer), "posts")? == 1
+        assert (try db.run(.In(peer), .Query, "SELECT missing FROM posts", [])) is .Err(_)
+        assert (try db.run(.In(old), .Query, "SELECT 1/(id-1) FROM posts", [])) is .Err(.Constraint)
+        assert_leader(db, .Auto, 1, 5)?
+        assert writer_count(db, .Auto, "posts")? == 3
+        db.commit(peer)?
+        db.rollback(old)?
+        assert retained_count(db) == 0
+    }
+}
+
+test "one indexed append can stage without copying ordinal vectors" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let db = Store.open("ordinals.hcx")?
+        defer Store.close(move db)
+        writer_seed(db)?
+        let tx = db.begin(.Immediate)?
+        let _ = db.run(.In(tx), .Exec, "INSERT INTO archive VALUES (4,'earlier')", [])?
+        assert private_rows(db, tx) == 1 && private_ordinals(db, tx) == 0
+        assert writer_count(db, .In(tx), "archive")? == 2
+        assert writer_count(db, .Auto, "archive")? == 1
+        db.rollback(tx)?
+        assert writer_count(db, .Auto, "archive")? == 1
+    }
+}
+
+priv fn valid_live_orders(db: Store) -> bool {
+    std.sync.Mutex.with<Database, bool>(db.state, |mut state: Database| -> bool {
+        for table in state.visible.tables {
+            for order in table.orders {
+                if (try check_backup_order(table, order)) is .Err(_) { return false }
+            }
+        }
+        true
+    })
+}
+
+test "undo a prefix of index changes on late uniqueness failure and every index on a missing parent" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        {
+            let db = Store.open("errors.hcx")?
+            defer Store.close(move db)
+            db.exec_script("CREATE TABLE cards(id INT PRIMARY KEY, label TEXT UNIQUE, parent INT REFERENCES cards(id));
+                CREATE INDEX by_parent ON cards(parent);
+                INSERT INTO cards VALUES (7,'z',7),(3,'a',7)")?
+            let reader = db.begin(.ReadOnly)?
+            let tx = db.begin(.Immediate)?
+            let scope = sql.TxScope.In(tx)
+            assert (try db.run(scope, .Exec, "INSERT INTO cards VALUES (1,'a',7)", [])) is .Err(.UniqueViolation)
+            assert valid_live_orders(db)
+            assert (try db.run(scope, .Exec, "INSERT INTO cards VALUES (1,'b',2)", [])) is .Err(.ForeignKeyViolation)
+            assert valid_live_orders(db)
+            let out = db.run(scope, .Returning, "INSERT INTO cards VALUES (1,'b',1) RETURNING id", [])?
+            assert out is .Rows { rows } && rows.items == [.{ vals: [.Int(1)] }]
+            assert valid_live_orders(db)
+            assert (try db.run(scope, .Exec, "INSERT INTO cards VALUES (6,'b',1)", [])) is .Err(.UniqueViolation)
+            assert writer_count(db, scope, "cards")? == 3
+            db.commit(tx)?
+            assert writer_count(db, .In(reader), "cards")? == 2 && valid_live_orders(db)
+            db.rollback(reader)?
+        }
+        let db = Store.open("errors.hcx")?
+        defer Store.close(move db)
+        assert writer_count(db, .Auto, "cards")? == 3 && valid_live_orders(db)
+    }
+}
+
+test "pinned reads keep tied index positions and NULLs stable across successive publications" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let db = Store.open("ties.hcx")?
+        defer Store.close(move db)
+        db.exec_script("CREATE TABLE tags(id INT PRIMARY KEY, label INT UNIQUE, score INT);
+            CREATE INDEX by_score ON tags(score);
+            INSERT INTO tags VALUES (100,NULL,NULL)")?
+        let old = db.begin(.ReadOnly)?
+        for k in 0i64..32 {
+            let id = (k * 13) % 32
+            let reader = db.begin(.Deferred)?
+            let _ = db.run(.Auto, .Exec, "INSERT INTO tags VALUES(?,NULL,?)", [.Int(id),.Int(id%5)])?
+            assert writer_count(db, .In(reader), "tags")? == k + 1
+            let s = "SELECT id FROM tags WHERE id=?"
+            let .Rows { rows } = db.run(.In(reader), .Query, s, [.Int(id)])? else { fail sql.Error.Internal }
+            assert rows.items.is_empty()
+            assert valid_live_orders(db) && writer_count(db, .Auto, "tags")? == k + 2
+            assert writer_count(db, .In(old), "tags")? == 1
+            db.commit(reader)?
+        }
+        assert retained_count(db) == 1 && retained_tables(db) == 1
+        db.commit(old)?
+        assert retained_count(db) == 0
+    }
+}
+
+test "a failed publication with two generations preserves the last acknowledged append" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        {
+            let db = Store.open("failed.hcx")?
+            defer Store.close(move db)
+            writer_seed(db)?
+            let old = db.begin(.ReadOnly)?
+            let _ = db.run(.Auto, .Exec, "INSERT INTO posts VALUES (2,1)", [])?
+            let current = db.begin(.Deferred)?
+            let tx = db.begin(.Immediate)?
+            let _ = db.run(.In(tx), .Exec, "INSERT INTO posts VALUES (3,1)", [])?
+            assert retained_tables(db) == 0
+            std.sim.Disk.faults(.{ space: 1, eio_at: 0 })
+            let result = try db.commit(tx)
+            std.sim.Disk.faults(.{ space: 0, eio_at: 0 })
+            assert result is .Err(.Connection)
+            assert (try db.begin(.ReadOnly)) is .Err(.Connection)
+            db.rollback(tx)?
+            db.rollback(old)?
+            db.rollback(current)?
+        }
+        std.sim.Disk.crash(11)
+        let db = Store.open("failed.hcx")?
+        defer Store.close(move db)
+        assert writer_count(db, .Auto, "posts")? == 2 && valid_live_orders(db)
+        let _ = db.run(.Auto, .Exec, "INSERT INTO posts VALUES (3,1)", [])?
+        assert writer_count(db, .Auto, "posts")? == 3 && valid_live_orders(db)
+    }
+}
+
+test "a pinned reader never has to shuttle a bulk import between versions" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let db = Store.open("import.hcx")?
+        defer Store.close(move db)
+        writer_seed(db)?
+        let reader = db.begin(.Deferred)?
+        let tx = db.begin(.Immediate)?
+        let batch = "INSERT INTO boards VALUES (2)"
+        for k in 3u64..34 { batch.push(",($k)") }
+        let _ = db.run(.In(tx), .Exec, batch, [])?
+        let _ = db.run(.In(tx), .Exec, "INSERT INTO posts VALUES (2,33)", [])?
+        db.commit(tx)?
+        assert retained_tables(db) == 3
+        assert writer_count(db, .In(reader), "boards")? == 1
+        assert writer_count(db, .In(reader), "posts")? == 1
+        assert writer_count(db, .Auto, "boards")? == 33
+        assert writer_count(db, .Auto, "posts")? == 2 && valid_live_orders(db)
+        db.rollback(reader)?
+    }
+}
+
+test "savepoint promotion preserves a new index entry and its identity exactly once" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        provide { Open("save-orders.hcx") } {
+            suffix_seed()?
+            let old = sql.Db.begin(.ReadOnly)?
+            let tx = sql.Db.begin(.Immediate)?
+            let scope = sql.TxScope.In(tx)
+            let _ = sql.Db.run(scope, .Exec, "INSERT INTO labels(label,score) VALUES ('aardvark',2)", [], 0)?
+            sql.Db.run_savepoint(tx, .Save, 1)?
+            let _ = sql.Db.run(scope, .Exec, "INSERT INTO labels(label,score) VALUES ('discard',1)", [], 0)?
+            sql.Db.run_savepoint(tx, .Rollback, 1)?
+            sql.Db.run_savepoint(tx, .Release, 1)?
+            assert suffix_number(scope, "SELECT id FROM labels WHERE label='aardvark'")? == 2
+            sql.Db.commit(tx)?
+            assert suffix_number(.In(old), "SELECT COUNT(*) FROM labels")? == 1
+            sql.Db.commit(old)?
+        }
+        provide { Open("save-orders.hcx") } {
+            assert sql"INSERT INTO labels(label,score) VALUES ('third',3)".exec()? == 1
+            assert sql"SELECT id FROM labels WHERE label='third'".scalar<i64>()? == 3
+            assert sql"SELECT id FROM labels ORDER BY score,id LIMIT 1".scalar<i64>()? == 2
+        }
+    }
+}

@@ -1,0 +1,130 @@
+namespace hc_commits
+
+// The primary order grows at its end, the author index usually in its middle.
+// A pair always publishes two distinct posts, even when a reader is pinned.
+priv const POST_BATCH: u64 = 4096
+priv const AUTHORS: u64 = 257
+
+priv fn post_body(id: u64) -> str {
+    "Post $id from the midnight garden. The night jasmine is blooming again."
+}
+
+priv fn seed_posts(db: hemocortex.Store, batches: u64) needs { std.sys.Fs } fails { sql.Error } {
+    db.exec_script("CREATE TABLE posts (world BIGINT, id BIGINT, author BIGINT NOT NULL,
+        body TEXT NOT NULL, PRIMARY KEY(world,id));
+        CREATE INDEX by_author ON posts(world,author,id)")?
+    let tx = db.begin(.Immediate)?
+    for batch in 0u64..batches {
+        let text = "INSERT INTO posts VALUES "
+        for offset in 0u64..POST_BATCH {
+            let id = batch * POST_BATCH + offset
+            if offset != 0 { text.push(",") }
+            text.push("(1,$id,${id%AUTHORS},'${post_body(id)}')")
+        }
+        let out = db.run(.In(tx), .Exec, text, [])?
+        if !(out is .Exec { changes: 4096 }) { fail .Internal }
+    }
+    db.commit(tx)?
+}
+
+priv fn post_values(id: u64) -> Vec<sql.Val> {
+    [.Int(id.to_i64()), .Int((id % AUTHORS).to_i64()), .Text(post_body(id))]
+}
+
+priv fn insert_sample(db: hemocortex.Store, pair: u64, id: u64, pinned: bool, mut csv: str)
+    needs { std.sys.Fs, std.sys.Clock, Times } fails { sql.Error } {
+    let values = post_values(id)
+    let start = std.sys.Clock.now()
+    let tx = db.begin(.Immediate)?
+    let opened = std.sys.Clock.now()
+    let out = db.run(.In(tx), .Exec, "INSERT INTO posts VALUES (1,?,?,?)", values)?
+    let staged = std.sys.Clock.now()
+    if !(out is .Exec { changes: 1 }) { fail .Internal }
+    let early = if pinned { timed_reader(db)? } else { (0u64, 0u64) }
+    Times.reset()
+    let committing = std.sys.Clock.now()
+    db.commit(tx)?
+    let commit = std.sys.Clock.now() - committing
+    let (wal, head, directory) = Times.read()
+    let syncs = wal + head + directory
+    if wal == 0 || head != 0 || directory == 0 || commit < syncs { fail .Internal }
+    let (reader, begin) = if pinned { early } else { timed_reader(db)? }
+    // Look for both generations in one query. The old reader must still
+    // see the preceding post and cannot see the post just acknowledged.
+    let lookup = std.sys.Clock.now()
+    let found = db.run(.In(reader), .Query,
+        "SELECT id,author,body FROM posts WHERE world=1 AND id>=? ORDER BY id", [.Int(id.to_i64()-1)])?
+    let read = std.sys.Clock.now() - lookup
+    let closing = std.sys.Clock.now()
+    db.commit(reader)?
+    let close = std.sys.Clock.now() - closing
+    let .Rows { rows } = found else { fail sql.Error.Decode }
+    let expected = if pinned { 1u64 } else { 2u64 }
+    if rows.items.len() != expected || rows.items[0].vals != post_values(id-1) { fail .Decode }
+    if !pinned && rows.items[1].vals != values { fail .Decode }
+    let .Rows { rows: live } = db.run(.Auto, .Query,
+        "SELECT id,author,body FROM posts WHERE world=1 AND id=?", [.Int(id.to_i64())])?
+        else { fail sql.Error.Decode }
+    if live.items.len() != 1 || live.items[0].vals != values { fail .Decode }
+    let mode = if pinned { "pinned" } else { "unpinned" }
+    csv.push("$pair,$mode,${opened-start},${staged-opened},$begin,$commit,")
+    csv.push("$wal,$head,$directory,${commit-syncs},$read,$close\n")
+}
+
+// Walk the secondary index in bounded groups and check every original
+// and appended record against the deterministic source after recovery.
+priv fn verify_posts(path: str, count: u64) needs { std.sys.Fs } fails { sql.Error } {
+    let db = hemocortex.Store.open(path)?
+    defer hemocortex.Store.close(move db)
+    for author in 0u64..AUTHORS {
+        let .Rows { rows } = db.run(.Auto, .Query,
+            "SELECT id,author,body FROM posts WHERE world=1 AND author=? ORDER BY id", [.Int(author.to_i64())])?
+            else { fail sql.Error.Decode }
+        let id = author
+        for row in rows.items {
+            if id >= count || row.vals != post_values(id) { fail .Decode }
+            id += AUTHORS
+        }
+        if id < count { fail .Decode }
+    }
+}
+
+priv fn insert_benchmark(path: str, smoke: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { sql.Error, std.sys.IoError } {
+    let batches = if smoke { 1u64 } else { 25u64 }
+    let pairs = if smoke { 2u64 } else { 32u64 }
+    let id = batches * POST_BATCH
+    let csv = "pair,reader,writer_begin_ns,statement_ns,reader_begin_ns,commit_ns,"
+    csv.push("journal_sync_ns,head_sync_ns,directory_sync_ns,commit_other_ns,reader_lookup_ns,reader_close_ns\n")
+    provide { Counters, Profile } {
+        let db = hemocortex.Store.open(path)?
+        defer hemocortex.Store.close(move db)
+        seed_posts(db, batches)?
+        let previous = std.sys.Fs.lstat(path)?.len
+        for pair in 0u64..pairs {
+            for pinned in [pair % 2 == 0, pair % 2 != 0] {
+                insert_sample(db, pair, id, pinned, mut csv)?
+                let length = std.sys.Fs.lstat(path)?.len
+                if length <= previous { fail sql.Error.Decode }
+                previous = length
+                id += 1
+            }
+        }
+    }
+    verify_posts(path, id)?
+    std.sys.Stdio.write_out(csv)?
+}
+
+test "fresh insert benchmark verifies 768 durable writes including the writer total" {
+    provide { std.sys.SystemFs } {
+        let pin = "06190b987c26458b22e31b9533a830912b3645e29334428bd0b68ae813cba659"
+        let dir = for base in [".", "..", "../.."] {
+            if std.sys.Fs.exists("$base/bench/commits/inserts/SHA256SUMS")? {
+                break "$base/bench/commits/inserts"
+            }
+        } else { fail sql.Error.Decode }
+        let csv = replay_summary(dir, pin, true)?
+        assert csv.lines().len() == 53
+        assert csv == std.sys.Fs.read_text("$dir/summary.csv")?
+    }
+}

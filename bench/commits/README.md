@@ -2,6 +2,8 @@
 
 The [duplicate vote experiment](duplicates/) measures a commit that changes no rows while a reader holds a snapshot. It includes the costs of committing, looking up the original vote and releasing the reader.
 
+The [fresh insert experiment](inserts/) writes one new indexed post per transaction and alternates when the reader opens. See the [driver instructions](#fresh-inserts-with-an-overlapping-reader) to collect a new trace.
+
 The [bulk insert and recovery experiment](append/) measured a different workload. Maintaining indexes and references incrementally reduced time to commit an 8,192-row load and to reopen its journal. The separate one-row update control showed no improvement.
 
 Three further experiments kept the durability protocol intact. [Combining three small writes into one](coalescing/) won only 8 of 32 paired rounds. [Growing the file in 64 KiB steps](growth/) won 18 of 32 median comparisons and 16 of 32 p95 comparisons. The apparent benefit depended on run order. [Reserving physical space](reservation/) won 31 of 64 median comparisons and 32 of 64 p95 comparisons across 131,072 commits. We retained the existing path.
@@ -47,3 +49,15 @@ About 88% of the original mean wait came from syncs. New databases reuse a pre-s
 For a supported point UPDATE with no other open transaction, Hemocortex resolves the unique key, prepares one replacement row, checks the constraints and prepares any RETURNING result. It installs the row under the same lock only after durable publication. Changes to indexes, identities or foreign keys and more complex predicates keep snapshot protection. An unresolved publication error still requires a fresh open and reconciliation.
 
 These are medians over pooled samples. The [uninstrumented comparison](../preview/) instead reports the median of round medians. The number of timed operations, driver and scheduling differ. Use that comparison for client latency and this experiment for attribution.
+
+## Fresh inserts with an overlapping reader
+
+Use the release build above with a new file on the volume being measured.
+
+```sh
+"$d/measure" --inserts "$d/posts.hcx" > "$d/posts.csv"
+```
+
+The [driver](inserts.blood) seeds 102,400 posts with a primary key on world and ID and a second index on world, author and ID. It runs 32 pairs of immediate transactions. Each transaction appends one distinct post and waits for durable commit. A pinned reader starts just before commit and must see only the preceding post in a two-post range. An unpinned reader starts just after commit and must see both posts. The order flips every pair. A fresh lookup must find the new post in either case. Reopening and reading by author must reproduce every expected ID and body before the driver prints the CSV. Use `--inserts-smoke` to check the same sequence with 4,096 initial posts and two pairs.
+
+The phases are wall-clock nanoseconds on a single client. Lower is better. The commit includes the stable journal sync and directory sync. `commit_other_ns` subtracts these waits and still includes scheduling, writes, rename and publication. `reader_close_ns` includes releasing the reader's view. Compare the same reader schedule between builds and retain outliers. The schedule controls snapshot overlap without introducing thread contention. It cannot establish HTTP throughput or identify the cause of an individual web request delay.

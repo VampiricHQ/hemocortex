@@ -26,6 +26,9 @@ priv struct Working {
 priv struct Retained {
     sequence: u64
     catalog: Catalog
+    // A nonempty inverse is relative to visible. At most one predecessor
+    // uses this representation. Older versions own complete catalogs.
+    inverse: Vec<TableEdit> = []
 }
 
 priv struct Database {
@@ -120,6 +123,24 @@ priv fn discard_tx(mut db: Database, i: u64) fails { sql.Error } {
     let _ = db.retained.swap_remove(slot) ?? fail sql.Error.Internal
 }
 
+// The same edit pair which isolates staged statements can temporarily
+// put the committed predecessor back under the mutex. No IO or callbacks
+// occur while it is installed. A long-lived reader pays for one complete
+// version only when another publication would invalidate its inverse.
+priv fn copy_predecessor(mut visible: Catalog, mut inverse: Vec<TableEdit>) -> Catalog {
+    detach_edits(mut visible, mut inverse)
+    defer attach_edits(mut visible, mut inverse)
+    visible.clone()
+}
+
+priv fn preserve_predecessor(mut db: Database) {
+    for prior in mut db.retained {
+        if prior.inverse.is_empty() { continue }
+        prior.catalog = copy_predecessor(mut db.visible, mut prior.inverse)
+        prior.inverse.truncate(0)
+    }
+}
+
 // Detach on the first mutation or savepoint, under the database mutex.
 // Never use a later catalog for a stale writer. When no peer still needs
 // an old version, transfer ownership instead of copying it.
@@ -133,6 +154,11 @@ priv fn detach_deferred(mut db: Database, i: u64) fails { sql.Error } {
     }
     let slot = retained_slot(db, seq)?
     db.active[i].pin = .None
+    if !db.retained[slot].inverse.is_empty() {
+        db.active[i].snapshot = copy_predecessor(mut db.visible, mut db.retained[slot].inverse)
+        if !pinned(db, seq) { let _ = db.retained.swap_remove(slot) ?? fail sql.Error.Internal }
+        return
+    }
     if pinned(db, seq) {
         db.active[i].snapshot = db.retained[slot].catalog.clone()
     } else {
@@ -150,12 +176,18 @@ priv fn publish_catalog(mut db: Database, previous: u64, move snapshot: Catalog)
     }
 }
 
-priv fn read_pinned(db: Database, sequence: u64, move tree: HcStatement) -> sql.BatchOut fails { sql.Error } {
+priv fn read_pinned(mut db: Database, sequence: u64, move tree: HcStatement) -> sql.BatchOut fails { sql.Error } {
     let .Select(select) = move tree else { fail sql.Error.Usage }
     if sequence == db.position.sequence {
         return hc_select(db.visible, hc_bind_select(db.visible, move select)?)?
     }
-    let version = db.retained[retained_slot(db, sequence)?]
+    let slot = retained_slot(db, sequence)?
+    if !db.retained[slot].inverse.is_empty() {
+        detach_edits(mut db.visible, mut db.retained[slot].inverse)
+        defer attach_edits(mut db.visible, mut db.retained[slot].inverse)
+        return hc_select(db.visible, hc_bind_select(db.visible, move select)?)?
+    }
+    let version = db.retained[slot]
     hc_select(version.catalog, hc_bind_select(version.catalog, move select)?)?
 }
 
@@ -192,11 +224,12 @@ priv fn finish_tx(fd: std.os.Fd, mut db: Database, id: u64, commit: bool)
     }
     // A reader can start after the writer. Only an unchanged catalog can
     // serve both sequences without preserving a separate predecessor.
-    let share = false
-    if db.active[i].partial && pinned(db, db.position.sequence) {
-        share = skipped_appends(db.active[i].edits)
-        if !share { materialize_writer(mut db.active[i], db.visible) }
+    let retain = db.active[i].partial && pinned(db, db.position.sequence)
+    let share = db.active[i].partial && skipped_appends(db.active[i].edits)
+    if retain && !short_suffixes(db.active[i].edits) {
+        materialize_writer(mut db.active[i], db.visible)
     }
+    if !share { preserve_predecessor(mut db) }
     db.position = persist_tx(fd, db.path, db.position, db.active[i].journal.view_of(), mut db.poisoned)?
     let done = db.active.swap_remove(i) ?? fail .Internal
     db.plans.truncate(0)
@@ -208,8 +241,12 @@ priv fn finish_tx(fd: std.os.Fd, mut db: Database, id: u64, commit: bool)
         }
         return
     }
-    if done.partial { attach_edits(mut db.visible, mut done.edits) }
-    else { publish_catalog(mut db, done.base, move done.snapshot) }
+    if done.partial {
+        attach_edits(mut db.visible, mut done.edits)
+        if retain {
+            db.retained.push(Retained { sequence: done.base, catalog: empty_catalog(), inverse: move done.edits })
+        }
+    } else { publish_catalog(mut db, done.base, move done.snapshot) }
 }
 
 priv fn stage(mut tx: Working, kind: sql.BatchKind, s: str, params: [sql.Val], move tree: HcStatement, discard_on_error: bool)
@@ -220,7 +257,11 @@ priv fn stage(mut tx: Working, kind: sql.BatchKind, s: str, params: [sql.Val], m
     if data.len() > MAX_BODY - tx.journal.len() { fail .Usage }
     // An autocommit or a script discards its entire working snapshot on
     // failure. A caller-managed transaction must keep its earlier statements.
-    let out = if discard_on_error { hc_execute(mut tx.snapshot, move tree)? }
+    let n = tx.edits.len()
+    let out = if discard_on_error && n > 0 && tx.edits[n-1].borrow_orders {
+                  let .Insert(insert) = move tree else { fail sql.Error.Internal }
+                  insert_recorded(mut tx.snapshot, move insert, mut tx.edits[n-1].places, true)?
+              } else if discard_on_error { hc_execute(mut tx.snapshot, move tree)? }
               else { stage_explicit(mut tx.snapshot, move tree)? }
     tx.journal.push_bytes(data.view_of())
     move out
@@ -245,7 +286,7 @@ priv fn run_statement(fd: std.os.Fd, mut db: Database, scope: sql.TxScope, kind:
     if scope is .In(id) {
         let i = find_tx(db, id)?
         if db.active[i].pin is .Some(seq) {
-            if kind == .Query { return read_pinned(db, seq, move tree)? }
+            if kind == .Query { return read_pinned(mut db, seq, move tree)? }
             detach_deferred(mut db, i)?
         }
         if db.active[i].partial {
@@ -281,7 +322,7 @@ priv fn run_statement(fd: std.os.Fd, mut db: Database, scope: sql.TxScope, kind:
         return move out
     }
     // A standalone append has the same immutable prefix as an explicit
-    // immediate writer. A pinned reader still gets its full predecessor.
+    // immediate writer and can retain the same inverse for a pinned reader.
     let append = tree is .Insert(insert) && append_only(insert)
     let id = start_tx(mut db, .Immediate, append)?
     let n = db.active.len() - 1
