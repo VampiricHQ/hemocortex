@@ -1,0 +1,72 @@
+namespace db_smoke
+
+// Two independently issued session cookies enter the same empty room.
+// Keep all cookies over restart, including one outside the matched pair.
+priv struct Guests {
+    sol: Browser = Browser { app: "fangmates" }
+    ren: Browser = Browser { app: "fangmates" }
+}
+
+priv fn join_room(mut b: Browser, name: str) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let start = get(mut b, "/")?
+    let home = post(mut b, start, .{ path: "/join" })?
+    require(home.contains("playing as <strong>$name</strong>"), "room allocation")?
+    move home
+}
+
+priv fn likes(mut mira: Browser, mut sol: Browser, left: str, right: str)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let path = "/decisions"
+    require(field(left, "target")? == "22" && field(right, "target")? == "11", "empty room pair")?
+    let a = Form { path: path.clone(), fields: "target=22&choice=like", next: "/matches/22" }
+    let b = Form { path: path.clone(), fields: "target=11&choice=like", next: "/matches/11" }
+    let first = wire(mira, path, form_body(left, "token", a)?)
+    let second = wire(sol, path, form_body(right, "token", b)?)
+    let addr = std.sys.SocketAddr.localhost(mira.port)
+    let x = std.sys.Net.connect(addr, .Some(.{sec: 5, nsec: 0}))?
+    defer std.sys.Net.close_quiet(move x)
+    let y = std.sys.Net.connect(addr, .Some(.{sec: 5, nsec: 0}))?
+    defer std.sys.Net.close_quiet(move y)
+    let start = std.sys.Clock.now()
+    std.sys.Net.send(x, first)?
+    std.sys.Net.send(y, second)?
+    let m = receive(mut mira, x, start, path)?
+    let s = receive(mut sol, y, start, path)?
+    require(m.code == 303 && s.code == 303 &&
+        ((m.location == "/" && s.location == b.next) || (s.location == "/" && m.location == a.next)),
+        "expected one match creator, got ${m.code},${s.code}")?
+    // A retry must never be what creates a missing match.
+    let first_read = get(mut mira, a.next)?
+    let second_read = get(mut sol, b.next)?
+    require(first_read.contains("Send the first note") && second_read.contains("Send the first note"),
+        "match absent before retry")?
+    let chat = post(mut mira, left, a)?
+    let also = post(mut sol, right, b)?
+    require(chat.contains("Send the first note") && also.contains("Send the first note"), "retry match")?
+    let nonce = field(chat, "nonce")?
+    let _ = post(mut mira, chat, .{path: "/matches/22/messages",
+        fields: "nonce=$nonce&body=Midnight+coffee%3F", next: "/matches/22"})?
+}
+
+priv fn race(mut mira: Browser, mut others: Guests, restarted: bool)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    others.sol.port = mira.port
+    others.ren.port = mira.port
+    if !restarted {
+        let left = join_room(mut mira, "Mira")?
+        let right = join_room(mut others.sol, "Sol")?
+        let _ = join_room(mut others.ren, "Ren")?
+        require(mira.cookie != others.sol.cookie && mira.cookie != others.ren.cookie &&
+            others.sol.cookie != others.ren.cookie, "cookie collision")?
+        let _ = get(mut mira, "/matches/22", 404)?
+        let _ = get(mut others.sol, "/matches/11", 404)?
+        likes(mut mira, mut others.sol, left, right)?
+    }
+    let a = get(mut mira, "/matches/22")?
+    let b = get(mut others.sol, "/matches/11")?
+    require(a.count("<p>Midnight coffee?</p>") == 1 && b.count("<p>Midnight coffee?</p>") == 1,
+        "missing or duplicate note")?
+    let _ = get(mut others.ren, "/matches/11", 404)?
+    let _ = get(mut others.ren, "/matches/22", 404)?
+}

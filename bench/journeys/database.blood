@@ -1,0 +1,202 @@
+namespace db_smoke
+
+// Credentials are read from local, disposable fixture files only. Never
+// include targets, driver errors, forms, cookies or raw commands in reports.
+@derive(std.Json)
+priv struct Pg { user: str, password: str, database: str, port: u16 }
+
+@derive(std.Json)
+priv struct Socket { user: str, password: str, database: str, socket: str }
+
+priv fn settings(path: str) -> str needs { std.sys.Fs } fails { sql.Error } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 8192) ?? fail sql.Error.Usage
+    bytes.to_str() ?? fail sql.Error.Usage
+}
+
+priv fn storage_check(app: str, populated: bool, room: bool) needs { sql.Db } fails { sql.Error } {
+    let visits = if app == "nightwire" { "visits" } else { "visitors" }
+    let expected = if !populated { 0i64 } else if room { 3i64 } else { 1i64 }
+    if sql.scalar<i64>("SELECT COUNT(*) FROM $visits", [])? != expected { fail sql.Error.Decode }
+    if !populated { return }
+    if room {
+        if sql"SELECT COUNT(*) FROM decisions".scalar<i64>()? != 2 ||
+            sql"SELECT COUNT(*) FROM decisions WHERE room_id=0 AND actor=11 AND target=22 AND liked=TRUE".scalar<i64>()? != 1 ||
+            sql"SELECT COUNT(*) FROM decisions WHERE room_id=0 AND actor=22 AND target=11 AND liked=TRUE".scalar<i64>()? != 1 ||
+            sql"SELECT COUNT(*) FROM matches".scalar<i64>()? != 1 ||
+            sql"SELECT COUNT(*) FROM matches WHERE room_id=0 AND lo=11 AND hi=22 AND blocked=0".scalar<i64>()? != 1 ||
+            sql"SELECT COUNT(*) FROM messages".scalar<i64>()? != 1 ||
+            sql"SELECT body FROM messages WHERE room_id=0 AND lo=11 AND hi=22 AND author=11".scalar<str>()? != "Midnight coffee?" {
+            fail sql.Error.Decode
+        }
+    } else if app == "nightwire" {
+        if sql"SELECT COUNT(*) FROM votes".scalar<i64>()? != 1 ||
+            sql"SELECT COUNT(*) FROM votes WHERE story=42 AND member=22".scalar<i64>()? != 1 ||
+            sql"SELECT COUNT(*) FROM comments".scalar<i64>()? != 2 ||
+            sql"SELECT COUNT(*) FROM comments WHERE story=42 AND id=1 AND author=22 AND parent IS NULL AND depth=0 AND body='Moonrise'".scalar<i64>()? != 1 ||
+            sql"SELECT COUNT(*) FROM comments WHERE story=42 AND author=22 AND parent=1 AND depth=1 AND body='Midnight'".scalar<i64>()? != 1 {
+            fail sql.Error.Decode
+        }
+    } else if app == "coven" {
+        if sql"SELECT COUNT(*) FROM friendships".scalar<i64>()? != 1 ||
+            sql"SELECT COUNT(*) FROM friendships WHERE low=11 AND high=33 AND accepted=1".scalar<i64>()? != 1 ||
+            sql"SELECT COUNT(*) FROM posts".scalar<i64>()? != 1 ||
+            sql"SELECT COUNT(*) FROM posts WHERE id=42 AND author=11 AND body='Meet at moonrise'".scalar<i64>()? != 1 {
+            fail sql.Error.Decode
+        }
+    } else if app == "fangmates" {
+        if sql"SELECT COUNT(*) FROM decisions".scalar<i64>()? != 4 ||
+            sql"SELECT COUNT(*) FROM decisions WHERE actor=11 AND target=22 AND liked=TRUE".scalar<i64>()? != 1 ||
+            sql"SELECT COUNT(*) FROM decisions WHERE actor=22 AND target=11 AND liked=TRUE".scalar<i64>()? != 1 ||
+            sql"SELECT COUNT(*) FROM decisions WHERE actor=11 AND target=33 AND liked=FALSE".scalar<i64>()? != 1 ||
+            sql"SELECT COUNT(*) FROM decisions WHERE actor=22 AND target=33 AND liked=FALSE".scalar<i64>()? != 1 ||
+            sql"SELECT COUNT(*) FROM matches".scalar<i64>()? != 1 ||
+            sql"SELECT COUNT(*) FROM matches WHERE lo=11 AND hi=22 AND blocked=0".scalar<i64>()? != 1 ||
+            sql"SELECT COUNT(*) FROM messages".scalar<i64>()? != 1 ||
+            sql"SELECT COUNT(*) FROM messages WHERE lo=11 AND hi=22 AND author=22 AND body='Moonrise coffee'".scalar<i64>()? != 1 {
+            fail sql.Error.Decode
+        }
+    } else { fail sql.Error.Usage }
+}
+
+// Run only on disposable fixtures after the normal readback. The subsequent
+// restart must still show Ren's private post access and the original couple.
+priv fn rollback_probe(app: str, room: bool) needs { sql.Db } fails { sql.Error } {
+    if app == "coven" {
+        let outcome = try sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                if sql"DELETE FROM friendships WHERE low=11 AND high=33 AND accepted=1".exec()? != 1 ||
+                    sql"SELECT COUNT(*) FROM friendships".scalar<i64>()? != 0 { fail sql.Error.Decode }
+                fail sql.Error.Transaction
+            }
+        })
+        if !(outcome is .Err(.Transaction)) { fail sql.Error.Decode }
+    } else if room {
+        // Use a second pair so the original race remains observable. Commit
+        // Ren's first like, abort the reciprocal like + match, then clean up.
+        if sql"INSERT INTO decisions(room_id,actor,target,liked) VALUES(0,33,11,TRUE)".exec()? != 1 { fail sql.Error.Decode }
+        let outcome = try sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                let _ = sql"INSERT INTO decisions(room_id,actor,target,liked) VALUES(0,11,33,TRUE)".exec()?
+                let _ = sql"INSERT INTO matches(room_id,lo,hi) VALUES(0,11,33)".exec()?
+                if sql"SELECT COUNT(*) FROM matches".scalar<i64>()? != 2 ||
+                    sql"SELECT COUNT(*) FROM decisions".scalar<i64>()? != 4 { fail sql.Error.Decode }
+                fail sql.Error.Transaction
+            }
+        })
+        if !(outcome is .Err(.Transaction)) ||
+            sql"SELECT COUNT(*) FROM decisions".scalar<i64>()? != 3 ||
+            sql"SELECT COUNT(*) FROM matches".scalar<i64>()? != 1 ||
+            sql"DELETE FROM decisions WHERE room_id=0 AND actor=33 AND target=11 AND liked=TRUE".exec()? != 1 { fail sql.Error.Decode }
+    } else { return }
+    storage_check(app, true, room)?
+}
+
+priv fn verify_sql(app: str, populated: bool, room: bool) needs { sql.Db } fails { sql.Error } {
+    storage_check(app, populated, room)?
+    if populated { rollback_probe(app, room)? }
+}
+
+priv fn remote_port(target: str) -> u16 fails { sql.Error } {
+    let text = target.strip_prefix("hc://127.0.0.1:") ?? fail sql.Error.Usage
+    let port = std.num.parse_u16(text) ?? fail sql.Error.Usage
+    if port == 0 || text != "$port" { fail sql.Error.Usage }
+    port
+}
+
+// Drop the transport before the driver's protocol Close frame. Its
+// descriptor is still closed normally, so the server observes an EOF.
+priv layer DropClose: std.sys.Net needs { std.sys.Net } {
+    fn send_from(_fd: std.os.Fd, _bytes: std.bytes.Bytes, _offset: u64) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(.Invalid, "end of test connection")
+    }
+    ..
+}
+
+priv fn abandon(move writer: hc_client.Connection) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    provide { DropClose } { hc_client.Connection.close(move writer) }
+}
+
+// Issue a real mutation on a separate client, then close that connection
+// with its transaction still open. A third client must see the original rows.
+priv fn lost_writer(app: str, port: u16, room: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let stmt = match app {
+        "nightwire" => "DELETE FROM votes WHERE story=42",
+        "coven" => "DELETE FROM friendships WHERE low=11 AND high=33",
+        "fangmates" => if room { "DELETE FROM messages WHERE author=11" } else { "DELETE FROM messages WHERE author=22" },
+        _ => fail sql.Error.Usage,
+    }
+    {
+        let writer = hc_client.Connection.open(port)?
+        defer abandon(move writer)
+        let id = writer.begin(.Immediate)?
+        let .Exec { changes: 1 } = writer.run(.In(id), .Exec, stmt, [])? else { fail sql.Error.Decode }
+    }
+    provide { hc_client.Open(port) } {
+        storage_check(app, true, room)?
+        let id = for _ in 0..100 {
+            match try sql.Db.begin(.Immediate) {
+                .Ok(token) => break token,
+                .Err(.Busy) => std.sys.Clock.sleep(std.time.millis(5)),
+                .Err(e) => fail e,
+            }
+        } else { fail sql.Error.Busy }
+        sql.Db.rollback(id)?
+    }
+}
+
+priv fn sql_version(app: str, mode: str, target: str, populated: bool, room: bool)
+    -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, vamp_mysql.Native }
+    fails { sql.Error } {
+    if mode == "server" {
+        let port = remote_port(target)?
+        let identity = hc_client.identity(port)?
+        if identity.version != hemocortex.version() { fail sql.Error.Decode }
+        provide { hc_client.Open(port) } { verify_sql(app, populated, room)? }
+        if populated { lost_writer(app, port, room)? }
+        return identity.version.clone()
+    }
+    if mode == "embedded" {
+        provide { hemocortex.Open(target) } { verify_sql(app, populated, room)? }
+        return hemocortex.version()
+    }
+    if mode == "sqlite" {
+        provide { sql.sqlite.Open(target, .{}) } {
+            verify_sql(app, populated, room)?
+            return sql"SELECT sqlite_version()".scalar<str>()?
+        }
+    }
+    if mode == "postgres" {
+        let path = target.strip_prefix("pg:") ?? fail sql.Error.Usage
+        let cfg = std.json.decode<Pg>(settings(path)?) ?? fail sql.Error.Usage
+        if cfg.database != "${app}_a07" || cfg.port == 0 || cfg.password.is_empty() { fail sql.Error.Usage }
+        let options = sql.pg.PoolConfig {
+            pg: .{ host: "127.0.0.1", user: cfg.user.clone(), password: cfg.password.clone(), database: cfg.database.clone(),
+                   port: cfg.port, sslmode: .Disable, connect_timeout_ms: 3000 },
+            max_size: 1, acquire_timeout_ms: 3000, test_on_checkout: false,
+        }
+        provide { sql.pg.Open(options) } {
+            if sql"SELECT current_database()".scalar<str>()? != cfg.database ||
+                sql"SELECT current_setting('fsync')".scalar<str>()? != "on" ||
+                sql"SELECT current_setting('synchronous_commit')".scalar<str>()? != "on" { fail sql.Error.Usage }
+            verify_sql(app, populated, room)?
+            return sql"SELECT current_setting('server_version')".scalar<str>()?
+        }
+    }
+    if mode == "mysql" {
+        let path = target.strip_prefix("mysql:") ?? fail sql.Error.Usage
+        let cfg = std.json.decode<Socket>(settings(path)?) ?? fail sql.Error.Usage
+        if cfg.database != "${app}_a07" || !cfg.socket.starts_with("/") || cfg.password.is_empty() { fail sql.Error.Usage }
+        let options = vamp_mysql.Config { endpoint: .Socket(cfg.socket.clone()), user: cfg.user.clone(),
+            database: cfg.database.clone(), password: cfg.password.clone() }
+        provide { vamp_mysql.Open(options) } {
+            if sql"SELECT DATABASE()".scalar<str>()? != cfg.database ||
+                sql"SELECT @@global.skip_networking".scalar<i64>()? != 1 ||
+                sql"SELECT @@innodb_flush_log_at_trx_commit".scalar<i64>()? != 1 ||
+                sql"SELECT @@sync_binlog".scalar<i64>()? != 1 { fail sql.Error.Usage }
+            verify_sql(app, populated, room)?
+            return sql"SELECT VERSION()".scalar<str>()?
+        }
+    }
+    fail sql.Error.Usage
+}

@@ -1,5 +1,19 @@
 # Cross-project checks
 
+## Eighteen application journeys
+
+The [Blood runner and reproduction guide](../bench/journeys/) cover all three apps on both Hemocortex transports, SQLite, PostgreSQL, MySQL and MongoDB. The [final receipts](../bench/journeys/results/matrix.csv) contain 504 HTTP requests and 18 subsequent keyboard and touch journeys. The [reciprocal-like cases](../bench/journeys/results/pairs.csv) add 174 requests across six independent Fangmates fixtures. The [worker probes](../bench/journeys/results/workers.csv) use disposable clones to prove cross-worker visibility without changing public response headers.
+
+The [first run](../bench/journeys/results/initial.csv) returned one conflict when two votes arrived together on MongoDB. A bounded wait after definite write aborts corrected that case. The complete rerun retained both requests and the one-vote invariant. The database comparison remains a separate experiment.
+
+## Demo expiry and restart
+
+On December 29, 2026, the native app suites passed 131 checks with both PostgreSQL and MySQL opt-ins enabled, zero failures and zero skips. We ran each checkout separately after a parallel attempt failed in each MySQL test during concurrent native builds. The individual results were [Nightwire, 40](https://github.com/maplepreneur/nightwire/blob/089b56ab8c0f8ffd3c5682e686ff9efc2459da26/test/demo_lifecycle_tests.blood), [Coven, 41](https://github.com/maplepreneur/coven/blob/993bd98ae86e8e0af999df61919f9314fe3f13c9/test/demo_lifecycle_tests.blood) and [Fangmates, 50](https://github.com/maplepreneur/fangmates/blob/1cf583471e342adf145fb0791df8606cab47b3a8/test/demo_lifecycle_tests.blood).
+
+For each app, use its PostgreSQL and MySQL guides to create fresh test fixtures, export both sets of test variables, then run `BLOOD_NO_VERDICT_CACHE=1 blood test --frozen --engine native --timeout 430`. The lifecycle test sets private and shared deadlines separately, reopens the journal, aborts a replacement, races cleanup workers and rejects pre-reset forms. The other audience keeps its unexpired data. Repeating cleanup causes no further change.
+
+Each standalone suite also kills its own database child inside an open reset transaction, starts a new process with the same journal and repeats the lifecycle checks. See the [Nightwire](https://github.com/maplepreneur/nightwire/blob/089b56ab8c0f8ffd3c5682e686ff9efc2459da26/test/standalone_tests.blood), [Coven](https://github.com/maplepreneur/coven/blob/993bd98ae86e8e0af999df61919f9314fe3f13c9/test/standalone_tests.blood) and [Fangmates](https://github.com/maplepreneur/fangmates/blob/1cf583471e342adf145fb0791df8606cab47b3a8/test/standalone_tests.blood) launchers. These are local recovery tests. Public demo operations and live audience refresh remain separate work.
+
 ## Private sandbox verification
 
 [Nightwire 546db54](https://github.com/maplepreneur/nightwire/blob/546db54fc169ab94bf478dd2bca1cef8d542e3c1/test/sandbox_tests.blood), [Coven 4abf26a](https://github.com/maplepreneur/coven/blob/4abf26af5a3aa02e488724a133d1679c692b186e/test/sandbox_tests.blood) and [Fangmates c4ca984](https://github.com/maplepreneur/fangmates/blob/c4ca984aff86558cdae9241ce901a7e38a474d82/test/sandbox_tests.blood) passed 32, 33 and 41 native tests respectively from clean public checkouts. Both live SQL fixtures were enabled. No tests were skipped. The separate twelve release HTTP and restart cases passed again.

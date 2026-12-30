@@ -72,7 +72,7 @@ blood test --engine native
 - [Coven](https://github.com/maplepreneur/coven) exercises friendship changes and post visibility.
 - [Fangmates](https://github.com/maplepreneur/fangmates) exercises mutual likes and exactly one match per pair.
 
-Each checkout defaults to SQLite. Its README explains how to run embedded Hemocortex, start a separate server or connect to a disposable PostgreSQL 18 database. See the [comparison protocol](roadmap/07-benchmarks.md) for the planned trials against SQLite, PostgreSQL, MySQL and MongoDB.
+Each checkout defaults to SQLite. [All 18 local browser and restart journeys](bench/journeys/) passed with embedded Hemocortex, Hemocortex server, SQLite, PostgreSQL, MySQL and MongoDB. The [performance study](roadmap/07-benchmarks.md) will measure complete applications under shared CPU and memory limits.
 
 ## Contributing
 

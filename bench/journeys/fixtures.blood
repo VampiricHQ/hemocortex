@@ -1,0 +1,135 @@
+namespace db_smoke
+
+// Use only the local Linux Docker daemon. Docker receives credentials from
+// the child's environment. No password or application cookie goes to stdout.
+priv fn docker(args: Vec<str>, variables: Vec<str> = []) -> std.sys.Output
+    needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let cmd = std.sys.command("docker")
+    cmd.args = ["--host", "unix:///var/run/docker.sock"]
+    for arg in args { cmd.args.push(arg.clone()) }
+    let env = variables.clone()
+    for name in ["PATH", "HOME", "XDG_RUNTIME_DIR"] {
+        if std.sys.Env.var(name) is .Some(value) { env.push("$name=$value") }
+    }
+    cmd.env = .Some(env)
+    cmd.timeout_ns = 60_000_000_000
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn instance(result: std.sys.Output) -> str fails { std.sys.IoError } {
+    let id = result.stdout.trim()
+    require(result.status == .Code(0) && id.len() == 64 && std.enc.is_lower_hex(id), "start local Docker fixture")?
+    id.clone()
+}
+
+priv fn binding(text: str) -> u16 fails { std.sys.IoError } {
+    let number = text.trim().strip_prefix("127.0.0.1:") ?? fail std.sys.io(.Invalid, "loopback port")
+    let port = std.num.parse_u16(number) ?? fail std.sys.io(.Invalid, "invalid port")
+    require(port > 0 && number == "$port", "expected a single loopback binding")?
+    port
+}
+
+priv fn container_port(id: str, internal: str) -> u16 needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let result = docker(["port", id.clone(), internal.clone()])?
+    require(result.status == .Code(0), "published port")?
+    binding(result.stdout)?
+}
+
+priv fn secret() -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    std.enc.hex_str(std.sys.Random.bytes(24) ?? fail std.sys.io(.Invalid, "random fixture key"))
+}
+
+priv fn permissions(path: str, mode: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("chmod")
+    cmd.args = [mode.clone(), path.clone()]
+    require(std.sys.Process.run_status(cmd)?.status == .Code(0), "private fixture directory")?
+}
+
+priv fn postgres_ready(id: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..120 {
+        if docker(["exec", id.clone(), "pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres"])?.status == .Code(0) { return }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+    fail std.sys.io(.TimedOut, "PostgreSQL startup")
+}
+
+priv fn mysql_ready(id: str, password: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..120 {
+        if docker(["exec", id.clone(), "cat", "/proc/1/comm"])?.stdout.trim() == "mysqld" &&
+            docker(["exec", "--env", "MYSQL_PWD", id.clone(), "mysqladmin", "--socket=/var/run/mysqld/mysql.sock",
+                "-uroot", "--silent", "ping"], ["MYSQL_PWD=$password"])?.status == .Code(0) { return }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+    fail std.sys.io(.TimedOut, "MySQL startup")
+}
+
+priv fn stop_fixture(id: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if (try docker(["stop", id.clone()])) is .Ok(output) {
+        if output.status == .Code(0) && output.stdout.trim() == id { return true }
+    }
+    std.sys.Stdio.eprintln("Check disposal of test container $id")
+    false
+}
+
+priv fn fixtures(root: str, init: str, pairs: bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock,
+            std.sys.Stdio, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, vamp_mysql.Native } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.new_in("/tmp", "journeys")?
+    defer dir.close_quiet()
+    permissions(dir.path(), "700")?
+    let socket = dir.join("socket")?
+    std.sys.Fs.create_dir(socket)?
+    permissions(socket, "777")?
+    let pg_key = secret()?
+    let my_key = secret()?
+    let admin = secret()?
+    let pg = instance(docker(["run", "--pull=never", "--rm", "-d", "-p", "127.0.0.1::5432",
+        "-e", "POSTGRES_PASSWORD", "postgres:18"], ["POSTGRES_PASSWORD=$pg_key"])?)?
+    let finished = false
+    defer { if !finished { let _ = stop_fixture(pg) } }
+    let my = instance(docker(["run", "--pull=never", "--rm", "-d", "--network", "none",
+        "--mount", "type=bind,src=$socket,dst=/var/run/mysqld", "-e", "MYSQL_ROOT_PASSWORD", "-e", "MYSQL_PASSWORD",
+        "-e", "MYSQL_USER=preflight", "mysql:8.4", "--skip-networking", "--socket=/var/run/mysqld/mysql.sock"],
+        ["MYSQL_ROOT_PASSWORD=$admin", "MYSQL_PASSWORD=$my_key"])?)?
+    defer { if !finished { let _ = stop_fixture(my) } }
+    let mongo = instance(docker(["run", "--pull=never", "--rm", "-d", "-p", "127.0.0.1::27017", "mongo:8.0",
+        "--wiredTigerCacheSizeGB", "0.25", "--replSet", "vamp_preflight", "--bind_ip_all"])?)?
+    defer { if !finished { let _ = stop_fixture(mongo) } }
+    let mport = container_port(mongo, "27017/tcp")?
+    let port = container_port(pg, "5432/tcp")?
+    let setup = std.sys.command(init)
+    setup.args = ["$mport"]
+    setup.timeout_ns = 30_000_000_000
+    require(std.sys.Process.run_status(setup)?.status == .Code(0), "MongoDB replica initialization")?
+    postgres_ready(pg)?
+    mysql_ready(my, admin)?
+    let failures = 0u64
+    for name in ["nightwire", "coven", "fangmates"] {
+        if pairs && name != "fangmates" { continue }
+        let db = "${name}_a07"
+        require(docker(["exec", pg.clone(), "createdb", "-U", "postgres", db.clone()])?.status == .Code(0), "create PostgreSQL fixture")?
+        let grant = "CREATE DATABASE $db; GRANT ALL ON $db.* TO 'preflight'@'%';"
+        require(docker(["exec", "-e", "MYSQL_PWD", my.clone(), "mysql", "--socket=/var/run/mysqld/mysql.sock",
+            "-uroot", "-e", grant], ["MYSQL_PWD=$admin"])?.status == .Code(0), "create MySQL fixture")?
+        let pg_file = dir.join("$name.json")?
+        let my_file = dir.join("$name-mysql.json")?
+        std.sys.write_text(pg_file, std.json.encode(Pg { user: "postgres", password: pg_key.clone(), database: db.clone(), port }))?
+        std.sys.write_text(my_file, std.json.encode(Socket { user: "preflight", password: my_key.clone(), database: db.clone(), socket: "$socket/mysql.sock" }))?
+        for mode in ["embedded", "server", "sqlite", "postgres", "mysql", "mongodb"] {
+            let target = match mode {
+                "postgres" => "pg:$pg_file", "mysql" => "mysql:$my_file", "mongodb" => "mongo:$mport", _ => "-",
+            }
+            let c = Case { app: name.clone(), root: "$root/$name", mode: mode.clone(), target, browser: !pairs, room: pairs }
+            if (try run(c)) is .Err(e) {
+                std.sys.Stdio.eprintln("$name $mode failed at ${e.path} (${e.kind})")
+                std.sys.Stdio.write_out("fail,$name,$mode\n")?
+                failures += 1
+            }
+        }
+    }
+    let mongo_closed = stop_fixture(mongo)
+    let my_closed = stop_fixture(my)
+    let pg_closed = stop_fixture(pg)
+    finished = true
+    require(mongo_closed && my_closed && pg_closed, "fixture disposal")?
+    require(failures == 0, "$failures failed cases")?
+}

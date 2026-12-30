@@ -1,0 +1,211 @@
+namespace db_smoke
+
+priv struct Case { app: str, root: str, mode: str, target: str, browser: bool, probe: bool = false, room: bool = false }
+
+priv fn valid_target(mode: str, target: str) -> bool {
+    if mode == "mongodb" {
+        let name = target.strip_prefix("mongo:") ?? return false
+        let port = std.num.parse_u16(name) ?? return false
+        return port > 0 && name == "$port"
+    }
+    if mode == "mysql" { return target.starts_with("mysql:/") && !target.starts_with("mysql://") }
+    if mode == "postgres" { return target.starts_with("pg:/") && !target.starts_with("pg://") }
+    (mode == "sqlite" || mode == "embedded" || mode == "server") && target == "-"
+}
+
+priv fn executable(c: Case) -> str {
+    if c.mode == "mysql" { return "compare" }
+    if c.mode == "mongodb" { return if c.room { "mongo_race" } else { "mongo_demo" } }
+    c.app.clone()
+}
+
+priv fn expected_steps(c: Case) -> u64 {
+    if c.mode == "mongodb" { return 1 }
+    if c.mode != "mysql" { return 4 }
+    if c.app == "nightwire" { 11 } else if c.app == "coven" { 9 } else { 10 }
+}
+
+@derive(std.Json)
+priv struct Preparation {
+    applied: u64
+    provider: str = ""
+    version: str = ""
+}
+
+@derive(std.Json)
+priv struct Proof { provider: str, verified: bool }
+
+priv fn prepare(c: Case, target: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let version = ""
+    for expected in [expected_steps(c), 0u64] {
+        let cmd = command(c.root, executable(c), ["db", "prepare", "--database", target.clone()])
+        cmd.timeout_ns = 30_000_000_000
+        let result = std.sys.Process.run_status(cmd)?
+        require(result.status == .Code(0), "prepare exited unsuccessfully")?
+        let report = std.json.decode<Preparation>(result.stdout) ?? fail std.sys.io(.Invalid, "db prepare JSON")
+        require(report.applied == expected, "expected $expected migrations, found ${report.applied}")?
+        if c.mode == "mongodb" {
+            require(report.provider == "mongodb", "incorrect provider for document fixture")?
+            require(!report.version.is_empty() && !report.version.contains(",") && !report.version.contains("\n"), "missing MongoDB version")?
+            if expected == 0 { require(report.version == version, "changed MongoDB version")? }
+            version = report.version.clone()
+        }
+    }
+    move version
+}
+
+priv fn check_mongo(c: Case, populated: bool) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = command(c.root, executable(c), ["db", "verify", "--database", c.target.clone()])
+    cmd.timeout_ns = 15_000_000_000
+    let result = std.sys.Process.run_status(cmd)?
+    if !populated {
+        require(result.status != .Code(0), "empty document database passed final-state check")?
+        return
+    }
+    require(result.status == .Code(0), "document state after restart")?
+    let proof = std.json.decode<Proof>(result.stdout) ?? fail std.sys.io(.Invalid, "missing MongoDB proof")
+    require(proof.provider == "mongodb" && proof.verified, "unverified MongoDB result")?
+}
+
+priv fn file_identity(mode: str, file: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    let fd = std.sys.Fs.open(file, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let read = std.sys.Fs.read_at(fd, 0, 16, mut bytes)?
+    let magic = if mode == "sqlite" { b"SQLite format 3\0" } else { b"HEMOCORTEX\0\x02WAL\n" }
+    require(read == 16 && bytes.view_of() == magic, "different database format")?
+    if mode != "sqlite" { marker(file)? }
+}
+
+priv fn preflight(c: Case, target: str) needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock,
+            std.sys.Stdio, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, vamp_mysql.Native } fails { std.sys.IoError } {
+    // Validate the disposable credential scope before making any changes.
+    if c.mode == "mysql" {
+        let path = target.strip_prefix("mysql:") ?? fail std.sys.io(.Invalid, "MySQL target")
+        let cfg = std.json.decode<Socket>(settings(path) ?? fail std.sys.io(.Invalid, "MySQL settings"))
+            ?? fail std.sys.io(.Invalid, "MySQL settings")
+        require(cfg.database == "${c.app}_a07" && cfg.socket.starts_with("/"), "MySQL fixture required")?
+    }
+    if c.mode == "postgres" {
+        let path = target.strip_prefix("pg:") ?? fail std.sys.io(.Invalid, "PostgreSQL target")
+        let cfg = std.json.decode<Pg>(settings(path) ?? fail std.sys.io(.Invalid, "PostgreSQL settings"))
+            ?? fail std.sys.io(.Invalid, "PostgreSQL settings")
+        require(cfg.database == "${c.app}_a07", "PostgreSQL fixture required")?
+    }
+    let version = prepare(c, target)?
+    if c.mode == "embedded" || c.mode == "sqlite" { file_identity(c.mode, target)? }
+    if c.mode == "mongodb" { check_mongo(c, false)? }
+    else {
+        version = sql_version(c.app, c.mode, target, false, c.room) ?? fail std.sys.io(.Invalid, "empty SQL fixture")
+    }
+    let repo = std.sys.command("git")
+    repo.cwd = c.root.clone()
+    repo.args = ["rev-parse", "HEAD"]
+    repo.timeout_ns = 5_000_000_000
+    let revision = std.sys.Process.run_status(repo)?
+    let sha = revision.stdout.trim()
+    require(revision.status == .Code(0) && sha.len() == 40 && std.enc.is_lower_hex(sha), "app revision")?
+    repo.args = ["status", "--porcelain", "--untracked-files=normal"]
+    let state = std.sys.Process.run_status(repo)?
+    let expected = if c.probe { " M config/workers.blood\n" } else { "" }
+    require(state.status == .Code(0) && state.stdout == expected, "app source differs from revision")?
+    let fixture = if c.room { "reciprocal-v1" } else { "private-fixture-v1" }
+    std.sys.Stdio.write_out("start,${c.app},${c.mode},$sha,$version,$fixture\n")?
+}
+
+priv fn verify_saved(c: Case, target: str) needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock,
+            std.sys.Random, std.sys.Dns, std.sys.TlsRoots, vamp_mysql.Native } fails { std.sys.IoError } {
+    if c.mode == "mongodb" { check_mongo(c, true)? }
+    else {
+        let _ = sql_version(c.app, c.mode, target, true, c.room) ?? fail std.sys.io(.Invalid, "independent SQL readback")
+    }
+}
+
+priv fn application(c: Case, target: str, mut b: Browser, mut guests: Guests, stage: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock,
+            std.sys.Stdio, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, vamp_mysql.Native } fails { std.sys.IoError } {
+    if stage == 0 { preflight(c, target)? }
+    let workers = if c.mode == "mysql" { 1u64 } else { 2u64 }
+    let cmd = command(c.root, executable(c), ["server", "--database", target.clone(), "--port", "0", "--workers", "$workers"])
+    if c.room && c.mode != "mongodb" {
+        let key = std.enc.hex_str(std.sys.Random.bytes(32) ?? fail std.sys.io(.Invalid, "operator key"))
+        cmd.env = .Some(["FANGMATES_SHARED=1", "FANGMATES_MODERATOR=$key"])
+    }
+    let app = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    defer app.abort()
+    let line = startup(mut app)?
+    let info = std.json.decode<Ready>(line) ?? fail std.sys.io(.Invalid, "app readiness JSON")
+    require(info.event == "ready" && info.port > 0 && info.workers == workers, "app readiness")?
+    b.port = info.port
+    let _ = get(mut b, "/ready")?
+    if c.room { race(mut b, mut guests, stage == 1)? }
+    else if stage == 2 { browser_check(c.app, b.port)? }
+    else { journey(mut b, stage == 1)? }
+    if stage == 0 && c.mode == "server" { verify_saved(c, target)? }
+    stop(mut app)?
+    if stage == 1 || (stage == 0 && c.mode != "server") { verify_saved(c, target)? }
+}
+
+priv fn run(c: Case) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock,
+            std.sys.Stdio, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, vamp_mysql.Native } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.new()?
+    defer dir.close_quiet()
+    let file = dir.join(if c.mode == "sqlite" { "demo.sqlite3" } else { "demo.hcx" })?
+    let b = Browser { app: c.app.clone(), probe: c.probe }
+    let guests = Guests {}
+    let stages = if c.browser { 3u64 } else { 2u64 }
+    for stage in 0u64..stages {
+        if c.mode == "server" {
+            let cmd = command(c.root, "demo_db", [file.clone(), "0"])
+            let db = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+            defer db.abort()
+            let line = startup(mut db)?
+            let target = endpoint(line, "${db.pid()}")?
+            let port = remote_port(target) ?? fail std.sys.io(.Invalid, "loopback")
+            let identity = hc_client.identity(port) ?? fail std.sys.io(.Invalid, "handshake")
+            require(identity.pid == db.pid(), "different server process")?
+            application(c, target, mut b, mut guests, stage)?
+            stop(mut db)?
+        } else if c.target == "-" { application(c, file, mut b, mut guests, stage)? }
+        else { application(c, c.target, mut b, mut guests, stage)? }
+        if c.target == "-" { file_identity(c.mode, file)? }
+    }
+    if c.probe { require(b.second, "worker handoff missing")? }
+    let check = if c.browser { "keyboard+touch" } else if c.probe { "second-worker" } else if c.room { "reciprocal" } else { "off" }
+    let count = b.ns.len() + guests.sol.ns.len() + guests.ren.ns.len()
+    std.sys.Stdio.write_out("pass,${c.app},${c.mode},$count,reopened,verified,$check\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Stdio, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() == 3 && (args[0] == "--matrix" || args[0] == "--pairs") {
+        if !args[1].starts_with("/") || !args[2].starts_with("/") { return 2 }
+        provide { vamp_mysql.Native } { fixtures(args[1], args[2], args[0] == "--pairs")? }
+        return 0
+    }
+    let probe = args.len() == 5 && args[2] == "embedded" && args[4] == "--workers"
+    let room = args.len() == 5 && args[0] == "fangmates" && args[4] == "--race"
+    if args.len() != 4 && !probe && !room && !(args.len() == 5 && args[4] == "--browser") {
+        std.sys.Stdio.eprintln("usage: db_smoke APP /absolute/checkout MODE TARGET [--browser | --workers | --race]")
+        return 2
+    }
+    let apps: Vec<str> = ["nightwire","coven","fangmates"]
+    if !apps.contains(args[0]) || !args[1].starts_with("/") ||
+        !valid_target(args[2], args[3]) { return 2 }
+    let c = Case { app: args[0].clone(), root: args[1].clone(), mode: args[2].clone(), target: args[3].clone(), browser: args.len() == 5 && !probe && !room, probe, room }
+    let temp = std.r#test.TempDir.new()?
+    defer temp.close_quiet()
+    if probe {
+        let copy = temp.join(c.app)?
+        worker_copy(c, copy)?
+        c.root = copy.clone()
+    }
+    provide { vamp_mysql.Native } {
+        if (try run(c)) is .Err(err) {
+            std.sys.Stdio.eprintln("${c.app} ${c.mode} failed at ${err.path} (${err.kind})")
+            std.sys.Stdio.write_out("fail,${c.app},${c.mode}\n")?
+            return 1
+        }
+    }
+    0
+}

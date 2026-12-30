@@ -1,0 +1,98 @@
+namespace db_smoke
+
+test "an actual SQLite fixture is rejected when a run requests Hemocortex" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("wrong.hcx")?
+        provide { sql.sqlite.Open(path, .{}) } {
+            let _ = sql"CREATE TABLE wrong_backend (id INTEGER PRIMARY KEY)".exec()?
+        }
+        file_identity("sqlite", path)?
+        let .Err(e) = try file_identity("embedded", path) else { assert false; return }
+        assert e.path == "different database format"
+    }
+}
+
+test "provider targets and Docker port bindings are unambiguous and local" {
+    for name in ["server", "sqlite", "embedded"] {
+        assert valid_target(name, "-") && !valid_target(name, "sample.db")
+    }
+    assert !valid_target("other", "-") && !valid_target("postgres", "mysql:/tmp/config.json")
+    assert valid_target("postgres", "pg:/tmp/config.json") && !valid_target("postgres", "pg://host/db")
+    assert valid_target("mysql", "mysql:/tmp/config.json") && !valid_target("mysql", "mysql:relative")
+    assert valid_target("mongodb", "mongo:32012") && !valid_target("mongodb", "mongo:0")
+    assert !valid_target("mongodb", "mongo:127.0.0.1:27017") && !valid_target("mongodb", "mongo:0333")
+    assert binding("127.0.0.1:54321\n")? == 54321
+    for text in ["127.0.0.1:1\n127.0.0.1:2", "0.0.0.0:1", "127.0.0.1:01", "127.0.0.1:0", "::1:8000"] {
+        assert (try binding(text)) is .Err(_)
+    }
+}
+
+test "worker results reject duplicate and nonnumeric headers" {
+    let header = "HTTP/1.1 200 OK\r\nX-Probe-Worker: 31\r\n"
+    assert parse_reply("$header\r\n")?.worker == "31"
+    assert (try parse_reply("${header}X-Probe-Worker: 32\r\n\r\n")) is .Err(_)
+    assert (try parse_reply("HTTP/1.1 200 OK\r\nX-Probe-Worker: x\r\n\r\n")) is .Err(_)
+}
+
+test "a comparison process can only dial the numeric loopback server" {
+    assert remote_port("hc://127.0.0.1:32199")? == 32199
+    for target in ["hc://0.0.0.0:3101", "hc://127.0.0.1:0", "hc://127.0.0.1:123/other",
+            "hc://127.0.0.1:65536", "hc://localhost:3101", "hc://127.0.0.1:03101"] {
+        assert (try remote_port(target)) is .Err(.Usage)
+    }
+}
+
+test "startup requires a loopback port and the expected child identity" {
+    assert endpoint("READY 127.0.0.1:34567 0.0.1 99\n", "99")? == "hc://127.0.0.1:34567"
+    for line in ["", "READY 127.0.0.1:34567 0.0.1 100", "READY 0.0.0.0:1234 0.0.1 99",
+                 "READY 127.0.0.1:0 0.0.1 99", "READY 127.0.0.1:70000 0.0.1 99"] {
+        assert (try endpoint(line, "99")) is .Err(_)
+    }
+}
+
+test "HTTP parsing extracts the cookie and redirect without following a fragment" {
+    let reply = parse_reply("HTTP/1.1 303 See Other\r\nSeT-Cookie: nw=test; HttpOnly\r\nlocation: /stories/42#reply\r\nContent-Length: 0\r\n\r\n")?
+    assert reply.code == 303 && reply.location == "/stories/42" && reply.cookie == "nw=test"
+    assert (try parse_reply("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort")) is .Err(_)
+    assert (try parse_reply("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")) is .Err(_)
+    assert (try parse_reply("truncated")) is .Err(_)
+}
+
+test "a proof must come from the actual form being posted" {
+    let page = r#"<form action="/other"><input name="proof" value="one"></form><form action="/vote"><input name="proof" value="two"></form>"#
+    let vote = Form { path: "/vote", fields: "id=42" }
+    assert form_body(page, "proof", vote)? == "proof=two&id=42"
+    assert (try form_body(page, "token", vote)) is .Err(_)
+    assert (try form_body(page, "proof", .{ path: "/unknown" })) is .Err(_)
+    let missing = r#"<form action="/vote"></form><form action="/other"><input name="proof" value="one"></form>"#
+    assert (try form_body(missing, "proof", vote)) is .Err(_)
+}
+
+test "the benchmark refuses an incomplete or ambiguous Hemocortex commit marker" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("control.hcx")?
+        std.sys.write_text(path, "HEMOCORTEX\0\x02WAL\ncontents")?
+        let head = "$path.head"
+        std.sys.Fs.create_dir(head)?
+        assert (try marker(path)) is .Err(_)
+        let buffer = std.bytes.Bytes.new()
+        buffer.push_str("HCXHEAD2")
+        buffer.push_u64_le(24)
+        buffer.push_u64_le(1)
+        buffer.push_u32_le(9)
+        let crc = std.hash.crc32c(buffer.view_of())
+        buffer.push_u32_le(crc)
+        let name = std.enc.hex_str(buffer.view_of())
+        std.sys.write_text("$head/$name", "")?
+        marker(path)?
+        std.sys.write_text("$head/extra", "")?
+        assert (try marker(path)) is .Err(_)
+        std.sys.Fs.remove("$head/extra")?
+        std.sys.write_text(path, "shorter")?
+        assert (try marker(path)) is .Err(_)
+    }
+}

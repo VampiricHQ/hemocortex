@@ -98,8 +98,10 @@ For code changes, check unfamiliar APIs with `blood show`. In each affected Bloo
 - [x] A04 [Fangmates](spec/integration.md#concurrent-application-checks) checks reciprocal likes, match creation, message retries and access control. Swipes preview a choice and require explicit confirmation.
 - [x] A05 [Application SQL providers](spec/integration.md#five-working-app-configurations) passed all 100 native tests from the public checkouts with PostgreSQL and MySQL enabled, including interrupted MySQL migrations.
 - [x] A06 [Native MongoDB models](spec/integration.md#native-mongodb-models) passed all nine tests on disposable replicas with transaction and visibility checks.
+- [x] A07 [All eighteen app journeys](bench/journeys/) passed on clean public builds. Additional checks cover six simultaneous reciprocal-like races, three embedded worker handoffs and a dropped standalone writer in each app. The report includes the original failed MongoDB vote and the corrected run.
 - [x] D01 [Private sandbox verification](spec/integration.md#private-sandbox-verification) covers independent visitors, colliding record IDs, direct links, reload, persisted state and cross-session forms in all three apps.
 - [x] D02 [Moderated local playgrounds](spec/integration.md#moderated-local-playgrounds) cover private and shared audiences, permissions, quotas, reporting, hiding, blocking and an independent pause control.
+- [x] D03 [Reset and expiry checks](spec/integration.md#demo-expiry-and-restart) cover simultaneous cleanup workers, stale requests, rollback and a server killed during a reset. All three apps exercise embedded and standalone Hemocortex.
 - [x] B01 [Protocol v3](spec/benchmark-v3/protocol.json) fixes the workloads and comparison rules. The Blood generator in the Vampiric website working tree reproduced all [20 digests](spec/benchmark-v3/inputs.sha256) including the 54-case matrix. These are inputs only.
 
 ## What counts as a win
