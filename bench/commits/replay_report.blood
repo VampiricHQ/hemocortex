@@ -1,0 +1,92 @@
+namespace hc_commits
+
+// Each file alternates the order within a pair. The two binaries then
+// trade places in successive rounds. Count every observation, including
+// stalls, and check the sync accounting before calculating percentiles.
+priv fn replay_values(line: str, index: u64) -> Vec<u64> fails { sql.Error } {
+    let cells = line.split(",")
+    let pair = index / 2
+    let mode = if index % 2 == pair % 2 { "pinned" } else { "unpinned" }
+    if cells.len() != 12 || cells[0] != "$pair" || cells[1] != mode { fail .Decode }
+    let ns = Vec.new<u64>()
+    for i in 2u64..12 {
+        let value = std.num.parse_u64(cells[i]) ?? fail sql.Error.Decode
+        if "$value" != cells[i] || value > 60_000_000_000 { fail .Decode }
+        ns.push(value)
+    }
+    if ns[4] == 0 || ns[5] != 0 || ns[6] == 0 || ns[3] != ns[4]+ns[6]+ns[7] { fail .Decode }
+    ns.push(ns[4] + ns[6])
+    ns.push(ns[3] + ns[9])
+    move ns
+}
+
+priv fn replay_summary(dir: str, pin: str) -> str needs { std.sys.Fs } fails { sql.Error } {
+    let header = "pair,reader,writer_begin_ns,statement_ns,reader_begin_ns,commit_ns,"
+    header.push("journal_sync_ns,head_sync_ns,directory_sync_ns,commit_other_ns,reader_lookup_ns,reader_close_ns")
+    let names = ["writer_begin","statement","reader_begin","commit","journal_sync","head_sync",
+                 "directory_sync","commit_other","reader_lookup","reader_close","syncs","commit_and_close"]
+    let output = "build,reader,phase,samples,mean_ns,p50_ns,p95_ns,max_ns\n"
+    let manifest = ""
+    let seen = Set.new<str>()
+    let data = Vec.new<Vec<u64>>()
+    for _ in 0u64..4*names.len() { data.push([]) }
+    for round in 1u64..7 {
+        for (build, label) in [(0u64,"after"),(1u64,"before")] {
+            let name = "$round-$label.csv"
+            let raw = std.sys.Fs.read_text("$dir/$name") ?? fail sql.Error.Decode
+            let hash = std.enc.hex_32(std.crypto.sha256(raw))
+            if !seen.insert(hash.clone()) { fail .Decode }
+            manifest.push("$hash  $name\n")
+            let lines = raw.split("\n")
+            if lines.len() != 66 || lines[0] != header || !lines[65].is_empty() { fail .Decode }
+            for k in 0u64..64 {
+                let ns = replay_values(lines[k+1], k)?
+                let mode = if k % 2 == (k/2) % 2 { 0u64 } else { 1u64 }
+                for i in 0u64..ns.len() { data[(2*build+mode)*names.len()+i].push(ns[i]) }
+            }
+        }
+    }
+    if std.enc.hex_32(std.crypto.sha256(manifest)) != pin ||
+        (std.sys.Fs.read_text("$dir/SHA256SUMS") ?? "") != manifest { fail .Decode }
+    for (build, label) in [(1u64,"before"),(0u64,"after")] {
+        for (mode, reader) in [(0u64,"pinned"),(1u64,"unpinned")] {
+            for i in 0u64..names.len() {
+                let values = data[(2*build+mode)*names.len()+i].clone()
+                if values.len() != 192 { fail .Decode }
+                values.sort()
+                let sum = 0u64
+                for v in values { sum += v }
+                output.push("$label,$reader,${names[i]},192,${(sum+96)/192},${values[95]},${values[182]},${values[191]}\n")
+            }
+        }
+    }
+    move output
+}
+
+test "duplicate benchmark requires paired reader order and both stable syncs" {
+    let row = "0,pinned,1,4,2,100,20,0,60,20,4,3"
+    assert replay_values(row, 0)?[11] == 103
+    assert (try replay_values(row, 1)) is .Err(.Decode)
+    assert (try replay_values(row, 3)) is .Err(.Decode)
+    assert replay_values(row.replace("0,pinned", "1,pinned"), 3)?[10] == 80
+    for bad in ["0,0,80,20", "80,0,0,20", "20,1,60,19", "20,0,60,19", "20,0,60,020"] {
+        assert (try replay_values(row.replace("20,0,60,20", bad), 0)) is .Err(.Decode)
+    }
+}
+
+test "duplicate benchmark replays all 768 archived samples" {
+    provide { std.sys.SystemFs } {
+        let pin = "d7f694524def055d9c8e7a8077b51f97d66fc8d99cc481d0d3ae5946ca310826"
+        // The test runner keeps the caller's working directory. Workspace
+        // packages live either one or two levels under the root.
+        let dir = for base in [".", "..", "../.."] {
+            if std.sys.Fs.exists("$base/bench/commits/duplicates/SHA256SUMS")? {
+                break "$base/bench/commits/duplicates"
+            }
+        } else { fail sql.Error.Decode }
+        let csv = replay_summary(dir, pin)?
+        assert csv.lines().len() == 49
+        assert csv == std.sys.Fs.read_text("$dir/summary.csv")?
+        assert (try replay_summary(dir, std.text.repeat("0", 64))) is .Err(.Decode)
+    }
+}

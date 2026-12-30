@@ -1,5 +1,7 @@
 # Cost of a durable score update
 
+The [duplicate vote experiment](duplicates/) measures a commit that changes no rows while a reader holds a snapshot. It includes the costs of committing, looking up the original vote and releasing the reader.
+
 The [bulk insert and recovery experiment](append/) measured a different workload. Maintaining indexes and references incrementally reduced time to commit an 8,192-row load and to reopen its journal. The separate one-row update control showed no improvement.
 
 Three further experiments kept the durability protocol intact. [Combining three small writes into one](coalescing/) won only 8 of 32 paired rounds. [Growing the file in 64 KiB steps](growth/) won 18 of 32 median comparisons and 16 of 32 p95 comparisons. The apparent benefit depended on run order. [Reserving physical space](reservation/) won 31 of 64 median comparisons and 32 of 64 p95 comparisons across 131,072 commits. We retained the existing path.
