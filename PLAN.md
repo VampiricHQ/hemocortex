@@ -109,17 +109,17 @@ Three apps, six database configurations and three profiles give 54 combinations 
 
 ### Connector work
 
-Vampiric’s [database test matrix](https://github.com/VampiricHQ/web/blob/main/roadmap/05-data.md#d03-run-one-model-suite-on-sqlite-and-postgresql) covers SQLite and PostgreSQL. [vamp_mysql](https://github.com/VampiricHQ/vamp_mysql) implements Blood’s SQL interface and needs MySQL-specific migrations.
+Vampiric’s [database test matrix](https://github.com/VampiricHQ/web/blob/main/roadmap/05-data.md#d03-run-one-model-suite-on-sqlite-and-postgresql) covers SQLite and PostgreSQL. The three apps use [vamp_mysql](https://github.com/VampiricHQ/vamp_mysql) with [MySQL-specific migrations](spec/integration.md#five-working-app-configurations).
 
-[vamp_mongodb](https://github.com/VampiricHQ/vamp_mongodb) currently works by exact document ID and opens a client per operation. Give the MongoDB implementation reusable connections, indexed queries and atomic updates suited to the workflows. Test the same application behavior with native document models. Do not time a simplified key lookup as a substitute for a full feed or match transaction.
+The [native MongoDB models](spec/integration.md#native-mongodb-models) use [vamp_mongodb](https://github.com/VampiricHQ/vamp_mongodb) with pooled connections, indexed queries and transactions. The [18 application journeys](bench/journeys/) exercise the same forms and permissions on all six configurations, including MongoDB. Keep the full workflows in timed comparisons.
 
-## Proposed developer experience
+## Developer experience
 
-Start from a generated Vampiric app. Today the [app entry point](https://github.com/VampiricHQ/web/blob/main/framework/vamp/templates/app/main.blood.in), [workers](https://github.com/VampiricHQ/web/blob/main/framework/vamp/templates/app/config/workers.blood.in) and [migration commands](https://github.com/VampiricHQ/web/blob/main/framework/vamp/templates/app/db/migrations.blood.in) open SQLite directly. Make all three honor the selected provider. Verify that a request through a second worker can read the data prepared by the CLI. The proposed `vamp add hemocortex` command does not exist yet.
+With [Vamp CLI 0.0.2](https://github.com/VampiricHQ/cli/releases/tag/v0.0.2), `vamp new garden --full-stack --hemocortex --no-wasm` generates an app with [provider selection](spec/integration.md#generated-vampiric-provider) for the CLI, migrations and HTTP workers. SQLite remains the default. Choose a new `.hcx` file for embedded use or a trusted loopback server for standalone use.
 
-Provide a tested path from a fresh Vampiric app to a working example with sample data. Each tutorial should reproduce the same actions available in the live demo.
+In an existing app, preview `vamp add hemocortex --dry-run` before running `vamp add hemocortex`. This installs the [experimental adapter and a starter](spec/integration.md#installing-the-adapter-and-examples) and leaves the app’s existing database selection and data in place. The [extension guide](https://vampiric-web.voxel-north-technologies-inc.workers.dev/ecosystem/hemocortex/) also covers installing the tagged package directly with Blood.
 
-The [extension catalog](https://github.com/VampiricHQ/vampiric.dev/blob/main/site/ecosystem/README.md) expects a tagged public repository named `vamp_hemocortex`. A separate extension release would let the site generate an installation guide.
+For a complete example with sample data, follow the [restart tutorials](spec/integration.md#independent-restart-tutorials). The 0.0.2 CLI downloads pinned versions of Nightwire, Coven and Fangmates. The independent repositories include later live views and database changes.
 
 ## Local demonstrations
 

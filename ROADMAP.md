@@ -45,7 +45,8 @@ These are public GitHub projects under [VampiricHQ](https://github.com/VampiricH
 | `nightwire` | Ranked stories, one vote per member and nested replies | A01, A02 |
 | `coven` | Friendship transitions and a visibility-aware feed | A01, A03 |
 | `fangmates` | Reciprocal likes, one match per pair and conversation access | A01, A04 |
-| [vampiric-web](https://github.com/VampiricHQ/web) | Generated boot, CLI, migrations, worker ownership and browser tests | V03 |
+| [Vampiric Web](https://github.com/VampiricHQ/web) | Runtime, migration support, worker ownership and browser tests | V03 |
+| [Vamp CLI](https://github.com/VampiricHQ/cli) | Provider templates, database commands, extension installation and pinned examples | V03, V05 |
 | [vamp_mongodb](https://github.com/VampiricHQ/vamp_mongodb) | Document queries, reusable clients and atomic application operations | A06 |
 | [vampiric.dev](https://github.com/VampiricHQ/vampiric.dev) | Example tutorials, extension listing, live links and reproducible database reports | B01, D05 |
 
@@ -93,7 +94,7 @@ For code changes, check unfamiliar APIs with `blood show`. In each affected Bloo
 - [x] V02 [Migration and receipt tests](spec/integration.md#adapter-and-transaction-receipts) cover atomic DDL, checksums, savepoints, rollback and event claims.
 - [x] V03 [Generated provider verification](spec/integration.md#generated-vampiric-provider) covers boot, CLI, named tasks, jobs, two HTTP workers and restart in a local Vampiric checkout. SQLite remains the default.
 - [x] V04 [Framework provider parity](spec/integration.md#framework-provider-parity) passed the SQLite and PostgreSQL controls and four generated cases covering both Hemocortex transports in the local framework checkout.
-- [x] V05 [Adapter installation and example verification](spec/integration.md#installing-the-adapter-and-examples) passed for the public v0.0.1 adapter and all six app and transport combinations with the local development CLI. Framework and catalog changes await publication.
+- [x] V05 [Adapter installation and example verification](spec/integration.md#installing-the-adapter-and-examples) passed for the public v0.0.1 adapter and all six app and transport combinations with the development CLI. [Vamp CLI 0.0.2](https://github.com/VampiricHQ/cli/releases/tag/v0.0.2) includes the three [tested starters](spec/integration.md#independent-restart-tutorials). The [extension catalog](https://vampiric-web.voxel-north-technologies-inc.workers.dev/ecosystem/hemocortex/) also documents direct package installation.
 - [x] A01 [Independent app replays](spec/integration.md#application-fixtures) submit real forms with a fixed clock, verify the stored records and repeat the seed after restart and reset.
 - [x] A02 [Nightwire](spec/integration.md#concurrent-application-checks) covers article submissions, concurrent votes, ranking, nested replies and cross-story refusal.
 - [x] A03 [Coven](spec/integration.md#concurrent-application-checks) checks independent readers before and after rollback, removal and restart.

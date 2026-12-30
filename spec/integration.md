@@ -189,7 +189,7 @@ The following isolated packages each passed 3/3 tests with a separate disposable
 | [Coven](https://github.com/VampiricHQ/coven/tree/4881238bd7f581002ec5791186ab271b1e1a9801/mongodb) | Friendship removal, withdrawn post visibility, rollback and isolated spaces |
 | [Fangmates](https://github.com/VampiricHQ/fangmates/tree/50eab0a4c72cb47816d9316e886b2b8f76e8cbac/mongodb) | Two simultaneous likes, one stored match, replay, blocking and rollback |
 
-Run `(cd mongodb/replica && blood run replica.main --frozen)` from each checkout with the native dependencies in place and a local Docker image named `mongo:8.0`. Each app's MongoDB README lists the exact requirements. These are native model checks. The full MongoDB HTTP workflows and the 18-case release suite are still open.
+Run `(cd mongodb/replica && blood run replica.main --frozen)` from each checkout with the native dependencies in place and a local Docker image named `mongo:8.0`. Each app's MongoDB README lists the exact requirements. These are native model checks. The subsequent [18-case release suite](#eighteen-application-journeys) also exercised all three MongoDB workflows over HTTP.
 
 ## Moderated local playgrounds
 
@@ -207,8 +207,9 @@ The first harness attempts omitted a PostgreSQL playground fixture and expected 
 
 V03 was verified in the local Vampiric Web working tree based on
 `6358b3f12ecaee5fc05bef94d78c4d011d2a7100`, with the [adapter at 80f44d0](https://github.com/VampiricHQ/vamp_hemocortex/tree/80f44d0c6e953e8eaf6f032cc5328f6141d9adb7) and the [journal engine at 860d7cd](https://github.com/VampiricHQ/hemocortex/tree/860d7cdb43cec4db24e9a4a384fb1182da647bab).
-The generator changes are local pending integration. Check `vamp help new` for
-`--hemocortex` before trying these commands with a different checkout.
+The [Vamp CLI 0.0.2 generator](https://github.com/VampiricHQ/cli/blob/v0.0.2/generate/hemocortex.blood)
+includes the provider templates for `vamp new garden --full-stack --hemocortex --no-wasm`.
+Check `vamp version` and `vamp help new` for the installed version and available options.
 
 The tested native provider smoke case generated an opt-in full-stack app,
 generated a Post scaffold twice, prepared the database twice, seeded from the
@@ -221,7 +222,7 @@ smoke case also passed. The generator preserves SQLite as the default.
 Normal requests use a restricted application layer. The server itself has
 no user authentication or role isolation. Keep it on trusted loopback.
 
-From the framework workspace that includes the local edits, use
+The original smoke test ran from that framework workspace with
 `VAMP_TEST_HEMOCORTEX_SERVER=/absolute/path/to/hc_server blood test --engine native test/provider_smoke_tests.blood`.
 The test builds its own CLI and puts the app and its databases in a temporary
 directory. The CLI installation, help, generation and database checks passed
@@ -232,13 +233,34 @@ adapter tests passed 14/14.
 
 The [experimental v0.0.1 adapter](https://github.com/VampiricHQ/vamp_hemocortex/tree/v0.0.1) resolves to `80f44d0c6e953e8eaf6f032cc5328f6141d9adb7` and pins the engine and client to `860d7cdb43cec4db24e9a4a384fb1182da647bab`. Follow the [installation guide](https://github.com/VampiricHQ/vamp_hemocortex/blob/0292f1329c5fe9a8958b402a3f156f5e102b51f5/README.md#add-to-an-existing-project). Both test engines passed all 14 adapter tests from a fresh public clone.
 
+### Released CLI
+
+On December 30, 2026 we checked the [Vamp CLI 0.0.2 Linux x64 archive](https://github.com/VampiricHQ/cli/releases/tag/v0.0.2) against the published SHA-256 digest `a1f81696925f6f5dded06adb62a7fc262a8db6bebb36e8f33e64f5824fc214ae`. We used that executable with Blood 0.0.24 in a fresh directory. The machine’s installed CLI remained at 0.0.1. Its `vamp docs hemocortex` referenced adapter `f175c3f`, and its `vamp help new` omitted both `--hemocortex` and `--example`.
+
+To repeat the installation, put the extracted release’s `bin` directory first on the current shell’s `PATH` and verify that `vamp version` prints `vamp 0.0.2`.
+
+```sh
+vamp new garden --full-stack --no-wasm --json
+cd garden
+vamp add hemocortex --dry-run --json
+vamp add hemocortex --json
+vamp check --lint
+vamp test
+```
+
+The preview and installation listed the same four changes. The CLI pinned the tagged adapter revision in `package.blood` and `package.lock`, added grants for the engine and client to `workspace.blood` and created `app/services/vamp_hemocortex.blood`. The application still opened SQLite. The starter accepts a separate embedded path or a trusted loopback endpoint. The check covered 15,474 definitions with zero lint findings. All 12 app tests passed.
+
+The release also accepted dry runs for `vamp new garden --full-stack --hemocortex --no-wasm` and all three [pinned examples](https://github.com/VampiricHQ/cli/blob/v0.0.2/generate/examples.blood). See the [restart tutorials](#independent-restart-tutorials) for the full example runs and the one-time dependency fetch on an empty cache. The [later independent app builds](https://github.com/VampiricHQ/vampiric.dev/tree/22f4d297b65753224447ad0f7769c43091c42597/benchmarks/database/results/writer-v1) use adapter `9d7a2ff` and engine `7ccfb44`.
+
+### Development CLI and package checks
+
 Blood refused the initial package command when the transitive grants were missing and left the application unchanged. With both grants in place first, a fresh full-stack consumer installed the tag and passed all 12 native tests. The development CLI also accepts the verified tag and matching commit together. Adding the starter twice preserved the hashes of the package manifest, lockfile, workspace and main source. A different tag or stale resolution fails.
 
 The local Vampiric CLI based on `6358b3f12ecaee5fc05bef94d78c4d011d2a7100` installed the [three pinned app revisions](../bench/journeys/) outside the source trees. It checked each downloaded archive digest before extraction, kept each package name, and matched 608 original files across the three checkouts. Offline previews, repeated installs, local edit conflicts, unavailable sources and corrupt archives are covered by the CLI tests. The application default control prepared a SQLite file.
 
 The generated apps ran the same HTTP forms in both modes. Changing the development target selected an embedded journal or a loopback server while keeping the testing target separate. Each app applied four migrations, then zero on restart. Repeating the requests with the same cookie and checking the journal boundary passed in both modes. Nightwire used 22 requests per mode, Coven 29 and Fangmates 33.
 
-The development CLI and website catalog changes are local. The public adapter and independent repositories are available now. CLI distribution and the Hemocortex release decision remain separate. The local website build produced 40 pages and both test engines passed all 20 checks, including the order of permissions and the tagged package command.
+The local website build produced 40 pages and both test engines passed all 20 checks, including the order of permissions and the tagged package command. The [published catalog](https://github.com/VampiricHQ/vampiric.dev/blob/22f4d297b65753224447ad0f7769c43091c42597/site/ecosystem/catalog.json#L129) lists the v0.0.1 adapter. Its [guide](https://vampiric-web.voxel-north-technologies-inc.workers.dev/ecosystem/hemocortex/) covers direct package installation with Blood.
 
 ## Application checks with journal version 2
 
@@ -251,8 +273,8 @@ The development CLI and website catalog changes are local. The public adapter an
 The three independent app checkouts share the adapter and engine revisions
 above. With PostgreSQL 18.6 and MySQL 8.4.13 enabled, all 128 native tests
 passed with zero skips. These versions include migration 004 for rotating
-isolated demo generations. The demo lifecycle work awaits the complete A07
-application matrix.
+isolated demo generations. The [A07 application matrix](../bench/journeys/)
+later exercised all six configurations on newer revisions.
 
 The first rerun of the separate HTTP harness rejected new journals because
 its file check required version 1. The updated check requires the version 2
