@@ -55,6 +55,14 @@ The [versioned fixtures](workloads.md) compare the forced scan, automatic access
 
 Additional cases cover duplicate and null aggregate inputs, empty groups, null ordering and three-valued logic. Small deterministic budgets exercise exact boundaries and one-byte overruns for joined input, grouping, sorting and results. These tests measure correctness. They provide no comparative throughput or resident-memory measurements.
 
+## Ordered pages
+
+For a bounded page of at most 128 rows including the offset, the [ordered scan](../engine/ordered_page.blood) can stop at the last requested match. It walks a unique integer index in the requested direction. The first required comparison must bound that key or fix the first column of a two-column unique index. Every visited row still passes through the ordinary predicate evaluator. The normal projection and result checks run on the selected rows.
+
+The planner requires a single table with more than 256 records, direct nonrepeated output columns, one required integer sort key and total comparisons between required integers and integer constants. It rejects any disjunction that could bypass the index bound. It also preserves existing index seeks on multi-term filters. Before skipping work it proves the entire input, groups, projection and sort keys would fit the caller's limits. If that proof fails, the ordinary plan still decides admission. This includes cases where a large row or an arithmetic error occurs beyond the returned page.
+
+The [page tests](../engine/ordered_page_tests.blood) compare both directions with the reference scan and check bounds, exclusions, aliases, offsets, errors and selective lookups.
+
 ## Repeated integer key reads
 
 The default journal provider can reuse up to eight [direct plans](../engine/prepared.blood) per store. The first execution uses the normal parser, schema binder and executor. A subsequent autocommit query with identical SQL bytes can bind new signed integer values and search a required, unique single-column integer order directly. A point read needs one lower bound and an equality check. A half-open range needs two lower bounds and ascending order on that same key. Projecting owned column values from the ordinals avoids building intermediate join rows, groups and sort keys.

@@ -61,6 +61,12 @@ On the logical journal path, `BEGIN` in read-only mode pins the committed sequen
 
 The engine releases the retained version after its final reader commits, rolls back or disconnects. Different long-running snapshots can still keep multiple catalogs resident. The [snapshot tests](../engine/pinned_read_tests.blood) cover overlapping versions, out-of-order exits, failure and cleanup.
 
+### Deferred transactions
+
+Blood's `sql.tx` starts a deferred transaction. It pins the same snapshot as a read-only transaction until it attempts a write or creates a savepoint. That first operation copies the pinned version into private storage, or takes ownership of a retained catalog if this transaction was its last reader. A failed write leaves the transaction on its private snapshot. This avoids copying every record and index for a page that only reads.
+
+The original sequence still determines whether a writer may commit. An intervening durable transaction makes a deferred write stale even if a skipped insert left the rows unchanged. In that case the pin can follow the identical catalog, but commit must return `Busy`. The [deferred tests](../engine/deferred_tests.blood) cover overlapping readers, historical writes, rollback, savepoints and conflict detection.
+
 ## Operators and limits
 
 From lowest to highest precedence, expressions use `OR`, `AND`, prefix `NOT`, comparisons and predicates, `+` and `-`, then `*` and `/`. Comparison operators are `=`, `!=`, `<>`, `<`, `<=`, `>` and `>=`. Binary operators at one precedence associate left to right. Parentheses override precedence. A minus sign can prefix a numeric literal. Scalar functions are `length` and `coalesce`. Expression evaluation is eager, including boolean operands and scalar coalesce arguments.

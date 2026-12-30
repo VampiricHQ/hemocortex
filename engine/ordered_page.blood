@@ -1,0 +1,94 @@
+namespace hemocortex
+
+// A page can stop early only when omitted rows cannot raise an expression
+// error. Accept comparisons of required integers with integer constants.
+// The first comparison supplies an index bound, so it must be necessary:
+// every postfix reduction that includes it must be AND, never OR.
+priv fn ordered_terms(t: HcTable, expr: HcExpr, limits: ReadLimits) -> bool {
+    let terms = expr.steps
+    if terms.len() < 3 || terms.len() > limits.workspace_bytes / 64 { return false }
+    let depth = 0u64
+    let i = 0u64
+    while i < terms.len() {
+        if terms[i] is .Binary(op) {
+            if depth < 2 || (op != "and" && (op != "or" || depth == 2)) { return false }
+            depth -= 1
+            i += 1
+        } else {
+            if terms.len() - i < 3 { return false }
+            let .Slot(slot) = terms[i] else { return false }
+            if !mixed_integer(t, slot) || !(terms[i+1] is .Literal(.Int(_))) { return false }
+            let .Binary(op) = terms[i+2] else { return false }
+            if op != "=" && op != "!=" && op != "<>" && op != "<" &&
+               op != ">" && op != "<=" && op != ">=" { return false }
+            depth += 1
+            i += 3
+        }
+    }
+    depth == 1
+}
+
+// Find a unique order on the sort column, optionally within one equality
+// prefix. Uniqueness makes the reverse walk stable even for DESC.
+priv fn ordered_page(db: Catalog, q: HcQuery, limits: ReadLimits, mut plan: ReadPlan)
+    -> Option<Vec<sql.Record>> fails { sql.Error } {
+    if q.sources.len() != 1 || q.grouped || q.distinct || q.sorts.len() != 1 ||
+       q.limit == 0 || q.limit > 128 || q.offset > 128 - q.limit || q.items.len() > 32 { return .None }
+    let t = db.tables[q.sources[0].table]
+    // Prove that the full pre-limit input, singleton groups and projection
+    // would be admitted. Nonrepeated direct fields fit the original row
+    // plus one integer sort key. Use the normal scan for small tables.
+    let n = t.rows.len()
+    if n <= 256 || n > limits.rows || t.max_row_bytes > limits.row_bytes ||
+       n * (t.max_row_bytes + 64) > limits.workspace_bytes ||
+       !ordered_terms(t, q.predicate, limits) { return .None }
+    let slots = Vec.new<u64>()
+    for item in q.items {
+        let slot = direct_field(item) ?? return .None
+        if slots.contains(slot) { return .None }
+        slots.push(slot)
+    }
+    let sort = q.sorts[0]
+    let key = if sort.output is .Some(i) { slots[i] } else { direct_field(sort.item) ?? return .None }
+    if !mixed_integer(t, key) { return .None }
+    let .Slot(first) = q.predicate.steps[0] else { return .None }
+    let .Literal(value) = q.predicate.steps[1] else { return .None }
+    let .Binary(op) = q.predicate.steps[2] else { return .None }
+    let prefix = first != key && op == "="
+    if !prefix && (first != key || op == "=" || op == "<>" || op == "!=") { return .None }
+    // A later conjunct could turn the first range into a single point or
+    // tighten its opposite end. Preserve existing multi-term index seeks.
+    if q.predicate.steps.len() > 3 && choose_seek(t, q.predicate, [], 64, .Automatic, limits)?.is_some() {
+        return .None
+    }
+    let index = for i in 0u64..t.orders.len() {
+        let order = t.orders[i]
+        if !order.unique { continue }
+        if prefix && order.slots.len() == 2 && order.slots[0] == first && order.slots[1] == key { break i }
+        if !prefix && order.slots.len() == 1 && order.slots[0] == key { break i }
+    } else { return .None }
+    let order = t.orders[index]
+    let stats = describe_order(db, t, order)
+    stats.access = .Range
+    stats.probes = 1
+    if prefix { stats.access = .Prefix; stats.equality_columns = 1 }
+    let low = if prefix || op == ">" || op == ">=" {
+        measured_bound(t.rows, order, [value.clone()], op == ">", mut stats.index_steps)?
+    } else { 0u64 }
+    let high = if prefix || op == "<" || op == "<=" {
+        measured_bound(t.rows, order, [value.clone()], prefix || op == "<=", mut stats.index_steps)?
+    } else { n }
+    let rows = Vec.new<sql.Record>()
+    for i in 0u64..(high - low) {
+        let rank = if sort.desc { high - 1 - i } else { low + i }
+        let row = t.rows[order.rows[rank]]
+        stats.visited += 1
+        if !read_matches(q.predicate, row, limits)? { continue }
+        read_reserve(mut plan.joined_bytes, read_row_bytes(row, limits)?, limits.workspace_bytes)?
+        rows.push(row.clone())
+        if rows.len() == q.offset + q.limit { break }
+    }
+    plan.rows_visited = stats.visited
+    plan.sources.push(move stats)
+    .Some(move rows)
+}

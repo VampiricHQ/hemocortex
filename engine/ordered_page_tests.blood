@@ -1,0 +1,73 @@
+namespace hemocortex
+
+priv fn sorted_people() -> Catalog fails { sql.Error } {
+    let db = empty_catalog()
+    let _ = hc_test_exec(mut db, "CREATE TABLE people (room INT NOT NULL, id INT NOT NULL, name TEXT,
+        PRIMARY KEY(room,id))", [])?
+    let _ = hc_test_exec(mut db, "CREATE TABLE cards (id INT PRIMARY KEY, name TEXT)", [])?
+    for n in 0i64..600 {
+        let id = 599 - n
+        db.tables[0].rows.push(sql.Record { vals: [.Int(id % 2), .Int(id), .Text("Member $id")] })
+        db.tables[1].rows.push(sql.Record { vals: [.Int(id), if id == 596 { sql.Val.Null } else { sql.Val.Text("Card $id") }] })
+    }
+    for t in mut db.tables { hc_refresh(mut t, 0)? }
+    move db
+}
+
+test "ordered pages read only the unique key window and reevaluate all residuals" {
+    let db = sorted_people()?
+    let cards = "SELECT id AS card,name FROM cards WHERE id<? AND id<>? ORDER BY card DESC LIMIT 64 OFFSET 2"
+    let params = [sql.Val.Int(598), sql.Val.Int(594)]
+    let a = db.inspect(cards, params)?
+    assert a.rows == db.inspect(cards, params, .Reference)?.rows
+    assert a.rows.items.len() == 64 && a.plan.rows_visited == 67
+    let people = "SELECT name FROM people WHERE room=1 AND id<>1 AND (room>0 OR id>1000) ORDER BY id LIMIT 60"
+    let b = db.inspect(people, [])?
+    assert b.rows == db.inspect(people, [], .Reference)?.rows
+    assert b.rows.items.len() == 60 && b.plan.rows_visited == 61
+}
+
+test "ordered pages keep reference errors and decline unsafe prefix or ordering proofs" {
+    let db = sorted_people()?
+    for s in [
+        "SELECT id,name FROM people WHERE room=1 OR id<5 ORDER BY id LIMIT 3",
+        "SELECT id FROM people WHERE room=1 AND id>8 OR id<5 ORDER BY id LIMIT 3",
+        "SELECT DISTINCT name FROM people WHERE room=0 ORDER BY name LIMIT 2",
+        "SELECT name FROM cards WHERE id<0 ORDER BY id DESC LIMIT 2",
+        "SELECT id,id AS another FROM cards WHERE id>=0 ORDER BY id LIMIT 2",
+        "SELECT name FROM cards WHERE id>4 ORDER BY id LIMIT 3 OFFSET 599",
+        "SELECT name FROM cards WHERE id<=596 ORDER BY id DESC LIMIT 1",
+        "SELECT id FROM cards WHERE id<>7 ORDER BY id LIMIT 128",
+        "SELECT name FROM cards WHERE id>=598 ORDER BY id LIMIT 4",
+    ] {
+        assert db.inspect(s, [])?.rows == db.inspect(s, [], .Reference)?.rows
+    }
+    let s = "SELECT * FROM cards WHERE id>0 ORDER BY id LIMIT 1"
+    for limits in [ReadLimits { rows: 100 }, ReadLimits { workspace_bytes: 64_000 },
+                   ReadLimits { row_bytes: 191 }, ReadLimits { result_bytes: 200 }] {
+        assert (try db.inspect(s, [], .Automatic, limits)) is .Err(.Usage)
+        assert (try db.inspect(s, [], .Reference, limits)) is .Err(.Usage)
+    }
+    for text in ["SELECT 1/(id-9) FROM cards WHERE id>0 ORDER BY id LIMIT 2",
+                 "SELECT id FROM cards WHERE id>0 AND 1/(id-9)=1 ORDER BY id LIMIT 1"] {
+        assert (try db.inspect(text, [])) is .Err(.Constraint)
+        assert (try db.inspect(text, [], .Reference)) is .Err(.Constraint)
+    }
+}
+
+test "an ordered limit preserves more selective point probes and the full projection budget" {
+    let db = sorted_people()?
+    for text in ["SELECT id FROM cards WHERE id>=0 AND id=599 ORDER BY id LIMIT 1",
+                 "SELECT id FROM cards WHERE id<600 AND id>=599 ORDER BY id ASC LIMIT 1",
+                 "SELECT id FROM people WHERE room=1 AND id=599 ORDER BY id LIMIT 1"] {
+        let read = db.inspect(text, [])?
+        assert read.rows == db.inspect(text, [], .Reference)?.rows
+        assert read.plan.rows_visited == 1
+    }
+    let q = "SELECT * FROM cards WHERE id>=0 ORDER BY id LIMIT 1"
+    // All 600 records fit the input stage, but not the wider projection
+    // with the additional 64-byte integer sort key for every record.
+    let tight = ReadLimits { workspace_bytes: 130_000 }
+    assert (try db.inspect(q, [], .Automatic, tight)) is .Err(.Usage)
+    assert (try db.inspect(q, [], .Reference, tight)) is .Err(.Usage)
+}
