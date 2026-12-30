@@ -115,7 +115,11 @@ The [D06 local HTTPS rehearsal](spec/integration.md#local-https-release-rehearsa
 
 For B04, [twelve short controls](https://github.com/VampiricHQ/vampiric.dev/blob/b205dae8747a8aca9c781e59efb2f2f4e6003c09/benchmarks/database/host/CONTROLS.md#checks-after-a-clean-restart) replayed 1,200 actions on embedded and standalone Hemocortex, native SQLite and PostgreSQL. Each app recovered the same logical rows across all four configurations.
 
-The [large restart checks](https://github.com/VampiricHQ/vampiric.dev/blob/815cb80ef9c043db4ce5d99380a11b62f53a491e/benchmarks/database/host/CONTROLS.md#large-fixture-restart-checks) recovered 260,029 Nightwire rows, 260,020 Coven rows and 260,031 Fangmates rows with standalone Hemocortex. The first Nightwire export failed and stays excluded. Its rerun missed the proposed p95 threshold. Isolated capacity trials, read visibility during overlapping requests and combined resource accounting for MySQL and MongoDB remain open.
+The [large restart checks](https://github.com/VampiricHQ/vampiric.dev/blob/815cb80ef9c043db4ce5d99380a11b62f53a491e/benchmarks/database/host/CONTROLS.md#large-fixture-restart-checks) recovered 260,029 Nightwire rows, 260,020 Coven rows and 260,031 Fangmates rows with standalone Hemocortex. The first Nightwire export failed and stays excluded. Its rerun missed the proposed p95 threshold.
+
+[MySQL and MongoDB](https://github.com/VampiricHQ/vampiric.dev/blob/a5c60886241a2cbd35a39055793143da88f3d958/benchmarks/database/host/NATIVE.md) now share the app budget. All 18 new quick controls recovered their expected records. A MongoDB read returned 503 on the 512 MiB Nightwire run, excluding it. Three earlier catalog audit failures remain visible.
+
+In a separate [paired Nightwire experiment](https://github.com/VampiricHQ/vampiric.dev/blob/a5c60886241a2cbd35a39055793143da88f3d958/benchmarks/database/host/RANK.md), the server stopped checking unchanged foreign keys on a score update. P95 latency fell from 135.1 to 95.2 ms and from 137.2 to 94.5 ms with the order reversed. Both pairs kept the same sync policy and recovered 260,029 records. Peak memory increased by 10.0 MiB in the first pair and 0.1 MiB in the second. These fixed-load controls carry no capacity score. The isolated campaign and checks for read visibility during concurrent writes remain open.
 
 ## What counts as a win
 
