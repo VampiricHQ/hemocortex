@@ -63,6 +63,14 @@ The planner requires a single table with more than 256 records, direct nonrepeat
 
 The [page tests](../engine/ordered_page_tests.blood) compare both directions with the reference scan and check bounds, exclusions, aliases, offsets, errors and selective lookups.
 
+### Counting and paging across an IN list
+
+One exact equality followed by an integer `IN` list can describe disjoint intervals of a composite index. The [list reader](../engine/list_page.blood) admits up to 16 integer constants on required integer columns. Each distinct value supplies two index bounds. With no other predicate, `COUNT(*)` can sum the lengths, including zero for absent keys. The plan counts the index comparisons separately from the rows materialized.
+
+For a small ordered page, the reader can take at most `LIMIT + OFFSET` entries per interval and let the ordinary sorter combine them. This requires an index ordered by the equality column, the list column and the sort key. A separate unique order on the equality column and sort key rules out ties. The reader checks the row and workspace limits against the entire match count before returning anything. Additional visibility filters, nullable keys, computed expressions and uncertain bounds use the ordinary evaluator.
+
+The [list tests](../engine/list_page_tests.blood) cover a 38,449-post feed, duplicate values, missing keys, both sort directions, offsets, tied keys, residual filters and reduced limits.
+
 ## Repeated integer key reads
 
 The default journal provider can reuse up to eight [direct plans](../engine/prepared.blood) per store. The first execution uses the normal parser, schema binder and executor. A subsequent autocommit query with identical SQL bytes can bind new signed integer values and search a required, unique single-column integer order directly. A point read needs one lower bound and an equality check. A half-open range needs two lower bounds and ascending order on that same key. Projecting owned column values from the ordinals avoids building intermediate join rows, groups and sort keys.

@@ -1,0 +1,99 @@
+namespace hemocortex
+
+// Only a complete equality prefix followed by one literal IN list can
+// establish exact disjoint intervals. Leave any additional filters,
+// nulls, expressions and coercions to the general evaluator.
+priv fn exact_list(t: HcTable, expr: HcExpr, limits: ReadLimits) -> Option<IndexSeek> fails { sql.Error } {
+    let s = expr.steps
+    if s.len() < 7 || s.len() > 22 || s[2] != .Binary("=") ||
+       s[s.len()-1] != .Binary("and") || s[s.len()-2] != .In(s.len()-6) { return .None }
+    let .Slot(first) = s[0] else { return .None }
+    let .Slot(second) = s[3] else { return .None }
+    if first == second || !mixed_integer(t, first) || !mixed_integer(t, second) ||
+       !(s[1] is .Literal(.Int(_))) { return .None }
+    for i in 4u64..(s.len()-2) {
+        if !(s[i] is .Literal(.Int(_))) { return .None }
+    }
+    let seek = choose_seek(t, expr, [], 64, .Automatic, limits)? ?? return .None
+    let slots = t.orders[seek.order].slots
+    if slots.len() < 2 || slots[0] != first || slots[1] != second || seek.list.is_none() { return .None }
+    .Some(move seek)
+}
+
+// Within a fixed prefix each list value has its own ordered run. A row
+// below rank LIMIT + OFFSET in any one run cannot enter the global page.
+// Require a unique sort key within the prefix so ties cannot reorder.
+priv fn list_ordered(t: HcTable, q: HcQuery, order: HcOrder) -> bool {
+    if q.grouped || q.sorts.len() != 1 || q.limit > 128 || q.offset > 128 - q.limit ||
+       order.slots.len() != 3 || q.items.len() > 32 { return false }
+    let fields = Vec.new<u64>()
+    for item in q.items {
+        let slot = direct_field(item) ?? return false
+        if fields.contains(slot) { return false }
+        fields.push(slot)
+    }
+    let sort = q.sorts[0]
+    let key = if sort.output is .Some(i) { fields[i] } else { direct_field(sort.item) ?? return false }
+    if key != order.slots[2] || !mixed_integer(t, key) { return false }
+    for candidate in t.orders {
+        if candidate.unique && candidate.slots.len() == 2 &&
+           candidate.slots[0] == order.slots[0] && candidate.slots[1] == key { return true }
+    }
+    false
+}
+
+priv enum ListRead { Count(sql.Rows), Page(Vec<sql.Record>) }
+
+priv fn list_read(db: Catalog, q: HcQuery, limits: ReadLimits, mut plan: ReadPlan)
+    -> Option<ListRead> fails { sql.Error } {
+    if q.sources.len() != 1 || q.distinct || !q.by.is_empty() || q.limit == 0 { return .None }
+    let count = q.items.len() == 1 && q.items[0].aggregate == "count" &&
+                q.items[0].expr.steps.is_empty() && q.sorts.is_empty() && q.offset == 0
+    if !count && q.sorts.len() != 1 { return .None }
+    let t = db.tables[q.sources[0].table]
+    if t.rows.len() <= 256 || t.rows.len() > 4_000_000 || t.max_row_bytes > limits.row_bytes { return .None }
+    let seek = exact_list(t, q.predicate, limits)? ?? return .None
+    let order = t.orders[seek.order]
+    if !count && !list_ordered(t, q, order) { return .None }
+    let stats = describe_source(db, t, .Some(seek.clone()))
+    stats.probes = 1
+    let steps = q.predicate.steps
+    let .Literal(prefix) = steps[1] else { fail .Internal }
+    let seen = Vec.new<i64>()
+    let total = 0u64
+    let bytes = 0u64
+    let rows = Vec.new<sql.Record>()
+    for i in 4u64..(steps.len()-2) {
+        let .Literal(.Int(value)) = steps[i] else { fail .Internal }
+        if seen.contains(value) { continue }
+        seen.push(value)
+        let key = [prefix.clone(), sql.Val.Int(value)]
+        let start = measured_bound(t.rows, order, key, false, mut stats.index_steps)?
+        let end = measured_bound(t.rows, order, key, true, mut stats.index_steps)?
+        total += end - start
+        // Prove input and singleton group limits for every matching row,
+        // including rows omitted from a limited projection and its sort key.
+        let width = t.max_row_bytes + if count { 0u64 } else { 64u64 }
+        if total > limits.rows || total * width > limits.workspace_bytes { return .None }
+        if count { continue }
+        let take = std.num.min(q.offset + q.limit, end - start)
+        for j in 0u64..take {
+            let rank = if q.sorts[0].desc { end - 1 - j } else { start + j }
+            let row = t.rows[order.rows[rank]]
+            read_reserve(mut bytes, read_row_bytes(row, limits)?, limits.workspace_bytes)?
+            rows.push(row.clone())
+        }
+    }
+    stats.visited = rows.len()
+    plan.rows_visited = rows.len()
+    plan.joined_bytes = bytes
+    plan.sources.push(move stats)
+    if !count { return .Some(.Page(move rows)) }
+    read_reserve(mut plan.group_bytes, 64 + 8 * total, limits.workspace_bytes)?
+    read_reserve(mut plan.projection_bytes, 128, limits.row_bytes)?
+    if plan.projection_bytes > limits.workspace_bytes { fail .Usage }
+    let result = 0u64
+    read_reserve(mut result, 64 + q.items[0].label.len(), limits.result_bytes)?
+    read_reserve(mut result, 128, limits.result_bytes)?
+    .Some(.Count(sql.Rows { columns: hc_columns(q.items), items: [.{ vals: [.Int(total.to_i64())] }] }))
+}

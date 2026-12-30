@@ -1,0 +1,79 @@
+namespace hemocortex
+
+priv fn bucket_fixture() -> Catalog fails { sql.Error } {
+    let db = empty_catalog()
+    let _ = hc_test_exec(mut db, "CREATE TABLE notes (room INT, id INT, author INT NOT NULL, body TEXT,
+        PRIMARY KEY(room,id))", [])?
+    let _ = hc_test_exec(mut db, "CREATE INDEX by_author ON notes(room,author,id)", [])?
+    for i in 0i64..1200 {
+        let id = 599 - i / 2
+        db.tables[0].rows.push(sql.Record { vals: [.Int(i % 2), .Int(id), .Int(id % 3), .Text("Note $id")] })
+    }
+    hc_refresh(mut db.tables[0], 0)?
+    move db
+}
+
+test "exact disjoint index intervals count once and bound the rows needed for an ordered page" {
+    let db = bucket_fixture()?
+    let filter = "FROM notes WHERE room=? AND author IN (?,?,?,?)"
+    let args: Vec<sql.Val> = [.Int(1), .Int(2), .Int(0), .Int(2), .Int(99)]
+    let count = compare_paths(db, "SELECT COUNT(*) AS n $filter", args)?
+    assert count.rows.items == [.{ vals: [.Int(400)] }]
+    assert count.plan.rows_visited == 0 && count.plan.sources[0].index == .Some("by_author")
+    for order in ["ORDER BY id DESC", "ORDER BY id ASC"] {
+        let page = compare_paths(db, "SELECT author,body $filter $order LIMIT 5 OFFSET 4", args)?
+        assert page.rows.items.len() == 5 && page.plan.rows_visited == 18
+    }
+    let none = compare_paths(db, "SELECT COUNT(*) FROM notes WHERE room=1 AND author IN (9,9)")?
+    assert none.rows.items == [.{ vals: [.Int(0)] }]
+    assert none.plan.sources[0].index_steps > 0
+}
+
+test "a repeated sort key without a uniqueness proof retains the reference tie order" {
+    let db = empty_catalog()
+    let _ = hc_test_exec(mut db, "CREATE TABLE ties (room INT NOT NULL, author INT NOT NULL, seq INT NOT NULL)", [])?
+    let _ = hc_test_exec(mut db, "CREATE INDEX by_author ON ties(room,author,seq)", [])?
+    for i in 0i64..300 {
+        db.tables[0].rows.push(sql.Record { vals: [.Int(1), .Int(i % 2), .Int(7)] })
+    }
+    hc_refresh(mut db.tables[0], 0)?
+    let page = compare_paths(db,
+        "SELECT author FROM ties WHERE room=1 AND author IN (1,0) ORDER BY seq DESC LIMIT 3")?
+    assert page.plan.rows_visited == 300
+    assert page.rows.items == [.{ vals: [.Int(0)] }, .{ vals: [.Int(1)] }, .{ vals: [.Int(0)] }]
+}
+
+test "a large feed counts its complete intervals but projects only the contributing prefixes" {
+    let db = bucket_fixture()?
+    db.tables[0].rows.clear()
+    for i in 0i64..38_449 {
+        db.tables[0].rows.push(sql.Record { vals: [.Int(1), .Int(i), .Int(i % 2), .Text("Note $i")] })
+    }
+    hc_refresh(mut db.tables[0], 0)?
+    let source = "FROM notes WHERE room=1 AND author IN (0,1)"
+    let count = compare_paths(db, "SELECT COUNT(*) $source")?
+    assert count.rows.items == [.{ vals: [.Int(38_449)] }]
+    assert count.plan.rows_visited == 0 && count.plan.sources[0].index_steps > 0
+    let page = compare_paths(db, "SELECT id,author,body $source ORDER BY id DESC LIMIT 50")?
+    assert page.plan.rows_visited == 100 && page.rows.items.len() == 50
+}
+
+test "list pages preserve errors, filters and full pre-limit workspace limits" {
+    let db = bucket_fixture()?
+    let source = "FROM notes WHERE room=1 AND author IN (0,2)"
+    for text in ["SELECT COUNT(*) $source AND id < 43", "SELECT COUNT(*) $source OR id=70",
+                 "SELECT COUNT(*) $source LIMIT 1 OFFSET 1", "SELECT COUNT(*) $source LIMIT 0",
+                 "SELECT COUNT(*) FROM notes WHERE room=1 AND author IN (0,NULL,2)",
+                 "SELECT COUNT(DISTINCT author) $source", "SELECT COUNT(*) $source GROUP BY author",
+                 "SELECT DISTINCT author $source ORDER BY author LIMIT 3",
+                 "SELECT body $source ORDER BY author LIMIT 2", "SELECT body $source ORDER BY id DESC LIMIT 1"] {
+        let _ = compare_paths(db, text)?
+    }
+    for text in ["SELECT COUNT(*) $source", "SELECT id $source ORDER BY id LIMIT 1"] {
+        for low in [ReadLimits { rows: 399 }, ReadLimits { workspace_bytes: 96_000 },
+                    ReadLimits { result_bytes: 90 }, ReadLimits { row_bytes: 319 }] {
+            assert (try db.inspect(text, [], .Automatic, low)) is .Err(.Usage)
+            assert (try db.inspect(text, [], .Reference, low)) is .Err(.Usage)
+        }
+    }
+}
