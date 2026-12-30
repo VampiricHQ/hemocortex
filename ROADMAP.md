@@ -158,6 +158,8 @@ The [duplicate vote investigation](spec/performance.md) resolved the earlier sim
 
 The [updated app revisions](bench/journeys/results/readers/) now use that engine in both builds. Six local browser journeys, two simultaneous-like checks and six restores passed. Each repository includes its own local run instructions and optional systemd setup.
 
+The [benchmark runner](https://github.com/VampiricHQ/vampiric.dev/blob/f92a06bced93928e293df07f086091dd5f7506e3/benchmarks/database/host/CAMPAIGN.md) now checks nine database executables and the MySQL socket path before reserving a trial. The [read-order tests](https://github.com/VampiricHQ/vampiric.dev/blob/f92a06bced93928e293df07f086091dd5f7506e3/benchmarks/database/harness/visibility_tests.blood) reproduce a valid 2,000-action Nightwire history that exhausted the earlier search. The updated verifier also replayed 18 recorded histories covering 1,800 actions and 2,280 transactions. In a [separate offline export test](https://github.com/VampiricHQ/vampiric.dev/blob/f92a06bced93928e293df07f086091dd5f7506e3/benchmarks/database/host/BUNDLE.md), 54 simulated interruptions produced a reproducible archive with no scores. Changing the CSV and replacing its checksum still failed replay. B04 and B05 remain open until real trials run on an isolated host and their evidence is published.
+
 ## What counts as a win
 
 Test the same user journeys with Hemocortex embedded, Hemocortex server, SQLite, PostgreSQL, MySQL and MongoDB. Count the app and its database together under **1 core / 512 MB**, **1 core / 1 GB** and **2 cores / 4 GB**. A machine that cannot finish a trial earns a published explanation.
