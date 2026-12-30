@@ -144,6 +144,8 @@ In the [Coven and Fangmates comparison](https://github.com/VampiricHQ/vampiric.d
 
 The [Fangmates follow-up](https://github.com/VampiricHQ/vampiric.dev/tree/823fd5bfb2df8ad81ed12d2692c095085e7f7346/benchmarks/database/results/joins-v1/) isolated the session lookup. A successful lookup now visits two rows in the 20,000-visitor fixture. The original plan visited 40,000. Across four pairs the improved plan reduced whole-app p95 by a factor of 1.57 to 1.64 while keeping the commit and recovery paths intact. The largest mean reduction came from loading the page after saving the decision. Next, profile the remaining work in discovery separately from the match list and keep the simultaneous requests in the comparison. These fixed-rate runs leave the B04–B06 and R03–R04 gates open.
 
+The [MySQL follow-up](https://github.com/VampiricHQ/vampiric.dev/tree/c68ba14e6a2cc9d73b45558660070d8bcc03a20e/benchmarks/database/results/mysql-v1/) reproduced memory pressure during import on all three apps. With Performance Schema disabled, MySQL retained the 128 MiB pool, commit flush and binary log sync. Each app finished 600 actions under 512 MiB and verified every record after restart. All 18 small recovery checks passed on the same app revisions. Keep the earlier exclusions visible. The new one-minute trials establish that this MySQL configuration can handle the fixed load. B04 still requires isolated pilots and balanced rounds before comparing capacity.
+
 ## What counts as a win
 
 Test the same user journeys with Hemocortex embedded, Hemocortex server, SQLite, PostgreSQL, MySQL and MongoDB. Count the app and its database together under **1 core / 512 MB**, **1 core / 1 GB** and **2 cores / 4 GB**. A machine that cannot finish a trial earns a published explanation.
