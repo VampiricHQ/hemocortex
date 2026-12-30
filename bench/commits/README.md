@@ -23,10 +23,10 @@ On December 29, 2026, we ran four release builds on the same Linux Btrfs volume 
 
 | Changes from baseline | Samples | p50 | p95 | Median speedup |
 | --- | --- | ---: | ---: | ---: |
-| [Baseline 2c0a313](https://github.com/maplepreneur/hemocortex/tree/2c0a3131a94139ba1be8bcc17fba59895a81999a) | [combined v1](combined/) | 1.598 ms | 2.027 ms | 1.00× |
+| [Baseline 2c0a313](https://github.com/VampiricHQ/hemocortex/tree/2c0a3131a94139ba1be8bcc17fba59895a81999a) | [combined v1](combined/) | 1.598 ms | 2.027 ms | 1.00× |
 | New marker only | [isolated v2](isolated/) | 1.055 ms | 1.581 ms | 1.52× |
-| [SQL changes only 71dfd82](https://github.com/maplepreneur/hemocortex/tree/71dfd826cc5661a1f76748fbcac0267c6e5f5279) | [isolated v1](isolated/) | 1.470 ms | 1.924 ms | 1.09× |
-| [Both changes 860d7cd](https://github.com/maplepreneur/hemocortex/tree/860d7cdb43cec4db24e9a4a384fb1182da647bab) | [combined v2](combined/) | 0.927 ms | 1.160 ms | 1.72× |
+| [SQL changes only 71dfd82](https://github.com/VampiricHQ/hemocortex/tree/71dfd826cc5661a1f76748fbcac0267c6e5f5279) | [isolated v1](isolated/) | 1.470 ms | 1.924 ms | 1.09× |
+| [Both changes 860d7cd](https://github.com/VampiricHQ/hemocortex/tree/860d7cdb43cec4db24e9a4a384fb1182da647bab) | [combined v2](combined/) | 0.927 ms | 1.160 ms | 1.72× |
 
 The marker-only build applies the changes to `engine/format.blood` and the replay cursor in `engine/database.blood` from 860d7cd to the baseline. Build the same `hc_commits.main` in each checkout. The [isolated summary](isolated/summary.csv) pairs SQL-only with marker-only so both files still use their actual format label. The [combined summary](combined/summary.csv) pairs the original with the final build.
 

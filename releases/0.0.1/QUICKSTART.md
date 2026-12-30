@@ -4,11 +4,11 @@ This experimental build requires a Linux x86-64-v3 machine with glibc. Tested wi
 
 ## Verify the downloads
 
-From an empty directory, download the assets from the [GitHub prerelease](https://github.com/maplepreneur/hemocortex/releases/tag/v0.0.1). With GitHub CLI and GNU tools installed, run this block in Bash.
+From an empty directory, download the assets from the [GitHub prerelease](https://github.com/VampiricHQ/hemocortex/releases/tag/v0.0.1). With GitHub CLI and GNU tools installed, run this block in Bash.
 
 ```sh
 set -eu
-gh release download v0.0.1 -R maplepreneur/hemocortex
+gh release download v0.0.1 -R VampiricHQ/hemocortex
 sha256sum -c SHA256SUMS
 tar -xzf hemocortex-0.0.1-linux-x86_64-v3.tar.gz
 root="$PWD/hemocortex-0.0.1-linux-x86_64-v3"
@@ -30,7 +30,7 @@ data=$(mktemp -d "$PWD/try-XXXXXXXX")
 "$root/bin/hc_server" "$data/likes.hcx" 0
 ```
 
-The first operation reports one like. The next two report two likes and one match. The server prints its address after recovery. Stop it with Ctrl+C before using the example again. Keep `likes.hcx` and its entire `likes.hcx.head` directory together. The [Blood examples](https://github.com/maplepreneur/hemocortex/tree/v0.0.1/examples) and [extension](https://github.com/maplepreneur/vamp_hemocortex/tree/v0.0.1) show how to embed the library in your own program.
+The first operation reports one like. The next two report two likes and one match. The server prints its address after recovery. Stop it with Ctrl+C before using the example again. Keep `likes.hcx` and its entire `likes.hcx.head` directory together. The [Blood examples](https://github.com/VampiricHQ/hemocortex/tree/v0.0.1/examples) and [extension](https://github.com/VampiricHQ/vamp_hemocortex/tree/v0.0.1) show how to embed the library in your own program.
 
 ## Optional application checks
 
@@ -41,7 +41,7 @@ tar -xzf hemocortex-0.0.1-app-checks-linux-x86_64-v3.tar.gz
 checks="$PWD/hemocortex-0.0.1-app-checks-linux-x86_64-v3"
 apps=$(mktemp -d "$PWD/apps-XXXXXXXX")
 for app in nightwire coven fangmates; do
-  git clone -q "https://github.com/maplepreneur/$app.git" "$apps/$app"
+  git clone -q "https://github.com/VampiricHQ/$app.git" "$apps/$app"
 done
 git -C "$apps/nightwire" checkout --detach 089b56ab8c0f8ffd3c5682e686ff9efc2459da26
 git -C "$apps/coven" checkout --detach 993bd98ae86e8e0af999df61919f9314fe3f13c9
@@ -57,4 +57,4 @@ done
 "$root/bin/hc_verify" "$root/manifest.json" "$root/bin" --apps "$apps" "$checks/journeys"
 ```
 
-The second pass replaces only the temporary server launchers. Expect six `pass` rows each time. The apps keep their locked embedded engine. See [source builds and evidence](https://github.com/maplepreneur/hemocortex/tree/v0.0.1/releases/0.0.1) for the separate browser suite and platform limits.
+The second pass replaces only the temporary server launchers. Expect six `pass` rows each time. The apps keep their locked embedded engine. See [source builds and evidence](https://github.com/VampiricHQ/hemocortex/tree/v0.0.1/releases/0.0.1) for the separate browser suite and platform limits.

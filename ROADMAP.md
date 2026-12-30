@@ -4,7 +4,7 @@
 
 Build one relational engine from scratch in Blood. The first public prototype must support both a library embedded in a Vampiric app and a standalone database server. Both must recover committed data after a crash. The first test of that promise is a pair of likes that creates exactly one match.
 
-**[0.0.1 experimental preview](https://github.com/maplepreneur/hemocortex/releases/tag/v0.0.1) is available.** [Try the two builds](releases/0.0.1/QUICKSTART.md) and read the [support limits](spec/support.md). The 49 cards specify the release criteria. See [verified work](#verified-work) for the subset with evidence. The [single-client comparison](bench/preview/README.md) is exploratory. The application study has no scores yet.
+**[0.0.1 experimental preview](https://github.com/VampiricHQ/hemocortex/releases/tag/v0.0.1) is available.** [Try the two builds](releases/0.0.1/QUICKSTART.md) and read the [support limits](spec/support.md). The 49 cards specify the release criteria. See [verified work](#verified-work) for the subset with evidence. The [single-client comparison](bench/preview/README.md) is exploratory. The application study has no scores yet.
 
 ## What to prove first
 
@@ -44,11 +44,11 @@ These are public GitHub projects under `maplepreneur`. Each app owns its data, t
 | `nightwire` | Ranked stories, one vote per member and nested replies | A01, A02 |
 | `coven` | Friendship transitions and a visibility-aware feed | A01, A03 |
 | `fangmates` | Reciprocal likes, one match per pair and conversation access | A01, A04 |
-| [vampiric-web](https://github.com/maplepreneur/vampiric-web) | Generated boot, CLI, migrations, worker ownership and browser tests | V03 |
-| [vamp_mongodb](https://github.com/maplepreneur/vamp_mongodb) | Document queries, reusable clients and atomic application operations | A06 |
-| [vampiric.dev](https://github.com/maplepreneur/vampiric.dev) | Example tutorials, extension listing, live links and reproducible database reports | B01, D05 |
+| [vampiric-web](https://github.com/VampiricHQ/web) | Generated boot, CLI, migrations, worker ownership and browser tests | V03 |
+| [vamp_mongodb](https://github.com/VampiricHQ/vamp_mongodb) | Document queries, reusable clients and atomic application operations | A06 |
+| [vampiric.dev](https://github.com/VampiricHQ/vampiric.dev) | Example tutorials, extension listing, live links and reproducible database reports | B01, D05 |
 
-Each task names files relative to its repository. Use the existing [MySQL extension](https://github.com/maplepreneur/vamp_mysql) with the migration path in A05. Keep new project code, generators, harnesses, tests and browser logic in Blood 0.0.24. Native dependencies used by reference connectors belong to their comparison builds. Use fictional public fixtures throughout.
+Each task names files relative to its repository. Use the existing [MySQL extension](https://github.com/VampiricHQ/vamp_mysql) with the migration path in A05. Keep new project code, generators, harnesses, tests and browser logic in Blood 0.0.24. Native dependencies used by reference connectors belong to their comparison builds. Use fictional public fixtures throughout.
 
 ## How to run the plan
 

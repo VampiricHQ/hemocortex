@@ -10,7 +10,7 @@ On December 29, 2026, the [runner](runner/main.blood) alternated which release b
 
 | Build | Updates | Median | p95 |
 | --- | ---: | ---: | ---: |
-| [860d7cd](https://github.com/maplepreneur/hemocortex/tree/860d7cdb43cec4db24e9a4a384fb1182da647bab) | 2,048 | 1.428 ms | 3.837 ms |
+| [860d7cd](https://github.com/VampiricHQ/hemocortex/tree/860d7cdb43cec4db24e9a4a384fb1182da647bab) | 2,048 | 1.428 ms | 3.837 ms |
 | One write for small frames | 2,048 | 1.514 ms | 3.974 ms |
 
 Shorter is better. These are [pooled latencies](summary.csv) from an instrumented run. The CPU was shared. One-minute system load averaged 25.62 at the start and 22.81 at the end on 24 logical CPUs. Avoid comparing these absolute times with the [earlier nine-round database comparison](../../preview/).

@@ -36,7 +36,7 @@ Start with one outcome a second process can check. A reciprocal like and its mat
 
 **Requires** F01
 
-**Files** In `hemocortex`, proposed `spec/workloads.md`, `spec/outcomes.md`, `test/fixtures.blood` and `test/outcome_tests.blood`. Use the existing Vampiric [database contract](https://github.com/maplepreneur/vampiric-web/blob/main/framework/web/database_tests.blood) for comparison.
+**Files** In `hemocortex`, proposed `spec/workloads.md`, `spec/outcomes.md`, `test/fixtures.blood` and `test/outcome_tests.blood`. Use the existing Vampiric [database contract](https://github.com/VampiricHQ/web/blob/main/framework/web/database_tests.blood) for comparison.
 
 1. Define versioned fixtures with fictional adults Mira (11), Sol (22) and Ren (33), stable times, two tied stories (7 and 42) and a friends-only post (42). Start the matching race with no likes and the recovery case with Mira’s like for Sol already committed. Record expected reads and writes by logical ID so each app can own a standalone copy.
 2. Specify three traces. Repeat a vote, remove a friendship, then submit reciprocal likes concurrently. Check ordered results, direct lookups, counts and notifications as well as final records. Give each mutation a stable request identity where a client may retry.

@@ -7,7 +7,7 @@ Use fictional, disposable data on a trusted Linux development machine. The [prev
 | Embedded | Blood 0.0.24, native Linux x86-64, local Btrfs | One exclusive owner per database. Close the provider before switching modes. |
 | Standalone | Same engine in a separate process, IPv4 loopback, [wire v1](protocol.md) | At most 32 peers. No authentication, remote listeners or TLS. Use only on a trusted host. |
 | Downloaded binaries | x86-64-v3 CPU, glibc 2.44 on the build host and glibc 2.43 in an Ubuntu 26.04.1 container | The container used overlayfs on the same Linux kernel. No other platforms or CPUs qualified. |
-| [Vampiric adapter](https://github.com/maplepreneur/vamp_hemocortex/tree/v0.0.1) | Both providers expose Blood `sql.Db`. The same model code and parameter binding work in both modes. | The extension pins engine and client `860d7cd`. The release server uses `387212a`. See the [handoff test](../releases/0.0.1/probe/). |
+| [Vampiric adapter](https://github.com/VampiricHQ/vamp_hemocortex/tree/v0.0.1) | Both providers expose Blood `sql.Db`. The same model code and parameter binding work in both modes. | The extension pins engine and client `860d7cd`. The release server uses `387212a`. See the [handoff test](../releases/0.0.1/probe/). |
 | [Application workflows](../bench/journeys/) | Nightwire, Coven and Fangmates, private fixtures and restart | The comparison includes SQLite, PostgreSQL, MySQL and MongoDB. SurrealDB appears only in the [single-client measurements](../bench/preview/). |
 
 ## Durability and switching modes

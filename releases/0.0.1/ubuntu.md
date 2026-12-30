@@ -21,7 +21,7 @@ cd "$stage"
 mkdir -p clean-home payload/apps payload/bin payload/libs payload/release
 for app in nightwire coven fangmates; do
   rev=$(git -C "$staged/$app" rev-parse HEAD)
-  env -i PATH="$PATH" HOME="$stage/clean-home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 git clone --quiet --no-tags --depth=1 --template= -c core.logAllRefUpdates=false --revision="$rev" "https://github.com/maplepreneur/$app.git" "payload/apps/$app"
+  env -i PATH="$PATH" HOME="$stage/clean-home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 git clone --quiet --no-tags --depth=1 --template= -c core.logAllRefUpdates=false --revision="$rev" "https://github.com/VampiricHQ/$app.git" "payload/apps/$app"
   git -C "payload/apps/$app" rev-parse HEAD
   git -C "payload/apps/$app" status --porcelain
   mkdir "payload/apps/$app/tmp"

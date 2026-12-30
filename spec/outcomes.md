@@ -22,7 +22,7 @@ After a disconnect, wait for the old writer to finish or stop. Reopen or recover
 
 A missing acknowledged write, orphaned pair, duplicate pair, isolated reciprocal like or disagreement between a receipt and its records fails verification. If the outcome cannot be determined, keep it unknown and withhold the retry. The model uses a copy of the board to represent staged writes, a receipt list to represent confirmed actions and an independent notification list. It makes no claims about physical recovery, cross-process scheduling or event transport.
 
-These rules extend the [Vampiric database contract](https://github.com/maplepreneur/vampiric-web/blob/main/framework/web/database_tests.blood), where a rolled-back reply stays absent even as an outer update succeeds. The application examples additionally check visibility, replays and lost replies.
+These rules extend the [Vampiric database contract](https://github.com/VampiricHQ/web/blob/main/framework/web/database_tests.blood), where a rolled-back reply stays absent even as an outer update succeeds. The application examples additionally check visibility, replays and lost replies.
 
 ## Verify
 

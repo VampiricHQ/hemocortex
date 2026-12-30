@@ -2,7 +2,7 @@
 
 [Roadmap](../ROADMAP.md) · [Demo requirements](../PLAN.md#live-demonstrations)
 
-Each app owns its schema, HTTP routes, tests and tutorial. Paths below are relative to the named repository. Follow [Vampiric’s application conventions](https://github.com/maplepreneur/vampiric-web/blob/main/roadmap/CONVENTIONS.md) and use Blood 0.0.24 throughout. After A01, the three SQLite examples and the connectors can progress in parallel. A07 brings the same journeys to all six configurations.
+Each app owns its schema, HTTP routes, tests and tutorial. Paths below are relative to the named repository. Follow [Vampiric’s application conventions](https://github.com/VampiricHQ/web/blob/main/roadmap/CONVENTIONS.md) and use Blood 0.0.24 throughout. After A01, the three SQLite examples and the connectors can progress in parallel. A07 brings the same journeys to all six configurations.
 
 ## A01 Make each example reproducible from a fresh checkout
 
@@ -64,7 +64,7 @@ Each app owns its schema, HTTP routes, tests and tutorial. Paths below are relat
 
 **Requires** A01
 
-**Files** In each app, target `config/databases.blood`, `db/{migrations,mysql_migrations}.blood`, `db/migrate/`, `test/sql_providers_tests.blood` and `package.blood`. Consult [vamp_mysql](https://github.com/maplepreneur/vamp_mysql) and Vampiric’s [provider tests](https://github.com/maplepreneur/vampiric-web/blob/main/framework/web/database_tests.blood).
+**Files** In each app, target `config/databases.blood`, `db/{migrations,mysql_migrations}.blood`, `db/migrate/`, `test/sql_providers_tests.blood` and `package.blood`. Consult [vamp_mysql](https://github.com/VampiricHQ/vamp_mysql) and Vampiric’s [provider tests](https://github.com/VampiricHQ/web/blob/main/framework/web/database_tests.blood).
 
 1. Bind SQLite, PostgreSQL or MySQL at startup. Use per-provider migrations for generated keys, foreign keys, booleans and indexes. Prepare from F03 fixtures while the app workflows are under development.
 2. Blood 0.0.24’s `sql.migrate` rejects nonempty MySQL migration lists. Keep a separate MySQL version ledger. Run each schema statement outside managed transactions and verify the resulting schema before recording its version. On restart, reconcile partially applied changes and refuse mismatched definitions.
@@ -80,7 +80,7 @@ Each app owns its schema, HTTP routes, tests and tutorial. Paths below are relat
 
 **Files** In `vamp_mongodb`, target `{native,documents,queries,transactions}.blood`, `documents_tests.blood` and `package.blood`. In each app, target `app/models/mongo_store.blood`, `db/mongo_indexes.blood` and `test/mongo_store_tests.blood`.
 
-1. Extend the [existing connector](https://github.com/maplepreneur/vamp_mongodb) beyond exact-ID operations. Reuse bounded clients, support typed filters, ordering, pagination and unique indexes. Keep driver options and query structure under application control.
+1. Extend the [existing connector](https://github.com/VampiricHQ/vamp_mongodb) beyond exact-ID operations. Reuse bounded clients, support typed filters, ordering, pagination and unique indexes. Keep driver options and query structure under application control.
 2. Define a keyed vote per member and story, indexed friendship records and a document per matching pair. Apply both likes and the match decision through atomic conditional updates. Add transaction support for invariants that span documents.
 3. Prepare an isolated deployment with the required transaction features. Record topology and acknowledged durability settings. Keep the same F03 operations and logical results as the SQL fixtures.
 

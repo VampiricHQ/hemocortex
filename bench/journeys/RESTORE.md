@@ -24,7 +24,7 @@ After every owner exits, the runner compares the journal with the original offli
 
 ## Replay
 
-Use Blood 0.0.24, Git and the [MariaDB connector build dependencies](https://github.com/maplepreneur/nightwire/blob/089b56ab8c0f8ffd3c5682e686ff9efc2459da26/MYSQL.md) for the shared journey executable. This path uses only Hemocortex, disposable local storage and IPv4 loopback. It needs no containers, browser or database service.
+Use Blood 0.0.24, Git and the [MariaDB connector build dependencies](https://github.com/VampiricHQ/nightwire/blob/089b56ab8c0f8ffd3c5682e686ff9efc2459da26/MYSQL.md) for the shared journey executable. This path uses only Hemocortex, disposable local storage and IPv4 loopback. It needs no containers, browser or database service.
 
 Follow [the release download checks](../../releases/0.0.1/QUICKSTART.md#verify-the-downloads) and [application setup](../../releases/0.0.1/QUICKSTART.md#optional-application-checks) through the first `hc_verify --apps` invocation. Leave the original `demo_db` files in place. Keep the absolute `root` and `apps` shell variables. From the root of the Hemocortex source containing this guide, build the newer maintenance and journey tools.
 

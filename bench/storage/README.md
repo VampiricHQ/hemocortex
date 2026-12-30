@@ -40,7 +40,7 @@ The small-commit timer surrounds validation, staging the changed pages and durab
 
 ## Follow-up on unchanged ancestors
 
-The initial observation above used [68eaef3](https://github.com/maplepreneur/hemocortex/tree/68eaef3), before the replacement optimization. A replacement now stages only the leaf and the format-required root header. Splits, inserts and deletions still propagate changed high keys. The [replacement tests](../../engine/replacement_tests.blood) include mixed batches and 1,504 simulated interruption cases around single and multiple replacements with recovery and checkpointing.
+The initial observation above used [68eaef3](https://github.com/VampiricHQ/hemocortex/tree/68eaef3), before the replacement optimization. A replacement now stages only the leaf and the format-required root header. Splits, inserts and deletions still propagate changed high keys. The [replacement tests](../../engine/replacement_tests.blood) include mixed batches and 1,504 simulated interruption cases around single and multiple replacements with recovery and checkpointing.
 
 The follow-up repeated the same release workload and resource limits on Btrfs. The 128 small commits still published 2,048 logical bytes with 384 required syncs. They logged 1,057,792 bytes, down 2,097,152 bytes (66.47%). Each replacement now logs 8,264 bytes, or 516.5 times the 16-byte logical operation. All 1,024 records verified after reopening.
 

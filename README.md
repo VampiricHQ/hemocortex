@@ -2,7 +2,7 @@
 
 # Hemocortex
 
-[Hemocortex](https://hemocortex.com/) is an experimental relational database written in Blood. Run the same engine inside an application or in a separate server process. We want to measure how much useful work a complete [Vampiric](https://github.com/maplepreneur/vampiric-web) app can do on 512 MB to 4 GB of memory.
+[Hemocortex](https://hemocortex.com/) is an experimental relational database written in Blood. Run the same engine inside an application or in a separate server process. We want to measure how much useful work a complete [Vampiric](https://github.com/VampiricHQ/web) app can do on 512 MB to 4 GB of memory.
 
 [Engineering roadmap](ROADMAP.md) · [Design brief](PLAN.md) · [Journal format](spec/format.md) · [SQL subset](spec/sql.md) · [Crash evidence](spec/crash-evidence.md)
 
@@ -10,7 +10,7 @@
 
 **New in the source tree.** [Offline backup, verification and restore](docs/operations.md) cover both logical journal formats and the experimental SQL page store. The [application replays](bench/journeys/RESTORE.md) check records and permissions after restoring the same file into both modes. [Full-disk trials](docs/pressure.md) cover six resource configurations. Build the maintenance tool from source.
 
-**[Try Hemocortex 0.0.1](releases/0.0.1/QUICKSTART.md)** on Linux x86-64-v3. The [experimental release](https://github.com/maplepreneur/hemocortex/releases/tag/v0.0.1) includes the server, an embedded example and a verifier that kills the server after a commit and checks the recovered rows. See [test evidence](releases/0.0.1/) and [support limits](spec/support.md). SQLite remains the Vampiric default.
+**[Try Hemocortex 0.0.1](releases/0.0.1/QUICKSTART.md)** on Linux x86-64-v3. The [experimental release](https://github.com/VampiricHQ/hemocortex/releases/tag/v0.0.1) includes the server, an embedded example and a verifier that kills the server after a commit and checks the recovered rows. See [test evidence](releases/0.0.1/) and [support limits](spec/support.md). SQLite remains the Vampiric default.
 
 The native library and loopback server share one SQL parser, catalog, transaction manager and durable journal. An [ordered index](spec/sql.md#ordered-indexes) accelerates matching equality filters, joins and reference checks. Eligible unique-key UPDATE statements prepare a single replacement row. Other writes use private snapshots. The engine serializes publication. Restart replays the entire logical journal. There is no stable file format or production release. Use disposable fictional data.
 
@@ -71,10 +71,10 @@ blood test --engine native
 
 ## Companion projects
 
-- [vamp_hemocortex](https://github.com/maplepreneur/vamp_hemocortex) connects the two modes to Blood’s SQL interface.
-- [Nightwire](https://github.com/maplepreneur/nightwire) exercises voting, stable ranks and nested replies.
-- [Coven](https://github.com/maplepreneur/coven) exercises friendship changes and post visibility.
-- [Fangmates](https://github.com/maplepreneur/fangmates) exercises mutual likes and exactly one match per pair.
+- [vamp_hemocortex](https://github.com/VampiricHQ/vamp_hemocortex) connects the two modes to Blood’s SQL interface.
+- [Nightwire](https://github.com/VampiricHQ/nightwire) exercises voting, stable ranks and nested replies.
+- [Coven](https://github.com/VampiricHQ/coven) exercises friendship changes and post visibility.
+- [Fangmates](https://github.com/VampiricHQ/fangmates) exercises mutual likes and exactly one match per pair.
 
 Each checkout defaults to SQLite. [All 18 local browser and restart journeys](bench/journeys/) passed with embedded Hemocortex, Hemocortex server, SQLite, PostgreSQL, MySQL and MongoDB. The [performance study](roadmap/07-benchmarks.md) will measure complete applications under shared CPU and memory limits.
 

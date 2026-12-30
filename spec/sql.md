@@ -21,7 +21,7 @@ Subqueries, common table expressions, set operations, right or full joins, `HAVI
 
 | Source | Operations |
 | --- | --- |
-| [Vampiric database contract](https://github.com/maplepreneur/vampiric-web/blob/main/framework/web/database_tests.blood) | Generated record identity, boolean, nullable note, 64-bit amount, unique title, restricted replies, bound insert with `RETURNING`, update by ID and ordered reads |
+| [Vampiric database contract](https://github.com/VampiricHQ/web/blob/main/framework/web/database_tests.blood) | Generated record identity, boolean, nullable note, 64-bit amount, unique title, restricted replies, bound insert with `RETURNING`, update by ID and ordered reads |
 | [Migration ledger](../engine/sql_engine_tests.blood) | Create `schema_migrations` if absent, select versions and checksums in ascending version order, insert version, name and checksum in the migration transaction |
 | [Nightwire](workloads.md#nightwire) | Count distinct voters and replies across left joins, group by story fields, order by score descending then ID ascending, page with limit and offset, enforce a unique member and story pair |
 | [Coven](workloads.md#coven) | Update and delete a canonical friendship, join on either member orientation and filter by author or accepted friendship for feed, count and direct reads |

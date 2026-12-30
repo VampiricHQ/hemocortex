@@ -1,6 +1,6 @@
 # Hemocortex 0.0.1 · Experimental preview
 
-[Download](https://github.com/maplepreneur/hemocortex/releases/tag/v0.0.1) · [Try both modes](QUICKSTART.md) · [Manifest](manifest.json) · [SHA-256](SHA256SUMS) · [Support limits](../../spec/support.md)
+[Download](https://github.com/VampiricHQ/hemocortex/releases/tag/v0.0.1) · [Try both modes](QUICKSTART.md) · [Manifest](manifest.json) · [SHA-256](SHA256SUMS) · [Support limits](../../spec/support.md)
 
 Start with the [quickstart](QUICKSTART.md) to verify a download and recover your first transaction without a compiler. The main archive includes a compiled embedded example, loopback server, handoff probe and verifier. The embedded library itself ships as [Blood source](../../engine/). The optional second archive adds the three application binaries, launchers and workflow runner.
 
@@ -23,9 +23,9 @@ The focused tests overlap the full suites. The [initial failed browser run](../.
 
 The [build host](evidence/host.txt) used Blood 0.0.24, store `e480e909`, Linux 7.3.8-4-omarchy, glibc 2.44 and Btrfs. The artifacts require x86-64-v3. A second [Ubuntu 26.04.1 runtime](ubuntu.md) used fresh non-root containers with glibc 2.43, overlayfs and loopback only. It shared the host kernel. The [runtime input digests](evidence/ubuntu-inputs.sha256) identify the libraries and binaries. That replay exercised HTTP without browser automation. Neither environment simulated a physical power cut.
 
-- The main example, engine, server and journey runner came from [387212a](https://github.com/maplepreneur/hemocortex/tree/387212a8cbf6cbb9de03fe8e026c143fd2f4fe69). The release tag adds this evidence and two independent Blood packages, [probe](probe/) and [verify](verify/). Journal format 2 is the default for new files. The wire version is 1.
-- [Adapter v0.0.1](https://github.com/maplepreneur/vamp_hemocortex/tree/80f44d0c6e953e8eaf6f032cc5328f6141d9adb7) locks the embedded library and its client to [860d7cd](https://github.com/maplepreneur/hemocortex/tree/860d7cdb43cec4db24e9a4a384fb1182da647bab). Each app uses those same dependencies and its own vendored Vampiric packages. The manifest's framework field identifies the [CLI base](https://github.com/maplepreneur/vampiric-web/tree/6358b3f12ecaee5fc05bef94d78c4d011d2a7100) for [local generator checks](../../spec/integration.md). No unpublished CLI changes are needed to run the apps.
-- [Nightwire](https://github.com/maplepreneur/nightwire/blob/4c37cba/docs/hemocortex-0.0.1.md), [Coven](https://github.com/maplepreneur/coven/blob/529e43c/docs/hemocortex-0.0.1.md) and [Fangmates](https://github.com/maplepreneur/fangmates/blob/7cd13b6/docs/hemocortex-0.0.1.md) have individual guides. Use the full app revisions in the manifest for exact replay. The guides were added afterwards.
+- The main example, engine, server and journey runner came from [387212a](https://github.com/VampiricHQ/hemocortex/tree/387212a8cbf6cbb9de03fe8e026c143fd2f4fe69). The release tag adds this evidence and two independent Blood packages, [probe](probe/) and [verify](verify/). Journal format 2 is the default for new files. The wire version is 1.
+- [Adapter v0.0.1](https://github.com/VampiricHQ/vamp_hemocortex/tree/80f44d0c6e953e8eaf6f032cc5328f6141d9adb7) locks the embedded library and its client to [860d7cd](https://github.com/VampiricHQ/hemocortex/tree/860d7cdb43cec4db24e9a4a384fb1182da647bab). Each app uses those same dependencies and its own vendored Vampiric packages. The manifest's framework field identifies the [CLI base](https://github.com/VampiricHQ/web/tree/6358b3f12ecaee5fc05bef94d78c4d011d2a7100) for [local generator checks](../../spec/integration.md). No unpublished CLI changes are needed to run the apps.
+- [Nightwire](https://github.com/VampiricHQ/nightwire/blob/4c37cba/docs/hemocortex-0.0.1.md), [Coven](https://github.com/VampiricHQ/coven/blob/529e43c/docs/hemocortex-0.0.1.md) and [Fangmates](https://github.com/VampiricHQ/fangmates/blob/7cd13b6/docs/hemocortex-0.0.1.md) have individual guides. Use the full app revisions in the manifest for exact replay. The guides were added afterwards.
 
 ## Build and verify from source
 
@@ -34,8 +34,8 @@ Use Blood 0.0.24 with native compilation and Git. Start in an empty working dire
 ```sh
 set -eu
 base="$PWD"
-git clone --branch v0.0.1 https://github.com/maplepreneur/hemocortex.git release
-git clone https://github.com/maplepreneur/hemocortex.git source
+git clone --branch v0.0.1 https://github.com/VampiricHQ/hemocortex.git release
+git clone https://github.com/VampiricHQ/hemocortex.git source
 cd source
 git checkout --detach 387212a8cbf6cbb9de03fe8e026c143fd2f4fe69
 mkdir -p tmp/s04-disk "$base/bin"

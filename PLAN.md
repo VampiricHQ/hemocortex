@@ -26,7 +26,7 @@ The [engineering roadmap](ROADMAP.md) breaks the work into seven milestones and 
 
 ### Why this matters for Vampiric
 
-Vampiric’s [worker tests](https://github.com/maplepreneur/vampiric-web/blob/main/roadmap/04-server.md#s03-dispatch-journal-requests-off-the-reactor) already exercise SQLite write contention. Its [cross-process tests](https://github.com/maplepreneur/vampiric-web/blob/main/roadmap/04-server.md#s09-propagate-invalidations-between-processes) use PostgreSQL to share committed changes between two servers.
+Vampiric’s [worker tests](https://github.com/VampiricHQ/web/blob/main/roadmap/04-server.md#s03-dispatch-journal-requests-off-the-reactor) already exercise SQLite write contention. Its [cross-process tests](https://github.com/VampiricHQ/web/blob/main/roadmap/04-server.md#s09-propagate-invalidations-between-processes) use PostgreSQL to share committed changes between two servers.
 
 [SQLite in WAL mode](https://sqlite.org/wal.html) permits one writer at a time. [DuckDB’s embedded engine](https://www.duckdb.org/docs/2.0/connect/concurrency) shows that multiple writers can work inside a single process. [PostgreSQL’s server model](https://www.postgresql.org/docs/current/tutorial-arch.html) addresses a separate need by letting clients on different hosts share one database.
 
@@ -55,13 +55,13 @@ Make the commit record and all preceding transaction records durable before repo
 
 Blood 0.0.24 provides `std.sys.Fs` locking, positional I/O, `std.os.SyncMode.Stable` and directory sync. Test abrupt process exits and simulate loss of unsynced writes, partial writes, failed syncs and disk exhaustion. Document the tested filesystems and assumptions about storage honoring flushes. Process termination alone cannot establish power-loss safety.
 
-Run Blood’s `std.sim.sim_fs_cut_sweep` through `std.sys.SimFs` to interrupt storage operations at repeatable points. Separately, adapt the [Journal restart tests](https://github.com/maplepreneur/vampiric-web/blob/main/framework/test/journal_smoke_tests.blood) to terminate the embedded app or server at known commit stages. Track successful responses outside the database process so recovery can be checked independently.
+Run Blood’s `std.sim.sim_fs_cut_sweep` through `std.sys.SimFs` to interrupt storage operations at repeatable points. Separately, adapt the [Journal restart tests](https://github.com/VampiricHQ/web/blob/main/framework/test/journal_smoke_tests.blood) to terminate the embedded app or server at known commit stages. Track successful responses outside the database process so recovery can be checked independently.
 
 ## Vampiric compatibility
 
 Blood 0.0.24’s `sql.Db` receives SQL text and bound values. Its dialect choices are SQLite, PostgreSQL, MySQL and DuckDB. The extension needs to support a documented subset of one dialect in either deployment mode.
 
-Vampiric’s existing tests offer three starting points. The [adapter tests](https://github.com/maplepreneur/vampiric-web/blob/main/framework/web/database_tests.blood) check bound values and constraints. The [paging tests](https://github.com/maplepreneur/vampiric-web/blob/main/framework/journal/test/query_tests.blood) check stable ordering. The [transaction tests](https://github.com/maplepreneur/vampiric-web/blob/main/framework/journal/test/transaction_tests.blood) check nested rollback and notifications after commit.
+Vampiric’s existing tests offer three starting points. The [adapter tests](https://github.com/VampiricHQ/web/blob/main/framework/web/database_tests.blood) check bound values and constraints. The [paging tests](https://github.com/VampiricHQ/web/blob/main/framework/journal/test/query_tests.blood) check stable ordering. The [transaction tests](https://github.com/VampiricHQ/web/blob/main/framework/journal/test/transaction_tests.blood) check nested rollback and notifications after commit.
 
 ## Example applications
 
@@ -91,9 +91,9 @@ Link a dedicated Hemocortex page from the homepage and benchmark index. Explain 
 
 ### Proposed verification and publication
 
-Keep the database results separate from the [existing HTTP report](https://github.com/maplepreneur/vampiric.dev/tree/main/benchmarks/http). Start each trial with fresh processes and reset fixtures. Record the actual backend, version and durability settings at startup. Include retries in the time a visitor waits for a completed action. Reopen the database after each write workload and verify the committed results.
+Keep the database results separate from the [existing HTTP report](https://github.com/VampiricHQ/vampiric.dev/tree/main/benchmarks/http). Start each trial with fresh processes and reset fixtures. Record the actual backend, version and durability settings at startup. Include retries in the time a visitor waits for a completed action. Reopen the database after each write workload and verify the committed results.
 
-Adapt the [Blood verifier](https://github.com/maplepreneur/vampiric.dev/blob/main/benchmarks/http/harness/verify.blood) to reconstruct the expected runs and recalculate summaries from raw samples. Have the site build verify the published JSON and CSV against their recorded digests. Generate the charts and homepage figures from the same verified dataset.
+Adapt the [Blood verifier](https://github.com/VampiricHQ/vampiric.dev/blob/main/benchmarks/http/harness/verify.blood) to reconstruct the expected runs and recalculate summaries from raw samples. Have the site build verify the published JSON and CSV against their recorded digests. Generate the charts and homepage figures from the same verified dataset.
 
 ### Benchmark resource profiles
 
@@ -109,17 +109,17 @@ Three apps, six database configurations and three profiles give 54 combinations 
 
 ### Connector work
 
-Vampiric’s [database test matrix](https://github.com/maplepreneur/vampiric-web/blob/main/roadmap/05-data.md#d03-run-one-model-suite-on-sqlite-and-postgresql) covers SQLite and PostgreSQL. [vamp_mysql](https://github.com/maplepreneur/vamp_mysql) implements Blood’s SQL interface and needs MySQL-specific migrations.
+Vampiric’s [database test matrix](https://github.com/VampiricHQ/web/blob/main/roadmap/05-data.md#d03-run-one-model-suite-on-sqlite-and-postgresql) covers SQLite and PostgreSQL. [vamp_mysql](https://github.com/VampiricHQ/vamp_mysql) implements Blood’s SQL interface and needs MySQL-specific migrations.
 
-[vamp_mongodb](https://github.com/maplepreneur/vamp_mongodb) currently works by exact document ID and opens a client per operation. Give the MongoDB implementation reusable connections, indexed queries and atomic updates suited to the workflows. Test the same application behavior with native document models. Do not time a simplified key lookup as a substitute for a full feed or match transaction.
+[vamp_mongodb](https://github.com/VampiricHQ/vamp_mongodb) currently works by exact document ID and opens a client per operation. Give the MongoDB implementation reusable connections, indexed queries and atomic updates suited to the workflows. Test the same application behavior with native document models. Do not time a simplified key lookup as a substitute for a full feed or match transaction.
 
 ## Proposed developer experience
 
-Start from a generated Vampiric app. Today the [app entry point](https://github.com/maplepreneur/vampiric-web/blob/main/framework/vamp/templates/app/main.blood.in), [workers](https://github.com/maplepreneur/vampiric-web/blob/main/framework/vamp/templates/app/config/workers.blood.in) and [migration commands](https://github.com/maplepreneur/vampiric-web/blob/main/framework/vamp/templates/app/db/migrations.blood.in) open SQLite directly. Make all three honor the selected provider. Verify that a request through a second worker can read the data prepared by the CLI. The proposed `vamp add hemocortex` command does not exist yet.
+Start from a generated Vampiric app. Today the [app entry point](https://github.com/VampiricHQ/web/blob/main/framework/vamp/templates/app/main.blood.in), [workers](https://github.com/VampiricHQ/web/blob/main/framework/vamp/templates/app/config/workers.blood.in) and [migration commands](https://github.com/VampiricHQ/web/blob/main/framework/vamp/templates/app/db/migrations.blood.in) open SQLite directly. Make all three honor the selected provider. Verify that a request through a second worker can read the data prepared by the CLI. The proposed `vamp add hemocortex` command does not exist yet.
 
 Provide a tested path from a fresh Vampiric app to a working example with sample data. Each tutorial should reproduce the same actions available in the live demo.
 
-The [extension catalog](https://github.com/maplepreneur/vampiric.dev/blob/main/site/ecosystem/README.md) expects a tagged public repository named `vamp_hemocortex`. A separate extension release would let the site generate an installation guide.
+The [extension catalog](https://github.com/VampiricHQ/vampiric.dev/blob/main/site/ecosystem/README.md) expects a tagged public repository named `vamp_hemocortex`. A separate extension release would let the site generate an installation guide.
 
 ## Live demonstrations
 
@@ -127,7 +127,7 @@ Visitors can launch any of the three apps from the Vampiric website, try a compl
 
 ### Proposed hosting
 
-The [framework site](https://github.com/maplepreneur/vampiric.dev/blob/main/site/README.md) serves static files. Link its example pages to separately hosted [Vampiric releases](https://github.com/maplepreneur/vampiric-web/blob/main/framework/vamp/README.md#package-a-native-release) behind an HTTPS proxy. Keep database listeners private. Check readiness and run a full visitor workflow before advertising each demo as live.
+The [framework site](https://github.com/VampiricHQ/vampiric.dev/blob/main/site/README.md) serves static files. Link its example pages to separately hosted [Vampiric releases](https://github.com/VampiricHQ/web/blob/main/framework/vamp/README.md#package-a-native-release) behind an HTTPS proxy. Keep database listeners private. Check readiness and run a full visitor workflow before advertising each demo as live.
 
 ### Visitor experience
 
@@ -137,13 +137,13 @@ The [framework site](https://github.com/maplepreneur/vampiric.dev/blob/main/site
 
 ### Proposed checks before public access
 
-Use the same [visibility rule](https://github.com/maplepreneur/vampiric-web/blob/main/roadmap/CONVENTIONS.md) for feeds, direct links and live updates. Give shared visitors distinct identities, provide reporting and moderation controls, cap storage and request volume, and show when the shared data will reset. A visitor can reset only their own private sandbox.
+Use the same [visibility rule](https://github.com/VampiricHQ/web/blob/main/roadmap/CONVENTIONS.md) for feeds, direct links and live updates. Give shared visitors distinct identities, provide reporting and moderation controls, cap storage and request volume, and show when the shared data will reset. A visitor can reset only their own private sandbox.
 
-Vampiric’s [current event streams](https://github.com/maplepreneur/vampiric-web/blob/main/framework/server/streams.blood) publish refresh notices on public topics. Have the server select a separate audience for each sandbox and the shared playground. Send a refresh notice only after commit, then recheck access when fetching the updated page. End the previous subscription when a visitor changes modes or resets.
+Vampiric’s [current event streams](https://github.com/VampiricHQ/web/blob/main/framework/server/streams.blood) publish refresh notices on public topics. Have the server select a separate audience for each sandbox and the shared playground. Send a refresh notice only after commit, then recheck access when fetching the updated page. End the previous subscription when a visitor changes modes or resets.
 
-Extend the [two-reader test](https://github.com/maplepreneur/vampiric-web/blob/main/framework/test/browser/live_posts_tests.blood) using Nightwire. A private vote must send no notification and change no data for the other visitor. After both opt in, a shared vote must count once, including when one visitor disconnects and catches up on reconnect. Verify that leaving stops shared notifications and that a private reset preserves the shared score and the other visitor’s data.
+Extend the [two-reader test](https://github.com/VampiricHQ/web/blob/main/framework/test/browser/live_posts_tests.blood) using Nightwire. A private vote must send no notification and change no data for the other visitor. After both opt in, a shared vote must count once, including when one visitor disconnects and catches up on reconnect. Verify that leaving stops shared notifications and that a private reset preserves the shared score and the other visitor’s data.
 
-The existing [browser checks](https://github.com/maplepreneur/vampiric-web/blob/main/framework/test/browser/README.md) verify automatic refresh in a dedicated WebKitGTK host. Verify automatic updates and reconnects in ordinary desktop and mobile browsers before advertising live interaction. Keep manual refresh available.
+The existing [browser checks](https://github.com/VampiricHQ/web/blob/main/framework/test/browser/README.md) verify automatic refresh in a dedicated WebKitGTK host. Verify automatic updates and reconnects in ordinary desktop and mobile browsers before advertising live interaction. Keep manual refresh available.
 
 ## Proposed first public milestone
 

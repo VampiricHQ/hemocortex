@@ -11,9 +11,9 @@ A Blood client waited for one operation at a time. **Shorter bars are faster.** 
 | Hemocortex embedded | 1.615 → 0.999 ms | 2.266 → 1.559 ms | 1.62× |
 | Hemocortex server | 1.929 → 1.108 ms | 3.346 → 2.255 ms | 1.74× |
 
-[Engine 860d7cd](https://github.com/maplepreneur/hemocortex/tree/860d7cdb43cec4db24e9a4a384fb1182da647bab) runs the same SQL and commits each update separately. New databases sync the journal, rename a pre-synced marker and sync its directory before replying. Both modes also use the unique index to prepare just the replacement row for eligible updates. The [four-build experiment](../commits/) separates these changes. Existing v1 databases retain their three syncs and gain the SQL change. See [file compatibility](../../spec/format.md) and [recovery tests](../../spec/crash-evidence.md).
+[Engine 860d7cd](https://github.com/VampiricHQ/hemocortex/tree/860d7cdb43cec4db24e9a4a384fb1182da647bab) runs the same SQL and commits each update separately. New databases sync the journal, rename a pre-synced marker and sync its directory before replying. Both modes also use the unique index to prepare just the replacement row for eligible updates. The [four-build experiment](../commits/) separates these changes. Existing v1 databases retain their three syncs and gain the SQL change. See [file compatibility](../../spec/format.md) and [recovery tests](../../spec/crash-evidence.md).
 
-The [previous engine fe67d89](https://github.com/maplepreneur/hemocortex/tree/fe67d896f6329e5911885aa32f963a9dbc2be930) ran in the same rotation. These commits needed less time at both p50 and p95. Some round distributions overlapped. Read medians moved in both directions. For example the embedded lookup took 0.210 µs on the previous build and 0.230 µs on this one. [Compare every operation](durable/summary.csv).
+The [previous engine fe67d89](https://github.com/VampiricHQ/hemocortex/tree/fe67d896f6329e5911885aa32f963a9dbc2be930) ran in the same rotation. These commits needed less time at both p50 and p95. Some round distributions overlapped. Read medians moved in both directions. For example the embedded lookup took 0.210 µs on the previous build and 0.230 µs on this one. [Compare every operation](durable/summary.csv).
 
 ## Comparing Embedded Databases
 
@@ -72,7 +72,7 @@ On December 29, 2026 the shared host ran Linux 7.3.8-4-omarchy x86-64, AMD Ryzen
 
 ## Repeat the experiment
 
-Build the driver here with the SQLite 3, MariaDB Connector/C and MongoDB C Driver 2 development libraries and runtime libraries available. For the control build, use the server at fe67d896f6329e5911885aa32f963a9dbc2be930 and the client from [the previous comparison](https://github.com/maplepreneur/hemocortex/tree/e90aa0287241088531ff8733f22b52781b2d0cef/bench/preview). The trace and SQL calls are identical.
+Build the driver here with the SQLite 3, MariaDB Connector/C and MongoDB C Driver 2 development libraries and runtime libraries available. For the control build, use the server at fe67d896f6329e5911885aa32f963a9dbc2be930 and the client from [the previous comparison](https://github.com/VampiricHQ/hemocortex/tree/e90aa0287241088531ff8733f22b52781b2d0cef/bench/preview). The trace and SQL calls are identical.
 
 ```sh
 mkdir -p tmp
@@ -100,4 +100,4 @@ Start with embedded, server, sqlite, postgres, mysql, mongo, surreal, old-embedd
 
 ## Earlier observations
 
-The [initial comparison](INITIAL.md) used five rounds and the earlier engine. The [intermediate eight-round check](direct/summary.csv) included MySQL, ran the servers on CPU 0 and observed much larger variation, especially on MongoDB. Its embedded hit ratio against SQLite was 3.70×. The [first nine-round run](https://github.com/maplepreneur/hemocortex/tree/e90aa0287241088531ff8733f22b52781b2d0cef/bench/preview) compared a bounded query-plan cache against the original scan path and reported 1.97× against SQLite. Its [samples](comparison/) are preserved. This write-focused rerun observed 2.70×. These are separate runs. All prior samples remain available. Replay the intermediate check with `(cd report && blood run report.main -- ../direct ../tmp --direct)`.
+The [initial comparison](INITIAL.md) used five rounds and the earlier engine. The [intermediate eight-round check](direct/summary.csv) included MySQL, ran the servers on CPU 0 and observed much larger variation, especially on MongoDB. Its embedded hit ratio against SQLite was 3.70×. The [first nine-round run](https://github.com/VampiricHQ/hemocortex/tree/e90aa0287241088531ff8733f22b52781b2d0cef/bench/preview) compared a bounded query-plan cache against the original scan path and reported 1.97× against SQLite. Its [samples](comparison/) are preserved. This write-focused rerun observed 2.70×. These are separate runs. All prior samples remain available. Replay the intermediate check with `(cd report && blood run report.main -- ../direct ../tmp --direct)`.
