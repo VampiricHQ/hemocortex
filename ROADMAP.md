@@ -4,7 +4,7 @@
 
 Build one relational engine from scratch in Blood. The first public prototype must support both a library embedded in a Vampiric app and a standalone database server. Both must recover committed data after a crash. The first test of that promise is a pair of likes that creates exactly one match.
 
-**[0.0.1 experimental preview](https://github.com/VampiricHQ/hemocortex/releases/tag/v0.0.1) is available.** [Try the two builds](releases/0.0.1/QUICKSTART.md) and read the [support limits](spec/support.md). The 49 cards specify the release criteria. See [verified work](#verified-work) for the subset with evidence. The [single-client comparison](bench/preview/README.md) is exploratory. The application study has no scores yet.
+**[0.0.1 experimental preview](https://github.com/VampiricHQ/hemocortex/releases/tag/v0.0.1) is available.** [Try the two builds](releases/0.0.1/QUICKSTART.md) and read the [support limits](spec/support.md). The first 49 cards cover the original release and adoption plan. See [verified work](#verified-work) for the subset with evidence. The [single-client comparison](bench/preview/README.md) is exploratory. The application study has no scores yet.
 
 ## What to prove first
 
@@ -25,6 +25,7 @@ Each row identifies an outcome to review. Use the individual task’s **Requires
 | 5. Run the examples locally | [D01–D06](roadmap/06-live-demos.md), [R02](roadmap/08-releases.md#r02-prove-restore-capacity-and-upgrade-behavior) | A visitor can switch between a private sandbox and shared play, reconnect and reset without affecting someone else’s private state. Restore and rollback have been rehearsed. |
 | 6. Publish the comparison | [B01–B06](roadmap/07-benchmarks.md) | Readers can trace vampiric.dev’s charts to verified public measurements for 54 app, database and hardware combinations, including failed attempts. |
 | 7. Decide on adoption | [R03–R04](roadmap/08-releases.md#r03-improve-measured-bottlenecks-without-weakening-guarantees) | A reviewer can reproduce every comparison with SQLite and PostgreSQL and identify exactly which criteria passed or failed. |
+| 8. Run Studio locally and online | [H01–H06](roadmap/09-studio.md) | Edit records in the running app, promote schema changes to an isolated hosted project and recover a previous commit. |
 
 ## Work that can proceed in parallel
 
@@ -52,7 +53,7 @@ Each task names files relative to its repository. Use the existing [MySQL extens
 
 ## How to run the plan
 
-The eight numbered Markdown chapters are the task source. Read a card, verify its prerequisites, reproduce the missing behavior, implement the smallest change and run the named checks. A handoff should include the task ID, affected repositories, exact revisions, command output, observed results and any unresolved limitations.
+The nine numbered Markdown chapters are the task source. Read a card, verify its prerequisites, reproduce the missing behavior, implement the smallest change and run the named checks. A handoff should include the task ID, affected repositories, exact revisions, command output, observed results and any unresolved limitations.
 
 With a sibling `vampiric-web` checkout, the following **read-only roadmap commands work today** from the Hemocortex root. The helper’s single-task prompt is specific to Vampiric Web. Read the linked Hemocortex chapter for the actual task instructions.
 

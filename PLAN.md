@@ -2,7 +2,7 @@
 
 Build a relational database from the ground up in Blood for applications with limited CPU and memory. Hemocortex must outperform both SQLite and PostgreSQL across all three example apps before it can become Vampiric’s default.
 
-The [engineering roadmap](ROADMAP.md) breaks the work into seven milestones and 49 tasks. The [first seven tasks on the path to N02](ROADMAP.md#what-to-prove-first) test whether the same small transaction can survive a restart across both builds. The later [adoption review](roadmap/08-releases.md#r04-decide-whether-new-vampiric-apps-should-default-to-hemocortex) uses separate evidence from the three apps.
+The [engineering roadmap](ROADMAP.md) breaks the work into eight milestones and 55 tasks. The [first seven tasks on the path to N02](ROADMAP.md#what-to-prove-first) test whether the same small transaction can survive a restart across both builds. The later [adoption review](roadmap/08-releases.md#r04-decide-whether-new-vampiric-apps-should-default-to-hemocortex) uses separate evidence from the three apps.
 
 ## In scope
 
