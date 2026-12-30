@@ -14,6 +14,8 @@ priv struct Working {
     snapshot: Catalog
     journal: std.bytes.Bytes
     saves: Vec<Save> = []
+    partial: bool = false
+    edits: Vec<TableEdit> = []
 }
 
 // Readers of the current sequence use visible directly. A committing
@@ -82,11 +84,12 @@ priv fn reserve_tx(mut db: Database, mode: sql.TxMode) -> u64 fails { sql.Error 
     id
 }
 
-priv fn start_tx(mut db: Database, mode: sql.TxMode) -> u64 fails { sql.Error } {
+priv fn start_tx(mut db: Database, mode: sql.TxMode, explicit: bool = false) -> u64 fails { sql.Error } {
     let id = reserve_tx(mut db, mode)?
-    let snapshot = if mode == .ReadOnly { empty_catalog() } else { db.visible.clone() }
+    let partial = explicit && mode == .Immediate
+    let snapshot = if mode == .ReadOnly || partial { empty_catalog() } else { db.visible.clone() }
     db.active.push(Working { id, owner: std.tasks.job_id(), mode,
-        base: db.position.sequence, snapshot, journal: std.bytes.Bytes.new() })
+        base: db.position.sequence, snapshot, partial, journal: std.bytes.Bytes.new() })
     id
 }
 
@@ -162,10 +165,16 @@ priv fn finish_tx(fd: std.os.Fd, mut db: Database, id: u64, commit: bool)
     for other in db.active {
         if other.id != id && other.mode == .Immediate { fail .Busy }
     }
+    // A reader can start after the writer. Prepare its complete immutable
+    // predecessor before crossing the durable publication boundary.
+    if db.active[i].partial && pinned(db, db.position.sequence) {
+        materialize_writer(mut db.active[i], db.visible)
+    }
     db.position = persist_tx(fd, db.path, db.position, db.active[i].journal.view_of(), mut db.poisoned)?
     let done = db.active.swap_remove(i) ?? fail .Internal
     db.plans.truncate(0)
-    publish_catalog(mut db, done.base, move done.snapshot)
+    if done.partial { exchange_edits(mut db.visible, mut done.edits) }
+    else { publish_catalog(mut db, done.base, move done.snapshot) }
 }
 
 priv fn stage(mut tx: Working, kind: sql.BatchKind, s: str, params: [sql.Val], move tree: HcStatement, discard_on_error: bool)
@@ -203,6 +212,9 @@ priv fn run_statement(fd: std.os.Fd, mut db: Database, scope: sql.TxScope, kind:
         if db.active[i].mode == .ReadOnly {
             if kind != .Query { fail .Usage }
             return read_pinned(db, db.active[i].base, move tree)?
+        }
+        if db.active[i].partial {
+            return stage_writer(mut db.active[i], mut db.visible, kind, s, params, move tree)?
         }
         return stage(mut db.active[i], kind, s, params, move tree, false)?
     }
@@ -248,6 +260,7 @@ priv fn savepoint(mut db: Database, id: u64, op: sql.SavepointOp, seq: u64) fail
     let count = db.active[i].saves.len()
     if op is .Save {
         if count >= 16 { fail .Usage }
+        if db.active[i].partial { materialize_writer(mut db.active[i], db.visible) }
         let item = Save { token: seq, snapshot: db.active[i].snapshot.clone(), bytes: db.active[i].journal.len() }
         db.active[i].saves.push(move item)
         return

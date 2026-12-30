@@ -1,0 +1,62 @@
+namespace hemocortex
+
+// An immediate writer excludes publication by any other transaction.
+// While it holds that reservation the committed catalog is its stable base.
+// Only modified tables need private storage between statements.
+priv struct TableEdit {
+    slot: u64
+    table: HcTable
+}
+
+priv fn exchange_edits(mut catalog: Catalog, mut edits: Vec<TableEdit>) {
+    for edit in mut edits {
+        std.mem.swap(mut catalog.tables[edit.slot], mut edit.table)
+    }
+}
+
+// Schema changes, cascades, savepoints and old readers need a complete
+// catalog. Transfer owned tables instead of making a second copy of them.
+priv fn materialize_writer(mut tx: Working, visible: Catalog) {
+    let snapshot = empty_catalog()
+    snapshot.indexes = visible.indexes.clone()
+    for slot in 0u64..visible.tables.len() {
+        if tx.edits.any(|edit: TableEdit| edit.slot == slot) {
+            snapshot.tables.push(HcTable { name: "" })
+        } else { snapshot.tables.push(visible.tables[slot].clone()) }
+    }
+    exchange_edits(mut snapshot, mut tx.edits)
+    tx.edits.truncate(0)
+    tx.snapshot = move snapshot
+    tx.partial = false
+}
+
+priv fn stage_writer(mut tx: Working, mut visible: Catalog, kind: sql.BatchKind,
+    statement: str, params: [sql.Val], move tree: HcStatement) -> sql.BatchOut fails { sql.Error } {
+    let target: Option<u64> = match tree {
+        .Select(_) => Option<u64>.None,
+        .Insert(insert) => .Some(hc_table(visible, insert.name)?),
+        .Update(update) => .Some(hc_table(visible, update.name)?),
+        _ => {
+            materialize_writer(mut tx, visible)
+            return stage(mut tx, kind, statement, params, move tree, false)?
+        },
+    }
+    let before = tx.edits.len()
+    if target is .Some(slot) && !tx.edits.any(|edit: TableEdit| edit.slot == slot) {
+        tx.edits.push(TableEdit { slot, table: visible.tables[slot].clone() })
+    }
+    // The first statement on a table can discard its entire edit on error.
+    // Later statements must preserve preceding writes to that table.
+    errdefer { tx.edits.truncate(before) }
+    // The database mutex spans this scope. No provider or user callback
+    // runs during evaluation. Restore committed state before unlocking,
+    // including on bind, constraint, expression or journal size errors.
+    exchange_edits(mut visible, mut tx.edits)
+    std.mem.swap(mut tx.snapshot, mut visible)
+    defer {
+        std.mem.swap(mut tx.snapshot, mut visible)
+        exchange_edits(mut visible, mut tx.edits)
+    }
+    let fresh = before < tx.edits.len()
+    stage(mut tx, kind, statement, params, move tree, fresh)?
+}

@@ -1,0 +1,118 @@
+namespace hemocortex
+
+// Count private tables while no statement holds the mutex. Return a
+// sentinel for an accidentally materialized or missing transaction.
+priv fn writer_tables(store: Store, id: u64) -> u64 {
+    std.sync.Mutex.with<Database, u64>(store.state, |mut db: Database| -> u64 {
+        for tx in db.active {
+            if tx.id != id { continue }
+            if !tx.partial || !tx.snapshot.tables.is_empty() { return 99 }
+            return tx.edits.len()
+        }
+        100
+    })
+}
+
+priv fn writer_count(store: Store, scope: sql.TxScope, table: str)
+    -> i64 needs { std.sys.Fs } fails { sql.Error } {
+    let .Rows { rows } = store.run(scope, .Query, "SELECT COUNT(*) FROM $table", [])? else { fail .Internal }
+    let .Int(n) = rows.items[0].vals[0] else { fail .Internal }
+    n
+}
+
+priv fn writer_seed(store: Store) needs { std.sys.Fs } fails { sql.Error } {
+    store.exec_script("CREATE TABLE boards(id INT PRIMARY KEY);
+        CREATE TABLE posts(id INT PRIMARY KEY, board INT REFERENCES boards(id) ON DELETE CASCADE);
+        CREATE TABLE archive(id INT PRIMARY KEY, label TEXT UNIQUE);
+        INSERT INTO boards VALUES (1);
+        INSERT INTO posts VALUES (1,1);
+        INSERT INTO archive VALUES (7,'unchanged')")?
+}
+
+test "an immediate writer owns only edited tables and restores committed state on all exits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let file = tmp.join("sparse.hcx")?
+        {
+            let db = Store.open(file)?
+            defer Store.close(move db)
+            writer_seed(db)?
+            let id = db.begin(.Immediate)?
+            let scope = sql.TxScope.In(id)
+            assert writer_count(db, scope, "archive")? == 1 && writer_tables(db, id) == 0
+            assert (try db.run(scope, .Exec, "INSERT INTO boards VALUES (2),(1)", [])) is .Err(.UniqueViolation)
+            assert writer_count(db, .Auto, "boards")? == 1 && writer_tables(db, id) == 0
+            let _ = db.run(scope, .Exec, "INSERT INTO boards VALUES (2)", [])?
+            assert writer_count(db, scope, "boards")? == 2 && writer_tables(db, id) == 1
+            assert (try db.run(scope, .Exec, "UPDATE posts SET board=8", [])) is .Err(.ForeignKeyViolation)
+            assert writer_count(db, .Auto, "boards")? == 1 && writer_tables(db, id) == 1
+            let _ = db.run(scope, .Exec, "INSERT INTO posts VALUES (2,2)", [])?
+            assert (try db.run(scope, .Exec, "UPDATE boards SET id=3 WHERE id=2", [])) is .Err(.ForeignKeyViolation)
+            assert (try db.run(scope, .Query, "SELECT 1/(id-2) FROM posts", [])) is .Err(.Constraint)
+            assert writer_count(db, scope, "posts")? == 2 && writer_count(db, .Auto, "posts")? == 1
+            assert writer_count(db, .Auto, "boards")? == 1 && writer_tables(db, id) == 2
+            assert (try db.begin(.Immediate)) is .Err(.Busy)
+            assert (try db.exec_script("INSERT INTO boards VALUES (8)")) is .Err(.Busy)
+            db.commit(id)?
+            assert writer_count(db, .Auto, "boards")? == 2 && writer_count(db, .Auto, "posts")? == 2
+        }
+        let db = Store.open(file)?
+        defer Store.close(move db)
+        assert writer_count(db, .Auto, "boards")? == 2 && writer_count(db, .Auto, "posts")? == 2
+        assert writer_count(db, .Auto, "archive")? == 1
+    }
+}
+
+test "a reader arriving after a partial write retains the previous catalog and deferred conflicts stay isolated" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let db = Store.open("pinned.hcx")?
+        defer Store.close(move db)
+        writer_seed(db)?
+        let id = db.begin(.Immediate)?
+        let _ = db.run(.In(id), .Exec, "INSERT INTO boards VALUES (2)", [])?
+        let old = db.begin(.ReadOnly)?
+        let other = db.begin(.Deferred)?
+        let _ = db.run(.In(other), .Exec, "INSERT INTO boards VALUES (8)", [])?
+        assert (try db.commit(other)) is .Err(.Busy)
+        assert writer_tables(db, id) == 1
+        db.commit(id)?
+        assert (try db.commit(other)) is .Err(.Busy)
+        db.rollback(other)?
+        assert writer_count(db, .In(old), "boards")? == 1 && writer_count(db, .Auto, "boards")? == 2
+        assert writer_count(db, .In(old), "archive")? == 1 && retained_count(db) == 1
+        db.commit(old)?
+        assert retained_count(db) == 0
+    }
+}
+
+test "savepoints, cascading deletes and schema changes preserve prior edits and rollback boundaries" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let db = Store.open("fallback.hcx")?
+        defer Store.close(move db)
+        writer_seed(db)?
+        for op in ["save", "cascade", "alter"] {
+            let id = db.begin(.Immediate)?
+            let scope = sql.TxScope.In(id)
+            let _ = db.run(scope, .Exec, "INSERT INTO boards VALUES (2)", [])?
+            let _ = db.run(scope, .Exec, "INSERT INTO posts VALUES (2,2)", [])?
+            assert writer_tables(db, id) == 2
+            if op == "save" {
+                db.save(id, .Save, 1)?
+                let _ = db.run(scope, .Exec, "INSERT INTO boards VALUES (3)", [])?
+                db.save(id, .Rollback, 1)?
+                db.save(id, .Release, 1)?
+            } else if op == "cascade" {
+                let _ = db.run(scope, .Exec, "DELETE FROM boards WHERE id=2", [])?
+                assert writer_count(db, scope, "posts")? == 1
+            } else {
+                let _ = db.run(scope, .Exec, "ALTER TABLE boards ADD COLUMN title TEXT", [])?
+            }
+            let expected = if op == "cascade" { 1i64 } else { 2i64 }
+            assert writer_tables(db, id) == 99
+            assert writer_count(db, scope, "boards")? == expected && writer_count(db, scope, "posts")? == expected
+            db.rollback(id)?
+            assert writer_count(db, .Auto, "boards")? == 1 && writer_count(db, .Auto, "posts")? == 1
+        }
+    }
+}

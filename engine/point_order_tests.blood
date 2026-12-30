@@ -1,0 +1,110 @@
+namespace hemocortex
+
+priv fn point_order_fixture() -> Catalog fails { sql.Error } {
+    let db = empty_catalog()
+    for s in [
+        "CREATE TABLE scores(space INT,id INT,points INT,prior INT,title TEXT,
+            PRIMARY KEY(space,id))",
+        "CREATE INDEX ranking ON scores(space,points,id)",
+        "CREATE INDEX tied ON scores(points)",
+        "CREATE INDEX history ON scores(prior,points)",
+        "CREATE INDEX titles ON scores(title)",
+        "INSERT INTO scores VALUES (1,7,2,1,'A'),(1,2,NULL,1,'B'),(2,1,2,1,'C'),
+            (1,4,3,2,'D'),(1,1,NULL,3,'E'),(1,5,2,1,'F'),(1,3,4,NULL,'G')",
+    ] { let _ = hc_test_exec(mut db, s, [])? }
+    move db
+}
+
+priv fn point_order_plan(db: Catalog, s: str) -> bool fails { sql.Error } {
+    let .Update(tree) = hc_parse(.Exec, s, [])? else { fail .Internal }
+    let bound = hc_bind_change(db, move tree)?
+    let t = db.tables[bound.id]
+    can_move_point(update_targets(t, bound.updates), update_candidates(t, bound.predicate)?)
+}
+
+test "point orders preserve ordinal ties and NULLs in both directions across several indexes" {
+    let db = point_order_fixture()?
+    let scan = db.clone()
+    let set = "UPDATE scores SET points=?,prior=points WHERE space=1 AND id=?"
+    let out = "RETURNING id,points,prior"
+    for (id, score) in [
+        (4i64, sql.Val.Int(2)), (7, .Null), (2, .Int(4)), (5, .Int(std.i64.MIN)),
+        (5, .Int(std.i64.MAX)), (5, .Null), (3, .Int(2)), (1, .Int(2)), (4, .Int(2)),
+        (7, .Int(2)), (4, .Null), (99, .Int(1)),
+    ] {
+        let args: Vec<sql.Val> = [score.clone(), .Int(id)]
+        let fast = hc_test_return(mut db, "$set $out", args)?
+        let slow = hc_test_return(mut scan, "$set OR FALSE $out", args)?
+        assert fast == slow
+        same_updated_table(db.tables[0], scan.tables[0])
+    }
+}
+
+test "point orders require a single unique probe with fixed width non-key assignments" {
+    let db = point_order_fixture()?
+    let point = "UPDATE scores SET points=points+1 WHERE space=1 AND id=7"
+    assert point_order_plan(db, point)?
+    assert !point_order_plan(db, "$point OR FALSE")?
+    for s in [
+        "UPDATE scores SET points=5 WHERE space=1",
+        "UPDATE scores SET points=5 WHERE space=1 AND id=99",
+        "UPDATE scores SET points=6,id=8 WHERE space=1 AND id=7",
+        "UPDATE scores SET points=7,title='a wider title' WHERE space=1 AND id=7",
+    ] {
+        assert !point_order_plan(db, s)?
+        let scan = db.clone()
+        assert hc_test_exec(mut db, s, [])? == hc_test_exec(mut scan, "$s OR FALSE", [])?
+        same_updated_table(db.tables[0], scan.tables[0])
+    }
+    let _ = hc_test_exec(mut db, "CREATE TABLE links(id INT PRIMARY KEY,
+        parent INT REFERENCES links(id),revision SERIAL,score INT)", [])?
+    let _ = hc_test_exec(mut db, "CREATE INDEX by_score ON links(score)", [])?
+    let _ = hc_test_exec(mut db, "INSERT INTO links(id,score) VALUES(1,2),(2,3)", [])?
+    for edit in ["parent=1", "revision=DEFAULT"] {
+        assert !point_order_plan(db, "UPDATE links SET score=1,$edit WHERE id=2")?
+    }
+}
+
+test "point orders keep the autocommit snapshot private until installation" {
+    let db = point_order_fixture()?
+    let scan = db.clone()
+    let update = "UPDATE scores SET points=9 WHERE space=1 AND id=2"
+    let edit = planned_edit(db, update, [])?
+    assert edit is .Snapshot(_)
+    same_updated_table(db.tables[0], scan.tables[0])
+    let _ = hc_test_exec(mut scan, "$update OR FALSE", [])?
+    install_update(mut db, move edit)
+    same_updated_table(db.tables[0], scan.tables[0])
+}
+
+test "point orders survive rejected changes, savepoint rollback and durable replay" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("rank.hcx")?
+        let top = "SELECT id FROM stories WHERE space=1 ORDER BY points DESC,id ASC LIMIT 1"
+        let vote = "UPDATE stories SET points=points+1 WHERE space=1 AND id=3"
+        let winner = sql.BatchOut.Rows { rows: .{ columns: ["id"], items: [.{ vals: [.Int(3)] }] } }
+        provide { Open(path) } {
+            sql.exec_script("CREATE TABLE stories(space INT NOT NULL,id INT NOT NULL,
+                points INT NOT NULL CHECK(points>=0),PRIMARY KEY(space,id));
+                CREATE INDEX trial_rank ON stories(space,points,id);
+                INSERT INTO stories VALUES(1,4,2),(1,3,1),(1,2,1)")?
+            let tx = sql.Db.begin(.Immediate)?
+            let _ = sql.Db.run(.In(tx), .Exec, vote, [], 0)?
+            assert (try sql.Db.run(.In(tx), .Returning, "$vote RETURNING 1/(points-3)", [], 0)) is .Err(.Constraint)
+            let bad = "UPDATE stories SET points=-1 WHERE space=1 AND id=3"
+            assert (try sql.Db.run(.In(tx), .Exec, bad, [], 0)) is .Err(.Constraint)
+            sql.Db.run_savepoint(tx, .Save, 1)?
+            let _ = sql.Db.run(.In(tx), .Exec, "UPDATE stories SET points=0 WHERE space=1 AND id=3", [], 0)?
+            sql.Db.run_savepoint(tx, .Rollback, 1)?
+            assert sql.Db.run(.In(tx), .Query, top, [], 0)? == winner
+            assert sql.Db.run(.Auto, .Query, top, [], 0)? != winner
+            sql.Db.commit(tx)?
+        }
+        provide { Open(path) } {
+            assert sql.Db.run(.Auto, .Query, top, [], 0)? == winner
+            assert sql"SELECT points FROM stories WHERE space=1 AND id=3".scalar<i64>()? == 2
+        }
+    }
+}

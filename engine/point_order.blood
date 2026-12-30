@@ -1,0 +1,54 @@
+namespace hemocortex
+
+// update_candidates proves a complete unique lookup. Fixed-width edits
+// preserve max_row_bytes, including transitions between a scalar and NULL.
+priv fn can_move_point(targets: UpdateTargets, candidates: Option<Vec<u64>>) -> bool {
+    targets.indexed && !targets.unique_key && !targets.local_key && !targets.identity &&
+        !targets.variable && candidates is .Some(hits) && hits.len() == 1
+}
+
+// Match hc_sort_ordinals exactly. A key-only bound could move a tied
+// row past a different ordinal, including within a group of NULLs.
+priv fn point_position(rows: [sql.Record], order: HcOrder, key: sql.Record, ordinal: u64)
+    -> u64 fails { sql.Error } {
+    let low = 0u64
+    let high = order.rows.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let at = order.rows[mid]
+        let cmp = hc_key_cmp(rows[at], key, order.slots)?
+        if cmp == .Less || (cmp == .Equal && at < ordinal) { low = mid + 1 }
+        else { high = mid }
+    }
+    low
+}
+
+@derive(Copy)
+priv struct PointMove { order: u64, source: u64, dest: u64 }
+
+// Compute all fallible comparisons against the original row and orders.
+// Each affected order then needs at most one overlapping ordinal copy.
+priv fn move_point_orders(mut t: HcTable, updates: [HcAssignment], ordinal: u64, next: sql.Record)
+    fails { sql.Error } {
+    let moves = Vec.new<PointMove>()
+    for i in 0u64..t.orders.len() {
+        let order = t.orders[i]
+        if !updates.any(|update: HcAssignment| order.slots.contains(update.slot)) { continue }
+        if order.unique || order.rows.len() != t.rows.len() { fail .Internal }
+        let source = point_position(t.rows, order, t.rows[ordinal], ordinal)?
+        if source >= order.rows.len() || order.rows[source] != ordinal { fail .Internal }
+        let pos = point_position(t.rows, order, next, ordinal)?
+        // Both searches used the old vector. Remove the source first.
+        let dest = if pos > source { pos - 1 } else { pos }
+        if source != dest { moves.push(PointMove { order: i, source, dest }) }
+    }
+    for step in moves {
+        let PointMove { order, source, dest } = step
+        if source < dest {
+            t.orders[order].rows.copy_within(source, source + 1, dest - source)
+        } else {
+            t.orders[order].rows.copy_within(dest + 1, dest, source - dest)
+        }
+        t.orders[order].rows[dest] = ordinal
+    }
+}

@@ -43,7 +43,11 @@ Syntax errors carry a zero-based UTF-8 byte offset in the original statement or 
 
 ## Statement rollback inside a transaction
 
-The writer still owns a private snapshot. For an append, the engine records the original row count, identity counters, largest row size and index orders. A failed statement drops the appended rows and restores that state. This covers plain inserts and conflicts that skip a row. An update takes a copy of the affected table because foreign key validation can fail after the changes. Conflict updates, deletes with possible cascades and schema changes retain the full working copy.
+On the logical journal path, an explicit immediate transaction reserves the single writer. The [writer](../engine/writer.blood) uses the committed catalog as a stable base and makes a private copy of each table on its first insert or update. Readers see only committed rows. The writer sees its earlier changes, including when validating a foreign key against another edited table. It restores the base before releasing the mutex after every statement.
+
+An error on the first write to a table discards that private copy. For later appends, the engine restores the row count, identity counters, largest row size and index orders. A subsequent update backs up its target table. Conflicts that rewrite an existing row may require a full statement copy.
+
+Before a savepoint, delete or schema change, the writer constructs a complete snapshot. If readers still hold the old version at commit, the writer prepares a complete new catalog before persistence. Otherwise it exchanges only the edited tables after the commit is durable. Deferred writers keep their original snapshots because another writer can publish before they finish. See the [isolation and reopen tests](../engine/writer_tests.blood).
 
 Only a successful statement adds bytes to the transaction journal. Savepoints and the durable commit protocol are unchanged. The [rollback tests](../engine/statement_undo_tests.blood) check both internal state and what a new connection sees after reopening.
 
@@ -74,7 +78,9 @@ Other implicit conversions and comparisons of unrelated types fail with `.Constr
 
 ## Ordered indexes
 
-Primary keys, unique constraints and declared indexes each maintain a vector of row ordinals sorted by the indexed columns. The engine can seek an equality prefix with two binary searches. It rechecks the predicate on the candidate rows in their original order. Compatible join keys and foreign key checks can use the same lookup. Other expressions use a scan. Updates, deletes and large batches rebuild affected orders. A small append inserts into the existing order. Snapshot rollback restores rows and orders together. Recovery reconstructs the indexes from the logical journal.
+Primary keys, unique constraints and declared indexes each maintain a vector of row ordinals sorted by the indexed columns. The engine can seek an equality prefix with two binary searches. It rechecks the predicate on the candidate rows in their original order. Compatible join keys and foreign key checks can use the same lookup. Other expressions use a scan.
+
+For a single row identified by a unique key, an update to a fixed-width ranking field can [move its ordinal](../engine/point_order.blood) in affected secondary indexes. The engine compares the previous and replacement keys before moving any entries. Equal keys stay in row order. Assignments affecting uniqueness, foreign keys, identity or variable widths use the general path. The [index tests](../engine/point_order_tests.blood) compare these moves against a full rebuild. Snapshot rollback restores rows and orders together. Recovery reconstructs the indexes from the logical journal.
 
 ### Mixed sort directions
 

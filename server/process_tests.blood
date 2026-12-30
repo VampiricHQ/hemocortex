@@ -38,6 +38,78 @@ priv fn verify_other_client(port: u16, owner: u64, before: i64)
     }
 }
 
+// Keep both TCP sessions open. The owner must be able to issue another
+// statement and publish before the contender can acquire the same writer.
+priv fn writer_handoff(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.r#test.Asserts } fails { sql.Error } {
+    let contender = hc_client.Connection.open(port)?
+    defer hc_client.Connection.close(move contender)
+    provide { hc_client.Open(port) } {
+        sql.exec_script("CREATE TABLE handoff (id INTEGER PRIMARY KEY)")?
+        let owner = sql.Db.begin(.Immediate)?
+        assert (try contender.begin(.Immediate)) == .Err(.Busy)
+        let insert = "INSERT INTO handoff VALUES (1)"
+        assert sql.Db.run(.In(owner), .Exec, insert, [], 0)? == (.Exec { changes: 1 })
+        assert (try contender.begin(.Immediate)) == .Err(.Busy)
+        let query = "SELECT id FROM handoff"
+        assert contender.run(.Auto, .Query, query, [])? == (.Rows { rows: .{ columns: ["id"], items: [] } })
+        sql.Db.commit(owner)?
+        let next = contender.begin(.Immediate)?
+        assert contender.run(.In(next), .Exec, "DELETE FROM handoff WHERE id=1", [])? == (.Exec { changes: 1 })
+        contender.commit(next)?
+        assert sql"SELECT COUNT(*) FROM handoff".scalar<i64>()? == 0
+    }
+}
+
+priv layer ReportPort(ready: std.sync.Channel<u16>): std.sys.Net needs { std.sys.Net } {
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } {
+        let port = std.sys.Net.local_port(fd)?
+        let _ = ready.try_send(port)
+        port
+    }
+    ..
+}
+
+priv layer StopAfterHandoff(done: std.sync.Atomic<bool>): std.sys.Signals needs { std.sys.Signals } {
+    fn try_recv(_watcher: std.sys.SignalWatcher) -> Option<std.sys.Signal> {
+        if done.load(.SeqCst) { .Some(.Term) } else { .None }
+    }
+    ..
+}
+
+// Exercise the release entry point again with a clock that advances only
+// on sleep. A retry inside the poll loop stalls the owner on every Busy.
+priv fn observed_server(path: str, ready: std.sync.Channel<u16>, done: std.sync.Atomic<bool>)
+    -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Signals.Test, StopAfterHandoff(done), ReportPort(ready) } {
+        serve_file(path, 0) ?? fail std.sys.io(.Invalid, "writer handoff server")
+        std.sys.Clock.Test.reading()
+    }
+}
+
+test "journal server refuses competing writers without sleeping on its poll loop" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("handoff.hcx")?
+        let ready = std.sync.Channel.new<u16>(1)
+        defer ready.release()
+        let done = std.sync.Atomic.new<bool>(false)
+        scope {
+            let server = fork { try observed_server(path, ready, done) }
+            let result: Result<(), sql.Error> = match ready.recv_timeout(5_000_000_000) {
+                .Ok(port) => try writer_handoff(port),
+                .Err(_) => .Err(sql.Error.Timeout)
+            }
+            done.store(true, .SeqCst)
+            let slept = std.tasks.Task.join_ok(move server)
+            result?
+            assert slept? == 0
+        }
+    }
+}
+
 test "release server shares durable commits, scopes handles and rolls back disconnected sessions" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess,
               std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
@@ -74,6 +146,7 @@ test "release server shares durable commits, scopes handles and rolls back disco
         let port = ready(mut child)?
         let identity = hc_client.identity(port)?
         assert identity.pid == child.pid() && identity.version == hemocortex.version()
+        writer_handoff(port)?
         bad_version(port)?
         fill_listener(port)?
         {

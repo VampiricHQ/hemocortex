@@ -8,6 +8,8 @@ blood build hc_server.main --release -o ./hc_server
 ./hc_server ./example.hcx 0
 ```
 
+For a bundled journal server, call `hc_server.serve_file(path, port)?` in your Blood launcher. This uses the engine directly and returns `Busy` to a competing writer immediately. Keep any admission retry on the client. A retry delay inside the listener stalls every session, including the writer that needs to commit before the lock can become available. The [handoff test](process_tests.blood) checks two real connections and verifies that the server requests no sleep.
+
 The arguments are a server-owned database path and a decimal TCP port. Use
 0 to request an ephemeral port. The server opens and recovers the database,
 binds only IPv4 loopback and registers the listener before writing one line
