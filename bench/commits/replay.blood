@@ -1,0 +1,104 @@
+namespace hc_commits
+
+// A redirected GET can open its snapshot while the other request commits
+// a duplicate vote. The control opens exactly the same reader after COMMIT.
+priv const VOTE: str = "INSERT INTO votes VALUES (1,42,7,?)
+    ON CONFLICT(space,story,member) DO NOTHING"
+priv const BACKGROUND_ROWS: u64 = 32_768
+
+priv fn seed_replay(db: hemocortex.Store) needs { std.sys.Fs } fails { sql.Error } {
+    db.exec_script("CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT NOT NULL);
+        CREATE TABLE votes (space INT, story INT, member INT, cast_at BIGINT NOT NULL,
+        PRIMARY KEY(space,story,member))")?
+    let tx = db.begin(.Immediate)?
+    for batch in 0u64..(BACKGROUND_ROWS / 128) {
+        let text = "INSERT INTO notes VALUES "
+        for i in 0u64..128 {
+            if i != 0 { text.push(",") }
+            let id = batch * 128 + i
+            text.push("($id,'Notes from the night shift $id')")
+        }
+        let out = db.run(.In(tx), .Exec, text, [])?
+        if !(out is .Exec { changes: 128 }) { fail .Internal }
+    }
+    db.commit(tx)?
+    let first = db.begin(.Immediate)?
+    let accepted = db.run(.In(first), .Exec, VOTE, [.Int(100)])?
+    if !(accepted is .Exec { changes: 1 }) { fail .Internal }
+    db.commit(first)?
+}
+
+priv fn timed_reader(db: hemocortex.Store) -> (u64, u64) needs { std.sys.Clock } fails { sql.Error } {
+    let start = std.sys.Clock.now()
+    let reader = db.begin(.ReadOnly)?
+    (reader, std.sys.Clock.now() - start)
+}
+
+priv fn replay_sample(db: hemocortex.Store, pair: u64, pinned: bool, mut csv: str)
+    needs { std.sys.Fs, std.sys.Clock, Times } fails { sql.Error } {
+    let start = std.sys.Clock.now()
+    let tx = db.begin(.Immediate)?
+    let opened = std.sys.Clock.now()
+    let out = db.run(.In(tx), .Exec, VOTE, [.Int(200)])?
+    let staged = std.sys.Clock.now()
+    if !(out is .Exec { changes: 0 }) { fail .Internal }
+    let early = if pinned { timed_reader(db)? } else { (0u64, 0u64) }
+    Times.reset()
+    let committing = std.sys.Clock.now()
+    db.commit(tx)?
+    let commit = std.sys.Clock.now() - committing
+    let (wal, head, directory) = Times.read()
+    let syncs = wal + head + directory
+    // New marker-format files require a stable journal and directory sync.
+    if wal == 0 || head != 0 || directory == 0 || commit < syncs { fail .Internal }
+    let (reader, begin) = if pinned { early } else { timed_reader(db)? }
+    let lookup = std.sys.Clock.now()
+    let found = db.run(.In(reader), .Query,
+        "SELECT cast_at FROM votes WHERE space=1 AND story=42 AND member=7", [])?
+    let read = std.sys.Clock.now() - lookup
+    let closing = std.sys.Clock.now()
+    db.commit(reader)?
+    let close = std.sys.Clock.now() - closing
+    let .Rows { rows } = found else { fail sql.Error.Decode }
+    if rows.items != [.{ vals: [.Int(100)] }] { fail .Decode }
+    let mode = if pinned { "pinned" } else { "unpinned" }
+    csv.push("$pair,$mode,${opened-start},${staged-opened},$begin,$commit,")
+    csv.push("$wal,$head,$directory,${commit-syncs},$read,$close\n")
+}
+
+priv fn verify_replay(path: str) needs { std.sys.Fs } fails { sql.Error } {
+    let db = hemocortex.Store.open(path)?
+    defer hemocortex.Store.close(move db)
+    let .Rows { rows: votes } = db.run(.Auto, .Query, "SELECT * FROM votes", [])?
+        else { fail sql.Error.Decode }
+    if votes.items != [.{ vals: [.Int(1), .Int(42), .Int(7), .Int(100)] }] { fail .Decode }
+    let .Rows { rows } = db.run(.Auto, .Query, "SELECT id,body FROM notes ORDER BY id", [])?
+        else { fail sql.Error.Decode }
+    if rows.items.len() != BACKGROUND_ROWS { fail .Decode }
+    for i in 0u64..BACKGROUND_ROWS {
+        if rows.items[i].vals != [.Int(i.to_i64()), .Text("Notes from the night shift $i")] { fail .Decode }
+    }
+}
+
+priv fn replay_benchmark(path: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { sql.Error, std.sys.IoError } {
+    let csv = "pair,reader,writer_begin_ns,statement_ns,reader_begin_ns,commit_ns,"
+    csv.push("journal_sync_ns,head_sync_ns,directory_sync_ns,commit_other_ns,reader_lookup_ns,reader_close_ns\n")
+    provide { Counters, Profile } {
+        let db = hemocortex.Store.open(path)?
+        defer hemocortex.Store.close(move db)
+        seed_replay(db)?
+        let previous = std.sys.Fs.lstat(path)?.len
+        for pair in 0u64..32 {
+            for pinned in [pair % 2 == 0, pair % 2 != 0] {
+                replay_sample(db, pair, pinned, mut csv)?
+                // Even a zero-row replay must publish its journal frame.
+                let length = std.sys.Fs.lstat(path)?.len
+                if length <= previous { fail sql.Error.Decode }
+                previous = length
+            }
+        }
+    }
+    verify_replay(path)?
+    std.sys.Stdio.write_out(csv)?
+}
