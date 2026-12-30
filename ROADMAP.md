@@ -152,6 +152,8 @@ The [Nightwire vote follow-up](https://github.com/VampiricHQ/vampiric.dev/tree/0
 
 The [driver controls](https://github.com/VampiricHQ/vampiric.dev/tree/7a2519f4f468c0acea7aefae2df5cff3f76b6437/benchmarks/database/results/client-pool-v1/) exercise the revised 16–64 client pool. Neither the quick controls nor the single-rate app measurements count as B04 pilots. Confirm driver headroom on the isolated host before starting the full study.
 
+The [30 December recovery checks](https://github.com/VampiricHQ/vampiric.dev/tree/32aee2c2172b7ba8baca4eb289979621f5925fd7/benchmarks/database/results/qualification-v1/) tie the public app revisions to [4e07c23](https://github.com/VampiricHQ/hemocortex/tree/4e07c238b1190094b04fd7dcc5ac42a7da5bd6d0). All 18 browser journeys, six simultaneous-like checks, three worker handoffs and 18 process-crash checks passed. Run [Nightwire](https://github.com/VampiricHQ/nightwire#run-locally), [Coven](https://github.com/VampiricHQ/coven#run-locally) and [Fangmates](https://github.com/VampiricHQ/fangmates#run-locally) on your own machine. B04 still needs a new run on an isolated host. The [driver](https://github.com/VampiricHQ/vampiric.dev/blob/7ca7eca84d4638e4ef896ce79d00de56a1308209/benchmarks/database/host/CAMPAIGN.md) checks the builds before reserving a measurement and records missed performance criteria by round. B05 and R04 remain unproven.
+
 ## What counts as a win
 
 Test the same user journeys with Hemocortex embedded, Hemocortex server, SQLite, PostgreSQL, MySQL and MongoDB. Count the app and its database together under **1 core / 512 MB**, **1 core / 1 GB** and **2 cores / 4 GB**. A machine that cannot finish a trial earns a published explanation.
