@@ -1,0 +1,253 @@
+namespace hemocortex
+
+priv fn backup_fixture(path: str) needs { std.sys.Fs } fails { sql.Error } {
+    provide { Paged(path, 41, true) } {
+        sql.exec_script("
+            CREATE TABLE people(id BIGINT PRIMARY KEY, name TEXT NOT NULL);
+            CREATE TABLE notes(id BIGINT PRIMARY KEY, author BIGINT NOT NULL REFERENCES people(id), body TEXT NOT NULL);
+            CREATE UNIQUE INDEX by_author ON notes(author,body);
+            INSERT INTO people VALUES (11,'Mira'), (22,'Sol');
+            INSERT INTO notes VALUES (2,22,'Moon'), (7,11,'Bat')")?
+    }
+}
+
+priv fn backup_recovered(path: str) -> bool needs { std.sys.Fs } fails { sql.Error } {
+    provide { Paged(path, 41, false) } {
+        sql"SELECT COUNT(*) FROM notes".scalar<i64>()? == 2 &&
+        sql"SELECT p.name FROM people p JOIN notes n ON p.id=n.author WHERE n.body='Moon'".scalar<str>()? == "Sol" &&
+        sql"SELECT body FROM notes WHERE id=7".scalar<str>()? == "Bat"
+    }
+}
+
+test "paged SQL checkpoint, archive and independent restore preserve sequence, indexes and future writes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let db = dir.join("live")?
+        let first = dir.join("archive")?
+        let restored = dir.join("restored")?
+        backup_fixture(db)?
+        let (_, initial) = page_manifest(db, 41)?
+        assert initial.sequence == 2 && initial.end > 0
+        assert backup_paged(db, 41, first)? == 2
+        let (base, tip) = page_manifest(db, 41)?
+        assert base.through == initial && base.generation == 2 && tip == replay_start(base)
+        assert std.sys.Fs.lstat(first)?.mode & 511 == 448
+        for file in ["image.hcp","manifest.hcb","commit.hch"] {
+            assert std.sys.Fs.lstat("$first/$file")?.mode & 511 == 384
+        }
+        assert backup_paged(db, 41, dir.join("again")?)? == 2
+        provide { Paged(db, 41, false) } {
+            assert sql"UPDATE notes SET body='Sun' WHERE id=2".exec()? == 1
+        }
+        let newer = dir.join("later")?
+        assert backup_paged(db, 41, newer)? == 3
+        let (next, _) = page_manifest(db, 41)?
+        assert next.generation == 3
+        assert restore_paged(first, 41, restored)? == 2
+        assert page_manifest(restored, 41)? == (base, tip)
+        assert std.sys.Fs.read("$restored/base-b.hcp")? == std.sys.Fs.read("$first/image.hcp")?
+        assert std.sys.Fs.lstat("$restored/log-b.hcw")?.len == 0 && backup_recovered(restored)?
+        provide { Paged(restored, 41, false) } {
+            assert (try sql"INSERT INTO notes VALUES(9,11,'Bat')".exec()) is .Err(.UniqueViolation)
+            assert (try sql"INSERT INTO notes VALUES(9,88,'Dusk')".exec()) is .Err(.ForeignKeyViolation)
+            assert sql"INSERT INTO notes VALUES(9,11,'Dusk')".exec()? == 1
+        }
+        let (_, advanced) = page_manifest(restored, 41)?
+        assert advanced.sequence == tip.sequence + 1
+        let later = dir.join("new-copy")?
+        assert restore_paged(newer, 41, later)? == 3
+        provide { Paged(later, 41, false) } {
+            assert sql"SELECT body FROM notes WHERE id=2".scalar<str>()? == "Sun"
+            assert sql"SELECT COUNT(*) FROM notes".scalar<i64>()? == 2
+        }
+    }
+}
+
+test "offline paged copies require ownership, correct identity, stable parents and absent targets" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let db = dir.join("live")?
+        let archive = dir.join("archive")?
+        let target = dir.join("target")?
+        backup_fixture(db)?
+        {
+            let tree = PageTree.open(db, 41)?
+            defer PageTree.close(move tree)
+            assert (try backup_paged(db, 41, archive)) is .Err(.Busy)
+        }
+        assert (try backup_paged(db, 42, archive)) is .Err(.Decode)
+        assert !std.sys.Fs.exists(archive)?
+        assert (try backup_paged(db, 41, "$db/nested")) is .Err(.Usage)
+        let alias = dir.join("alias")?
+        std.sys.Fs.symlink(dir.path(), alias)?
+        assert (try backup_paged("$alias/live", 41, archive)) is .Err(.Usage)
+        assert (try backup_paged(db, 41, "$alias/archive")) is .Err(.Usage)
+        std.sys.Fs.symlink("$db/data.hcp", "$db/base-b.hcp")?
+        assert (try backup_paged(db, 41, archive)) is .Err(.Decode)
+        assert std.sys.Fs.read_link("$db/base-b.hcp")? == "$db/data.hcp"
+        std.sys.Fs.remove("$db/base-b.hcp")?
+        assert backup_paged(db, 41, archive)? == 2
+        assert (try backup_paged(db, 41, archive)) is .Err(.Usage)
+        assert (try restore_paged(archive, 42, target)) is .Err(.Decode)
+        assert (try restore_paged(archive, 41, "$alias/target")) is .Err(.Usage)
+        assert !std.sys.Fs.exists(target)?
+        std.sys.Fs.symlink("missing", target)?
+        assert (try restore_paged(archive, 41, target)) is .Err(.Usage)
+        assert std.sys.Fs.read_link(target)? == "missing"
+        assert (try restore_paged(archive, 41, db)) is .Err(.Usage)
+        assert backup_recovered(db)?
+    }
+}
+
+test "tampered, indirect or incomplete page archives fail closed before restoration" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let db = dir.join("live")?
+        let archive = dir.join("archive")?
+        let restored = dir.join("target")?
+        backup_fixture(db)?
+        assert backup_paged(db, 41, archive)? == 2
+        for name in ["image.hcp", "manifest.hcb", "commit.hch"] {
+            let file = "$archive/$name"
+            let original = std.sys.Fs.read(file)?
+            let changed = original.clone()
+            changed[changed.len() - 1] ^= 1
+            std.sys.Fs.write(file, changed)?
+            assert (try restore_paged(archive, 41, restored)) is .Err(.Decode)
+            changed.truncate(changed.len()-1)
+            std.sys.Fs.write(file, changed)?
+            assert (try restore_paged(archive, 41, restored)) is .Err(_)
+            std.sys.Fs.remove(file)?
+            assert (try restore_paged(archive, 41, restored)) is .Err(_)
+            let other = dir.join(name)?
+            std.sys.Fs.write(other, original)?
+            std.sys.Fs.symlink(other, file)?
+            assert (try restore_paged(archive, 41, restored)) is .Err(_)
+            assert std.sys.Fs.read_link(file)? == other && !std.sys.Fs.exists(restored)?
+            std.sys.Fs.remove(file)?
+            std.sys.Fs.rename(other, file)?
+        }
+        assert restore_paged(archive, 41, restored)? == 2 && backup_recovered(restored)?
+    }
+}
+
+test "consistent page checksums cannot hide a stale SQL index" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let db = dir.join("live")?
+        let archive = dir.join("archive")?
+        backup_fixture(db)?
+        {
+            let tree = PageTree.open(db, 41)?
+            defer PageTree.close(move tree)
+            let key = catalog_key(4, index_root(1), 0, 0)
+            let bytes = tree.get(key)? ?? fail sql.Error.Decode
+            bytes[bytes.len() - 1] ^= 1
+            tree.put(key, bytes)?
+            let _ = tree.check()?
+        }
+        assert (try backup_paged(db, 41, archive)) is .Err(.Decode)
+        assert !std.sys.Fs.exists(archive)?
+        // Construct a deliberately forged archive with a valid checkpoint,
+        // commitment and digest but an inconsistent catalog index.
+        {
+            let tree = PageTree.open(db, 41)?
+            defer PageTree.close(move tree)
+            tree.checkpoint()?
+            let base = tree.journal.image
+            let seal = page_copy_seal(tree.journal.base.data, 41, base)?
+            std.sys.Fs.create_dir(archive)?
+            std.sys.Fs.write("$archive/image.hcp", std.sys.Fs.read(image_name(db, base.generation))?)?
+            std.sys.Fs.write("$archive/commit.hch", std.sys.Fs.read("$db/commit.hch")?)?
+            std.sys.Fs.write("$archive/manifest.hcb", seal.into_vec())?
+        }
+        let target = dir.join("reject")?
+        assert (try restore_paged(archive, 41, target)) is .Err(.Decode)
+        assert !std.sys.Fs.exists("$target/commit.hch")?
+    }
+}
+
+priv layer PagedCopyCuts: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    let phase: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn setup() fails { std.sys.IoError } {
+        phase.store(0, .SeqCst)
+        backup_fixture("live") ?? fail std.sys.io(.Invalid, "fixture")
+    }
+    fn run() fails { std.sys.IoError } {
+        let saved = backup_paged("live", 41, "archive") ?? fail std.sys.io(.Invalid, "backup")
+        if saved != 2 { fail std.sys.io(.Invalid, "backup sequence") }
+        phase.store(1, .SeqCst)
+        let restored = restore_paged("archive", 41, "restored") ?? fail std.sys.io(.Invalid, "restore")
+        if restored != 2 { fail std.sys.io(.Invalid, "restore sequence") }
+        phase.store(2, .SeqCst)
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let ack = phase.load(.SeqCst)
+        if !(backup_recovered("live") ?? false) { return false }
+        let restored = std.sys.Fs.exists("restored/commit.hch")?
+        if ack == 2 && !restored { return false }
+        if restored {
+            if !(backup_recovered("restored") ?? false) { return false }
+            let (_, tip) = page_manifest("restored", 41) ?? return false
+            if tip.sequence != 2 || tip.end != 0 { return false }
+        }
+        let copy = try restore_paged("archive", 41, "recheck")
+        if copy is .Ok(seq) { return seq == 2 && (backup_recovered("recheck") ?? false) }
+        ack == 0 && !std.sys.Fs.exists("recheck/commit.hch")?
+    }
+}
+
+@timeout(ms: 180_000)
+test "every interruption preserves the live store and each acknowledged SQL checkpoint copy" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, PagedCopyCuts, std.sys.SystemStdio } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        std.sys.Stdio.write_out("R02 paged copy ${sweep.checks()} checks across ${sweep.edges()} edges\n")?
+        assert sweep.baseline() && sweep.edges() > 20
+        std.r#test.assert_eq("first failed paged copy cut", sweep.first_bad(), (0u64, false))
+        assert sweep.passed()
+    }
+}
+
+// Count only the copy's positional writes, independently of SQL fixture I/O.
+priv layer ShortPageCopy(attempt: u64): std.sys.Fs needs { std.sys.Fs } {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if count.fetch_add(1, .SeqCst) + 1 == attempt {
+            return std.sys.Fs.write_at(fd, at, bytes[0..bytes.len() - 1])?
+        }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+test "paged archive short writes and space exhaustion leave no usable partial copy" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        for attempt in 0u64..4 {
+            let _ = std.sim.Disk.run(.Reset)?
+            backup_fixture("live")?
+            assert backup_paged("live", 41, "good")? == 2
+            if attempt == 0 { std.sim.Disk.faults(.{ space: 1, eio_at: 0 }) }
+            let failed = provide { ShortPageCopy(attempt) } { try backup_paged("live", 41, "bad") }
+            std.sim.Disk.faults(.{space: 0, eio_at: 0})
+            assert failed is .Err(.Connection)
+            assert (try restore_paged("bad", 41, "rejected")) is .Err(_)
+            if std.sys.Fs.exists("bad")? {
+                assert (try backup_paged("live", 41, "bad")) is .Err(.Usage)
+            } else { assert attempt == 0 }
+            if attempt == 0 { std.sim.Disk.faults(.{ space: 1, eio_at: 0 }) }
+            let incomplete = provide { ShortPageCopy(attempt) } { try restore_paged("good", 41, "partial") }
+            std.sim.Disk.faults(.{space: 0, eio_at: 0})
+            assert incomplete is .Err(.Connection)
+            if std.sys.Fs.exists("partial")? {
+                assert !std.sys.Fs.exists("partial/commit.hch")?
+                assert (try restore_paged("good", 41, "partial")) is .Err(.Usage)
+            } else { assert attempt == 0 }
+            assert restore_paged("good", 41, "fresh")? == 2
+            assert backup_recovered("live")? && backup_recovered("fresh")?
+        }
+    }
+}

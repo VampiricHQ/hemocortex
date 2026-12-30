@@ -1,0 +1,82 @@
+namespace hc_pressure
+
+priv const NOTES: i64 = 40
+
+priv fn schema() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("
+        CREATE TABLE likes (actor BIGINT PRIMARY KEY, target BIGINT NOT NULL);
+        CREATE TABLE pairs (lo BIGINT PRIMARY KEY, hi BIGINT NOT NULL, CHECK (lo < hi));
+        CREATE TABLE receipts (actor BIGINT PRIMARY KEY REFERENCES likes(actor), matched BOOLEAN NOT NULL);
+        CREATE TABLE notes (id BIGINT PRIMARY KEY, room BIGINT NOT NULL REFERENCES pairs(lo), body TEXT NOT NULL)")?
+}
+
+priv fn mira() needs { sql.Db } fails { sql.Error } {
+    let tx = sql.Db.begin(.Immediate)?
+    provide { sql.InTx(tx) } {
+        let _ = sql"INSERT INTO likes VALUES (11,22)".exec()?
+        let _ = sql"INSERT INTO receipts VALUES (11,FALSE)".exec()?
+    }
+    sql.Db.commit(tx)?
+}
+
+priv fn note(id: i64) -> str {
+    let body = std.text.repeat("moonrise ", 40)
+    "Note $id $body"
+}
+
+priv fn stage_reply() -> u64 needs { sql.Db } fails { sql.Error } {
+    let tx = sql.Db.begin(.Immediate)?
+    provide { sql.InTx(tx) } {
+        let _ = sql"INSERT INTO likes VALUES (22,11)".exec()?
+        let _ = sql"INSERT INTO pairs VALUES (11,22)".exec()?
+        for i in 1i64..(NOTES + 1) {
+            let text = note(i)
+            if sql"INSERT INTO notes VALUES ($i,11,$text)".exec()? != 1 { fail .Internal }
+        }
+        let _ = sql"INSERT INTO receipts VALUES (22,TRUE)".exec()?
+        verify(true)?
+    }
+    tx
+}
+
+@derive(sql.Row)
+priv struct Entry { id: i64, room: i64, body: str }
+
+priv fn visible(actor: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM notes n JOIN pairs p ON n.room=p.lo WHERE p.lo=$actor OR p.hi=$actor".scalar<i64>()?
+}
+
+// Check both sides and every body. An unmatched orphan must fail this check
+// even if an inner join would hide it. Ren has no access to either side.
+priv fn verify(matched: bool) needs { sql.Db } fails { sql.Error } {
+    let likes = if matched { 2i64 } else { 1i64 }
+    let pairs = likes - 1
+    if sql"SELECT COUNT(*) FROM likes".scalar<i64>()? != likes ||
+       sql"SELECT COUNT(*) FROM likes WHERE actor=11 AND target=22".scalar<i64>()? != 1 ||
+       sql"SELECT COUNT(*) FROM likes WHERE actor=22 AND target=11".scalar<i64>()? != pairs ||
+       sql"SELECT COUNT(*) FROM receipts".scalar<i64>()? != likes ||
+       sql"SELECT COUNT(*) FROM receipts WHERE actor=11 AND matched=FALSE".scalar<i64>()? != 1 ||
+       sql"SELECT COUNT(*) FROM receipts WHERE actor=22 AND matched=TRUE".scalar<i64>()? != pairs ||
+       sql"SELECT COUNT(*) FROM pairs".scalar<i64>()? != pairs ||
+       sql"SELECT COUNT(*) FROM pairs WHERE lo=11 AND hi=22".scalar<i64>()? != pairs ||
+       visible(11)? != pairs * NOTES || visible(22)? != pairs * NOTES || visible(33)? != 0 {
+        fail .Decode
+    }
+    let notes = sql"SELECT id,room,body FROM notes ORDER BY id".query_as<Entry>()?
+    if notes.len() != (pairs * NOTES).to_u64() { fail .Decode }
+    for i in 0..notes.len() {
+        if notes[i].id != i.to_i64()+1 || notes[i].room != 11 || notes[i].body != note(notes[i].id) {
+            fail .Decode
+        }
+    }
+}
+
+// Reconcile a keyed action from checked state before any retry.
+priv fn reconcile() -> bool needs { sql.Db } fails { sql.Error } {
+    let stored = sql"SELECT COUNT(*) FROM receipts WHERE actor=22".scalar<i64>()?
+    verify(stored != 0)?
+    if stored != 0 { return false }
+    let tx = stage_reply()?
+    sql.Db.commit(tx)?
+    true
+}

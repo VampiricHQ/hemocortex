@@ -1,0 +1,61 @@
+namespace hc_server
+
+priv fn restored_count() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM notes WHERE person=11".scalar<i64>()?
+}
+
+@timeout(ms: 240_000)
+test "R02 restored journal and page snapshots each trade ownership and accept later writes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let exe = dir.join("hc_server")?
+        let build = std.sys.command("blood")
+        build.args = ["build", "hc_server.main", "--release", "--frozen", "--slot", "hc-restore", "-o", exe.clone()]
+        build.timeout_ns = 180_000_000_000
+        let result = std.sys.Process.run_status(build)?
+        std.r#test.assert_eq(result.stderr, result.status, .Code(0))
+        let schema = "CREATE TABLE notes (id INTEGER PRIMARY KEY, person INTEGER, body TEXT NOT NULL);
+            CREATE INDEX by_person ON notes(person);
+            INSERT INTO notes VALUES (7,11,'Mira'),(42,22,'Sol')"
+        let cmd = std.sys.command(exe)
+        for pages in [false, true] {
+            let source = dir.join("db-$pages")?
+            let archive = dir.join("archive-$pages")?
+            let dest = dir.join("copy-$pages")?
+            if pages {
+                provide { hemocortex.Paged(source, 41, true) } { sql.exec_script(schema)? }
+                let seq = hemocortex.backup_paged(source, 41, archive)?
+                assert hemocortex.restore_paged(archive, 41, dest)? == seq
+                provide { hemocortex.Paged(dest, 41, false) } { assert restored_count()? == 1 }
+                cmd.args = ["--pages", dest.clone(), "41", "0"]
+            } else {
+                provide { hemocortex.Open(source) } { sql.exec_script(schema)? }
+                let snap = hemocortex.backup(source, archive)?
+                assert hemocortex.restore(archive, dest)? == snap
+                provide { hemocortex.Open("$dest/database.hcx") } { assert restored_count()? == 1 }
+                cmd.args = ["$dest/database.hcx", "0"]
+            }
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+            defer child.abort()
+            let port = ready(mut child)?
+            let identity = hc_client.identity(port)?
+            assert identity.pid == child.pid() && identity.version == hemocortex.version()
+            provide { hc_client.Open(port) } {
+                assert restored_count()? == 1
+                assert sql"SELECT body FROM notes WHERE id=42".scalar<str>()? == "Sol"
+                assert sql"INSERT INTO notes VALUES (9,11,'After restore')".exec()? == 1
+            }
+            std.sys.Process.kill(child.pid().to_u64(), std.sys.SIGKILL) ?? fail std.sys.io(.Invalid, "exit")
+            assert child.wait_within(5_000_000_000)? == .Some(.Signal { number: 9 })
+            if pages {
+                provide { hemocortex.Paged(dest, 41, false) } { assert restored_count()? == 2 }
+                provide { hemocortex.Paged(source, 41, false) } { assert restored_count()? == 1 }
+            } else {
+                provide { hemocortex.Open("$dest/database.hcx") } { assert restored_count()? == 2 }
+                provide { hemocortex.Open(source) } { assert restored_count()? == 1 }
+            }
+        }
+    }
+}

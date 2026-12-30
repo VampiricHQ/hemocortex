@@ -1,0 +1,62 @@
+namespace hc_operations
+
+// Short regression for the checkpoint loop in the proposed endurance run.
+// Keep six earlier archives and prove that none quietly moves with the writer.
+priv fn receipt_count() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM receipts WHERE story=42".scalar<i64>()?
+}
+
+priv fn sample(path: str, expected: i64) needs { std.sys.Fs } fails { sql.Error } {
+    provide { hemocortex.Open(path) } {
+        if receipt_count()? != expected || sql"SELECT score FROM stories WHERE id=42".scalar<i64>()? != expected ||
+            sql"SELECT score FROM stories WHERE id=7".scalar<i64>()? != 0 { fail .Decode }
+        for n in 1i64..(expected + 1) {
+            if sql"SELECT story FROM receipts WHERE id=$n".scalar<i64>()? != 42 { fail .Decode }
+        }
+    }
+}
+
+test "R02 repeated mixed reads, writes, rollbacks and cold restores preserve acknowledged receipts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let path = d.join("active")?
+        provide { hemocortex.Open(path) } {
+            sql.exec_script("CREATE TABLE stories (id INTEGER PRIMARY KEY, score INTEGER);
+                CREATE TABLE receipts (id INTEGER PRIMARY KEY, story INTEGER REFERENCES stories(id));
+                CREATE INDEX by_story ON receipts(story);
+                INSERT INTO stories VALUES (7,0),(42,0)")?
+        }
+        for round in 1i64..7 {
+            provide { hemocortex.Open(path) } {
+                for offset in 1i64..17 {
+                    let n = (round - 1) * 16 + offset
+                    let tx = sql.Db.begin(.Immediate)?
+                    provide { sql.InTx(tx) } {
+                        assert sql"INSERT INTO receipts VALUES ($n,42)".exec()? == 1
+                        assert sql"UPDATE stories SET score=$n WHERE id=42".exec()? == 1
+                        assert receipt_count()? == n
+                    }
+                    sql.Db.commit(tx)?
+                    if offset % 4 == 0 {
+                        let rejected = sql.Db.begin(.Immediate)?
+                        provide { sql.InTx(rejected) } {
+                            assert sql"DELETE FROM receipts WHERE id=$n".exec()? == 1
+                        }
+                        sql.Db.rollback(rejected)?
+                    }
+                    assert receipt_count()? == n
+                }
+            }
+            let snap = hemocortex.backup(path, d.join("snapshot-$round")?)?
+            assert snap.sequence == 1 + round.to_u64() * 16
+        }
+        for round in 1i64..7 {
+            let dir = d.join("copy-$round")?
+            let info = hemocortex.restore(d.join("snapshot-$round")?, dir)?
+            assert info.sequence == 1 + round.to_u64() * 16
+            sample("$dir/database.hcx", round * 16)?
+        }
+        sample(path, 96)?
+    }
+}

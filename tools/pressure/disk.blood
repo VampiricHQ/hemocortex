@@ -1,0 +1,102 @@
+namespace hc_pressure
+
+priv const BYTES: u64 = 1_048_576
+priv const BLOCK: u64 = 4_096
+priv const MOUNT: str = "/pressure"
+
+priv fn require(ok: bool, reason: str) fails { std.sys.IoError } {
+    if !ok { fail std.sys.io(.Invalid, reason) }
+}
+
+// procfs has virtual files of reported size zero. Bound the actual bytes read.
+priv fn proc(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let data = std.bytes.Bytes.new()
+    while std.sys.Fs.read_some_max(fd, mut data, 8192)? > 0 {
+        require(data.len() <= 262_144, "oversized process status")?
+    }
+    data.to_str() ?? fail std.sys.io(.Invalid, "process status encoding")
+}
+
+// Require a unique, private Linux tmpfs mount with the exact quota, never
+// an arbitrary user path, a directory on the root filesystem or a submount.
+priv fn dedicated(mounts: str) -> bool {
+    let found = false
+    for line in mounts.split("\n") {
+        let fields = line.split(" ")
+        if fields.len() < 5 { continue }
+        if fields[4].starts_with("/pressure/") { return false }
+        if fields[4] != MOUNT { continue }
+        if found || fields[3] != "/" { return false }
+        if fields.len() < 10 { return false }
+        let mount_flags = fields[5].split(",")
+        if !mount_flags.contains("nodev") || !mount_flags.contains("nosuid") || !mount_flags.contains("noexec") { return false }
+        let detail = line.split_once(" - tmpfs tmpfs ") ?? return false
+        let flags = detail.after.split(",")
+        if !flags.contains("size=1024k") || !flags.contains("uid=65534") ||
+           !flags.contains("gid=65534") || !flags.contains("mode=700") { return false }
+        found = true
+    }
+    found
+}
+
+priv fn isolated() needs { std.sys.Fs } fails { std.sys.IoError } {
+    require(proc("/proc/self/status")?.split("\n").contains("Uid:\t65534\t65534\t65534\t65534"), "requires uid 65534")?
+    require(dedicated(proc("/proc/self/mountinfo")?), "requires the isolated 1 MiB /pressure tmpfs")?
+    require(std.sys.Fs.lstat(MOUNT)?.kind == .Dir && std.sys.Fs.stat(MOUNT)?.dev != std.sys.Fs.stat("/")?.dev,
+        "unexpected pressure filesystem")?
+    let contents = std.sys.Fs.list_lossless(MOUNT)?
+    require(contents.invalid.is_empty() && contents.entries.is_empty(), "expected an empty tmpfs")?
+}
+
+priv fn high_water(pid: u32) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    for line in proc("/proc/$pid/status")?.split("\n") {
+        if line.starts_with("VmHWM:") {
+            let text = line[6..line.len()].trim()
+            let amount = text.strip_suffix(" kB") ?? fail std.sys.io(.Invalid, "VmHWM units")
+            return std.num.parse_u64(amount) ?? fail std.sys.io(.Invalid, "VmHWM value")
+        }
+    }
+    fail std.sys.io(.Invalid, "missing VmHWM")
+}
+
+@derive(Copy, Eq)
+priv struct Tip { offset: u64, sequence: u64, checksum: u32 }
+
+priv fn marker(name: str) -> Tip fails { std.sys.IoError } {
+    require(name.len() == 64 && std.enc.is_lower_hex(name), "marker encoding")?
+    let bytes = std.enc.hex_decode_vec(name) ?? fail std.sys.io(.Invalid, "marker hex")
+    let data = bytes.view_of()
+    require(data[0..8] == b"HCXHEAD2" && std.hash.crc32c(data[0..28]) == std.bytes.load_u32_le(data, 28),
+        "invalid v2 commit marker")?
+    Tip { offset: std.bytes.load_u64_le(data, 8), sequence: std.bytes.load_u64_le(data, 16),
+          checksum: std.bytes.load_u32_le(data, 24) }
+}
+
+priv fn head(path: str) -> Tip needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = std.sys.Fs.list_lossless("$path.head")?
+    require(files.invalid.is_empty() && files.entries.len() == 1, "ambiguous marker")?
+    let entry = files.entries[0]
+    require(entry.kind == .File && std.sys.Fs.lstat("$path.head/${entry.name}")?.len == 0, "marker type")?
+    marker(entry.name)?
+}
+
+// The mount check and the write limit are independent. Even a wrong mount
+// cannot turn this into an unbounded writer. Only Linux ENOSPC counts.
+priv fn reserve(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let page = std.text.repeat("x", BLOCK)
+    for i in 0u64..(BYTES / BLOCK) {
+        match try std.sys.Fs.write_at(fd, i * BLOCK, page) {
+            .Ok(n) => require(n == BLOCK, "short filler page")?,
+            .Err(e) if e.kind == .Other { code: 28 } => {
+                require(i > 0 && std.sys.Fs.size(fd)? == i * BLOCK, "invalid filler size")?
+                return i * BLOCK
+            },
+            .Err(e) => fail e,
+        }
+    }
+    fail std.sys.io(.Invalid, "no ENOSPC within quota")
+}

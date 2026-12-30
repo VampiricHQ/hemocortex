@@ -1,0 +1,153 @@
+namespace hemocortex
+
+// The archive is deliberately not an openable page store. It contains one
+// immutable image, its exact v2 checkpoint boundary and a final integrity seal.
+// Require trusted, stable parents. Never adopt a failed attempt as a target.
+priv fn page_copy_paths(source: str, identity: u64, directory: str, restore: bool)
+    -> str needs { std.sys.Fs } fails { sql.Error } {
+    page_file_args(source, identity)?
+    let _ = copy_parent(source)?
+    let parent = maintenance_parent(directory)?
+    if (std.sys.Fs.lstat(source) ?? fail sql.Error.Connection).kind != .Dir { fail .Usage }
+    match try std.sys.Fs.lstat(directory) {
+        .Ok(_) => fail .Usage,
+        .Err(e) => if e.kind != .NotFound { fail .Connection },
+    }
+    let src = std.sys.Fs.resolve(source) ?? fail sql.Error.Connection
+    let dst = std.sys.Fs.resolve(parent) ?? fail sql.Error.Connection
+    if src == dst || dst.starts_with("$src/") { fail .Usage }
+    let entries = std.sys.Fs.list_lossless(source) ?? fail sql.Error.Connection
+    if !entries.invalid.is_empty() || (restore && entries.entries.len() != 3) { fail .Decode }
+    for item in entries.entries {
+        if restore && item.name != "image.hcp" && item.name != "commit.hch" && item.name != "manifest.hcb" {
+            fail .Decode
+        }
+        let stat = std.sys.Fs.lstat("$source/${item.name}") ?? fail sql.Error.Connection
+        if stat.kind != .File || stat.nlink > 1 { fail .Decode }
+    }
+    move parent
+}
+
+priv fn page_copy_record(path: str, data: [u8]) needs { std.sys.Fs } fails { sql.Error } {
+    let file = backup_output(path)?
+    let result = try page_copy_write(file, data)
+    std.sys.Fs.close(move file) ?? fail .Connection
+    result?
+}
+
+priv fn page_copy_write(file: std.os.Fd, data: [u8]) needs { std.sys.Fs } fails { sql.Error } {
+    write_exact_at(file, 0, data)?
+    std.sys.Fs.sync(file, .Stable) ?? fail .Connection
+    if (std.sys.Fs.size(file) ?? fail sql.Error.Connection) != data.len() ||
+        read_block(file, 0, data.len())?.view_of() != data { fail .Decode }
+}
+
+// The fixed 72 bytes identify the format, store, generation, committed
+// sequence and image size, followed by SHA-256 of this 40-byte prefix,
+// the canonical 96-byte boundary and the complete checkpoint image.
+priv fn page_copy_seal(file: std.os.Fd, identity: u64, base: PageBase) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { sql.Error } {
+    verify_image(file, identity, base)?
+    let size = (base.count + 1) * PAGE_SIZE
+    let seal = std.bytes.Bytes.with_capacity(72)
+    seal.push_str("HCXBKP01")
+    seal.push_u64_le(identity)
+    seal.push_u64_le(base.generation)
+    seal.push_u64_le(base.through.sequence)
+    seal.push_u64_le(size)
+    let hash = std.crypto.Sha256.new()
+    hash.update(seal.view_of())
+    hash.update(tip_bytes(identity, base, replay_start(base)).view_of())
+    let at = 0u64
+    while at < size {
+        let count = std.num.min(size - at, 65_536u64)
+        hash.update(read_block(file, at, count)?.view_of())
+        at += count
+    }
+    seal.push_bytes(hash.finish())
+    move seal
+}
+
+priv fn page_copy_image(input: std.os.Fd, output: std.os.Fd, identity: u64, base: PageBase, expected: [u8])
+    needs { std.sys.Fs } fails { sql.Error } {
+    backup_copy(input, output, (base.count + 1) * PAGE_SIZE)?
+    if page_copy_seal(output, identity, base)?.view_of() != expected { fail .Decode }
+}
+
+// PageCatalog.begin runs the full uncached tree walk, rebuilds index orders
+// and checks each persisted index against the records and constraints.
+priv fn check_backup_catalog(mut tree: PageTree) needs { std.sys.Fs } fails { sql.Error } {
+    let catalog = PageCatalog.begin(mut tree)?
+    if catalog.prior.len() != tree.meta.count { fail .Decode }
+    check_backup_indexes(catalog.db)?
+}
+
+/// Checkpoint under exclusive ownership. No transaction or sequence is added.
+pub fn backup_paged(source: str, identity: u64, directory: str) -> u64
+    needs { std.sys.Fs } fails { sql.Error } {
+    let parent = page_copy_paths(source, identity, directory, false)?
+    let tree = PageTree.open(source, identity)?
+    defer PageTree.close(move tree)
+    check_backup_catalog(mut tree)?
+    let original = tree.journal.tip
+    tree.checkpoint()?
+    let (base, tip) = page_manifest(source, identity)?
+    if base.generation < 2 || base != tree.journal.image || tip != replay_start(base) ||
+        tip != tree.journal.tip || tip.sequence != original.sequence || tip.root != original.root ||
+        tip.checksum != original.checksum || (original.end > 0 && base.through != original) { fail .Decode }
+    let seal = page_copy_seal(tree.journal.base.data, identity, base)?
+    let _ = backup_reserve(directory, source)?
+    let output = backup_output("$directory/image.hcp")?
+    defer close_file(move output)
+    lock_owner(output)?
+    page_copy_image(tree.journal.base.data, output, identity, base, seal.view_of())?
+    page_copy_record("$directory/commit.hch", tip_bytes(identity, base, tip).view_of())?
+    copy_sync_dir(directory)?
+    page_copy_record("$directory/manifest.hcb", seal.view_of())?
+    copy_sync_dir(directory)?
+    copy_sync_dir(parent)?
+    tip.sequence
+}
+
+// Build an owner over the copied files before publishing any commit.hch.
+// The normal catalog decoder can now validate the destination independently.
+priv fn prepare_page_restore(directory: str, identity: u64, base: PageBase, input: std.os.Fd, seal: [u8])
+    -> PageTree needs { std.sys.Fs } fails { sql.Error } {
+    let owner = PageFile.create(directory, identity)?
+    errdefer PageFile.close(move owner)
+    let image = backup_output(image_name(directory, base.generation))?
+    close_file(std.mem.replace(mut owner.data, move image))
+    page_copy_image(input, owner.data, identity, base, seal)?
+    let log = backup_output(log_name(directory, base.generation))?
+    errdefer close_file(move log)
+    std.sys.Fs.sync(log, .Stable) ?? fail .Connection
+    let header = lookup_page(owner.data, log, identity, base, Map.new<u64,u64>(), 1)? ?? fail sql.Error.Decode
+    let meta = parse_tree_header(header.view_of())?
+    let journal = PageJournal { base: move owner, log: move log, path: directory.clone(),
+        identity, tip: replay_start(base), image: base, offsets: Map.new<u64,u64>() }
+    PageTree { journal: move journal, meta, limit: 32 }
+}
+
+/// Restore only a complete, unchanged archive into a fresh private directory.
+pub fn restore_paged(source: str, identity: u64, directory: str) -> u64
+    needs { std.sys.Fs } fails { sql.Error } {
+    let parent = page_copy_paths(source, identity, directory, true)?
+    let input = backup_input("$source/image.hcp")?
+    defer close_file(move input)
+    lock_owner(input)?
+    let (base, tip) = page_manifest(source, identity)?
+    if base.generation < 2 || tip != replay_start(base) || tip.root != 1 { fail .Decode }
+    let record = std.sys.Fs.read_regular_bounded_nofollow("$source/manifest.hcb", 72) ?? fail sql.Error.Decode
+    if record.len() != 72 || page_copy_seal(input, identity, base)?.view_of() != record.view_of() { fail .Decode }
+    let tree = prepare_page_restore(directory, identity, base, input, record.view_of())?
+    defer PageTree.close(move tree)
+    check_backup_catalog(mut tree)?
+    copy_sync_dir(directory)?
+    // The directory is freshly created and exclusively held. Reuse the
+    // journal's atomic publication so a cut never exposes a partial tip.
+    if std.sys.Fs.exists("$directory/commit.hch") ?? fail sql.Error.Connection { fail .Usage }
+    publish_page_tip(directory, identity, base, tip)?
+    copy_sync_dir(parent)?
+    if page_manifest(directory, identity)? != (base, tip) { fail .Decode }
+    tip.sequence
+}

@@ -8,6 +8,8 @@
 
 ## Current status
 
+**New in the source tree.** [Offline backup, verification and restore](docs/operations.md) cover both logical journal formats and the experimental SQL page store. The [application replays](bench/journeys/RESTORE.md) check records and permissions after restoring the same file into both modes. [Full-disk trials](docs/pressure.md) cover six resource configurations. Build the maintenance tool from source.
+
 **[Try Hemocortex 0.0.1](releases/0.0.1/QUICKSTART.md)** on Linux x86-64-v3. The [experimental release](https://github.com/maplepreneur/hemocortex/releases/tag/v0.0.1) includes the server, an embedded example and a verifier that kills the server after a commit and checks the recovered rows. See [test evidence](releases/0.0.1/) and [support limits](spec/support.md). SQLite remains the Vampiric default.
 
 The native library and loopback server share one SQL parser, catalog, transaction manager and durable journal. An [ordered index](spec/sql.md#ordered-indexes) accelerates matching equality filters, joins and reference checks. Eligible unique-key UPDATE statements prepare a single replacement row. Other writes use private snapshots. The engine serializes publication. Restart replays the entire logical journal. There is no stable file format or production release. Use disposable fictional data.

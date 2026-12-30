@@ -1,0 +1,69 @@
+namespace db_smoke
+
+test "a backup receipt must identify the offline journal and its exact commit" {
+    let snapshot = Captured {
+        head: .{ name: "fixture", sequence: 11 },
+        journal: std.bytes.Bytes.from_vec(std.bytes.of_str("abc")),
+    }
+    let report = Archive {
+        format: 1, journal: 2, sequence: 11, journal_bytes: 3, checkpoint_bytes: 5,
+        tables: 2, records: 3, indexes: 1,
+        journal_sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        checkpoint_sha256: digest(std.bytes.Bytes.from_vec(std.bytes.of_str("image"))),
+    }
+    let line = "${std.json.encode(report)}\n"
+    assert check_position(line, snapshot)? == report
+    assert (try check_position("{}\n", snapshot)) is .Err(_)
+    assert (try check_position("$line$line", snapshot)) is .Err(_)
+    report.sequence = 10
+    assert (try check_position("${std.json.encode(report)}\n", snapshot)) is .Err(_)
+    report.sequence = 11
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("backup")?
+        std.sys.Fs.create_dir(path)?
+        std.sys.write_text("$path/manifest.json", line)?
+        std.sys.write_text("$path/committed.wal", "abc")?
+        std.sys.write_text("$path/checkpoint.bin", "image")?
+        inspect_archive(path, report, snapshot)?
+        std.sys.write_text("$path/checkpoint.bin", "imAge")?
+        assert (try inspect_archive(path, report, snapshot)) is .Err(_)
+        std.sys.write_text("$path/checkpoint.bin", "image")?
+        std.sys.write_text("$path/committed.wal", "aBc")?
+        assert (try inspect_archive(path, report, snapshot)) is .Err(_)
+    }
+}
+
+priv fn audit_restores(text: str, server: str) fails { std.sys.IoError } {
+    let rows = text.trim().split("\n")
+    require(rows.len() == 4, "three restore receipts")?
+    require(rows[0] == "app,revision,server,sequence,journal_bytes,checkpoint_bytes,tables,records,indexes,backup_ns,verify_ns,restore_ns,embedded_ready_ns,server_ready_ns,status",
+        "restore header")?
+    let prefixes = [
+        "nightwire,089b56ab8c0f8ffd3c5682e686ff9efc2459da26,$server,11,7655,6342,12,21,20,",
+        "coven,993bd98ae86e8e0af999df61919f9314fe3f13c9,$server,13,6306,4716,10,15,16,",
+        "fangmates,1cf583471e342adf145fb0791df8606cab47b3a8,$server,15,7859,6333,11,20,19,",
+    ]
+    for i in 0u64..3 {
+        let timings = rows[i+1].strip_prefix(prefixes[i]) ?? fail std.sys.io(.Invalid, "capture mismatch")
+        let parts = timings.split(",")
+        require(parts.len() == 6 && parts[5] == "verified", "incomplete restore")?
+        for j in 0u64..5 {
+            let ns = std.num.parse_u64(parts[j]) ?? fail std.sys.io(.Invalid, "duration")
+            require(ns > 0, "missing duration")?
+        }
+    }
+}
+
+test "offline receipts cover all three positions with each server and positive durations" {
+    provide { std.sys.SystemFs } {
+        let release = std.sys.Fs.read_text("results/restore.csv")?
+        let pinned = std.sys.Fs.read_text("results/restore-pinned.csv")?
+        audit_restores(release, "hc_server")?
+        audit_restores(pinned, "demo_db")?
+        assert (try audit_restores(pinned, "hc_server")) is .Err(_)
+        assert (try audit_restores(release.replace("7655", "7656"), "hc_server")) is .Err(_)
+        assert (try audit_restores(release.replace("verified", "skipped"), "hc_server")) is .Err(_)
+    }
+}

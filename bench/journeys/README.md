@@ -1,5 +1,7 @@
 # Six database configurations, three Vampiric applications
 
+[Restore the three applications from offline backups](RESTORE.md) and check the same committed data first in embedded mode and then through the standalone server.
+
 [18 private journeys](results/matrix.csv) and [six separate reciprocal-like races](results/pairs.csv) passed on December 29, 2026. [Three additional builds](results/workers.csv) identify the worker that wrote and the worker that read a committed change. These local checks establish application behavior. For single-operation latency see the [separate comparison](../preview/).
 
 | Release build | Nightwire | Coven | Fangmates | Reciprocal likes |

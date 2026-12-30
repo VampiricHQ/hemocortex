@@ -1,0 +1,100 @@
+namespace hemocortex
+
+priv layer ArchiveSweep(version: JournalVersion): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    let phase: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn setup() fails { std.sys.IoError } {
+        phase.store(0, .SeqCst)
+        recovery_setup("live", version) ?? fail cut_error()
+        if !(submit_sol("live") ?? false) { fail cut_error() }
+    }
+    fn run() fails { std.sys.IoError } {
+        let stamp = backup("live", "saved") ?? fail cut_error()
+        phase.store(1, .SeqCst)
+        if (restore("saved", "copy") ?? fail cut_error()) != stamp { fail cut_error() }
+        phase.store(2, .SeqCst)
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        if (recovered_pair("live") ?? .Invalid) != .Matched { return false }
+        let ack = phase.load(.SeqCst)
+        if std.sys.Fs.exists("copy/database.hcx")? {
+            let opened = try recovered_pair("copy/database.hcx")
+            if opened is .Ok(state) && state != .Matched { return false }
+            if ack == 2 && !(opened is .Ok(.Matched)) { return false }
+        } else if ack == 2 { return false }
+        let check = try restore("saved", "again")
+        if check is .Ok(info) {
+            return info.sequence == 2 && (recovered_pair("again/database.hcx") ?? .Invalid) == .Matched
+        }
+        ack == 0 && !std.sys.Fs.exists("again/database.hcx.head")?
+    }
+}
+
+@timeout(ms: 240_000)
+test "R02 simulated storage interruptions preserve the source and acknowledged restores" {
+    for version in [JournalVersion.Legacy, JournalVersion.Marker] {
+        provide { std.sim.SimDisk(), std.sys.SimFs, ArchiveSweep(version), std.sys.SystemStdio } {
+            let sweep = std.sim.sim_fs_cut_sweep()?
+            std.sys.Stdio.write_out("R02 $version ${sweep.checks()} checks across ${sweep.edges()} edges\n")?
+            assert sweep.baseline() && sweep.edges() > 10
+            std.r#test.assert_eq("first failed logical backup cut", sweep.first_bad(), (0u64, false))
+            assert sweep.passed()
+        }
+    }
+}
+
+// The crash child observes actual filesystem operations. "published" here
+// means the first directory sync after writing (before the final head or
+// manifest), "done" means the maintenance call returned successfully.
+@timeout(ms: 240_000)
+test "R02 process death cannot publish an incomplete backup, restore or conversion" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let exe = dir.join("hc_cut_child")?
+        let build = std.sys.command("blood")
+        build.args = ["build", "hc_cut_child.main", "--frozen", "--release", "--slot", "hc-backup-cuts", "-o", exe.clone()]
+        build.timeout_ns = 180_000_000_000
+        let result = std.sys.Process.run_status(build)?
+        std.r#test.assert_eq(result.stderr, result.status, .Code(0))
+        for phase in ["partial", "append", "sync", "published", "done"] {
+            let path = dir.join("$phase.hcx")?
+            recovery_setup(path, .Legacy)?
+            assert submit_sol(path)?
+            let original = std.sys.Fs.read(path)?
+            let head = std.sys.Fs.read("$path.head")?
+            let archive = dir.join("archive-$phase")?
+            let info = backup(path, archive)?
+            let live = copy_v1(path, dir.join("live-$phase")?)?
+            let v2 = dir.join("v2-$phase")?
+            let current = backup(live, v2)?
+            let operations = ["upgrade", "backup", "restore"]
+            let sources = [path.clone(), live.clone(), v2.clone()]
+            for i in 0u64..operations.len() {
+                let op = operations[i]
+                let source = sources[i]
+                let dest = "$source.output"
+                assert !stop_child(exe, op, source, phase)?
+                if op == "backup" {
+                    if phase == "done" { assert verify_backup(dest)? == current }
+                    else { assert (try verify_backup(dest)) is .Err(_) }
+                    assert (try backup(source, dest)) is .Err(.Usage)
+                } else {
+                    let saved = "$dest/database.hcx"
+                    if phase == "done" {
+                        assert recovered_pair(saved)? == .Matched
+                        assert recovered_pair(saved)? == .Matched
+                    } else {
+                        assert !std.sys.Fs.exists("$saved.head")?
+                        assert (try recovered_pair(saved)) is .Err(_)
+                    }
+                    if op == "upgrade" { assert (try copy_v1(source, dest)) is .Err(.Usage) }
+                    else { assert (try restore(source, dest)) is .Err(.Usage) }
+                }
+                assert std.sys.Fs.read(path)? == original && std.sys.Fs.read("$path.head")? == head
+                assert verify_backup(archive)? == info && verify_backup(v2)? == current
+                assert recovered_pair(live)? == .Matched
+                std.sys.Stdio.write_out("operation=$op cut=$phase source=unchanged usable=${phase == "done"}\n")?
+            }
+        }
+    }
+}

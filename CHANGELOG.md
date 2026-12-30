@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- [Back up a closed database](docs/operations.md) and restore it into a new directory. Verify the exact commit, schema, identity counters, indexes, typed records and archive checksums. Keep the source intact when upgrading a logical journal.
+- Exercise restored databases in all three [Vampiric apps](bench/journeys/RESTORE.md). Both modes recovered the last acknowledged transaction in six [full-disk trials](docs/pressure.md).
+
 ## 0.0.1 · December 29, 2026 · Experimental
 
 [Download the preview](https://github.com/maplepreneur/hemocortex/releases/tag/v0.0.1) · [Reproduce it](releases/0.0.1/) · [Tested support and limits](spec/support.md)

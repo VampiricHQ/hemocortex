@@ -1,0 +1,71 @@
+namespace hc_pressure
+
+priv const LIMIT: u64 = 32
+priv const EXTRA: u64 = 8
+priv const CHURN: u64 = 64
+
+// With one provider already connected, 31 more complete their handshakes.
+// Read the actual Busy frame on each surplus socket without sending SQL.
+priv fn server_limit(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    let clients = Vec.new_linear<hc_client.Connection>()
+    defer { for conn in move clients { hc_client.Connection.close(move conn) } }
+    for _ in 1u64..LIMIT { clients.push_linear(hc_client.Connection.open_read_only(port)?) }
+    for _ in 0u64..EXTRA {
+        let fd = std.sys.Net.connect(hc_client.wire.loopback(port), .Some(.{sec: 1, nsec: 0}))?
+        defer std.sys.Net.close_quiet(move fd)
+        let bytes = std.bytes.Bytes.new()
+        let goal = hc_client.wire.HEADER
+        let start = std.sys.Clock.now()
+        while bytes.len() < goal {
+            let need = goal - bytes.len()
+            while std.sys.Net.readable(fd)? < need {
+                if std.sys.Clock.now() - start >= 2_000_000_000 { fail sql.Error.Timeout }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            if std.sys.Net.recv_upto(fd, mut bytes, need)? == 0 { fail sql.Error.Connection }
+            if bytes.len() == hc_client.wire.HEADER { goal = hc_client.wire.frame_size(bytes)? }
+        }
+        require(hc_client.wire.decode_reply(bytes, 1)? == .Error(.Busy), "listener admission")?
+    }
+}
+
+priv fn embedded_limit() needs { sql.Db } fails { sql.Error } {
+    let held = Vec.new<u64>()
+    for _ in 0u64..LIMIT { held.push(sql.Db.begin(.ReadOnly)?) }
+    for _ in 0u64..EXTRA {
+        if (try sql.Db.begin(.ReadOnly)) != .Err(.Busy) { fail .Internal }
+    }
+    for id in held { sql.Db.rollback(id)? }
+}
+
+priv fn empty_snapshot(reader: u64) needs { sql.Db } fails { sql.Error } {
+    provide { sql.InTx(reader) } {
+        if sql"SELECT COUNT(*) FROM likes".scalar<i64>()? != 0 { fail .Decode }
+    }
+}
+
+priv fn admission(port: u16)
+    needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    if port == 0 { embedded_limit()? } else { server_limit(port)? }
+    let reader = sql.Db.begin(.ReadOnly)?
+    empty_snapshot(reader)?
+    if port == 0 { mira()? } else { provide { hc_client.Open(port) } { mira()? } }
+    std.sys.Clock.sleep(std.time.millis(100))
+    empty_snapshot(reader)?
+    sql.Db.rollback(reader)?
+    verify(false)?
+    for _ in 0u64..CHURN {
+        if port == 0 {
+            let id = sql.Db.begin(.ReadOnly)?
+            provide { sql.InTx(id) } {
+                if sql"SELECT COUNT(*) FROM likes".scalar<i64>()? != 1 { fail sql.Error.Decode }
+            }
+            sql.Db.rollback(id)?
+        } else {
+            provide { hc_client.Open(port) } {
+                if sql"SELECT COUNT(*) FROM likes".scalar<i64>()? != 1 { fail sql.Error.Decode }
+            }
+        }
+    }
+}

@@ -1,0 +1,86 @@
+namespace hc_pressure
+
+test "full disk runs only on the dedicated bounded tmpfs" {
+    let valid = "7 3 0:2 / /pressure rw,nosuid,nodev,noexec - tmpfs tmpfs rw,size=1024k,mode=700,uid=65534,gid=65534"
+    assert dedicated("$valid\n")
+    for bad in ["", valid.replace("/pressure", "/tmp"), valid.replace("1024k", "10240k"),
+                valid.replace("tmpfs tmpfs", "ext4 /dev/root"), valid.replace(" / /pressure", " /sub /pressure"),
+                valid.replace("uid=65534", "uid=0"), valid.replace("noexec", "exec"), "$valid\n$valid",
+                "$valid\n7 3 0:2 / /pressure/private rw - ext4 /dev/root rw"] {
+        assert !dedicated(bad)
+    }
+}
+
+test "marker rejects an unsupported header or altered checksum" {
+    let data = std.bytes.Bytes.new()
+    data.push_str("HCXHEAD2")
+    data.push_u64_le(4096)
+    data.push_u64_le(2)
+    data.push_u32_le(55)
+    let crc = std.hash.crc32c(data.view_of())
+    data.push_u32_le(crc)
+    let text = std.enc.hex_str(data.view_of())
+    let expected = Tip { offset: 4096, sequence: 2, checksum: 55 }
+    assert marker(text)? == expected
+    assert (try marker(text[0..63])) is .Err(_)
+    let suffix = if text.ends_with("ff") { "ee" } else { "ff" }
+    let changed = "${text[0..62]}$suffix"
+    assert (try marker(changed)) is .Err(_)
+    let bad = std.bytes.Bytes.new()
+    bad.push_str("HCXHEAD3")
+    bad.push_bytes(data.view_range(8,28))
+    let checksum = std.hash.crc32c(bad.view_of())
+    bad.push_u32_le(checksum)
+    assert (try marker(std.enc.hex_str(bad.view_of()))) is .Err(_)
+}
+
+// No pressure allocation or subprocess in the offline suite.
+test "admission resumes and a lost response is reconciled exactly once across reopen" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("pairs.hcx")?
+        provide { hemocortex.Open(path) } {
+            schema()?
+            embedded_limit()?
+            mira()?
+            let aborted = stage_reply()?
+            sql.Db.rollback(aborted)?
+            verify(false)?
+            assert head(path)?.sequence == 2
+            assert reconcile()?
+        }
+        provide { hemocortex.Open(path) } {
+            assert !reconcile()?
+            verify(true)?
+            assert head(path)?.sequence == 3
+        }
+    }
+}
+
+test "a half-match, missing message or leaked room fails the recovery check" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { hemocortex.Open(dir.join("broken.hcx")?) } {
+            schema()?
+            mira()?
+            let id = sql.Db.begin(.Immediate)?
+            provide { sql.InTx(id) } {
+                let _ = sql"INSERT INTO likes VALUES (22,11)".exec()?
+                assert (try verify(false)) is .Err(.Decode)
+                assert (try verify(true)) is .Err(.Decode)
+            }
+            sql.Db.rollback(id)?
+            assert reconcile()?
+            let hidden = sql.Db.begin(.Immediate)?
+            provide { sql.InTx(hidden) } {
+                let _ = sql"UPDATE pairs SET hi=33 WHERE lo=11".exec()?
+                assert (try verify(true)) is .Err(.Decode)
+            }
+            sql.Db.rollback(hidden)?
+            let _ = sql"DELETE FROM notes WHERE id=3".exec()?
+            assert (try verify(true)) is .Err(.Decode)
+        }
+    }
+}

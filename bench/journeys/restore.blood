@@ -1,0 +1,238 @@
+namespace db_smoke
+
+// The marker includes the final frame identity. Keep its name and the full
+// small journal in memory, independently of either maintenance invocation.
+priv struct Captured {
+    head: JournalHead
+    journal: std.bytes.Bytes
+}
+
+priv fn capture(file: str) -> Captured needs { std.sys.Fs } fails { std.sys.IoError } {
+    file_identity("embedded", file)?
+    let journal = std.sys.Fs.read_regular_bounded_nofollow(file, 16_777_216)?
+    Captured { head: journal_head(file)?, journal: move journal }
+}
+
+priv fn same_capture(file: str, expected: Captured) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let actual = capture(file)?
+    require(actual.head.name == expected.head.name, "commit marker changed")?
+    require(actual.journal.view_of() == expected.journal.view_of(), "journal bytes changed")?
+}
+
+@derive(std.Json, Eq)
+priv struct Archive {
+    format: u64
+    journal: u64
+    sequence: u64
+    journal_bytes: u64
+    checkpoint_bytes: u64
+    tables: u64
+    records: u64
+    indexes: u64
+    journal_sha256: str
+    checkpoint_sha256: str
+}
+
+priv fn digest(bytes: std.bytes.Bytes) -> str {
+    let sha = std.crypto.Sha256.new()
+    sha.update(bytes.view_of())
+    std.enc.hex_str(sha.finish())
+}
+
+priv fn check_position(output: str, original: Captured) -> Archive fails { std.sys.IoError } {
+    let line = output.strip_suffix("\n") ?? fail std.sys.io(.Invalid, "missing maintenance receipt")
+    require(!line.contains("\n"), "one maintenance receipt required")?
+    let info = std.json.decode<Archive>(line) ?? fail std.sys.io(.Invalid, "maintenance JSON")
+    require(info.format == 1 && info.journal == 2 && info.sequence == original.head.sequence &&
+        info.journal_bytes == original.journal.len() && info.journal_sha256 == digest(original.journal),
+        "wrong maintenance format, position or digest")?
+    require(info.records > 0 && info.tables > 0 && info.indexes > 0, "empty archive")?
+    move info
+}
+
+priv fn inspect_archive(directory: str, expected: Archive, original: Captured)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let manifest = std.sys.Fs.read_regular_bounded_nofollow("$directory/manifest.json", 4096)?
+    let text = manifest.to_str() ?? fail std.sys.io(.Invalid, "manifest encoding")
+    require(check_position(text, original)? == expected, "different manifest")?
+    let journal = std.sys.Fs.read_regular_bounded_nofollow("$directory/committed.wal", 16_777_216)?
+    require(journal.view_of() == original.journal.view_of(), "archive journal mismatch")?
+    let image = std.sys.Fs.read_regular_bounded_nofollow("$directory/checkpoint.bin", 16_777_216)?
+    require(image.len() > 0 && image.len() == expected.checkpoint_bytes &&
+        digest(image) == expected.checkpoint_sha256, "checkpoint mismatch")?
+}
+
+priv struct Operation { action: str, source: str, dest: str = "" }
+
+priv fn maintenance_command(tool: str, op: Operation) -> std.sys.Command {
+    let cmd = std.sys.command(tool)
+    cmd.args = [op.action.clone(), op.source.clone()]
+    if op.action != "verify" { cmd.args.push(op.dest.clone()) }
+    cmd.timeout_ns = 30_000_000_000
+    cmd
+}
+
+priv fn maintain(tool: str, op: Operation, original: Captured) -> (Archive, u64)
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = maintenance_command(tool, op)
+    let start = std.sys.Clock.now()
+    let result = std.sys.Process.run_status(cmd)?
+    let elapsed = std.sys.Clock.now() - start
+    require(result.status == .Code(0), "${op.action} command")?
+    (check_position(result.stdout, original)?, elapsed)
+}
+
+// Only damage the runner's own disposable checkpoint, after both readers
+// have given up ownership. Also require rejection on a fresh destination.
+priv fn reject_damage(tool: str, archive: str, dest: str)
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let occupied = maintenance_command(tool, .{action: "restore", source: archive.clone(), dest: dest.clone()})
+    let conflict = std.sys.Process.run_status(occupied)?
+    require(conflict.status == .Code(2) && conflict.stdout.is_empty(), "occupied restore destination")?
+    std.sys.write_text("$archive/checkpoint.bin", "truncated")?
+    let fresh = "$dest-rejected"
+    for target in [fresh.clone(), dest.clone()] {
+        let cmd = maintenance_command(tool, .{action: "restore", source: archive.clone(), dest: target.clone()})
+        let result = std.sys.Process.run_status(cmd)?
+        let rejected = result.status == .Code(1) || (target == dest && result.status == .Code(2))
+        require(rejected && result.stdout.is_empty(), "damaged restore accepted")?
+    }
+    require(!std.sys.Fs.exists("$fresh/database.hcx.head")?, "damaged restore published a head")?
+}
+
+// The ordinary restart journeys switch characters. These checks keep the
+// captured position fixed, even when the second reader takes over the file.
+priv fn inspect_private(mut b: Browser, mut observer: Browser)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    if b.app == "coven" {
+        let title = "Meet at moonrise"
+        require(!get(mut b, "/")?.contains(title) &&
+            !get(mut b, "/posts/42", 404)?.contains(title), "revoked friend saw private post")?
+        return
+    }
+    let other = get(mut observer, "/")?
+    require(observer.cookie != b.cookie, "expected independent sessions")?
+    if b.app == "nightwire" {
+        nightwire(mut b, true)?
+        let thread = get(mut observer, "/stories/42")?
+        require(other.contains("href=\"/stories/7\"") && thread.contains("Upvote · 0") &&
+            !thread.contains("Moonrise") && !thread.contains("Midnight"), "thread leaked across sessions")?
+    } else {
+        let chat = get(mut b, "/matches/22")?
+        require(chat.count("Moonrise coffee") == 1 && !chat.contains("Unwanted"), "private message")?
+        require(!other.contains("Moonrise coffee") &&
+            !get(mut observer, "/matches/22", 404)?.contains("Moonrise coffee"), "chat leaked across sessions")?
+    }
+}
+
+priv fn inspect_rows(app: str) needs { sql.Db } fails { sql.Error } {
+    storage_check(app, true, false, if app == "coven" { 1 } else { 2 })?
+    if app == "nightwire" {
+        if sql"SELECT COUNT(*) FROM visits WHERE actor=22".scalar<i64>()? != 1 ||
+            sql"SELECT COUNT(*) FROM visits WHERE actor=11".scalar<i64>()? != 1 { fail sql.Error.Decode }
+    } else if app == "coven" {
+        if sql"SELECT COUNT(*) FROM visitors WHERE member=22".scalar<i64>()? != 1 { fail sql.Error.Decode }
+    } else if sql"SELECT COUNT(*) FROM visitors WHERE actor=11".scalar<i64>()? != 2 {
+        fail sql.Error.Decode
+    }
+}
+
+priv fn inspect_embedded(app: str, file: str) needs { std.sys.Fs } fails { sql.Error } {
+    provide { hemocortex.Open(file) } { inspect_rows(app)? }
+}
+
+priv fn inspect_remote(app: str, port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    provide { hc_client.Open(port) } { inspect_rows(app)? }
+}
+
+priv fn restore_http(c: Case, target: str, mut b: Browser, mut observer: Browser, seed: bool, start: u64)
+    -> u64 needs { std.sys.Process, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = command(c.root, c.app, ["server", "--database", target.clone(), "--port", "0", "--workers", "2"])
+    let app = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    defer app.abort()
+    let info = std.json.decode<Ready>(startup(mut app)?) ?? fail std.sys.io(.Invalid, "app readiness JSON")
+    require(info.event == "ready" && info.port > 0 && info.workers == 2, "app readiness")?
+    b.port = info.port
+    observer.port = info.port
+    let _ = get(mut b, "/ready")?
+    let ready = std.sys.Clock.now() - start
+    if seed { journey(mut b, false)? }
+    inspect_private(mut b, mut observer)?
+    stop(mut app)?
+    ready
+}
+
+priv fn restore_server(c: Case, file: str, server: str, mut b: Browser, mut observer: Browser)
+    -> u64 needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = command(c.root, "demo_db", [file.clone(), "0"])
+    if !server.is_empty() {
+        cmd = std.sys.command(server)
+        cmd.args = [file.clone(), "0"]
+    }
+    let start = std.sys.Clock.now()
+    let db = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    defer db.abort()
+    let target = endpoint(startup(mut db)?, "${db.pid()}")?
+    let port = remote_port(target) ?? fail std.sys.io(.Invalid, "loopback")
+    let identity = hc_client.identity(port) ?? fail std.sys.io(.Invalid, "handshake")
+    require(identity.pid == db.pid() && identity.version == hemocortex.version(), "server process or version")?
+    let ready = restore_http(c, target, mut b, mut observer, false, start)?
+    inspect_remote(c.app, port) ?? fail std.sys.io(.Invalid, "restored server rows")
+    stop(mut db)?
+    ready
+}
+
+priv fn restore_one(c: Case, tool: str, server: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let revision = source_revision(c)?
+    let dir = std.r#test.TempDir.new()?
+    defer dir.close_quiet()
+    let source = dir.join("live.hcx")?
+    let backup = dir.join("snapshot")?
+    let dest = dir.join("restored")?
+    let file = "$dest/database.hcx"
+    let b = Browser { app: c.app.clone() }
+    let observer = Browser { app: c.app.clone() }
+    let _ = prepare(c, source)?
+    let _ = restore_http(c, source, mut b, mut observer, true, std.sys.Clock.now())?
+    let original = capture(source)?
+    inspect_embedded(c.app, source) ?? fail std.sys.io(.Invalid, "original rows")
+    same_capture(source, original)?
+    let sequence = original.head.sequence
+    let (info, backup_ns) = maintain(tool, .{action: "backup", source: source.clone(), dest: backup.clone()}, original)?
+    inspect_archive(backup, info, original)?
+    let (verified, verify_ns) = maintain(tool, .{action: "verify", source: backup.clone()}, original)?
+    require(verified == info, "verify metadata changed")?
+    same_capture(source, original)?
+    let (restored, restore_ns) = maintain(tool, .{action: "restore", source: backup.clone(), dest: dest.clone()}, original)?
+    require(restored == info, "restore metadata changed")?
+    require(std.sys.Fs.lstat(file)?.file_id() != std.sys.Fs.lstat(source)?.file_id() &&
+        std.sys.Fs.lstat(file)?.file_id() != std.sys.Fs.lstat("$backup/committed.wal")?.file_id(), "aliased restore")?
+    same_capture(file, original)?
+    let embedded_ns = restore_http(c, file, mut b, mut observer, false, std.sys.Clock.now())?
+    inspect_embedded(c.app, file) ?? fail std.sys.io(.Invalid, "restored embedded rows")
+    same_capture(file, original)?
+    let server_ns = restore_server(c, file, server, mut b, mut observer)?
+    same_capture(file, original)?
+    reject_damage(tool, backup, dest)?
+    same_capture(file, original)?
+    same_capture(source, original)?
+    let binary = if server.is_empty() { "demo_db" } else { "hc_server" }
+    let counts = "${info.journal_bytes},${info.checkpoint_bytes},${info.tables},${info.records},${info.indexes}"
+    "${c.app},$revision,$binary,$sequence,$counts,$backup_ns,$verify_ns,$restore_ns,$embedded_ns,$server_ns,verified\n"
+}
+
+priv fn restore_journeys(root: str, tool: str, server: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let output = "app,revision,server,sequence,journal_bytes,checkpoint_bytes,tables,records,indexes,backup_ns,verify_ns,restore_ns,embedded_ready_ns,server_ready_ns,status\n"
+    for app in ["nightwire", "coven", "fangmates"] {
+        let c = Case { app: app.clone(), root: "$root/$app", mode: "embedded", target: "-", browser: false }
+        match try restore_one(c, tool, server) {
+            .Ok(row) => output.push(row),
+            .Err(err) => fail std.sys.io(err.kind, "$app ${err.path}"),
+        }
+    }
+    std.sys.Stdio.write_out(output)?
+}

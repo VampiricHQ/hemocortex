@@ -1,0 +1,166 @@
+namespace hemocortex
+
+/// Format 1 is an offline logical backup, separate from the journal version.
+/// Index count includes physical orders backing primary and unique keys.
+@derive(std.Json, Eq)
+pub struct BackupInfo {
+    pub format: u64
+    pub journal: u64
+    pub sequence: u64
+    pub journal_bytes: u64
+    pub checkpoint_bytes: u64
+    pub tables: u64
+    pub records: u64
+    pub indexes: u64
+    pub journal_sha256: str
+    pub checkpoint_sha256: str
+}
+
+priv fn backup_digest(fd: std.os.Fd, size: u64) -> str needs { std.sys.Fs } fails { sql.Error } {
+    let sha = std.crypto.Sha256.new()
+    let offset = 0u64
+    while offset < size {
+        let block = read_block(fd, offset, std.num.min(65_536u64, size - offset))?
+        sha.update(block.view_of())
+        offset += block.len()
+    }
+    std.enc.hex_str(sha.finish())
+}
+
+priv fn backup_input(path: str) -> std.os.Fd needs { std.sys.Fs } fails { sql.Error } {
+    let original = std.sys.Fs.lstat(path) ?? fail sql.Error.Connection
+    if original.kind != .File { fail .Usage }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail .Connection
+    if (try std.sys.Fs.stat_fd(fd)) is .Ok(current) &&
+        current.kind == .File && current.file_id() == original.file_id() { return move fd }
+    close_file(move fd)
+    fail .Connection
+}
+
+priv fn backup_output(path: str) -> std.os.Fd needs { std.sys.Fs } fails { sql.Error } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 384) ?? fail .Connection
+}
+
+priv fn backup_header(fd: std.os.Fd) -> JournalVersion needs { std.sys.Fs } fails { sql.Error } {
+    let header = read_block(fd, 0, 16)?.to_str() ?? fail sql.Error.Decode
+    if header == V1_HEADER { return .Legacy }
+    if header == V2_HEADER { return .Marker }
+    fail .Decode
+}
+
+// Never reserve a child inside the source's marker or the backup itself.
+// The parent directories must remain private and stable during maintenance.
+priv fn backup_reserve(directory: str, protected_path: str) -> str needs { std.sys.Fs } fails { sql.Error } {
+    let parent = maintenance_parent(directory)?
+    let a = std.sys.Fs.lstat(parent) ?? fail sql.Error.Connection
+    let b = std.sys.Fs.lstat(protected_path) ?? fail sql.Error.Connection
+    if a.file_id() == b.file_id() { fail .Usage }
+    if (try std.sys.Fs.create_dir_mode(directory, 448)) is .Err(e) {
+        if e.kind == .Exists { fail .Usage }
+        fail sql.Error.Connection
+    }
+    move parent
+}
+
+priv fn backup_copy(source: std.os.Fd, dest: std.os.Fd, size: u64) needs { std.sys.Fs } fails { sql.Error } {
+    let at = 0u64
+    while at < size {
+        let bytes = read_block(source, at, std.num.min(size - at, 65_536u64))?
+        write_exact_at(dest, at, bytes.view_of())?
+        at += bytes.len()
+    }
+    std.sys.Fs.sync(dest, .Stable) ?? fail .Connection
+    if (std.sys.Fs.size(dest) ?? fail sql.Error.Connection) != size { fail .Decode }
+}
+
+// A backup is admitted only if a fresh replay reproduces the complete
+// checkpoint AND the canonical public manifest. No filenames come from disk.
+priv fn check_archive(directory: str, wal: std.os.Fd, image: std.os.Fd)
+    -> (Position, BackupInfo) needs { std.sys.Fs } fails { sql.Error } {
+    let bytes = std.sys.Fs.size(wal) ?? fail sql.Error.Connection
+    let version = backup_header(wal)?
+    let tip = decode_tip(read_block(image, 0, 32)?.view_of(), bytes, version)?
+    if tip.offset != bytes { fail .Decode }
+    let info = journal_checkpoint(wal, tip, image, false)?
+    let manifest = std.sys.Fs.read_regular_bounded_nofollow("$directory/manifest.json", 4096) ?? fail sql.Error.Decode
+    if (manifest.to_str() ?? fail sql.Error.Decode) != "${std.json.encode(info)}\n" { fail .Decode }
+    (tip, move info)
+}
+
+/// Checkpoint without truncating or rewriting any part of the original.
+/// The complete published history remains necessary for journal recovery.
+pub fn backup(source: str, directory: str) -> BackupInfo needs { std.sys.Fs } fails { sql.Error } {
+    let source_parent = copy_parent(source)?
+    let input = backup_input(source)?
+    defer close_file(move input)
+    lock_owner(input)?
+    let version = backup_header(input)?
+    let size = std.sys.Fs.size(input) ?? fail sql.Error.Connection
+    let tip = committed_tip(source, size)?
+    if tip.version != version { fail .Decode }
+    // A killed owner can leave a visible rename awaiting directory sync.
+    // Stabilize that decision just as on open, without trimming the source.
+    if version == .Marker { copy_sync_dir("$source.head")? }
+    copy_sync_dir(source_parent)?
+    let parent = backup_reserve(directory, "$source.head")?
+    let image = backup_output("$directory/checkpoint.bin")?
+    defer close_file(move image)
+    lock_owner(image)?
+    let expected = journal_checkpoint(input, tip, image, true)?
+    let wal = backup_output("$directory/committed.wal")?
+    defer close_file(move wal)
+    backup_copy(input, wal, tip.offset)?
+    if backup_header(wal)? != version || journal_checkpoint(wal, tip, image, false)? != expected { fail .Decode }
+    copy_sync_dir(directory)?
+    let manifest = backup_output("$directory/manifest.json")?
+    defer close_file(move manifest)
+    let text = "${std.json.encode(expected)}\n"
+    write_exact_at(manifest, 0, std.bytes.of_str(text).view_of())?
+    std.sys.Fs.sync(manifest, .Stable) ?? fail .Connection
+    copy_sync_dir(directory)?
+    copy_sync_dir(parent)?
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$directory/manifest.json", 4096) ?? fail sql.Error.Decode
+    if (bytes.to_str() ?? fail sql.Error.Decode) != text { fail .Decode }
+    move expected
+}
+
+priv fn read_archive(source: str, destination: Option<str>) -> BackupInfo needs { std.sys.Fs } fails { sql.Error } {
+    let _ = copy_parent(source)?
+    if (std.sys.Fs.lstat(source) ?? fail sql.Error.Connection).kind != .Dir { fail .Usage }
+    let image = backup_input("$source/checkpoint.bin")?
+    defer close_file(move image)
+    lock_owner(image)?
+    let wal = backup_input("$source/committed.wal")?
+    defer close_file(move wal)
+    let (tip, expected) = check_archive(source, wal, image)?
+    let .Some(directory) = destination else { return move expected }
+    let parent = backup_reserve(directory, source)?
+    let path = std.path.join(directory, "database.hcx")
+    let out = backup_output(path)?
+    defer close_file(move out)
+    lock_owner(out)?
+    backup_copy(wal, out, tip.offset)?
+    if backup_header(out)? != tip.version || journal_checkpoint(out, tip, image, false)? != expected { fail .Decode }
+    copy_sync_dir(directory)?
+    // Publish a head only after the new durable file reproduces every row.
+    if tip.version == .Legacy {
+        publish_tip(path, tip)?
+    } else {
+        create_marker("$path.head", tip)?
+        copy_sync_dir("$path.head")?
+    }
+    copy_sync_dir(directory)?
+    copy_sync_dir(parent)?
+    if committed_tip(path, tip.offset)? != tip { fail .Decode }
+    move expected
+}
+
+/// Validate all three archive files without opening a destination.
+pub fn verify_backup(source: str) -> BackupInfo needs { std.sys.Fs } fails { sql.Error } {
+    read_archive(source, .None)?
+}
+
+/// Restore into a new private directory, keeping the captured journal version.
+pub fn restore(source: str, directory: str) -> BackupInfo needs { std.sys.Fs } fails { sql.Error } {
+    read_archive(source, .Some(directory.clone()))?
+}

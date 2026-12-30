@@ -1,0 +1,58 @@
+namespace hc_operations
+
+priv fn previous_release(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read("test/fixtures/likes-v1.bin")?
+    let head = std.sys.Fs.read("test/fixtures/likes-v1-head.bin")?
+    if std.enc.hex_str(std.crypto.sha256(data)) != "a228fa1d2f3fc06170c4526d746d9370a1591130c6dfc737e4aca3763d1f8fa7" ||
+        std.enc.hex_str(std.crypto.sha256(head)) != "6b5c53ece78597f2643e67b918affa24f5dc102704ce1fb62b72f40f3bde89ed" {
+        fail std.sys.io(.Invalid, "legacy fixture")
+    }
+    std.sys.Fs.write(path, data)?
+    std.sys.Fs.write("$path.head", head)?
+}
+
+test "R02 restore the actual v1 fixture, upgrade only its copy and retain a rollback point" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let source = d.join("v1.hcx")?
+        previous_release(source)?
+        let data = std.sys.Fs.read(source)?
+        let marker = std.sys.Fs.read("$source.head")?
+        let archive = d.join("checkpoint")?
+        let info = hemocortex.backup(source, archive)?
+        assert info.journal == 1 && info.sequence == 4 && info.tables == 3 && info.records == 4
+        let old = d.join("restored")?
+        assert hemocortex.restore(archive, old)? == info
+        let path = "$old/database.hcx"
+        assert std.sys.Fs.read(path)? == data && std.sys.Fs.read("$path.head")? == marker
+        let next = hemocortex.copy_v1(path, d.join("upgraded")?)?
+        let newer = hemocortex.backup(next, d.join("after")?)?
+        assert newer.journal == 2 && newer.sequence == info.sequence && newer.records == info.records
+        provide { hemocortex.Open(next) } {
+            assert sql"SELECT COUNT(*) FROM likes".scalar<i64>()? == 2
+            assert sql"SELECT COUNT(*) FROM matches WHERE lo=11 AND hi=22".scalar<i64>()? == 1
+            assert sql"INSERT INTO likes VALUES (33,11)".exec()? == 1
+        }
+        provide { hemocortex.Open(next) } { assert sql"SELECT COUNT(*) FROM likes".scalar<i64>()? == 3 }
+        assert std.sys.Fs.read(source)? == data && std.sys.Fs.read("$source.head")? == marker
+        assert std.sys.Fs.read(path)? == data && std.sys.Fs.read("$path.head")? == marker
+        assert hemocortex.verify_backup(archive)? == info
+    }
+}
+
+test "R02 a newer journal header never triggers a best-effort upgrade" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let path = d.join("future.hcx")?
+        previous_release(path)?
+        let data = std.sys.Fs.read(path)?
+        data[11] = 3
+        std.sys.Fs.write(path, data)?
+        let dest = d.join("unchanged")?
+        assert (try hemocortex.backup(path, dest)) is .Err(.Decode)
+        assert (try hemocortex.copy_v1(path, dest)) is .Err(.Decode)
+        assert !std.sys.Fs.exists(dest)? && std.sys.Fs.read(path)? == data
+    }
+}

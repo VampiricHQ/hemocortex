@@ -1,0 +1,152 @@
+namespace hc_pressure
+
+@derive(std.Json)
+priv struct Report {
+    mode: str
+    version: str
+    memory_limit_bytes: u64
+    first_owner_hwm_kib: u64 = 0
+    recovered_owner_hwm_kib: u64 = 0
+    slots: u64 = LIMIT
+    busy: u64 = EXTRA
+    churn: u64 = CHURN
+    capacity_bytes: u64 = BYTES
+    enospc_errno: i32 = 28
+    failed_commit: str = "Connection"
+    reserve_bytes: u64 = 0
+    committed_bytes: u64 = 0
+    failed_bytes: u64 = 0
+    recovery_us: u64 = 0
+    recovered_sequence: u64 = 0
+    final_sequence: u64 = 0
+    final_bytes: u64 = 0
+    available_bytes: u64 = 0
+    notes: i64 = NOTES
+    matches: u64 = 1
+    outsider_notes: i64 = 0
+}
+
+priv fn ready(mut child: std.sys.IoChild) -> u16 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail std.sys.io(.TimedOut, "server readiness") }
+        let n = child.read_stdout_within(mut data, deadline - now)?
+        require(n > 0 && data.len() <= 512, "server readiness")?
+        if data.byte(data.len()-1) == 10 { break }
+    }
+    let text = data.to_str() ?? fail std.sys.io(.Invalid, "server greeting")
+    let parts = text.trim().split(" ")
+    require(parts.len() == 4 && parts[0] == "READY" && parts[2] == hemocortex.version() &&
+            parts[3] == "${child.pid()}", "server identity")?
+    let value = parts[1].strip_prefix("127.0.0.1:") ?? fail std.sys.io(.Invalid, "loopback")
+    let port = std.num.parse_u16(value) ?? fail std.sys.io(.Invalid, "port")
+    require(port != 0 && value == "$port", "canonical port")?
+    port
+}
+
+@derive(Copy, Eq)
+priv enum Step { Exhaust, Recover, Final }
+
+priv fn exercise(mut report: Report, path: str, port: u16, pid: u32, step: Step, started: u64)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { sql.Error, std.sys.IoError } {
+    if step == .Exhaust {
+        schema()?
+        admission(port)?
+        let original = head(path)?
+        require(original.sequence == 2 && original.offset == std.sys.Fs.stat(path)?.len, "initial commits")?
+        report.committed_bytes = original.offset
+        // Leave only the space at the end of the last allocated page.
+        report.reserve_bytes = reserve("$path.filler")?
+        let tx = stage_reply()?
+        if (try sql.Db.commit(tx)) != .Err(.Connection) { fail std.sys.io(.Invalid, "expected failed publication") }
+        report.failed_bytes = std.sys.Fs.stat(path)?.len
+        require(report.failed_bytes > original.offset && report.failed_bytes + report.reserve_bytes == BYTES &&
+                head(path)? == original, "expected a partial frame and the previous marker")?
+        report.first_owner_hwm_kib = high_water(pid)?
+        return
+    }
+    let tip = head(path)?
+    require(tip.offset == std.sys.Fs.stat(path)?.len, "untrimmed journal")?
+    if step == .Recover {
+        require(tip.sequence == 2 && tip.offset == report.committed_bytes, "lost or unexpected commit")?
+        verify(false)?
+        report.recovered_sequence = tip.sequence
+        report.recovery_us = (std.sys.Clock.now() - started) / 1000
+        require(reconcile()? && !reconcile()?, "expected exactly one new acknowledgement")?
+        verify(true)?
+        report.recovered_owner_hwm_kib = high_water(pid)?
+    } else {
+        verify(true)?
+        require(tip.sequence == 3, "unexpected acknowledged sequence")?
+        report.outsider_notes = visible(33)?
+        report.final_sequence = tip.sequence
+        report.final_bytes = tip.offset
+    }
+}
+
+priv fn phase(mut report: Report, path: str, exe: str, step: Step)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { sql.Error, std.sys.IoError } {
+    let started = std.sys.Clock.now()
+    if exe.is_empty() {
+        provide { hemocortex.Open(path) } {
+            exercise(mut report, path, 0, std.sys.Process.pid(), step, started)?
+        }
+        return
+    }
+    let cmd = std.sys.command(exe)
+    cmd.args = [path.clone(), "0"]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    defer child.abort()
+    let port = ready(mut child)?
+    provide { hc_client.Open(port) } {
+        exercise(mut report, path, port, child.pid(), step, started)?
+        if step == .Exhaust {
+            std.sys.Process.kill(child.pid().to_u64(), std.sys.SIGKILL) ?? fail std.sys.io(.Invalid, "server kill")
+            require(child.wait_within(5_000_000_000)? is .Some(.Signal {number:9}), "expected SIGKILL")?
+            return
+        }
+    }
+    std.sys.Process.kill(child.pid().to_u64(), std.os.SIGTERM) ?? fail std.sys.io(.Invalid, "server stop")
+    require(child.wait_within(5_000_000_000)? == .Some(.Code(0)), "server shutdown")?
+}
+
+priv fn trial(mode: str, exe: str) -> Report
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { sql.Error, std.sys.IoError } {
+    isolated()?
+    let memory = std.num.parse_u64(proc("/sys/fs/cgroup/memory.max")?.trim()) ?? fail std.sys.io(.Invalid, "memory limit")
+    require(memory == 536_870_912 || memory == 1_073_741_824 || memory == 4_294_967_296, "unexpected cgroup limit")?
+    let report = Report { mode: mode.clone(), version: hemocortex.version(), memory_limit_bytes: memory }
+    {
+        let dir = std.r#test.TempDir.new_in(MOUNT, "hc")?
+        defer dir.close_quiet()
+        let path = dir.join("pairs.hcx")?
+        phase(mut report, path, exe, .Exhaust)?
+        // Neither the journal nor its marker is edited by the harness.
+        std.sys.Fs.remove("$path.filler")?
+        phase(mut report, path, exe, .Recover)?
+        phase(mut report, path, exe, .Final)?
+        report.available_bytes = reserve("$path.filler")?
+        require(report.available_bytes + (report.final_bytes + BLOCK - 1) / BLOCK * BLOCK == BYTES, "free capacity")?
+        std.sys.Fs.remove("$path.filler")?
+    }
+    isolated()?
+    move report
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let args = std.os.args()
+    let exe = if args == ["embedded"] { "" }
+        else if args.len() == 2 && args[0] == "server" && args[1].starts_with("/") { args[1].clone() }
+        else { std.sys.Stdio.eprintln("usage: hc_pressure embedded | server /absolute/hc_server"); return 2 }
+    try {
+        let report = trial(args[0], exe)?
+        std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+        0
+    } catch {
+        std.sys.IoError { path, kind, .. } => { std.sys.Stdio.eprintln("pressure: $path ($kind)"); 1 },
+        err => { std.sys.Stdio.eprintln("pressure: SQL $err"); 1 }
+    }
+}
