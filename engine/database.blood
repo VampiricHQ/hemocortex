@@ -165,14 +165,24 @@ priv fn finish_tx(fd: std.os.Fd, mut db: Database, id: u64, commit: bool)
     for other in db.active {
         if other.id != id && other.mode == .Immediate { fail .Busy }
     }
-    // A reader can start after the writer. Prepare its complete immutable
-    // predecessor before crossing the durable publication boundary.
+    // A reader can start after the writer. Only an unchanged catalog can
+    // serve both sequences without preserving a separate predecessor.
+    let share = false
     if db.active[i].partial && pinned(db, db.position.sequence) {
-        materialize_writer(mut db.active[i], db.visible)
+        share = skipped_appends(db.active[i].edits)
+        if !share { materialize_writer(mut db.active[i], db.visible) }
     }
     db.position = persist_tx(fd, db.path, db.position, db.active[i].journal.view_of(), mut db.poisoned)?
     let done = db.active.swap_remove(i) ?? fail .Internal
     db.plans.truncate(0)
+    if share {
+        // Advance only current readers after the durable commit. Older
+        // readers keep their snapshots and deferred writers stay stale.
+        for reader in mut db.active {
+            if reader.mode == .ReadOnly && reader.base == done.base { reader.base = db.position.sequence }
+        }
+        return
+    }
     if done.partial { attach_edits(mut db.visible, mut done.edits) }
     else { publish_catalog(mut db, done.base, move done.snapshot) }
 }

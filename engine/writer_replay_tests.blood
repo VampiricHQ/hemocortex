@@ -1,0 +1,157 @@
+namespace hemocortex
+
+priv const REPLAY_VOTE: str = "INSERT INTO votes VALUES (1,42,7)
+    ON CONFLICT(space,story,member) DO NOTHING"
+
+priv fn replay_votes(db: Store) needs { std.sys.Fs } fails { sql.Error } {
+    db.exec_script("CREATE TABLE votes(space INT, story INT, member INT, PRIMARY KEY(space,story,member));
+        INSERT INTO votes VALUES (1,42,7)")?
+}
+
+priv fn duplicate_writer(db: Store) -> u64 needs { std.sys.Fs, std.r#test.Asserts } fails { sql.Error } {
+    let id = db.begin(.Immediate)?
+    let result = db.run(.In(id), .Exec, REPLAY_VOTE, [])?
+    assert result == .Exec { changes: 0 }
+    id
+}
+
+test "writer replay shares the visible catalog across duplicate votes until the next real write" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let db = Store.open("votes.hcx")?
+        defer Store.close(move db)
+        replay_votes(db)?
+        let early = db.begin(.ReadOnly)?
+        let first = duplicate_writer(db)?
+        // The first voter's redirected GET can start after the replay
+        // statement and before its COMMIT arrives over the second socket.
+        let redirect = db.begin(.ReadOnly)?
+        db.commit(first)?
+        assert retained_count(db) == 0
+        let second = duplicate_writer(db)?
+        db.commit(second)?
+        assert retained_count(db) == 0
+        let _ = db.run(.Auto, .Exec, "INSERT INTO votes VALUES (1,42,8)", [])?
+        assert retained_count(db) == 1 && writer_count(db, .Auto, "votes")? == 2
+        for reader in [early, redirect] {
+            assert writer_count(db, .In(reader), "votes")? == 1
+        }
+        db.rollback(redirect)?
+        assert retained_count(db) == 1
+        db.commit(early)?
+        assert retained_count(db) == 0
+    }
+}
+
+test "writer replay preserves older readers and still invalidates a deferred writer" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let db = Store.open("history.hcx")?
+        defer Store.close(move db)
+        replay_votes(db)?
+        let original = db.begin(.ReadOnly)?
+        let _ = db.run(.Auto, .Exec, "INSERT INTO votes VALUES (1,42,8)", [])?
+        let current = db.begin(.ReadOnly)?
+        let pending = db.begin(.Deferred)?
+        let _ = db.run(.In(pending), .Exec, "INSERT INTO votes VALUES (1,42,9)", [])?
+        let duplicate = duplicate_writer(db)?
+        db.commit(duplicate)?
+        assert retained_count(db) == 1
+        assert (try db.commit(pending)) is .Err(.Busy)
+        db.rollback(pending)?
+        assert writer_count(db, .In(original), "votes")? == 1
+        assert writer_count(db, .In(current), "votes")? == 2
+        let _ = db.run(.Auto, .Exec, "INSERT INTO votes VALUES (1,42,10)", [])?
+        assert retained_count(db) == 2 && writer_count(db, .Auto, "votes")? == 3
+        assert writer_count(db, .In(current), "votes")? == 2
+        db.commit(current)?
+        assert retained_count(db) == 1 && writer_count(db, .In(original), "votes")? == 1
+        db.rollback(original)?
+        assert retained_count(db) == 0
+    }
+}
+
+test "writer replay keeps a skipped insert's identity advance in memory and after recovery" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        provide { Open("identity.hcx") } {
+            suffix_seed()?
+            let reader = sql.Db.begin(.ReadOnly)?
+            let tx = sql.Db.begin(.Immediate)?
+            let duplicate = "INSERT INTO labels(label,score) VALUES ('base',20) ON CONFLICT(label) DO NOTHING"
+            let result = sql.Db.run(.In(tx), .Exec, duplicate, [], 0)?
+            assert result == .Exec { changes: 0 }
+            sql.Db.commit(tx)?
+            // The conflict consumed identity 2 even though it inserted no row.
+            assert sql"INSERT INTO labels(label,score) VALUES ('next',30)".exec()? == 1
+            assert sql"SELECT id FROM labels WHERE label='next'".scalar<i64>()? == 3
+            assert suffix_number(.In(reader), "SELECT COUNT(*) FROM labels")? == 1
+            sql.Db.commit(reader)?
+        }
+        provide { Open("identity.hcx") } {
+            assert sql"SELECT id FROM labels WHERE label='next'".scalar<i64>()? == 3
+            assert sql"INSERT INTO labels(label,score) VALUES ('last',40)".exec()? == 1
+            assert sql"SELECT id FROM labels WHERE label='last'".scalar<i64>()? == 4
+        }
+    }
+}
+
+test "writer replay cannot mask a real append to the same table or a point update on another table" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let db = Store.open("mixed.hcx")?
+        defer Store.close(move db)
+        replay_votes(db)?
+        seed_writer_points(db)?
+        let original = db.begin(.ReadOnly)?
+        let one = duplicate_writer(db)?
+        let mixed = "INSERT INTO votes VALUES (1,42,8),(1,42,7) ON CONFLICT(space,story,member) DO NOTHING"
+        assert db.run(.In(one), .Exec, mixed, [])? == .Exec { changes: 1 }
+        db.commit(one)?
+        assert writer_count(db, .In(original), "votes")? == 1 && writer_count(db, .Auto, "votes")? == 2
+        let middle = db.begin(.ReadOnly)?
+        let two = db.begin(.Immediate)?
+        let _ = db.run(.In(two), .Exec, CHANGE_RANK, [.Int(3),.Int(1)])?
+        assert db.run(.In(two), .Exec, REPLAY_VOTE, [])? == .Exec { changes: 0 }
+        db.commit(two)?
+        assert_leader(db, .In(middle), 2, 4)?
+        assert_leader(db, .Auto, 1, 5)?
+        db.commit(original)?
+        db.rollback(middle)?
+    }
+}
+
+priv fn trace_duplicate(trace: std.sync.Atomic<u64>, db: Store, id: u64) needs { std.sys.Fs } fails { sql.Error } {
+    provide { ObserveCommit(trace, 0) } { db.commit(id)? }
+}
+
+test "writer replay syncs a duplicate vote and never advances readers on rollback or failed flush" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("replay.hcx")?
+        {
+            let db = Store.open(file)?
+            defer Store.close(move db)
+            replay_votes(db)?
+            let reader = db.begin(.ReadOnly)?
+            let cancelled = duplicate_writer(db)?
+            db.rollback(cancelled)?
+            assert retained_count(db) == 0 && writer_count(db, .In(reader), "votes")? == 1
+            let ok = duplicate_writer(db)?
+            let trace = std.sync.Atomic.new<u64>(0)
+            trace_duplicate(trace, db, ok)?
+            assert trace.load(.SeqCst) == 123 && retained_count(db) == 0
+            let failed = duplicate_writer(db)?
+            provide { ObserveCommit(std.sync.Atomic.new<u64>(0), 1) } {
+                assert (try db.commit(failed)) is .Err(.Connection)
+            }
+            assert (try db.begin(.ReadOnly)) is .Err(.Connection)
+            db.rollback(failed)?
+            db.rollback(reader)?
+            assert retained_count(db) == 0
+        }
+        // Exactly one new frame after the seed. The cancelled and failed
+        // transactions must not be visible through the durable marker.
+        let db = Store.open(file)?
+        defer Store.close(move db)
+        assert committed_tip(file, std.sys.Fs.read(file)?.len())?.sequence == 2
+        assert writer_count(db, .Auto, "votes")? == 1
+    }
+}
