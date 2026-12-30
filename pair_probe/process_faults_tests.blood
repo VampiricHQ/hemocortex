@@ -1,0 +1,191 @@
+namespace hc_pair_probe
+
+priv fn observer(bins: Binaries, path: str, phase: str) -> std.sys.IoChild
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    child_process(bins.observed, ["--observe-sql", path.clone(), phase.clone()])?
+}
+
+priv fn interrupt_maintenance(bins: Binaries, path: str, phase: str)
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let owner = observer(bins, path, phase)?
+    defer owner.abort()
+    stop(mut owner, phase)?
+}
+
+priv fn lost_confirm(mut app: std.sys.IoChild, path: str, allow_ack: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError } {
+    let result = line(mut app)?.trim().clone()
+    if result == SAVED && allow_ack {
+        remember(path, result)?
+        quit(mut app)?
+        return
+    }
+    assert result == UNKNOWN
+    assert app.wait_within(3_000_000_000)? == .Some(.Code(1))
+}
+
+priv fn observed_crash(bins: Binaries, path: str, phase: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.r#test.Asserts } fails { std.sys.IoError } {
+    initial_like(bins, path)?
+    if phase == "image" || phase == "switch" {
+        let app = embedded_process(bins, path)?
+        defer app.abort()
+        retry_reply(mut app, path)?
+        quit(mut app)?
+        interrupt_maintenance(bins, path, phase)?
+    } else {
+        let owner = observer(bins, path, phase)?
+        defer owner.abort()
+        let app = client_process(bins, ready(mut owner)?)?
+        defer app.abort()
+        assert answer(mut app, "like 22 11")? == "preview 22>11 match"
+        app.write_all("confirm\n")?
+        stop(mut owner, phase)?
+        lost_confirm(mut app, path, false)?
+    }
+    // A checkpoint switch leaves an empty active suffix. Otherwise stop
+    // another owner in replay or after it trims the unpublished suffix.
+    if phase == "append" || phase == "sync" { interrupt_maintenance(bins, path, "truncate")? }
+    else if phase != "switch" { interrupt_maintenance(bins, path, "replay")? }
+    let expected = if phase == "before" || phase == "append" || phase == "sync" { FIRST } else { BOTH }
+    reconcile(bins, path, "observed-$phase", expected)?
+}
+
+// The owner or the client may have already queued a complete confirmation.
+// Collect all bytes from the terminated process, including any final reply.
+priv fn terminate_app(mut app: std.sys.IoChild, path: str)
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    terminate_owned(mut app)?
+    let queued = std.bytes.Bytes.new()
+    while app.read_stdout_within(mut queued, 1_000_000_000)? != 0 {
+        if queued.len() > 128 { fail std.sys.io(.Invalid, "unexpected confirmation length") }
+    }
+    let reply = queued.to_str() ?? fail std.sys.io(.Invalid, "confirmation encoding")
+    if !reply.is_empty() {
+        if reply != "$SAVED\n" { fail std.sys.io(.Invalid, "unexpected console response") }
+        remember(path, SAVED)?
+    }
+}
+
+priv fn after_disconnect(port: u16)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { sql.Error } {
+    let other = hc_client.Connection.open(port)?
+    defer hc_client.Connection.close(move other)
+    let until = std.sys.Clock.now() + 3_000_000_000
+    loop {
+        match try other.begin(.Exclusive) {
+            .Ok(id) => { other.rollback(id)?; return },
+            .Err(.Busy) => {
+                if std.sys.Clock.now() >= until { fail .Timeout }
+                std.sys.Clock.sleep(std.time.millis(1))
+            },
+            .Err(e) => fail e,
+        }
+    }
+}
+
+priv fn pending_reply(mut app: std.sys.IoChild, path: str, phase: str)
+    needs { std.sys.Clock, std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    assert answer(mut app, "like 22 11")? == "preview 22>11 match"
+    if phase == "in-flight" { app.write_all("confirm\n")? }
+    if phase == "saved" {
+        let saved = answer(mut app, "confirm")?
+        assert saved == SAVED
+        remember(path, saved)?
+    }
+}
+
+priv fn public_crash(bins: Binaries, path: str, role: str, phase: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.r#test.Asserts }
+    fails { sql.Error, std.sys.IoError } {
+    initial_like(bins, path)?
+    let expected = if phase == "preview" { FIRST } else if phase == "saved" { BOTH } else { "either" }
+    if role == "embedded" {
+        let app = embedded_process(bins, path)?
+        defer app.abort()
+        pending_reply(mut app, path, phase)?
+        terminate_app(mut app, path)?
+    } else {
+        let server = server_process(bins, path)?
+        defer server.abort()
+        let port = ready(mut server)?
+        let app = client_process(bins, port)?
+        defer app.abort()
+        pending_reply(mut app, path, phase)?
+        if role == "client" {
+            terminate_app(mut app, path)?
+            after_disconnect(port)?
+            let live = remote_read(bins, port)?
+            let ack = std.sys.Fs.read_text("$path.ack") ?? fail sql.Error.Decode
+            assert valid_recovery(ack, expected, live)
+            expected = live
+            stop(mut server, "none")?
+        } else {
+            terminate_owned(mut server)?
+            if phase == "saved" { quit(mut app)? }
+            else {
+                if phase == "preview" { app.write_all("confirm\n")? }
+                lost_confirm(mut app, path, phase == "in-flight")?
+            }
+        }
+    }
+    reconcile(bins, path, "$role-$phase", expected)?
+}
+
+// A release server has no phase markers. Observe the physical suffix
+// shrink externally, then stop that new owner without waiting for READY.
+// A queued greeting is recorded, never treated as proof of a replay cut.
+priv fn restart_after_tail(bins: Binaries, path: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.r#test.Asserts } fails { std.sys.IoError } {
+    initial_like(bins, path)?
+    let log = std.sys.Fs.open("$path/log.hcw", .ReadNonBlockNoFollow)?
+    defer { let _ = try std.sys.Fs.close(move log) }
+    let original = std.sys.Fs.size(log)?
+    let source = observer(bins, path, "append")?
+    defer source.abort()
+    let app = client_process(bins, ready(mut source)?)?
+    defer app.abort()
+    pending_reply(mut app, path, "in-flight")?
+    stop(mut source, "append")?
+    lost_confirm(mut app, path, false)?
+    assert std.sys.Fs.size(log)? == original + 4152
+    let server = server_process(bins, path)?
+    defer server.abort()
+    let deadline = std.sys.Clock.now() + 3_000_000_000
+    while std.sys.Fs.size(log)? > original {
+        if std.sys.Clock.now() >= deadline { fail std.sys.io(.TimedOut, "suffix trim") }
+    }
+    terminate_owned(mut server)?
+    let greeting = std.bytes.Bytes.new()
+    let _ = server.read_stdout_within(mut greeting, 1_000_000_000)?
+    let announced = !greeting.is_empty()
+    assert std.sys.Fs.size(log)? == original
+    std.sys.Stdio.write_out("N04 release owner trimmed 4152 bytes, greeting queued=$announced\n")?
+    reconcile(bins, path, "server-trim", FIRST)?
+}
+
+@timeout(ms: 480_000)
+test "N04 release hosts reconcile directed likes after client, owner, publication and recovery crashes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio,
+              std.sys.Net.Live, std.sys.Poll.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let bins = Binaries { app: dir.join("hc_fang")?, server: dir.join("hc_server")?, observed: dir.join("hc_pair_probe")? }
+        build_child("hc_fang.main", bins.app, "hc-n04-fang", true)?
+        build_child("hc_server.main", bins.server, "hc-n04-server", true)?
+        build_child("hc_pair_probe.main", bins.observed, "hc-n04-observed", false)?
+        verify_program(bins.app, false)?
+        verify_program(bins.server, false)?
+        verify_program(bins.observed, true)?
+        for phase in ["before", "append", "sync", "published", "image", "switch"] {
+            observed_crash(bins, dir.join(phase)?, phase)?
+        }
+        for role in ["client", "server", "embedded"] {
+            for phase in ["preview", "in-flight", "saved"] {
+                public_crash(bins, dir.join("$role-$phase")?, role, phase)?
+            }
+        }
+        restart_after_tail(bins, dir.join("trim")?)?
+        under_pressure(bins, dir.join("pressure")?)?
+    }
+}

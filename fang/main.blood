@@ -1,0 +1,127 @@
+namespace hc_fang
+
+priv const SCHEMA: str = "
+    CREATE TABLE likes (actor BIGINT, target BIGINT, PRIMARY KEY(actor,target), CHECK(actor <> target));
+    CREATE TABLE matches (lo BIGINT, hi BIGINT, PRIMARY KEY(lo,hi), CHECK(lo < hi))
+"
+
+// One directed pair identifies one like. Both the direction and the
+// canonical match key survive a disconnected client retry.
+priv fn preview(actor: i64, target: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let low = if actor < target { actor } else { target }
+    let high = if actor < target { target } else { actor }
+    let _ = sql"INSERT INTO likes VALUES ($actor,$target) ON CONFLICT(actor,target) DO NOTHING".exec()?
+    if sql"SELECT COUNT(*) FROM likes WHERE actor=$target AND target=$actor".scalar<i64>()? == 0 { return false }
+    let _ = sql"INSERT INTO matches VALUES ($low,$high) ON CONFLICT(lo,hi) DO NOTHING".exec()?
+    true
+}
+
+priv fn pairs(query: str, tx: u64, separator: str) -> str needs { sql.Db } fails { sql.Error } {
+    let .Rows { rows } = sql.Db.run(.In(tx), .Query, query, [], 0)? else { fail sql.Error.Internal }
+    if rows.items.is_empty() { return "-" }
+    let out = ""
+    for row in rows.items {
+        let .Int(a) = row.vals[0] else { fail sql.Error.Decode }
+        let .Int(b) = row.vals[1] else { fail sql.Error.Decode }
+        if !out.is_empty() { out.push(",") }
+        out.push("$a$separator$b")
+    }
+    move out
+}
+
+priv fn list_pairs() -> str needs { sql.Db } fails { sql.Error } {
+    let s = hemocortex.Session.open(true)
+    defer hemocortex.Session.dispose(move s)
+    let id = s.begin(.ReadOnly)?
+    let likes = pairs("SELECT actor,target FROM likes ORDER BY actor,target", id, ">")?
+    let matches = pairs("SELECT lo,hi FROM matches ORDER BY lo,hi", id, "/")?
+    s.rollback(id)?
+    "likes=$likes matches=$matches"
+}
+
+priv fn input() -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < 128 {
+        if std.sys.Stdio.read_in_max(mut bytes, 1)? == 0 { return "quit" }
+        if bytes.byte(bytes.len()-1) == 10 {
+            let text = bytes.to_str() ?? fail std.sys.io(.Invalid, "command")
+            return text.trim().clone()
+        }
+    }
+    fail std.sys.io(.Invalid, "command too long")
+}
+
+priv fn console() -> u8 needs { sql.Db, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let s = hemocortex.Session.open(false)
+    defer hemocortex.Session.dispose(move s)
+    let key = ""
+    loop {
+        let command = input()?
+        if command == "quit" { return 0 }
+        if s.active() is .Some(id) {
+            if command == "cancel" {
+                s.rollback(id)?
+                std.sys.Stdio.write_out("cancelled $key\n")?
+            } else if command == "confirm" {
+                match s.commit(id) {
+                    .Committed => std.sys.Stdio.write_out("saved $key\n")?,
+                    .Rejected(.Busy) => {
+                        s.rollback(id)?
+                        std.sys.Stdio.write_out("busy $key\n")?
+                    },
+                    .Rejected(e) => fail e,
+                    .Unknown { .. } => {
+                        std.sys.Stdio.write_out("unknown $key\n")?
+                        return 1
+                    },
+                }
+            } else { std.sys.Stdio.write_out("confirm or cancel\n")? }
+            continue
+        }
+        if command == "read" {
+            let visible = list_pairs()?
+            std.sys.Stdio.write_out("$visible\n")?
+            continue
+        }
+        if command == "help" {
+            std.sys.Stdio.write_out("like ACTOR TARGET, confirm, cancel, read, quit\n")?
+            continue
+        }
+        let parts = std.text.split(command, " ")
+        if parts.len() != 3 || parts[0] != "like" { return 2 }
+        let actor = std.num.parse_i64(parts[1]) ?? return 2
+        let target = std.num.parse_i64(parts[2]) ?? return 2
+        if actor < 1 || target < 1 || actor == target { return 2 }
+        let id = s.begin(.Deferred)?
+        let matched = false
+        provide { sql.InTx(id) } { matched = preview(actor, target)? }
+        key = "$actor>$target"
+        let label = if matched { "match" } else { "like" }
+        std.sys.Stdio.write_out("preview $key $label\n")?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { sql.Error, std.sys.IoError } {
+    let args = std.os.args()
+    if args == ["--version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()}\n")?
+        return 0
+    }
+    if args.len() == 2 && args[0] == "--client" {
+        let port = std.num.parse_u16(args[1]) ?? return 2
+        if port == 0 { return 2 }
+        provide { hc_client.Open(port) } { return console()? }
+    }
+    if args.len() == 3 && (args[0] == "--create" || args[0] == "--embedded") {
+        let id = std.num.parse_u64(args[2]) ?? return 2
+        if id == 0 || args[1].is_empty() { return 2 }
+        let create = args[0] == "--create"
+        provide { hemocortex.Paged(args[1], id, create) } {
+            if create { sql.exec_script(SCHEMA)? }
+            return console()?
+        }
+    }
+    std.sys.Stdio.eprintln("usage hc_fang --create DIR ID | --embedded DIR ID | --client PORT | --version")
+    2
+}

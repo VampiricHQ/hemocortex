@@ -87,11 +87,15 @@ For code changes, check unfamiliar APIs with `blood show`. In each affected Bloo
 - [x] N01 [Session contract](spec/protocol.md) covers ownership, read-only access, savepoints, explicit unknown outcomes and closure. [Parity tests](server/session_tests.blood) use the codec, recording transport and actual dispatcher.
 - [x] N02 [Two-process handoff](spec/protocol.md) opens the same page store from either process. [Integration tests](pair_probe/two_modes_tests.blood) recover a two-page operation after a lost reply and reconcile retries by operation ID.
 - [x] N03 [Page-backed SQL](server/README.md#experimental-page-backed-sql) runs through the embedded provider and a release server. [Mode tests](server/sql_modes_tests.blood) check admission, expiry, transaction isolation, result limits, interrupted connections and restart.
+- [x] N04 [Native restart and concurrency tests](spec/release-evidence.md) cover 16 crash schedules, writer conflicts, a slow reader and bounded admission in release builds.
+- [x] V01 [SQL adapter](spec/integration.md#adapter-and-transaction-receipts) checks binding, ownership, result limits, error categories and non-retryable unknown outcomes.
+- [x] V02 [Migration and receipt tests](spec/integration.md#adapter-and-transaction-receipts) cover atomic DDL, checksums, savepoints, rollback and event claims.
 - [x] A01 [Independent app replays](spec/integration.md#application-fixtures) submit real forms with a fixed clock, verify the stored records and repeat the seed after restart and reset.
 - [x] A02 [Nightwire](spec/integration.md#concurrent-application-checks) covers article submissions, concurrent votes, ranking, nested replies and cross-story refusal.
 - [x] A03 [Coven](spec/integration.md#concurrent-application-checks) checks independent readers before and after rollback, removal and restart.
 - [x] A04 [Fangmates](spec/integration.md#concurrent-application-checks) checks reciprocal likes, match creation, message retries and access control. Swipes preview a choice and require explicit confirmation.
 - [x] A05 [Application SQL providers](spec/integration.md#five-working-app-configurations) passed all 100 native tests from the public checkouts with PostgreSQL and MySQL enabled, including interrupted MySQL migrations.
+- [x] A06 [Native MongoDB models](spec/integration.md#native-mongodb-models) passed all nine tests on disposable replicas with transaction and visibility checks.
 - [x] D01 [Private sandbox verification](spec/integration.md#private-sandbox-verification) covers independent visitors, colliding record IDs, direct links, reload, persisted state and cross-session forms in all three apps.
 - [x] B01 [Protocol v3](spec/benchmark-v3/protocol.json) fixes the workloads and comparison rules. The Blood generator in the Vampiric website working tree reproduced all [20 digests](spec/benchmark-v3/inputs.sha256) including the 54-case matrix. These are inputs only.
 

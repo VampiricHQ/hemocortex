@@ -1,0 +1,71 @@
+namespace hc_pair_probe
+
+// Only this instrumented process installs these two observers. Every
+// request goes through the regular server, page SQL provider and journal.
+priv layer ObserveLog(phase: str): std.sys.Fs needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let appending: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn write_at(fd: std.os.Fd, offset: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if bytes.len() > 4152 && bytes[0..8] == b"HCXBATCH" {
+            appending.store(true, .SeqCst)
+            stop_at(phase, "before") ?? fail std.sys.io(.Invalid, "before append")
+            if phase == "append" {
+                let n = std.sys.Fs.write_at(fd, offset, bytes[0..4152])?
+                if n != 4152 { fail std.sys.io(.Invalid, "first page") }
+                stop_at(phase, "append") ?? fail std.sys.io(.Invalid, "partial append")
+                return n + std.sys.Fs.write_at(fd, offset + n, bytes[n..])?
+            }
+        }
+        std.sys.Fs.write_at(fd, offset, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        if appending.load(.SeqCst) {
+            appending.store(false, .SeqCst)
+            if !(how is .Stable) { fail std.sys.io(.Invalid, "expected stable log sync") }
+            stop_at(phase, "sync") ?? fail std.sys.io(.Invalid, "log sync")
+        }
+    }
+    ..
+}
+
+priv layer ObservePublish(phase: str): sql.Db needs { sql.Db, std.sys.Stdio, std.sys.Clock } {
+    fn commit(id: u64) fails { sql.Error } {
+        sql.Db.commit(id)?
+        stop_at(phase, "published")?
+    }
+    ..
+}
+
+priv fn maintenance(path: str, phase: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
+    let log = hemocortex.PageJournal.open_observed(path, IDENTITY, |edge: hemocortex.PagePhase| {
+        if edge == .Replaying { stop_at(phase, "replay") ?? () }
+        if edge == .TailTrimmed { stop_at(phase, "truncate") ?? () }
+    })?
+    defer hemocortex.PageJournal.close(move log)
+    if phase == "image" || phase == "switch" {
+        log.checkpoint_observed(|edge: hemocortex.PagePhase| {
+            if edge == .CheckpointSynced { stop_at(phase, "image") ?? () }
+            if edge == .CheckpointPublished { stop_at(phase, "switch") ?? () }
+        })?
+    }
+}
+
+priv fn observe_sql() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll,
+    std.sys.Clock, std.sys.Process, std.sys.Signals } {
+    let path = std.sys.Env.arg(1) ?? return 2
+    let phase = std.sys.Env.arg(2) ?? return 2
+    if std.sys.Env.arg(3).is_some() { return 2 }
+    if phase == "image" || phase == "switch" || phase == "replay" || phase == "truncate" {
+        maintenance(path, phase) ?? return 1
+        return 0
+    }
+    if phase != "before" && phase != "append" && phase != "sync" && phase != "published" { return 2 }
+    try {
+        provide { ObserveLog(phase), hemocortex.Paged(path, IDENTITY, false), ObservePublish(phase) } {
+            hc_server.serve(0)?
+        }
+        0
+    } catch {
+        _ => { std.sys.Stdio.eprintln("SQL observer failed"); 1 }
+    }
+}

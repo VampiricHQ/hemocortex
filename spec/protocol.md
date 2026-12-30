@@ -86,4 +86,4 @@ The fault tests wait for a private pipe marker from the spawned owner, then term
 
 The fixture limits each server frame send to three bytes and receive to two. [Transport checks](../pair_probe/bounds_tests.blood) send invalid headers without bodies, keep a different client progressing during a stalled header and observe the stalled peer close. A raw peer also disconnects after staging a write. The next session must observe the original state and acquire the writer. A separate test builds the production release server, checks both operation markers are absent from the binary and verifies both requests fail as SQL syntax errors. The release server has no dependency on the fixture package.
 
-This evidence covers the two-page operation. General SQL writes still use the SQL journal. Page-backed relational execution and the N04 release crash matrix remain separate work.
+This fixture covers the two-page operation. The [page-backed SQL mode](../server/README.md#experimental-page-backed-sql) and [release crash matrix](release-evidence.md) exercise relational transactions through the same wire protocol.

@@ -95,3 +95,21 @@ A separate HTTP harness ran two-worker release builds on SQLite, embedded Hemoco
 - Fangmates opened one conversation, stored one retried message and denied a third reader.
 
 These are local functional checks with fictional fixtures. They exclude browser rendering, public hosting, enforced CPU and memory profiles and competitive performance scoring.
+
+## Adapter and transaction receipts
+
+[Adapter 021dea9](https://github.com/maplepreneur/vamp_hemocortex/tree/021dea939878d11ec9e56429d6c01ef8810e2a90) passed ten native tests with engine 36de8ee. The same bound queries returned nullable text, apostrophes, UTF-8, booleans, large integers, bytes and RETURNING rows on both embedded stores and over TCP. Oversized results failed before publishing effects. When an applied commit lost its reply, the wrapper preserved the caller’s operation ID and returned a non-retryable connection error. The three-attempt retry helper ran the application callback once.
+
+[Adapter d6e968a](https://github.com/maplepreneur/vamp_hemocortex/tree/d6e968a673444be302f02934e3fae859900c0ea7) pins the optimized engine at fe67d89. All 14 tests passed with the normal test command and the native engine. An interruption before ledger insertion rolled back the schema. Reapplying a migration made no changes. Nested rollback discarded queued topics. The receipt survives a fresh open so a replay can return the stored response. Event delivery claims are at most once. A crash after a claim can leave the notification undelivered.
+
+## Native MongoDB models
+
+The following isolated packages each passed 3/3 tests with a separate disposable single-member MongoDB 8.0 replica. They use Blood 0.0.24, libmongoc2 and libbson2 2.5.5 and include the licensed connector snapshot. The launchers check replica identity, majority reads, journaled majority writes and disabled retryable writes. Each uses a fresh pool to verify the result. The temporary storage validates transaction behavior only.
+
+| Model | What the live fixture checks |
+| --- | --- |
+| [Nightwire](https://github.com/maplepreneur/nightwire/tree/5f4dd4a93c2742e842fc3e9961edf0e295928862/mongodb) | Tied ranks, rollback, idempotent voting and comment ancestry |
+| [Coven](https://github.com/maplepreneur/coven/tree/4881238bd7f581002ec5791186ab271b1e1a9801/mongodb) | Friendship removal, withdrawn post visibility, rollback and isolated spaces |
+| [Fangmates](https://github.com/maplepreneur/fangmates/tree/50eab0a4c72cb47816d9316e886b2b8f76e8cbac/mongodb) | Two simultaneous likes, one stored match, replay, blocking and rollback |
+
+Run `(cd mongodb/replica && blood run replica.main --frozen)` from each checkout with the native dependencies in place and a local Docker image named `mongo:8.0`. Each app's MongoDB README lists the exact requirements. These are native model checks. The full MongoDB HTTP workflows and the 18-case release suite are still open.

@@ -1,0 +1,104 @@
+namespace hc_pair_probe
+
+// Two distinct release processes are blocked on user confirmation with
+// complete provisional writes. The parent chooses the commit order.
+priv fn race_likes(bins: Binaries, port: u16, reciprocal: bool)
+    needs { std.sys.Process, std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError } {
+    let a = client_process(bins, port)?
+    defer a.abort()
+    let b = client_process(bins, port)?
+    defer b.abort()
+    let first = if reciprocal { "77 88" } else { "33 44" }
+    let second = if reciprocal { "88 77" } else { "55 66" }
+    let left = if reciprocal { "77>88" } else { "33>44" }
+    let right = if reciprocal { "88>77" } else { "55>66" }
+    assert answer(mut a, "like $first")? == "preview $left like"
+    assert answer(mut b, "like $second")? == "preview $right like"
+    assert answer(mut a, "confirm")? == "saved $left"
+    // Q03 records the complete catalog range. Even disjoint writes
+    // conflict in this build, so only a known rejection may be retried.
+    assert answer(mut b, "confirm")? == "busy $right"
+    let outcome = if reciprocal { "match" } else { "like" }
+    assert answer(mut b, "like $second")? == "preview $right $outcome"
+    assert answer(mut b, "confirm")? == "saved $right"
+    quit(mut a)?
+    quit(mut b)?
+}
+
+priv fn slow_snapshot(bins: Binaries, port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.r#test.Asserts }
+    fails { std.sys.IoError, sql.Error } {
+    let reader = hc_client.Connection.open_read_only(port)?
+    defer hc_client.Connection.close(move reader)
+    let id = reader.begin(.ReadOnly)?
+    let s = "SELECT actor,target FROM likes ORDER BY actor,target"
+    let original = reader.run(.In(id), .Query, s, [])?
+    assert original == (.Rows { rows: .{ columns: ["actor","target"], items: [.{ vals: [.Int(11),.Int(22)] }] } })
+    race_likes(bins, port, false)?
+    assert reader.run(.In(id), .Query, s, [])? == original
+    assert remote_read(bins, port)? == "likes=11>22,33>44,55>66 matches=-"
+    race_likes(bins, port, true)?
+    assert reader.run(.In(id), .Query, s, [])? == original
+    reader.rollback(id)?
+}
+
+priv fn admission_pressure(port: u16)
+    needs { std.sys.Net, std.sys.Clock, std.r#test.Asserts }
+    fails { std.sys.IoError, sql.Error } {
+    let addr = hc_client.wire.loopback(port)
+    let limit = std.os.Timespec { sec: 1, nsec: 0 }
+    let peers = Vec.new<std.os.Fd>()
+    defer { for fd in move peers { std.sys.Net.close_quiet(move fd) } }
+    for _ in 0..32 {
+        let fd = std.sys.Net.connect(addr, .Some(limit))?
+        errdefer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, hc_client.wire.request(1, .Hello)?)?
+        assert read_frame(fd, 1)? is .Hello { .. }
+        peers.push(move fd)
+    }
+    let extra = std.sys.Net.connect(addr, .Some(limit))?
+    defer std.sys.Net.close_quiet(move extra)
+    let since = std.sys.Clock.now()
+    assert read_frame(extra, 1)? == .Error(.Busy)
+    assert std.sys.Clock.now() - since < 2_000_000_000
+}
+
+priv fn under_pressure(bins: Binaries, path: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.r#test.Asserts }
+    fails { std.sys.IoError, sql.Error } {
+    initial_like(bins, path)?
+    for probe in [READ, LIKE] {
+        let app = embedded_process(bins, path)?
+        defer app.abort()
+        app.write_all("$probe\n")?
+        assert app.wait_within(3_000_000_000)? == .Some(.Code(2))
+    }
+    let server = server_process(bins, path)?
+    defer server.abort()
+    let port = ready(mut server)?
+    {
+        let conn = hc_client.Connection.open(port)?
+        defer hc_client.Connection.close(move conn)
+        assert (try conn.run(.Auto, .Query, READ, [])) is .Err(.Syntax { .. })
+        assert (try conn.run(.Auto, .Exec, LIKE, [.Text(KEY)])) is .Err(.Syntax { .. })
+    }
+    let start = std.sys.Clock.now()
+    slow_snapshot(bins, port)?
+    assert std.sys.Clock.now() - start < 15_000_000_000
+    let expected = "likes=11>22,33>44,55>66,77>88,88>77 matches=77/88"
+    assert remote_read(bins, port)? == expected
+    admission_pressure(port)?
+    let deadline = std.sys.Clock.now() + 3_000_000_000
+    loop {
+        if std.sys.Clock.now() >= deadline { fail sql.Error.Timeout }
+        match try hc_client.identity(port) {
+            .Ok(owner) => { assert owner.pid == server.pid(); break },
+            .Err(.Busy) => std.sys.Clock.sleep(std.time.millis(1)),
+            .Err(e) => fail e,
+        }
+    }
+    assert remote_read(bins, port)? == expected
+    stop(mut server, "none")?
+    assert embedded_read(bins, path)? == expected
+    std.sys.Stdio.write_out("N04 disjoint and reciprocal writers recovered, pinned reader stable, 32 admitted, overflow busy, reopened $expected\n")?
+}
