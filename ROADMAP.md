@@ -4,7 +4,7 @@
 
 Build one relational engine from scratch in Blood. The first public prototype must support both a library embedded in a Vampiric app and a standalone database server. Both must recover committed data after a crash. The first test of that promise is a pair of likes that creates exactly one match.
 
-**Development in progress.** The library, loopback server, client, application traces and crash simulator are executable. The 49 cards specify the release criteria. See [verified work](#verified-work) for the subset with evidence. The [single-client comparison](bench/preview/README.md) is exploratory. The application study has no scores yet.
+**[0.0.1 experimental preview](https://github.com/maplepreneur/hemocortex/releases/tag/v0.0.1) is available.** [Try the two builds](releases/0.0.1/QUICKSTART.md) and read the [support limits](spec/support.md). The 49 cards specify the release criteria. See [verified work](#verified-work) for the subset with evidence. The [single-client comparison](bench/preview/README.md) is exploratory. The application study has no scores yet.
 
 ## What to prove first
 
@@ -104,6 +104,7 @@ For code changes, check unfamiliar APIs with `blood show`. In each affected Bloo
 - [x] D02 [Moderated local playgrounds](spec/integration.md#moderated-local-playgrounds) cover private and shared audiences, permissions, quotas, reporting, hiding, blocking and an independent pause control.
 - [x] D03 [Reset and expiry checks](spec/integration.md#demo-expiry-and-restart) cover simultaneous cleanup workers, stale requests, rollback and a server killed during a reset. All three apps exercise embedded and standalone Hemocortex.
 - [x] B01 [Protocol v3](spec/benchmark-v3/protocol.json) fixes the workloads and comparison rules. The Blood generator in the Vampiric website working tree reproduced all [20 digests](spec/benchmark-v3/inputs.sha256) including the 54-case matrix. These are inputs only.
+- [x] R01 [Experimental release 0.0.1](releases/0.0.1/) passed the recovery suites and all 18 browser journeys. A second Linux environment recovered the same joined rows and verified all three apps with both server launchers. A fresh download replayed both modes with the [published manifest](releases/0.0.1/manifest.json). SQLite remains the default.
 
 ## What counts as a win
 
