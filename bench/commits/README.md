@@ -1,5 +1,7 @@
 # Cost of a durable score update
 
+The [write latency experiment](tails/) measures five operations with 102,400 starting rows and either eight or forty commits in each block. It records flush times, old-reader probes and the time to release the snapshot. The [reproduction instructions](tails/#reproduce-from-the-repository-root) include resource limits and an audit of every timing sample.
+
 The [duplicate vote experiment](duplicates/) measures a commit that changes no rows while a reader holds a snapshot. It includes the costs of committing, looking up the original vote and releasing the reader.
 
 The [fresh insert experiment](inserts/) writes one new indexed post per transaction and alternates when the reader opens. See the [driver instructions](#fresh-inserts-with-an-overlapping-reader) to collect a new trace.

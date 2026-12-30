@@ -12,6 +12,8 @@ Use fictional, disposable data on a trusted Linux development machine. The [prev
 
 ## Durability and switching modes
 
+For the current source tree see the [write and recovery results](write-reliability.md). They cover a development build and leave the support boundaries of the downloadable preview unchanged.
+
 The [development candidate review](../releases/candidates/bc7a0a4/decision.md) checks the newer application builds against their benchmark inputs. It keeps Hemocortex opt-in. The supported paths and limits above describe the original 0.0.1 download.
 
 The [offline maintenance guide](../docs/operations.md) describes work added after 0.0.1. Build the tool from a checkout containing that guide. The 0.0.1 downloads remain unchanged.

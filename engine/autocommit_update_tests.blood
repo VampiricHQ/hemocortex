@@ -38,9 +38,11 @@ test "UPDATE autocommit stages only eligible point replacements and leaves the o
 priv const UPDATE_READ: str = "SELECT score,prior FROM stories WHERE id=?"
 priv const UPDATE_POINT: str = "UPDATE stories SET score=score+?,prior=score WHERE id=? RETURNING score,prior"
 
-priv fn seed_update(store: Store) needs { std.sys.Fs } fails { sql.Error } {
+priv fn seed_update(store: Store, ranked: bool) needs { std.sys.Fs } fails { sql.Error } {
+    // Updating 5 to 7 must cross the other story in the ranked case.
+    let index = if ranked { "CREATE INDEX ranking ON stories(score);" } else { "" }
     store.exec_script("CREATE TABLE stories (id INT PRIMARY KEY,score INT NOT NULL CHECK(score>=0),prior INT);
-        INSERT INTO stories VALUES(2,9,NULL),(1,5,2)")?
+        $index INSERT INTO stories VALUES(2,6,NULL),(1,5,2)")?
 }
 
 priv fn update_state(store: Store, scope: sql.TxScope) -> i64 needs { std.sys.Fs } fails { sql.Error } {
@@ -50,18 +52,24 @@ priv fn update_state(store: Store, scope: sql.TxScope) -> i64 needs { std.sys.Fs
     fail .Decode
 }
 
+priv fn ranked_story(store: Store, score: i64) -> bool needs { std.sys.Fs } fails { sql.Error } {
+    let by_score = store.run(.Auto, .Query, "SELECT id FROM stories WHERE score=?", [.Int(score)])?
+    by_score == .Rows { rows: .{ columns: ["id"], items: [.{ vals: [.Int(1)] }] } }
+}
+
 test "UPDATE autocommit validates before publication and respects active snapshots and lock errors" {
     provide { std.sim.SimDisk(), std.sys.SimFs } {
         {
             let store = Store.open("test.hcx")?
             defer Store.close(move store)
-            seed_update(store)?
+            seed_update(store, true)?
             assert update_state(store, .Auto)? == 5
             let head = committed_tip("test.hcx", std.sys.Fs.size(store.fd)?)?
             assert (try store.run(.Auto, .Returning, UPDATE_POINT, [.Int(-7),.Int(1)])) is .Err(.Constraint)
             let fail_return = "UPDATE stories SET score=7 WHERE id=1 RETURNING 1/(score-7)"
             assert (try store.run(.Auto, .Returning, fail_return, [])) is .Err(.Constraint)
             assert (try store.run(.Auto, .Exec, "UPDATE stories SET score=3 WHERE id=99 AND score/0=1", [])) is .Err(.Constraint)
+            assert (try store.run(.Auto, .Exec, "UPDATE stories SET score=1/0 WHERE id=1", [])) is .Err(.Constraint)
             assert committed_tip("test.hcx", std.sys.Fs.size(store.fd)?)? == head && update_state(store, .Auto)? == 5
             let absent = store.run(.Auto, .Returning, UPDATE_POINT, [.Int(7),.Int(88)])?
             assert absent == .Rows { rows: .{ columns: ["score","prior"], items: [] } }
@@ -76,6 +84,7 @@ test "UPDATE autocommit validates before publication and respects active snapsho
             let result = store.run(.Auto, .Returning, UPDATE_POINT, [.Int(2),.Int(1)])?
             assert result == .Rows { rows: .{ columns: ["score","prior"], items: [.{vals: [.Int(7),.Int(5)]}] } }
             assert update_state(store, .Auto)? == 7
+            assert ranked_story(store, 7)?
             let reader = store.begin(.ReadOnly)?
             let _ = store.run(.Auto, .Exec, "UPDATE stories SET score=5,prior=2 WHERE id=1", [])?
             assert update_state(store, .In(reader))? == 7 && update_state(store, .Auto)? == 5
@@ -87,11 +96,11 @@ test "UPDATE autocommit validates before publication and respects active snapsho
     }
 }
 
-test "UPDATE failed persistence poisons the store without publishing a prepared row" {
+test "UPDATE failed persistence poisons the store without publishing a prepared row or its rank" {
     provide { std.sim.SimDisk(), std.sys.SimFs } {
         let store = Store.open("failed.hcx")?
         defer Store.close(move store)
-        seed_update(store)?
+        seed_update(store, true)?
         assert update_state(store, .Auto)? == 5
         std.sim.Disk.faults(.{ space: 1, eio_at: 0 })
         let result = try store.run(.Auto, .Returning, UPDATE_POINT, [.Int(2),.Int(1)])
@@ -99,33 +108,37 @@ test "UPDATE failed persistence poisons the store without publishing a prepared 
         assert result is .Err(.Connection)
         assert (try update_state(store, .Auto)) is .Err(.Connection)
         let old: bool = store.state.with { mut db =>
-            db.poisoned && db.position.sequence == 1 && db.visible.tables[0].rows[1].vals == [.Int(1),.Int(5),.Int(2)]
+            db.poisoned && db.position.sequence == 1 &&
+                db.visible.tables[0].rows[1].vals == [.Int(1),.Int(5),.Int(2)] &&
+                db.visible.tables[0].orders[1].rows == [1u64,0u64]
         }
         assert old
     }
 }
 
-priv fn run_update_cut(seed: bool) needs { std.sys.Fs } fails { sql.Error } {
+priv fn run_update_cut(seed: bool, ranked: bool) needs { std.sys.Fs } fails { sql.Error } {
     let store = Store.open("cut-update.hcx")?
     defer Store.close(move store)
-    if seed { seed_update(store)?; return }
+    if seed { seed_update(store, ranked)?; return }
     let _ = store.run(.Auto, .Returning, UPDATE_POINT, [.Int(2),.Int(1)])?
 }
 
 priv fn recover_update_cut() -> i64 needs { std.sys.Fs } fails { sql.Error } {
     let store = Store.open("cut-update.hcx")?
     defer Store.close(move store)
-    update_state(store, .Auto)?
+    let score = update_state(store, .Auto)?
+    if !ranked_story(store, score)? { fail .Decode }
+    score
 }
 
-priv layer UpdateCuts: std.sim.CutSweepTarget needs { std.sys.Fs } {
+priv layer UpdateCuts(ranked: bool): std.sim.CutSweepTarget needs { std.sys.Fs } {
     let ack: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
     fn setup() fails { std.sys.IoError } {
         ack.store(false, .SeqCst)
-        run_update_cut(true) ?? fail cut_error()
+        run_update_cut(true, ranked) ?? fail cut_error()
     }
     fn run() fails { std.sys.IoError } {
-        run_update_cut(false) ?? fail cut_error()
+        run_update_cut(false, ranked) ?? fail cut_error()
         ack.store(true, .SeqCst)
     }
     fn verify() -> bool fails { std.sys.IoError } {
@@ -152,7 +165,7 @@ test "UPDATE RETURNING reconciles a directory-sync failure without reapplying th
             {
                 let store = Store.open(path)?
                 defer Store.close(move store)
-                seed_update(store)?
+                seed_update(store, false)?
                 let trace = std.sync.Atomic.new<u64>(0)
                 assert (try uncertain_update(trace, store)) is .Err(.Connection)
                 assert trace.load(.SeqCst) == (if version == .Legacy { 112 } else { 12 })
@@ -170,10 +183,12 @@ test "UPDATE RETURNING reconciles a directory-sync failure without reapplying th
 }
 
 test "UPDATE interrupted autocommit survives two reopens without losing acknowledged replacements" {
-    provide { std.sim.SimDisk(), std.sys.SimFs, UpdateCuts } {
-        let sweep = std.sim.sim_fs_cut_sweep()?
-        assert sweep.baseline() && sweep.edges() >= 4 && sweep.checks() >= 144
-        std.r#test.assert_eq("first failed UPDATE cut", sweep.first_bad(), (0u64, false))
-        assert sweep.passed()
+    for ranked in [false, true] {
+        provide { std.sim.SimDisk(), std.sys.SimFs, UpdateCuts(ranked) } {
+            let sweep = std.sim.sim_fs_cut_sweep()?
+            assert sweep.baseline() && sweep.edges() >= 4 && sweep.checks() >= 144
+            std.r#test.assert_eq("first failed UPDATE cut (ranked=$ranked)", sweep.first_bad(), (0u64, false))
+            assert sweep.passed()
+        }
     }
 }

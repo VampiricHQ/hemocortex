@@ -1,0 +1,210 @@
+namespace hemocortex
+
+priv fn inverse_count(db: Store) -> u64 {
+    std.sync.Mutex.with<Database, u64>(db.state, |mut state: Database| -> u64 {
+        let n = 0u64
+        for prior in state.retained { n += prior.inverse.len() }
+        n
+    })
+}
+
+priv fn tail_score(db: Store, scope: sql.TxScope, id: i64) -> i64 needs { std.sys.Fs } fails { sql.Error } {
+    let .Rows { rows } = db.run(scope, .Query, "SELECT score FROM stories WHERE id=?", [.Int(id)])?
+        else { fail sql.Error.Internal }
+    if rows.items.len() != 1 { fail .Decode }
+    let .Int(value) = rows.items[0].vals[0] else { fail sql.Error.Decode }
+    value
+}
+
+priv const INCREMENT: str = "UPDATE stories SET score=score+1 WHERE id=?"
+
+test "repeated point edits keep the oldest row across stale upgrades, failed reads and a competing pin" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let db = Store.open("points.hcx")?
+        defer Store.close(move db)
+        seed_update(db, false)?
+        let old = db.begin(.ReadOnly)?
+        let stale = db.begin(.Deferred)?
+        for _ in 0u64..40 {
+            let _ = db.run(.Auto, .Exec, INCREMENT, [.Int(1)])?
+            assert tail_score(db, .In(old), 1)? == 5 && inverse_count(db) == 1
+        }
+        let fail_read = "SELECT 1/(score-5) FROM stories WHERE id=1"
+        assert (try db.run(.In(old), .Query, fail_read, [])) is .Err(.Constraint)
+        assert tail_score(db, .Auto, 1)? == 45
+        let _ = db.run(.In(stale), .Exec, INCREMENT, [.Int(1)])?
+        assert tail_score(db, .In(stale), 1)? == 6
+        assert (try db.commit(stale)) is .Err(.Busy)
+        db.rollback(stale)?
+        let peer = db.begin(.ReadOnly)?
+        let _ = db.run(.Auto, .Exec, INCREMENT, [.Int(1)])?
+        assert retained_count(db) == 2 && retained_tables(db) == 1
+        assert tail_score(db, .In(old), 1)? == 5
+        assert tail_score(db, .In(peer), 1)? == 45
+        assert tail_score(db, .Auto, 1)? == 46
+        db.commit(old)?
+        db.commit(peer)?
+        assert retained_count(db) == 0 && valid_live_orders(db)
+    }
+}
+
+test "reverse alternating edits on the same table, materialize after 32 and recover" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        {
+            let db = Store.open("alternating.hcx")?
+            defer Store.close(move db)
+            seed_update(db, false)?
+            let reader = db.begin(.ReadOnly)?
+            for n in 1u64..34 {
+                let id = 2 - (n%2).to_i64()
+                let _ = db.run(.Auto, .Exec, INCREMENT, [.Int(id)])?
+                if n <= 32 { assert inverse_count(db) == n && retained_tables(db) == 0 }
+                else { assert inverse_count(db) == 0 && retained_tables(db) == 1 }
+                assert tail_score(db, .In(reader), 1)? == 5 && tail_score(db, .In(reader), 2)? == 6
+                assert tail_score(db, .Auto, 1)? == 5 + ((n+1)/2).to_i64()
+                assert tail_score(db, .Auto, 2)? == 6 + (n/2).to_i64()
+            }
+            db.commit(reader)?
+        }
+        std.sim.Disk.crash(55)
+        let db = Store.open("alternating.hcx")?
+        defer Store.close(move db)
+        assert tail_score(db, .Auto, 1)? == 22 && tail_score(db, .Auto, 2)? == 22
+        assert valid_live_orders(db)
+    }
+}
+
+test "long indexed appends share a prefix through skips, uniqueness failures and tied keys" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let db = Store.open("prefix.hcx")?
+        defer Store.close(move db)
+        db.exec_script("CREATE TABLE tags(id INT PRIMARY KEY, label INT UNIQUE, score INT);
+            CREATE INDEX ranked ON tags(score,id); INSERT INTO tags VALUES (100,1,1),(200,2,1)")?
+        let old = db.begin(.Deferred)?
+        let append = "INSERT INTO tags VALUES(?,NULL,?)"
+        for k in 0i64..97 {
+            let id = (k * 13) % 97
+            let _ = db.run(.Auto, .Exec, append, [.Int(id), .Int(k%3)])?
+            let conflict = "INSERT INTO tags VALUES(300,2,0)"
+            assert (try db.run(.Auto, .Exec, conflict, [])) is .Err(.UniqueViolation)
+            let skip = "$conflict ON CONFLICT(label) DO NOTHING"
+            assert db.run(.Auto, .Exec, skip, [])? == .Exec { changes: 0 }
+            assert inverse_count(db) == 1 && retained_tables(db) == 0
+            let .Rows { rows } = db.run(.In(old), .Query, "SELECT id FROM tags WHERE score=1 ORDER BY id", [])?
+                else { fail sql.Error.Internal }
+            assert rows.items == [.{ vals: [.Int(100)] }, .{ vals: [.Int(200)] }]
+            assert writer_count(db, .In(old), "tags")? == 2
+            assert writer_count(db, .Auto, "tags")? == k + 3 && valid_live_orders(db)
+        }
+        db.rollback(old)?
+        assert retained_count(db) == 0
+    }
+}
+
+test "a point borrows all unchanged orders until promotion and rollback preserves the first change" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let db = Store.open("promote.hcx")?
+        defer Store.close(move db)
+        seed_update(db, false)?
+        let tx = db.begin(.Immediate)?
+        let scope = sql.TxScope.In(tx)
+        let bad = "UPDATE stories SET score=4 WHERE id=1 RETURNING 1/(score-4)"
+        assert (try db.run(scope, .Returning, bad, [])) is .Err(.Constraint)
+        assert private_rows(db, tx) == 0 && tail_score(db, .Auto, 1)? == 5
+        let _ = db.run(scope, .Exec, INCREMENT, [.Int(1)])?
+        assert private_rows(db, tx) == 1 && private_ordinals(db, tx) == 0
+        assert tail_score(db, scope, 1)? == 6
+        assert (try db.run(scope, .Exec, "UPDATE stories SET id=1 WHERE id=2", [])) is .Err(.UniqueViolation)
+        assert tail_score(db, scope, 1)? == 6 && tail_score(db, .Auto, 1)? == 5
+        db.rollback(tx)?
+        assert tail_score(db, .Auto, 1)? == 5 && valid_live_orders(db)
+    }
+}
+
+test "an old prefix matches the original scan, self join, aggregate and ordered index pages on every exit" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let db = Store.open("reads.hcx")?
+        defer Store.close(move db)
+        db.exec_script("CREATE TABLE notes (room INT NOT NULL, id INT PRIMARY KEY, author INT NOT NULL, body TEXT);
+            CREATE INDEX by_author ON notes(room,author,id); CREATE UNIQUE INDEX room_id ON notes(room,id)")?
+        let batch = "INSERT INTO notes VALUES "
+        for id in 0u64..300 {
+            if id > 0 { batch.push(",") }
+            batch.push("(1,$id,${id%3},'Note $id')")
+        }
+        let _ = db.run(.Auto, .Exec, batch, [])?
+        let queries = [
+            "SELECT COUNT(*),MAX(id),SUM(author) FROM notes",
+            "SELECT author,COUNT(*) FROM notes GROUP BY author ORDER BY author",
+            "SELECT id,body FROM notes WHERE id>289 ORDER BY id DESC LIMIT 5",
+            "SELECT id,author FROM notes WHERE room=1 ORDER BY author DESC,id ASC LIMIT 12",
+            "SELECT COUNT(*) FROM notes WHERE room=1 AND author IN (2,9,0,2)",
+            "SELECT id,body FROM notes WHERE room=1 AND author IN (2,9,0,2) ORDER BY id DESC LIMIT 5",
+            "SELECT a.id,b.body FROM notes a LEFT JOIN notes b ON b.id=a.id WHERE a.id>295 ORDER BY a.id",
+            "SELECT body FROM notes WHERE id=303",
+            "SELECT id FROM notes WHERE body='new'",
+        ]
+        let expected = Vec.new<sql.BatchOut>()
+        for q in queries { expected.push(db.run(.Auto, .Query, q, [])?) }
+        let reader = db.begin(.ReadOnly)?
+        let stale = db.begin(.Deferred)?
+        for id in 300i64..400 {
+            let _ = db.run(.Auto, .Exec, "INSERT INTO notes VALUES(1,?,9,'new')", [.Int(id)])?
+        }
+        assert inverse_count(db) == 1 && retained_tables(db) == 0
+        for i in 0u64..queries.len() {
+            assert db.run(.In(reader), .Query, queries[i], [])? == expected[i]
+            assert db.run(.Auto, .Query, queries[i], [])? != expected[i]
+        }
+        assert (try db.run(.In(reader), .Query, "SELECT missing FROM notes", [])) is .Err(.NotFound)
+        assert (try db.run(.In(reader), .Query, "SELECT 1/(id-3) FROM notes", [])) is .Err(.Constraint)
+        assert writer_count(db, .Auto, "notes")? == 400 && valid_live_orders(db)
+        let _ = db.run(.In(stale), .Exec, "INSERT INTO notes VALUES(2,303,0,'stale')", [])?
+        assert writer_count(db, .In(stale), "notes")? == 301
+        assert (try db.commit(stale)) is .Err(.Busy)
+        db.rollback(stale)?
+        let _ = db.run(.Auto, .Exec, "DELETE FROM notes WHERE id=3", [])?
+        assert retained_tables(db) == 1 && writer_count(db, .Auto, "notes")? == 399
+        for i in 0u64..queries.len() { assert db.run(.In(reader), .Query, queries[i], [])? == expected[i] }
+        db.commit(reader)?
+        assert retained_count(db) == 0 && valid_live_orders(db)
+    }
+}
+
+test "a disk-full second append cannot publish a tentative prefix or lose the acknowledged row" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        {
+            let db = Store.open("space.hcx")?
+            defer Store.close(move db)
+            writer_seed(db)?
+            let reader = db.begin(.ReadOnly)?
+            let _ = db.run(.Auto, .Exec, "INSERT INTO posts VALUES (2,1)", [])?
+            std.sim.Disk.faults(.{ space: 1, eio_at: 0 })
+            let result = try db.run(.Auto, .Exec, "INSERT INTO posts VALUES (3,1)", [])
+            std.sim.Disk.faults(.{ space: 0, eio_at: 0 })
+            assert result is .Err(.Connection)
+            assert (try db.begin(.ReadOnly)) is .Err(.Connection)
+            db.rollback(reader)?
+        }
+        std.sim.Disk.crash(3)
+        let db = Store.open("space.hcx")?
+        defer Store.close(move db)
+        assert writer_count(db, .Auto, "posts")? == 2 && valid_live_orders(db)
+        let _ = db.run(.Auto, .Exec, "INSERT INTO posts VALUES (3,1)", [])?
+        assert writer_count(db, .Auto, "posts")? == 3 && valid_live_orders(db)
+    }
+}
+
+test "UPDATE rejects an oversized journal binding before table lookup with and without readers" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let db = Store.open("size.hcx")?
+        defer Store.close(move db)
+        let args: Vec<sql.Val> = [.Text(std.text.repeat("x", MAX_BODY))]
+        let statement = "UPDATE absent SET value=?"
+        assert (try db.run(.Auto, .Exec, statement, args)) is .Err(.Usage)
+        let reader = db.begin(.ReadOnly)?
+        assert (try db.run(.Auto, .Exec, statement, args)) is .Err(.Usage)
+        db.commit(reader)?
+        assert retained_count(db) == 0
+    }
+}

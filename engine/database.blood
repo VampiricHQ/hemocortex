@@ -123,22 +123,54 @@ priv fn discard_tx(mut db: Database, i: u64) fails { sql.Error } {
     let _ = db.retained.swap_remove(slot) ?? fail sql.Error.Internal
 }
 
+// A retained append with its own original orders can expose a slice of
+// the live rows. No trailing records need to move, even on a long read.
+priv fn saved_prefix(inverse: [TableEdit]) -> Option<u64> {
+    if inverse.len() == 1 && !inverse[0].borrow_orders && inverse[0].rows is .Append(n) {
+        return .Some(n)
+    }
+    .None
+}
+
 // The same edit pair which isolates staged statements can temporarily
 // put the committed predecessor back under the mutex. No IO or callbacks
 // occur while it is installed. A long-lived reader pays for one complete
 // version only when another publication would invalidate its inverse.
 priv fn copy_predecessor(mut visible: Catalog, mut inverse: Vec<TableEdit>) -> Catalog {
+    if saved_prefix(inverse) is .Some(n) {
+        let snapshot = empty_catalog()
+        snapshot.indexes = visible.indexes.clone()
+        for i in 0u64..visible.tables.len() {
+            if i == inverse[0].slot {
+                let original = inverse[0].table.clone()
+                original.rows = visible.tables[i].rows[0..n].to_vec()
+                snapshot.tables.push(move original)
+            } else { snapshot.tables.push(visible.tables[i].clone()) }
+        }
+        return move snapshot
+    }
     detach_edits(mut visible, mut inverse)
     defer attach_edits(mut visible, mut inverse)
     visible.clone()
 }
 
-priv fn preserve_predecessor(mut db: Database) {
-    for prior in mut db.retained {
-        if prior.inverse.is_empty() { continue }
-        prior.catalog = copy_predecessor(mut db.visible, mut prior.inverse)
-        prior.inverse.truncate(0)
+// Only the latest retained generation can depend on the visible catalog.
+// Extend it across small changes if no reader needs the intervening version.
+// Never accumulate private index vectors, bulk edits or large old payloads.
+priv fn prepare_predecessor(mut db: Database, writer: u64, retain: bool) -> Option<u64> {
+    for slot in 0u64..db.retained.len() {
+        if db.retained[slot].inverse.is_empty() { continue }
+        if !retain && db.active[writer].partial {
+            if covers_next(db.visible, mut db.retained[slot].inverse, db.active[writer].edits) {
+                return .None
+            }
+            if extendible(db.retained[slot].inverse, db.active[writer].edits) { return .Some(slot) }
+        }
+        db.retained[slot].catalog = copy_predecessor(mut db.visible, mut db.retained[slot].inverse)
+        db.retained[slot].inverse.truncate(0)
+        break
     }
+    .None
 }
 
 // Detach on the first mutation or savepoint, under the database mutex.
@@ -176,12 +208,29 @@ priv fn publish_catalog(mut db: Database, previous: u64, move snapshot: Catalog)
     }
 }
 
+priv fn read_prefix(mut visible: Catalog, mut edit: TableEdit, n: u64, move tree: HcSelect)
+    -> sql.BatchOut fails { sql.Error } {
+    let i = edit.slot
+    std.mem.swap(mut visible.tables[i], mut edit.table)
+    std.mem.swap(mut visible.tables[i].prefix_rows, mut edit.table.rows)
+    visible.tables[i].prefix_length = n
+    defer {
+        visible.tables[i].prefix_length = 0
+        std.mem.swap(mut visible.tables[i].prefix_rows, mut edit.table.rows)
+        std.mem.swap(mut visible.tables[i], mut edit.table)
+    }
+    hc_select(visible, hc_bind_select(visible, move tree)?)?
+}
+
 priv fn read_pinned(mut db: Database, sequence: u64, move tree: HcStatement) -> sql.BatchOut fails { sql.Error } {
     let .Select(select) = move tree else { fail sql.Error.Usage }
     if sequence == db.position.sequence {
         return hc_select(db.visible, hc_bind_select(db.visible, move select)?)?
     }
     let slot = retained_slot(db, sequence)?
+    if saved_prefix(db.retained[slot].inverse) is .Some(n) {
+        return read_prefix(mut db.visible, mut db.retained[slot].inverse[0], n, move select)?
+    }
     if !db.retained[slot].inverse.is_empty() {
         detach_edits(mut db.visible, mut db.retained[slot].inverse)
         defer attach_edits(mut db.visible, mut db.retained[slot].inverse)
@@ -229,7 +278,7 @@ priv fn finish_tx(fd: std.os.Fd, mut db: Database, id: u64, commit: bool)
     if retain && !short_suffixes(db.active[i].edits) {
         materialize_writer(mut db.active[i], db.visible)
     }
-    if !share { preserve_predecessor(mut db) }
+    let extend = if share { Option<u64>.None } else { prepare_predecessor(mut db, i, retain) }
     db.position = persist_tx(fd, db.path, db.position, db.active[i].journal.view_of(), mut db.poisoned)?
     let done = db.active.swap_remove(i) ?? fail .Internal
     db.plans.truncate(0)
@@ -243,22 +292,37 @@ priv fn finish_tx(fd: std.os.Fd, mut db: Database, id: u64, commit: bool)
     }
     if done.partial {
         attach_edits(mut db.visible, mut done.edits)
+        if retain || extend.is_some() { compact_points(mut done.edits) }
         if retain {
             db.retained.push(Retained { sequence: done.base, catalog: empty_catalog(), inverse: move done.edits })
+        } else if extend is .Some(slot) {
+            db.retained[slot].inverse.append_move(move done.edits)
         }
     } else { publish_catalog(mut db, done.base, move done.snapshot) }
 }
 
-priv fn stage(mut tx: Working, kind: sql.BatchKind, s: str, params: [sql.Val], move tree: HcStatement, discard_on_error: bool)
-    -> sql.BatchOut fails { sql.Error } {
-    if kind == .Query { return hc_execute(mut tx.snapshot, move tree)? }
+priv fn stage_bytes(tx: Working, kind: sql.BatchKind, s: str, params: [sql.Val])
+    -> std.bytes.Bytes fails { sql.Error } {
+    if kind == .Query { return std.bytes.Bytes.new() }
     if tx.mode == .ReadOnly { fail .Usage }
     let data = encode_mutation(kind, s, params)?
     if data.len() > MAX_BODY - tx.journal.len() { fail .Usage }
+    move data
+}
+
+priv fn stage(mut tx: Working, kind: sql.BatchKind, s: str, params: [sql.Val], move tree: HcStatement, discard_on_error: bool)
+    -> sql.BatchOut fails { sql.Error } {
+    let data = stage_bytes(tx, kind, s, params)?
+    stage_ready(mut tx, kind, data, move tree, discard_on_error)?
+}
+
+priv fn stage_ready(mut tx: Working, kind: sql.BatchKind, data: std.bytes.Bytes,
+    move tree: HcStatement, discard_on_error: bool) -> sql.BatchOut fails { sql.Error } {
+    if kind == .Query { return hc_execute(mut tx.snapshot, move tree)? }
     // An autocommit or a script discards its entire working snapshot on
     // failure. A caller-managed transaction must keep its earlier statements.
     let n = tx.edits.len()
-    let out = if discard_on_error && n > 0 && tx.edits[n-1].borrow_orders {
+    let out = if discard_on_error && n > 0 && tx.edits[n-1].borrow_orders && tx.edits[n-1].rows is .Append(_) {
                   let .Insert(insert) = move tree else { fail sql.Error.Internal }
                   insert_recorded(mut tx.snapshot, move insert, mut tx.edits[n-1].places, true)?
               } else if discard_on_error { hc_execute(mut tx.snapshot, move tree)? }
@@ -321,13 +385,13 @@ priv fn run_statement(fd: std.os.Fd, mut db: Database, scope: sql.TxScope, kind:
         install_update(mut db.visible, move edit)
         return move out
     }
-    // A standalone append has the same immutable prefix as an explicit
-    // immediate writer and can retain the same inverse for a pinned reader.
-    let append = tree is .Insert(insert) && append_only(insert)
-    let id = start_tx(mut db, .Immediate, append)?
+    // Standalone appends and updates with a reader use the same staging
+    // and reversible publication as an explicit immediate writer.
+    let partial = tree is .Update(_) || (tree is .Insert(insert) && append_only(insert))
+    let id = start_tx(mut db, .Immediate, partial)?
     let n = db.active.len() - 1
     errdefer { db.active.truncate(n) }
-    let out = if append { stage_writer(mut db.active[n], mut db.visible, kind, s, params, move tree)? }
+    let out = if partial { stage_writer(mut db.active[n], mut db.visible, kind, s, params, move tree)? }
               else { stage(mut db.active[n], kind, s, params, move tree, true)? }
     finish_tx(fd, mut db, id, true)?
     move out

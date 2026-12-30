@@ -73,7 +73,8 @@ priv fn hc_update_table(mut t: HcTable, updates: [HcAssignment], predicate: HcEx
         }
         hc_emit(mut output, items, next, mut bytes)?
         if point {
-            move_point_orders(mut t, updates, i, next)?
+            let moves = plan_point_moves(t, updates, i, next)?
+            apply_point_moves(mut t, i, moves)
             t.rows[i] = move next
             return (1, false)
         }
@@ -98,10 +99,10 @@ priv fn hc_update_table(mut t: HcTable, updates: [HcAssignment], predicate: HcEx
 
 // No active transaction may observe an intermediate row. Prepare the
 // complete result before durable_commit, including all fallible checks.
-// The only state publication after success is a move under the same lock.
+// Only infallible row and ordinal moves remain after the durable write.
 priv enum UpdateEdit {
     Unchanged,
-    Row { table: u64, ordinal: u64, next: sql.Record, widest: u64 },
+    Row { table: u64, ordinal: u64, next: sql.Record, widest: u64, moves: Vec<PointMove> },
     Snapshot(Catalog)
 }
 
@@ -117,8 +118,10 @@ priv fn prepare_autocommit(db: Catalog, bound: BoundChange) -> (sql.BatchOut, Up
     let targets = update_targets(t, bound.updates)
     // Parent keys are indexed. A child key or an identity can also require
     // work outside the record itself, even with no order on that column.
-    if targets.indexed || targets.local_key || targets.identity { return snapshot_update(db, bound)? }
-    let .Some(hits) = update_candidates(t, bound.predicate)? else { return snapshot_update(db, bound)? }
+    if targets.local_key || targets.identity { return snapshot_update(db, bound)? }
+    let candidates = update_candidates(t, bound.predicate)?
+    if targets.indexed && !can_move_point(targets, candidates) { return snapshot_update(db, bound)? }
+    let .Some(hits) = candidates else { return snapshot_update(db, bound)? }
     if hits.len() > 1 { return snapshot_update(db, bound)? }
     let output = sql.Rows { columns: hc_columns(bound.items), items: [] }
     if hits.is_empty() || !hc_matches(bound.predicate, t.rows[hits[0]])? {
@@ -139,14 +142,16 @@ priv fn prepare_autocommit(db: Catalog, bound: BoundChange) -> (sql.BatchOut, Up
     }
     let widest = std.num.max(width, t.max_row_bytes)
     hc_emit(mut output, bound.items, next, mut bytes)?
-    (hc_result(move output, 1), .Row { table, ordinal, next, widest })
+    let moves = if targets.indexed { plan_point_moves(t, bound.updates, ordinal, next)? } else { [] }
+    (hc_result(move output, 1), .Row { table, ordinal, next, widest, moves })
 }
 
 priv fn install_update(mut db: Catalog, move edit: UpdateEdit) {
     match move edit {
         .Unchanged => {},
         .Snapshot(snapshot) => db = move snapshot,
-        .Row { table, ordinal, next, widest } => {
+        .Row { table, ordinal, next, widest, moves } => {
+            apply_point_moves(mut db.tables[table], ordinal, moves)
             db.tables[table].rows[ordinal] = move next
             db.tables[table].max_row_bytes = widest
         },

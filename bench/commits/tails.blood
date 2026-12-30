@@ -1,0 +1,121 @@
+namespace hc_commits
+
+priv const TAIL_SEED: u64 = 25 * POST_BATCH
+
+priv fn seed_tail(db: hemocortex.Store) needs { std.sys.Fs } fails { sql.Error } {
+    db.exec_script("CREATE TABLE stories (id BIGINT PRIMARY KEY, author BIGINT NOT NULL,
+        score BIGINT NOT NULL, body TEXT NOT NULL);
+        CREATE INDEX stories_by_author ON stories(author,id)")?
+    let tx = db.begin(.Immediate)?
+    for batch in 0u64..25 {
+        let text = "INSERT INTO stories VALUES "
+        for offset in 0u64..POST_BATCH {
+            let id = batch * POST_BATCH + offset
+            if offset != 0 { text.push(",") }
+            text.push("($id,${id%AUTHORS},0,'${post_body(id)}')")
+        }
+        let out = db.run(.In(tx), .Exec, text, [])?
+        if !(out is .Exec { changes: 4096 }) { fail .Internal }
+    }
+    db.commit(tx)?
+}
+
+priv fn tail_probe(db: hemocortex.Store, reader: u64, id: u64, score: i64, author: u64, absent: bool)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let .Rows { rows } = db.run(if reader == 0 { .Auto } else { .In(reader) }, .Query,
+        "SELECT score,author FROM stories WHERE id=?", [.Int(id.to_i64())])? else { fail sql.Error.Decode }
+    if absent {
+        if rows.items.len() != 0 { fail .Decode }
+    } else if rows.items.len() != 1 || rows.items[0].vals != [.Int(score), .Int(author.to_i64())] { fail .Decode }
+}
+
+// A pinned reader keeps one snapshot across the entire block. Repeated
+// updates target the same row so an out-of-order undo is observable.
+priv fn tail_block(db: hemocortex.Store, block: u64, kind: str, width: u64, mut scores: Vec<i64>, mut csv: str)
+    needs { std.sys.Fs, std.sys.Clock, Times } fails { sql.Error } {
+    let inserting = kind == "insert" || kind == "pinned_insert"
+    let ranked = kind == "ranked"
+    let pinned = kind == "pinned_insert" || kind == "pinned_update"
+    let reader = if pinned { db.begin(.ReadOnly)? } else { 0u64 }
+    let target = block * 431 % TAIL_SEED
+    let old = scores[target]
+    for slot in 0u64..width {
+        let id = if inserting { scores.len() } else { target }
+        let score = if ranked { scores[id] } else if inserting { 0i64 } else { scores[id] + 1 }
+        // Each pair moves one secondary key out and back across roughly half the index.
+        let author = if ranked && slot % 2 == 0 { (id + AUTHORS/2) % AUTHORS } else { id % AUTHORS }
+        let text = if ranked { "UPDATE stories SET author=? WHERE id=?" }
+            else if inserting { "INSERT INTO stories VALUES (?,?,0,?)" }
+            else { "UPDATE stories SET score=? WHERE id=?" }
+        let values = if inserting { post_values(id) }
+            else {
+                let pair: Vec<sql.Val> = [.Int(if ranked { author.to_i64() } else { score }), .Int(id.to_i64())]
+                move pair
+            }
+        Times.reset()
+        let start = std.sys.Clock.now()
+        let out = if kind == "immediate" {
+            let tx = db.begin(.Immediate)?
+            let done = db.run(.In(tx), .Exec, text, values)?
+            db.commit(tx)?
+            move done
+        } else { db.run(.Auto, .Exec, text, values)? }
+        let elapsed = std.sys.Clock.now() - start
+        let (wal, head, directory) = Times.read()
+        if !(out is .Exec { changes: 1 }) || wal == 0 || head != 0 || directory == 0 ||
+            elapsed < wal + directory { fail .Internal }
+        if inserting { scores.push(score) } else { scores[id] = score }
+        let read = 0u64
+        let close = 0u64
+        if pinned {
+            let lookup = std.sys.Clock.now()
+            tail_probe(db, reader, id, old, author, inserting)?
+            read = std.sys.Clock.now() - lookup
+            if slot + 1 == width {
+                let closing = std.sys.Clock.now()
+                db.commit(reader)?
+                close = std.sys.Clock.now() - closing
+            }
+        }
+        tail_probe(db, 0, id, score, author, false)?
+        csv.push("$block,$slot,$kind,$elapsed,$wal,$directory,${elapsed-wal-directory},$read,$close\n")
+    }
+}
+
+priv fn verify_tail(path: str, scores: Vec<i64>) needs { std.sys.Fs } fails { sql.Error } {
+    let db = hemocortex.Store.open(path)?
+    defer hemocortex.Store.close(move db)
+    for author in 0u64..AUTHORS {
+        let .Rows { rows } = db.run(.Auto, .Query,
+            "SELECT id,author,score,body FROM stories WHERE author=? ORDER BY id", [.Int(author.to_i64())])?
+            else { fail sql.Error.Decode }
+        let id = author
+        for row in rows.items {
+            if id >= scores.len() || row.vals != [.Int(id.to_i64()), .Int(author.to_i64()),
+                .Int(scores[id]), .Text(post_body(id))] { fail .Decode }
+            id += AUTHORS
+        }
+        if id < scores.len() { fail .Decode }
+    }
+}
+
+priv fn tail_benchmark(path: str, endurance: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { sql.Error, std.sys.IoError } {
+    let scores = Vec.filled<i64>(TAIL_SEED, 0)
+    let blocks = if endurance { 64u64 } else { 8u64 }
+    let width = if endurance { 40u64 } else { 8u64 }
+    let csv = "block,slot,kind,writer_ns,journal_sync_ns,directory_sync_ns,other_ns,read_ns,close_ns\n"
+    provide { Counters, Profile } {
+        let db = hemocortex.Store.open(path)?
+        defer hemocortex.Store.close(move db)
+        seed_tail(db)?
+        let kinds = ["insert", "pinned_insert", "pinned_update", "immediate", "ranked"]
+        for block in 0u64..blocks {
+            for offset in 0u64..kinds.len() {
+                tail_block(db, block, kinds[(block + offset) % kinds.len()], width, mut scores, mut csv)?
+            }
+        }
+    }
+    verify_tail(path, scores)?
+    std.sys.Stdio.write_out(csv)?
+}

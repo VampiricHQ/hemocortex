@@ -25,6 +25,7 @@ priv fn point_order_plan(db: Catalog, s: str) -> bool fails { sql.Error } {
 test "point orders preserve ordinal ties and NULLs in both directions across several indexes" {
     let db = point_order_fixture()?
     let scan = db.clone()
+    let staged = db.clone()
     let set = "UPDATE scores SET points=?,prior=points WHERE space=1 AND id=?"
     let out = "RETURNING id,points,prior"
     for (id, score) in [
@@ -33,10 +34,14 @@ test "point orders preserve ordinal ties and NULLs in both directions across sev
         (7, .Int(2)), (4, .Null), (99, .Int(1)),
     ] {
         let args: Vec<sql.Val> = [score.clone(), .Int(id)]
+        let edit = planned_edit(staged, set, args)?
+        same_updated_table(staged.tables[0], scan.tables[0])
+        install_update(mut staged, move edit)
         let fast = hc_test_return(mut db, "$set $out", args)?
         let slow = hc_test_return(mut scan, "$set OR FALSE $out", args)?
         assert fast == slow
         same_updated_table(db.tables[0], scan.tables[0])
+        same_updated_table(staged.tables[0], scan.tables[0])
     }
 }
 
@@ -52,6 +57,7 @@ test "point orders require a single unique probe with fixed width non-key assign
         "UPDATE scores SET points=7,title='a wider title' WHERE space=1 AND id=7",
     ] {
         assert !point_order_plan(db, s)?
+        assert planned_edit(db, s, [])? is .Snapshot(_)
         let scan = db.clone()
         assert hc_test_exec(mut db, s, [])? == hc_test_exec(mut scan, "$s OR FALSE", [])?
         same_updated_table(db.tables[0], scan.tables[0])
@@ -61,20 +67,38 @@ test "point orders require a single unique probe with fixed width non-key assign
     let _ = hc_test_exec(mut db, "CREATE INDEX by_score ON links(score)", [])?
     let _ = hc_test_exec(mut db, "INSERT INTO links(id,score) VALUES(1,2),(2,3)", [])?
     for edit in ["parent=1", "revision=DEFAULT"] {
-        assert !point_order_plan(db, "UPDATE links SET score=1,$edit WHERE id=2")?
+        let s = "UPDATE links SET score=1,$edit WHERE id=2"
+        assert !point_order_plan(db, s)?
+        assert planned_edit(db, s, [])? is .Snapshot(_)
     }
 }
 
-test "point orders keep the autocommit snapshot private until installation" {
+test "ranked autocommit plans only the changed ordinals and leaves all orders intact until installation" {
     let db = point_order_fixture()?
     let scan = db.clone()
     let update = "UPDATE scores SET points=9 WHERE space=1 AND id=2"
     let edit = planned_edit(db, update, [])?
-    assert edit is .Snapshot(_)
+    assert edit is .Row { ordinal: 1, moves, .. } && moves.len() == 3
     same_updated_table(db.tables[0], scan.tables[0])
     let _ = hc_test_exec(mut scan, "$update OR FALSE", [])?
     install_update(mut db, move edit)
     same_updated_table(db.tables[0], scan.tables[0])
+    let same = planned_edit(db, update, [])?
+    assert same is .Row { ordinal: 1, moves, .. } && moves.is_empty()
+}
+
+test "a late rank planning failure leaves earlier indexes intact and does not mask a RETURNING error" {
+    let db = point_order_fixture()?
+    // Shorten the history order after two valid affected orders. A plan
+    // that publishes moves one at a time would corrupt ranking and tied.
+    db.tables[0].orders[3].rows.truncate(6)
+    let before = db.clone()
+    let update = "UPDATE scores SET points=9 WHERE space=1 AND id=2"
+    let .Update(tree) = hc_parse(.Returning, "$update RETURNING 1/(points-9)", [])? else { fail sql.Error.Internal }
+    let bound = hc_bind_change(db, move tree)?
+    assert (try prepare_autocommit(db, bound)) is .Err(.Constraint)
+    assert (try planned_edit(db, update, [])) is .Err(.Internal)
+    same_updated_table(db.tables[0], before.tables[0])
 }
 
 test "point orders survive rejected changes, savepoint rollback and durable replay" {

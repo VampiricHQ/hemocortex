@@ -44,8 +44,71 @@ priv fn story_count(scope: sql.TxScope) -> u64 needs { sql.Db } fails { sql.Erro
     4
 }
 
+priv fn ranked_story(id: i64, score: i64) -> sql.Record {
+    .{ vals: [.Int(id), .Int(score), .Int(1)] }
+}
+
+// Exercise the mixed-direction index walk. The physical seed order is
+// different from both rankings, including the tie between stories 2 and 4.
+priv fn ranked_state(db: hemocortex.Store, scope: sql.TxScope) -> str needs { std.sys.Fs } fails { sql.Error } {
+    let query = "SELECT id,score,board FROM stories WHERE board=1 ORDER BY score DESC,id ASC LIMIT 8"
+    let .Rows { rows } = db.run(scope, .Query, query, [])? else { fail sql.Error.Internal }
+    let .Rows { rows: count } = db.run(scope, .Query, "SELECT COUNT(*) FROM stories", [])?
+        else { fail sql.Error.Internal }
+    if count.items != [.{ vals: [.Int(rows.items.len().to_i64())] }] { fail sql.Error.Decode }
+    if rows.items == [ranked_story(2,6), ranked_story(4,6), ranked_story(1,3)] { return "seed" }
+    if rows.items == [ranked_story(1,9), ranked_story(2,6), ranked_story(4,6)] { return "moved" }
+    if rows.items == [ranked_story(0,9), ranked_story(2,6), ranked_story(4,6), ranked_story(1,3)] { return "one" }
+    if rows.items == [ranked_story(0,9), ranked_story(2,6), ranked_story(3,6), ranked_story(4,6), ranked_story(1,3)] {
+        return "both"
+    }
+    fail sql.Error.Decode
+}
+
+priv fn ranked_journal(op: str, path: str, target: str) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let db = hemocortex.Store.open(path)?
+    defer hemocortex.Store.close(move db)
+    if op == "journal-ranked-seed" {
+        db.exec_script("CREATE TABLE stories(id INT PRIMARY KEY, score INT NOT NULL, board INT NOT NULL);
+            CREATE INDEX ranking ON stories(board,score,id);
+            INSERT INTO stories VALUES (4,6,1),(1,3,1),(2,6,1)")?
+        std.sys.Stdio.write_out("ACK 1\n")?
+        return 0
+    }
+    if op == "journal-ranked-read" {
+        let state = ranked_state(db, .Auto)?
+        std.sys.Stdio.write_out("rank=$state\n")?
+        return 0
+    }
+    let append = op == "journal-ranked-append"
+    if !append && op != "journal-ranked-update" { return 2 }
+    if ranked_state(db, .Auto)? != "seed" { fail sql.Error.Decode }
+    let one = sql.BatchOut.Exec { changes: 1 }
+    let reader: Option<u64> = if append {
+        let old = db.begin(.ReadOnly)?
+        if db.run(.Auto, .Exec, "INSERT INTO stories VALUES (0,9,1)", [])? != one { fail sql.Error.Internal }
+        if ranked_state(db, .In(old))? != "seed" || ranked_state(db, .Auto)? != "one" { fail sql.Error.Decode }
+        .Some(old)
+    } else { .None }
+    // Arm only around the target write. The first append is already
+    // durable and the same reader must stay pinned across both commits.
+    let statement = if append { "INSERT INTO stories VALUES (3,6,1)" } else { "UPDATE stories SET score=9 WHERE id=1" }
+    provide { JournalCuts(target) } {
+        if db.run(.Auto, .Exec, statement, [])? != one { fail sql.Error.Internal }
+    }
+    if reader is .Some(old) && ranked_state(db, .In(old))? != "seed" { fail sql.Error.Decode }
+    let expected = if append { "both" } else { "moved" }
+    if ranked_state(db, .Auto)? != expected { fail sql.Error.Decode }
+    std.sys.Stdio.write_out("ACK 2\n")?
+    stop_at("reply", target)
+    if reader is .Some(old) { db.commit(old)? }
+    0
+}
+
 priv fn journal(op: str, path: str, target: str) -> u8
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    if op.starts_with("journal-ranked-") { return ranked_journal(op, path, target)? }
     provide { JournalCuts(target), hemocortex.Open(path) } {
         if op == "journal-seed" {
             sql.exec_script("CREATE TABLE stories (id BIGINT PRIMARY KEY, score BIGINT NOT NULL); INSERT INTO stories VALUES (1,3),(2,6)")?

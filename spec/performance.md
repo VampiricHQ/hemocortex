@@ -1,5 +1,9 @@
 # Performance investigation log
 
+## 30 December 2026 · Write latency under long reads
+
+The [controlled comparison](../bench/commits/tails/) records 29,440 durable writes in two schedules. In the longer schedule, p99 for a fixed-width update with a reader open fell from 10.659 to 1.637 ms. The slowest observed write across five workloads fell from 68.535 to 45.875 ms. Individual maxima for ordinary inserts and ranked updates increased. The [reliability checks](write-reliability.md) cover disk exhaustion, process termination, snapshot isolation and remaining risks.
+
 ## 30 December 2026 · Fresh indexed posts
 
 The [insert comparison](../bench/commits/inserts/) isolates the work of adding a post when a reader still needs the old table. The earlier [HTTP investigation](https://github.com/VampiricHQ/vampiric.dev/tree/d3955694e7fad6bae2a774789944b19133d16c63/benchmarks/database/results/deferred-pages-v1) also found long pauses when a POST was the only outstanding action. The controlled experiment measures both schedules.

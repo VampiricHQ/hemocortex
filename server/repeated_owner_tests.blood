@@ -1,0 +1,104 @@
+namespace hc_server
+
+// Only a successful client COMMIT adds an id to the parent process's
+// ledger. Gaps between rounds make an unfinished id distinguishable from
+// every earlier or later acknowledgement, even after many restarts.
+priv fn verify_deliveries(ack: [i64]) needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    let .Rows { rows: deliveries } = sql.Db.run(.Auto, .Query,
+        "SELECT id, label FROM deliveries ORDER BY id", [], 0)? else { fail sql.Error.Decode }
+    let .Rows { rows: receipts } = sql.Db.run(.Auto, .Query,
+        "SELECT delivery, units FROM receipts ORDER BY delivery", [], 0)? else { fail sql.Error.Decode }
+    assert deliveries.items.len() == ack.len()
+    assert receipts.items.len() == ack.len()
+    let total = 0i64
+    for i in 0u64..ack.len() {
+        let id = ack[i]
+        let units = 3 * id + 1
+        assert deliveries.items[i].vals == [.Int(id), .Text("parcel-$id")]
+        assert receipts.items[i].vals == [.Int(id), .Int(units)]
+        total += units
+    }
+    assert sql"SELECT units FROM totals WHERE id=1".scalar<i64>()? == total
+}
+
+priv fn stage_delivery(id: i64, statements: i64) -> u64
+    needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    let tx = sql.Db.begin(.Immediate)?
+    let scope = sql.TxScope.In(tx)
+    let one = sql.BatchOut.Exec { changes: 1 }
+    assert sql.Db.run(scope, .Exec, "INSERT INTO deliveries VALUES (?,?)",
+        [.Int(id), .Text("parcel-$id")], 0)? == one
+    if statements > 1 {
+        assert sql.Db.run(scope, .Exec, "INSERT INTO receipts VALUES (?,?)",
+            [.Int(id), .Int(3 * id + 1)], 0)? == one
+    }
+    if statements > 2 {
+        assert sql.Db.run(scope, .Exec, "UPDATE totals SET units=units+? WHERE id=1",
+            [.Int(3 * id + 1)], 0)? == one
+    }
+    tx
+}
+
+priv fn open_competing_owner(path: str) needs { std.sys.Fs } fails { sql.Error } {
+    let store = hemocortex.Store.open(path)?
+    hemocortex.Store.close(move store)
+}
+
+@timeout(ms: 240_000)
+test "N04 repeated server deaths preserve only client acknowledgements on one SQL journal" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("deliveries.hcx")?
+        let exe = dir.join("hc_server")?
+        let build = std.sys.command("blood")
+        build.args = ["build", "hc_server.main", "--release", "--frozen", "--slot", "hc-repeated-owner", "-o", exe.clone()]
+        build.timeout_ns = 180_000_000_000
+        let result = std.sys.Process.run_status(build)?
+        std.r#test.assert_eq(result.stderr, result.status, .Code(0))
+        provide { hemocortex.Open(path) } {
+            sql.exec_script("CREATE TABLE deliveries(id INTEGER PRIMARY KEY, label TEXT UNIQUE);
+                CREATE TABLE receipts(delivery INTEGER PRIMARY KEY REFERENCES deliveries(id), units INTEGER NOT NULL);
+                CREATE TABLE totals(id INTEGER PRIMARY KEY, units INTEGER NOT NULL);
+                INSERT INTO totals VALUES (1,0)")?
+        }
+        let cmd = std.sys.command(exe)
+        cmd.args = [path.clone(), "0"]
+        let ack = Vec.new<i64>()
+        for round in 0i64..16 {
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+            defer child.abort()
+            let port = ready(mut child)?
+            assert (try open_competing_owner(path)) is .Err(.Busy)
+            let reader = hc_client.Connection.open_read_only(port)?
+            defer hc_client.Connection.close(move reader)
+            let cut = round % 4
+            provide { hc_client.Open(port) } {
+                verify_deliveries(ack)?
+                let old = reader.begin(.ReadOnly)?
+                let prior = ack.len().to_i64()
+                for offset in 1i64..4 {
+                    let id = round * 10 + offset
+                    let tx = stage_delivery(id, 3)?
+                    sql.Db.commit(tx)?
+                    ack.push(id)
+                }
+                if cut > 0 {
+                    let _ = stage_delivery(round * 10 + 4, cut)?
+                    let .Rows { rows } = reader.run(.In(old), .Query, "SELECT COUNT(*) FROM deliveries", [])?
+                        else { fail sql.Error.Decode }
+                    assert rows.items == [.{ vals: [.Int(prior)] }]
+                }
+                // No disconnect, ROLLBACK or shutdown request before the cut.
+                std.sys.Process.kill(child.pid().to_u64(), std.sys.SIGKILL)?
+                assert child.wait_within(5_000_000_000)? is .Some(.Signal { number: 9 })
+            }
+            std.sys.Stdio.write_out("round=$round acknowledged=${ack.len()} uncommitted_statements=$cut\n")?
+        }
+        assert ack.len() == 48
+        for _ in 0..2 {
+            provide { hemocortex.Open(path) } { verify_deliveries(ack)? }
+        }
+    }
+}
