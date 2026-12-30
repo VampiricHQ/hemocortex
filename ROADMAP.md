@@ -105,6 +105,7 @@ For code changes, check unfamiliar APIs with `blood show`. In each affected Bloo
 - [x] D03 [Reset and expiry checks](spec/integration.md#demo-expiry-and-restart) cover simultaneous cleanup workers, stale requests, rollback and a server killed during a reset. All three apps exercise embedded and standalone Hemocortex.
 - [x] B01 [Protocol v3](spec/benchmark-v3/protocol.json) fixes the workloads and comparison rules. The Blood generator in the Vampiric website working tree reproduced all [20 digests](spec/benchmark-v3/inputs.sha256) including the 54-case matrix. These are inputs only.
 - [x] R01 [Experimental release 0.0.1](releases/0.0.1/) passed the recovery suites and all 18 browser journeys. A second Linux environment recovered the same joined rows and verified all three apps with both server launchers. A fresh download replayed both modes with the [published manifest](releases/0.0.1/manifest.json). SQLite remains the default.
+- [x] R02 [Offline recovery](docs/operations.md) verified both journal formats, the SQL page store, upgrades on copies, 15 process interruptions and 3,824 simulated storage checks. [Restored app fixtures](bench/journeys/RESTORE.md) passed in both modes. [Six full-disk trials](docs/pressure.md) recovered and resumed writes. The longer endurance runs are proposed and remain unmeasured.
 
 ## What counts as a win
 
