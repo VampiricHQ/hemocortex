@@ -1,8 +1,8 @@
-# Live examples on vampiric.dev
+# Self-run examples on vampiric.dev
 
 [Roadmap](../ROADMAP.md) · [Application scenarios](05-applications.md)
 
-Visitors can try a real transaction alone, join other visitors and return to their own work. Each app runs independently. The static site explains and links to the live services. Use Blood 0.0.24 for server, browser and test code. Paths marked “each app” apply separately to Nightwire, Coven and Fangmates. New files and deployment steps below are proposals.
+Run an example locally, join from a second browser profile on the same machine and return to a private view. Each app runs independently. The static site links directly to the three GitHub setup guides. No public demo server is planned. Use Blood 0.0.24 for server, browser and test code. Paths marked “each app” apply separately to Nightwire, Coven and Fangmates.
 
 ## D01 Give each visitor a private sandbox
 
@@ -74,16 +74,16 @@ Visitors can try a real transaction alone, join other visitors and return to the
 
 **Stop** Keep unverified commands out of the walkthroughs. Building the static site does not launch a service.
 
-## D06 Rehearse recovery and open the live demos
+## D06 Rehearse recovery and publish self-run guides
 
 **Requires** D05 R01 R02
 
-**Files** In each app, `ops/demo.md`, `config/demo.blood` and `test/release_demo_tests.blood`. In `vampiric.dev`, `site/pages/examples.html` and `site/README.md`.
+**Files** In each app, `README.md`, `ops/demo.md` and `ops/systemd/`. In `vampiric.dev`, `site/pages/examples.html`, `site/pages/hemocortex.html` and `site/README.md`.
 
-1. Stage each native release behind HTTPS with private database listeners, the development editor disabled and durable storage outside the bundle. Pin the app, framework, adapter, engine and schema versions. Run migrations once before traffic. Record readiness, capacity limits and the previous compatible release.
-2. Check `/up` and `/ready`. Replay D01–D04 through the proxy, including reconnect and reset. Rehearse a failed deployment by draining requests, restoring the previous release and checking database compatibility. Use the R02 restore procedure on a separate copy if needed.
-3. Launch one app at a time. Verify its public workflow with disposable fictional sessions before publishing its site link. Record the release versions and test results.
+1. Link the public [Nightwire](https://github.com/VampiricHQ/nightwire#run-locally), [Coven](https://github.com/VampiricHQ/coven#run-locally) and [Fangmates](https://github.com/VampiricHQ/fangmates#run-locally) repositories at their local run instructions. Keep the static site free of live demo sessions and database connections.
+2. Test each checkout from scratch with its pinned Blood dependencies, embedded Hemocortex and fictional visitors. Check the home page, `/up`, `/ready`, a write, a restart and a permission or duplicate-action boundary. Retain the standalone server walkthrough and local HTTPS rehearsal.
+3. Package an optional systemd user service per app. Bind to loopback, use distinct ports, disable shared mode and keep durable data outside the release. Verify each service starts and restarts, then remove the temporary test units.
 
-**Verify** Follow each published link from a fresh browser. Confirm private entry, shared interaction, return and reset. Check that unavailable storage fails readiness.
+**Verify** Follow each README and the [rehearsal record](../spec/integration.md#self-run-examples). Check the exported static pages link to all three guides.
 
-**Stop** On isolation, recovery or readiness failure, withdraw the affected link, pause traffic and follow the tested rollback procedure.
+**Stop** Keep database listeners private. If a probe, migration or isolation check fails, stop that local service and follow its recovery guide.

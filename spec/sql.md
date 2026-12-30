@@ -41,6 +41,12 @@ One statement accepts one optional trailing semicolon. `exec_script` accepts sem
 
 Syntax errors carry a zero-based UTF-8 byte offset in the original statement or complete script. An unterminated quote or block comment points to its opener. A missing final token points to the end of the input. Resource limits and invalid API arguments usually return `.Usage`. Unknown names resolve to `.NotFound` and ambiguous fields to `.Usage`.
 
+## Read-only transactions
+
+On the logical journal path, `BEGIN` in read-only mode pins the committed sequence. Readers of that sequence share one immutable catalog. When a writer successfully publishes a later version, the previous catalog stays available only while a reader still needs it. Reads bind against the pinned schema even if no query ran before the writer committed.
+
+The engine releases the retained version after its final reader commits, rolls back or disconnects. Different long-running snapshots can still keep multiple catalogs resident. The [snapshot tests](../engine/pinned_read_tests.blood) cover overlapping versions, out-of-order exits, failure and cleanup.
+
 ## Operators and limits
 
 From lowest to highest precedence, expressions use `OR`, `AND`, prefix `NOT`, comparisons and predicates, `+` and `-`, then `*` and `/`. Comparison operators are `=`, `!=`, `<>`, `<`, `<=`, `>` and `>=`. Binary operators at one precedence associate left to right. Parentheses override precedence. A minus sign can prefix a numeric literal. Scalar functions are `length` and `coalesce`. Expression evaluation is eager, including boolean operands and scalar coalesce arguments.

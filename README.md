@@ -4,9 +4,11 @@
 
 [Hemocortex](https://hemocortex.com/) is an experimental relational database written in Blood. Run the same engine inside an application or in a separate server process. We want to measure how much useful work a complete [Vampiric](https://github.com/VampiricHQ/web) app can do on 512 MB to 4 GB of memory.
 
-[Engineering roadmap](ROADMAP.md) · [Design brief](PLAN.md) · [Journal format](spec/format.md) · [SQL subset](spec/sql.md) · [Crash evidence](spec/crash-evidence.md)
+[Run the examples locally](#run-the-examples-locally) · [Engineering roadmap](ROADMAP.md) · [Design brief](PLAN.md) · [Journal format](spec/format.md) · [SQL subset](spec/sql.md) · [Crash evidence](spec/crash-evidence.md)
 
 ## Current status
+
+**Local app measurements.** [Coven’s indexed feed](https://github.com/VampiricHQ/vampiric.dev/blob/98829a992c77bf78b012d520f20039036cb91f3a/benchmarks/database/host/COVEN.md) completed 600 actions in a minute on both repeat runs. The [512 MiB study](https://github.com/VampiricHQ/vampiric.dev/blob/d704af984afe73b59074b0e62db7a6f1976a45cd/benchmarks/database/host/MICRO.md) includes Nightwire’s failed run and two attempts with shared read snapshots. These are early results on the development branch. The release below predates those changes.
 
 **New in the source tree.** [Offline backup, verification and restore](docs/operations.md) cover both logical journal formats and the experimental SQL page store. The [application replays](bench/journeys/RESTORE.md) check records and permissions after restoring the same file into both modes. [Full-disk trials](docs/pressure.md) cover six resource configurations. Build the maintenance tool from source.
 
@@ -69,12 +71,14 @@ blood test
 blood test --engine native
 ```
 
-## Companion projects
+## Run the examples locally
+
+Clone one of the repositories below. Each guide uses Git and Blood 0.0.24 on Linux x86-64 to start a private example with embedded Hemocortex. You can also run all three at once on different loopback ports. The data stays on your machine.
 
 - [vamp_hemocortex](https://github.com/VampiricHQ/vamp_hemocortex) connects the two modes to Blood’s SQL interface.
-- [Nightwire](https://github.com/VampiricHQ/nightwire) exercises voting, stable ranks and nested replies.
-- [Coven](https://github.com/VampiricHQ/coven) exercises friendship changes and post visibility.
-- [Fangmates](https://github.com/VampiricHQ/fangmates) exercises mutual likes and exactly one match per pair.
+- [Nightwire](https://github.com/VampiricHQ/nightwire#run-locally) exercises voting, stable ranks and nested replies.
+- [Coven](https://github.com/VampiricHQ/coven#run-locally) exercises friendship changes and post visibility.
+- [Fangmates](https://github.com/VampiricHQ/fangmates#run-locally) exercises mutual likes and exactly one match per pair.
 
 Each checkout defaults to SQLite. [All 18 local browser and restart journeys](bench/journeys/) passed with embedded Hemocortex, Hemocortex server, SQLite, PostgreSQL, MySQL and MongoDB. The [performance study](roadmap/07-benchmarks.md) will measure complete applications under shared CPU and memory limits.
 

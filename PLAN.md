@@ -12,7 +12,7 @@ The [engineering roadmap](ROADMAP.md) breaks the work into seven milestones and 
 - Require full transaction durability and crash recovery in both builds from the first prototype. Implement a custom on-disk format, write-ahead log, atomic commit and rollback in Blood.
 - Provide an opt-in Vampiric database extension. Keep current defaults during testing.
 - Publish three independent vampire-themed Vampiric apps, each in its own public repository with its own schema, fixtures, tests and setup guide. Use them to test both the framework and its database adapters.
-- Offer fully functional live demos of all three apps from the Vampiric website. Start each visitor in a private sandbox and let them opt into a shared playground. Use real Hemocortex reads and writes, fictional accounts, temporary data and automatic resets. Include tutorials and source links.
+- Publish the three working demos as independent GitHub repositories with run instructions. Link the static Vampiric site to each guide. Use real Hemocortex reads and writes, fictional accounts, private data and automatic resets on the reader’s machine.
 - Feature Hemocortex on vampiric.dev. Publish benchmarks against PostgreSQL, MySQL, MongoDB and SQLite using the same three Vampiric applications.
 - Publish a feature roadmap that distinguishes experiments from supported features.
 
@@ -121,21 +121,19 @@ Provide a tested path from a fresh Vampiric app to a working example with sample
 
 The [extension catalog](https://github.com/VampiricHQ/vampiric.dev/blob/main/site/ecosystem/README.md) expects a tagged public repository named `vamp_hemocortex`. A separate extension release would let the site generate an installation guide.
 
-## Live demonstrations
+## Local demonstrations
 
-Visitors can launch any of the three apps from the Vampiric website, try a complete workflow and reload the page to see the result stored in Hemocortex. The demo explains when temporary data expires. An intentional reset restores the fictional starting data. Restarting the server must preserve unexpired changes.
+The static [framework site](https://github.com/VampiricHQ/vampiric.dev/blob/main/site/README.md) directs readers to the GitHub setup guides for [Nightwire](https://github.com/VampiricHQ/nightwire#run-locally), [Coven](https://github.com/VampiricHQ/coven#run-locally) and [Fangmates](https://github.com/VampiricHQ/fangmates#run-locally). Each app runs on loopback with local storage. There is no public demo service or remote account requirement.
 
-### Proposed hosting
-
-The [framework site](https://github.com/VampiricHQ/vampiric.dev/blob/main/site/README.md) serves static files. Link its example pages to separately hosted [Vampiric releases](https://github.com/VampiricHQ/web/blob/main/framework/vamp/README.md#package-a-native-release) behind an HTTPS proxy. Keep database listeners private. Check readiness and run a full visitor workflow before advertising each demo as live.
+Choose embedded Hemocortex for the quickstart or follow the separate server walkthrough. A [local systemd user service](spec/integration.md#self-run-examples) is optional. Restarting with the same database keeps unexpired data. Resetting restores the fictional starting data.
 
 ### Visitor experience
 
 **Private sandbox by default.** Each visitor gets an independent copy of the fictional data. They can switch characters to see both sides of an interaction and reset their own sandbox. In Coven, one character sends a friend request, another accepts it and the first shares a friends-only post.
 
-**Shared playground by choice.** Visitors can join a common space and interact in real time as fictional characters. Show which mode is active and who can see an action before the visitor posts. Joining leaves the private sandbox intact. Returning to it restores the visitor’s own progress.
+**Shared playground by choice.** Two browser profiles on the same machine can join a common space and interact in real time as fictional characters. Show which mode is active and who can see an action before the visitor posts. Joining leaves the private sandbox intact. Returning to it restores the visitor’s own progress.
 
-### Proposed checks before public access
+### Checks for local sharing
 
 Use the same [visibility rule](https://github.com/VampiricHQ/web/blob/main/roadmap/CONVENTIONS.md) for feeds, direct links and live updates. Give shared visitors distinct identities, provide reporting and moderation controls, cap storage and request volume, and show when the shared data will reset. A visitor can reset only their own private sandbox.
 
@@ -147,7 +145,7 @@ The existing [browser checks](https://github.com/VampiricHQ/web/blob/main/framew
 
 ## Proposed first public milestone
 
-Give each app one complete workflow on both builds and compare correctness across all six configurations. Require the durability tests above to pass on both builds. Keep the prototype experimental. The [release plan](roadmap/08-releases.md) separates the opt-in prototype from public demo rollout, scored performance runs and a later decision on Vampiric’s default.
+Give each app one complete workflow on both builds and compare correctness across all six configurations. Require the durability tests above to pass on both builds. Keep the prototype experimental. The [release plan](roadmap/08-releases.md) separates the opt-in prototype from local demo verification, scored performance runs and a later decision on Vampiric’s default.
 
 ## Criteria for becoming Vampiric’s default
 

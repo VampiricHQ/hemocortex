@@ -25,7 +25,19 @@ VAMP_LIVE_ROOT=/absolute/parent/of/bundles VAMP_LIVE_HTTPS=1 \
 
 Both health endpoints returned 200 through the proxy. Editor and moderator requests returned 403. The browser checked Secure and HttpOnly on the session cookie, returned to a private view and reset it. Separate outage tests stopped the database. Liveness stayed at 200 while readiness dropped to 503. Draining the web processes and restarting the previous compatible bundle preserved the saved application data.
 
-The adjacent releases had identical app binaries and the same schema. This demonstrates a process rollback only. A schema downgrade, restoration on a different host and recovery under public traffic remain unverified. The public examples page links to source and walkthroughs. D06 still requires a durable native host, public HTTPS, moderation and an independent check of each public workflow before adding a launch link.
+The adjacent releases had identical app binaries and the same schema. This demonstrates a process rollback only. Schema downgrades and cross-host restores need separate tests.
+
+## Self-run examples
+
+The public sites link to GitHub. The apps run on the reader’s machine. On December 30, 2026 we cloned each public repository over HTTPS, fetched the locked dependencies with Blood 0.0.24, built the app, applied four migrations and reopened the same embedded database after a clean stop. Each browser kept its existing session.
+
+| Repository and instructions | Local port | Result after restart |
+| --- | ---: | --- |
+| [Nightwire](https://github.com/VampiricHQ/nightwire#run-locally) | 13101 | Sol’s two submissions counted as one vote. A separate visitor saw the original board. |
+| [Coven](https://github.com/VampiricHQ/coven#run-locally) | 13102 | Sol’s bookmark for post 42 returned 404 before accepting Mira’s request and 200 after acceptance and restart. |
+| [Fangmates](https://github.com/VampiricHQ/fangmates#run-locally) | 13103 | Mira and Sol retained one match and one message. Ren still received 404. |
+
+The optional Linux user services for [Nightwire](https://github.com/VampiricHQ/nightwire/tree/1f8f9a1cb0cbd6b1b312087c76913c7bc4011720/ops/systemd), [Coven](https://github.com/VampiricHQ/coven/tree/a9ed9392311ca465b78fb841cc506ebdde6e2e93/ops/systemd) and [Fangmates](https://github.com/VampiricHQ/fangmates/tree/0344bac72ddd89046e8786c31c244c03a8de9385/ops/systemd) passed `systemd-analyze --user verify`. The packaged releases from Vamp CLI 0.0.1 ran together on IPv4 loopback. The home page, `/up` and `/ready` returned 200 on every start and restart. Each journal and its sibling metadata stayed outside the release. We stopped the services, removed the temporary units and checked all three ports were closed.
 
 ## Independent restart tutorials
 
