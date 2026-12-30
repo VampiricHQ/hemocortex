@@ -41,6 +41,12 @@ One statement accepts one optional trailing semicolon. `exec_script` accepts sem
 
 Syntax errors carry a zero-based UTF-8 byte offset in the original statement or complete script. An unterminated quote or block comment points to its opener. A missing final token points to the end of the input. Resource limits and invalid API arguments usually return `.Usage`. Unknown names resolve to `.NotFound` and ambiguous fields to `.Usage`.
 
+## Statement rollback inside a transaction
+
+The writer still owns a private snapshot. For an append, the engine records the original row count, identity counters, largest row size and index orders. A failed statement drops the appended rows and restores that state. This covers plain inserts and conflicts that skip a row. An update takes a copy of the affected table because foreign key validation can fail after the changes. Conflict updates, deletes with possible cascades and schema changes retain the full working copy.
+
+Only a successful statement adds bytes to the transaction journal. Savepoints and the durable commit protocol are unchanged. The [rollback tests](../engine/statement_undo_tests.blood) check both internal state and what a new connection sees after reopening.
+
 ## Read-only transactions
 
 On the logical journal path, `BEGIN` in read-only mode pins the committed sequence. Readers of that sequence share one immutable catalog. When a writer successfully publishes a later version, the previous catalog stays available only while a reader still needs it. Reads bind against the pinned schema even if no query ran before the writer committed.
@@ -69,6 +75,21 @@ Other implicit conversions and comparisons of unrelated types fail with `.Constr
 ## Ordered indexes
 
 Primary keys, unique constraints and declared indexes each maintain a vector of row ordinals sorted by the indexed columns. The engine can seek an equality prefix with two binary searches. It rechecks the predicate on the candidate rows in their original order. Compatible join keys and foreign key checks can use the same lookup. Other expressions use a scan. Updates, deletes and large batches rebuild affected orders. A small append inserts into the existing order. Snapshot rollback restores rows and orders together. Recovery reconstructs the indexes from the logical journal.
+
+### Mixed sort directions
+
+For a query like the following, an index on `(board, points, id)` can find a single result deep in the ranking without sorting all matching stories.
+
+```sql
+SELECT id FROM stories WHERE board = 7
+ORDER BY points DESC, id ASC LIMIT 1 OFFSET 49000
+```
+
+The engine finds the range for board 7, counts backward from the end to locate the right score, then counts forward within the group tied at that score. It preserves insertion order for exact ties. Ascending scores with descending IDs work too.
+
+The [shortcut](../engine/mixed_order.blood) requires one equality filter, a matching three-column index, direct non-null integer columns and a result of at most 128 rows. It falls back to the regular executor if it cannot establish the original pre-limit memory bounds. The [parity tests](../engine/mixed_order_tests.blood) compare pages with the reference sort. The diagnostic inspection path continues to show the general plan.
+
+### Local checks
 
 Run `blood test engine/index_tests.blood` to compare indexed and scanned results, including after rollback and reopen. Run the following from the repository root for a local experiment.
 

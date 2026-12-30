@@ -1,0 +1,103 @@
+namespace hemocortex
+
+priv fn mixed_fixture() -> Catalog fails { sql.Error } {
+    let db = empty_catalog()
+    let _ = hc_test_exec(mut db, "CREATE TABLE cards (seq BIGINT PRIMARY KEY, board BIGINT NOT NULL, score BIGINT NOT NULL, kind BIGINT NOT NULL)", [])?
+    let _ = hc_test_exec(mut db, "INSERT INTO cards VALUES
+        (70,2,3,4),(6,1,2,9),(31,2,2,9),(40,2,3,4),(9,2,2,1),(11,3,2,1),(92,2,3,5),(12,2,2,9)", [])?
+    let _ = hc_test_exec(mut db, "CREATE INDEX ranking ON cards(board,score,kind)", [])?
+    move db
+}
+
+priv fn mixed_bound(db: Catalog, text: str, args: [sql.Val] = []) -> HcQuery fails { sql.Error } {
+    let .Select(raw) = hc_parse(.Query, text, args)? else { fail sql.Error.Usage }
+    hc_bind_select(db, move raw)?
+}
+
+priv fn mixed_parity(db: Catalog, text: str, args: [sql.Val] = []) -> sql.Rows
+    needs { std.r#test.Asserts } fails { sql.Error } {
+    let q = mixed_bound(db, text, args)?
+    let .Some(.Rows { rows: direct }) = mixed_read(db, q, .{})? else { fail sql.Error.Internal }
+    let .Rows { rows } = hc_select(db, move q)? else { fail sql.Error.Internal }
+    assert direct == rows && rows == db.inspect(text, args, .Reference)?.rows
+    move rows
+}
+
+test "mixed seek mirrors sort groups without reversing exact ties, including partial pages" {
+    let db = mixed_fixture()?
+    let desc = "SELECT seq FROM cards WHERE board=? ORDER BY score DESC,kind ASC LIMIT ? OFFSET ?"
+    let asc = "SELECT seq,score AS rating,kind FROM cards WHERE board=? ORDER BY rating ASC,3 DESC LIMIT ? OFFSET ?"
+    for text in [desc.clone(), asc.clone()] {
+        for page in 0u64..9 {
+            for count in [0i64, 1, 3, 8] {
+                let _ = mixed_parity(db, text, [.Int(2), .Int(count), .Int(page.to_i64())])?
+            }
+        }
+        for board in [0i64, 1, 3, 4] {
+            let _ = mixed_parity(db, text, [.Int(board), .Int(3), .Int(0)])?
+        }
+    }
+    let _ = hc_test_exec(mut db, "UPDATE cards SET score=? WHERE seq=9", [.Int(std.i64.MIN)])?
+    let _ = hc_test_exec(mut db, "INSERT INTO cards VALUES (13,2,?,?)", [.Int(std.i64.MAX), .Int(std.i64.MIN)])?
+    let _ = hc_test_exec(mut db, "DELETE FROM cards WHERE seq=70", [])?
+    for text in [desc, asc] { let _ = mixed_parity(db, text, [.Int(2), .Int(8), .Int(0)])? }
+}
+
+test "mixed seek admits a deep offset into a tied story leaderboard" {
+    let db = empty_catalog()
+    let _ = hc_test_exec(mut db, "CREATE TABLE stories (
+        space INTEGER NOT NULL,id INTEGER NOT NULL,author INTEGER NOT NULL,
+        title TEXT NOT NULL,url TEXT NOT NULL,created_s BIGINT,
+        points BIGINT NOT NULL DEFAULT 0,PRIMARY KEY(space,id))", [])?
+    let _ = hc_test_exec(mut db, "CREATE INDEX trial_rank ON stories(space,points,id)", [])?
+    for i in 0i64..1024 {
+        let id = 1024 - i
+        db.tables[0].rows.push(sql.Record { vals: [.Int(4), .Int(id), .Int(11),
+            .Text("Story $id"), .Text("https://example.org/$id"), .Null, .Int(id % 2)] })
+    }
+    hc_refresh(mut db.tables[0], 0)?
+    let text = "SELECT id FROM stories WHERE space=? ORDER BY points DESC,id ASC LIMIT 1 OFFSET ?"
+    let rows = mixed_parity(db, text, [.Int(4), .Int(1000)])?
+    assert rows.items.len() == 1 && rows.items[0].vals[0] == .Int(978)
+    let wide = mixed_bound(db, "SELECT id FROM stories WHERE space=4 ORDER BY points DESC,id LIMIT 129")?
+    assert mixed_read(db, wide, .{})?.is_none()
+}
+
+test "mixed seek checks the full pre-limit row, group, projection and output budgets" {
+    let db = mixed_fixture()?
+    let s = "SELECT seq FROM cards WHERE board=2 ORDER BY score DESC,kind LIMIT 1 OFFSET 5"
+    let q = mixed_bound(db, s)?
+    let exact = ReadLimits { rows: 6, row_bytes: 320, workspace_bytes: 1920, result_bytes: 195 }
+    assert mixed_read(db, q, exact)?.is_some()
+    let .Rows { rows } = hc_select(db, q.clone(), .Automatic, exact)? else { fail sql.Error.Internal }
+    assert rows == db.inspect(s, [], .Reference, exact)?.rows
+    for limits in [ReadLimits { rows: 5 }, ReadLimits { row_bytes: 319 }, ReadLimits { workspace_bytes: 1919 },
+                   ReadLimits { result_bytes: 194 }, ReadLimits { rows: 0 }, ReadLimits { workspace_bytes: 127 }] {
+        assert (try hc_select(db, q.clone(), .Automatic, limits)) is .Err(.Usage)
+        assert (try hc_select(db, q.clone(), .Reference, limits)) is .Err(.Usage)
+    }
+    let wide = mixed_bound(db, "SELECT * FROM cards WHERE board=2 ORDER BY score DESC,kind LIMIT 0")?
+    let small = ReadLimits { workspace_bytes: 2687 }
+    assert mixed_read(db, wide, small)?.is_none()
+    assert (try hc_select(db, wide.clone(), .Automatic, small)) is .Err(.Usage)
+    assert (try hc_select(db, move wide, .Reference, small)) is .Err(.Usage)
+}
+
+test "mixed seek declines incompatible indexes, nullable keys, residuals and computed expressions" {
+    let db = mixed_fixture()?
+    let _ = hc_test_exec(mut db, "CREATE TABLE nullable_keys (seq BIGINT PRIMARY KEY, board BIGINT NOT NULL, score BIGINT, kind BIGINT NOT NULL)", [])?
+    let _ = hc_test_exec(mut db, "CREATE INDEX optional_sort ON nullable_keys(board,score,kind)", [])?
+    let _ = hc_test_exec(mut db, "INSERT INTO nullable_keys VALUES (1,2,NULL,1),(2,2,0,9)", [])?
+    let _ = hc_test_exec(mut db, "CREATE INDEX trailing ON cards(board,kind,score,seq)", [])?
+    for s in ["SELECT seq FROM cards WHERE board=2 ORDER BY kind DESC,score LIMIT 1",
+              "SELECT seq FROM nullable_keys WHERE board=2 ORDER BY score DESC NULLS FIRST,kind LIMIT 1",
+              "SELECT seq FROM cards WHERE board=2 AND seq>20 ORDER BY score DESC,kind LIMIT 1",
+              "SELECT seq FROM cards WHERE board=2 ORDER BY score DESC,kind DESC",
+              "SELECT seq FROM cards WHERE board=2 ORDER BY score+1 DESC,kind",
+              "SELECT seq+1 FROM cards WHERE board=2 ORDER BY score DESC,kind",
+              "SELECT DISTINCT seq FROM cards WHERE board=2 ORDER BY score DESC,kind"] {
+        let q = mixed_bound(db, s)?
+        assert mixed_read(db, q, .{})?.is_none()
+        assert hc_test_read(mut db, s, [])? == db.inspect(s, [], .Reference)?.rows
+    }
+}

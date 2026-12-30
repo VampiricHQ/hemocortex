@@ -1,0 +1,56 @@
+namespace hemocortex
+
+// A conflict can skip an insert without replacing any existing row.
+// DO UPDATE can overwrite the prefix and needs the full rollback path.
+priv fn append_only(insert: HcInsert) -> bool {
+    if insert.on_conflict is .Some(rule) { return rule.updates.is_empty() }
+    true
+}
+
+priv fn stage_append(mut db: Catalog, move insert: HcInsert) -> sql.BatchOut fails { sql.Error } {
+    let id = hc_table(db, insert.name)?
+    let first = db.tables[id].rows.len()
+    let widest = db.tables[id].max_row_bytes
+    let counters = Vec.with_capacity<i64>(db.tables[id].columns.len())
+    for column in db.tables[id].columns { counters.push(column.next_id) }
+    // A uniqueness error can interrupt a backwards index merge. Save the
+    // ordinal vectors so rollback needs neither row copies nor a fallible sort.
+    let orders = db.tables[id].orders.clone()
+    errdefer {
+        db.tables[id].rows.truncate(first)
+        db.tables[id].orders = move orders
+        db.tables[id].max_row_bytes = widest
+        for i in 0..counters.len() { db.tables[id].columns[i].next_id = counters[i] }
+    }
+    hc_insert(mut db, move insert)?
+}
+
+priv fn stage_update(mut db: Catalog, move change: HcChange) -> sql.BatchOut fails { sql.Error } {
+    let bound = hc_bind_change(db, move change)?
+    let id = bound.id
+    // UPDATE validates references against the remaining tables but only
+    // changes its target. Preserve its indexes and identity state with it.
+    let before = db.tables[id].clone()
+    errdefer { db.tables[id] = move before }
+    apply_change(mut db, bound, false)?
+}
+
+priv fn stage_copy(mut db: Catalog, move tree: HcStatement) -> sql.BatchOut fails { sql.Error } {
+    let candidate = db.clone()
+    let out = hc_execute(mut candidate, move tree)?
+    db = move candidate
+    move out
+}
+
+// Only the current working snapshot is edited. The caller appends journal
+// bytes on success, and existing savepoints remain independent snapshots.
+priv fn stage_explicit(mut db: Catalog, move tree: HcStatement) -> sql.BatchOut fails { sql.Error } {
+    match move tree {
+        .Insert(s) => {
+            if append_only(s) { return stage_append(mut db, move s)? }
+            stage_copy(mut db, .Insert(move s))?
+        },
+        .Update(s) => stage_update(mut db, move s)?,
+        other => stage_copy(mut db, move other)?,
+    }
+}

@@ -1,0 +1,79 @@
+namespace hemocortex
+
+priv fn mixed_integer(t: HcTable, slot: u64) -> bool {
+    let c = t.columns[slot]
+    c.required && c.kind == .Integer && !c.bit
+}
+
+// The index is ascending by (prefix, major, minor, row ordinal). Mirror
+// ranks inside half-open intervals, never keys, so signed extremes work.
+// Each mirror reverses all keys below that level, including ordinal ties.
+priv fn mixed_ordinal(t: HcTable, order: HcOrder, prefix: i64, descending: bool,
+    start: u64, end: u64, rank: u64) -> u64 fails { sql.Error } {
+    let position = if descending { end - 1 - rank } else { start + rank }
+    let major = t.rows[order.rows[position]].vals[order.slots[1]]
+    let (lo, hi) = hc_span(t.rows, order, [.Int(prefix), major.clone()])?
+    // DESC/ASC reverses the prefix and then the major group. ASC/DESC
+    // reverses only the major group, so exact ties still need restoring.
+    let other = lo + (hi - 1 - position)
+    if descending { return order.rows[other] }
+    let minor = t.rows[order.rows[other]].vals[order.slots[2]]
+    let (first, last) = hc_span(t.rows, order, [.Int(prefix), major.clone(), minor.clone()])?
+    order.rows[first + (last - 1 - other)]
+}
+
+// Admit only a bound, single equality and an exact three-column order.
+// A trailing index key could silently reorder duplicate sort keys.
+priv fn mixed_read(db: Catalog, q: HcQuery, limits: ReadLimits) -> Option<sql.BatchOut> fails { sql.Error } {
+    if q.sources.len() != 1 || q.grouped || q.distinct || q.items.len() > 32 ||
+       q.sorts.len() != 2 || q.sorts[0].desc == q.sorts[1].desc { return .None }
+    let terms = q.predicate.steps
+    if terms.len() != 3 || terms[2] != .Binary("=") { return .None }
+    let .Slot(key) = terms[0] else { return .None }
+    let .Literal(.Int(prefix)) = terms[1] else { return .None }
+    let t = db.tables[q.sources[0].table]
+    if !mixed_integer(t, key) || t.rows.len() > 4_000_000 { return .None }
+    let slots = Vec.new<u64>()
+    for item in q.items {
+        let column = direct_field(item) ?? return .None
+        if !mixed_integer(t, column) { return .None }
+        slots.push(column)
+    }
+    let keys = Vec.new<u64>()
+    for sort in q.sorts {
+        let column = if sort.output is .Some(i) { slots[i] } else { direct_field(sort.item) ?? return .None }
+        if !mixed_integer(t, column) { return .None }
+        keys.push(column)
+    }
+    let index = for i in 0..t.orders.len() {
+        let columns = t.orders[i].slots
+        if columns.len() == 3 && columns[0] == key && columns[1] == keys[0] && columns[2] == keys[1] {
+            break i
+        }
+    } else { return .None }
+    validate_read_limits(limits)?
+    let order = t.orders[index]
+    let (start, end) = hc_span(t.rows, order, [.Int(prefix)])?
+    let matches = end - start
+    let skip = std.num.min(q.offset, matches)
+    let count = std.num.min(q.limit, matches - skip)
+    // Prove admission for the complete pre-LIMIT scan, singleton groups
+    // and projection (including both sort keys). Fall back when the
+    // catalog's maximum row size is too conservative for this prefix.
+    let projected = 64 + 64 * slots.len()
+    if count > 128 || matches > limits.rows || limits.workspace_bytes < 128 ||
+       t.max_row_bytes > limits.row_bytes || matches * t.max_row_bytes > limits.workspace_bytes ||
+       matches * 72 > limits.workspace_bytes || projected > limits.row_bytes ||
+       matches * (projected + 128) > limits.workspace_bytes { return .None }
+    let bytes = 0u64
+    for item in q.items { read_reserve(mut bytes, 64 + item.label.len(), limits.result_bytes)? }
+    read_reserve(mut bytes, count * projected, limits.result_bytes)?
+    let out = sql.Rows { columns: hc_columns(q.items), items: Vec.with_capacity<sql.Record>(count) }
+    for offset in 0..count {
+        let ordinal = mixed_ordinal(t, order, prefix, q.sorts[0].desc, start, end, skip + offset)?
+        let vals = Vec.with_capacity<sql.Val>(slots.len())
+        for slot in slots { vals.push(t.rows[ordinal].vals[slot].clone()) }
+        out.items.push(sql.Record { vals })
+    }
+    .Some(.Rows { rows: move out })
+}
