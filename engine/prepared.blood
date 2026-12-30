@@ -1,0 +1,115 @@
+namespace hemocortex
+
+// Owned execution metadata only. No parameter values, rows, or references
+// into the catalog survive the call. Publication invalidates all entries.
+priv struct DirectRead {
+    statement: str
+    table: u64
+    order: u64
+    key: u64
+    columns: Vec<str>
+    slots: Vec<u64>
+    arity: u64
+    first: u64
+    last: Option<u64>
+    limit: u64
+    offset: u64
+}
+
+priv fn direct_field(item: HcItem) -> Option<u64> {
+    if !item.aggregate.is_empty() || item.expr.steps.len() != 1 { return .None }
+    let .Slot(i) = item.expr.steps[0] else { return .None }
+    .Some(i)
+}
+
+// The ordinary SQL parser and binder run before admission. Only direct column
+// projections and exact ordered predicates qualify. Inspect the bind tokens as
+// well as the bound expressions so a literal or a bound LIMIT cannot change
+// meaning when the next call supplies different parameters.
+priv fn direct_plan(db: Catalog, s: str, params: [sql.Val], q: HcQuery) -> Option<DirectRead> {
+    if params.is_empty() || params.len() > 2 || s.len() > 1024 || q.sources.len() != 1 ||
+       q.distinct || q.grouped || q.items.len() > 32 || q.sorts.len() > 1 { return .None }
+    for x in params { if !(x is .Int(_)) { return .None } }
+    let table = db.tables[q.sources[0].table]
+    if table.max_row_bytes > 4096 || table.rows.len() > 4_000_000 { return .None }
+    let steps = q.predicate.steps
+    let span = steps.len() == 7
+    if !span && steps.len() != 3 { return .None }
+    let .Slot(key) = steps[0] else { return .None }
+    if table.columns[key].kind != .Integer || !table.columns[key].required ||
+       table.columns[key].bit || !(steps[1] is .Literal(.Int(_))) { return .None }
+    let order = for i in 0u64..table.orders.len() {
+        let o = table.orders[i]
+        if o.unique && o.slots.len() == 1 && o.slots[0] == key { break i }
+    } else { return .None }
+    if span {
+        if steps[2] != .Binary(">=") || steps[3] != .Slot(key) || !(steps[4] is .Literal(.Int(_))) ||
+           steps[5] != .Binary("<") || steps[6] != .Binary("and") || q.sorts.len() != 1 { return .None }
+    } else if steps[2] != .Binary("=") { return .None }
+    let slots = Vec.new<u64>()
+    for item in q.items {
+        let slot = direct_field(item) ?? return .None
+        slots.push(slot)
+    }
+    if !q.sorts.is_empty() {
+        let sort = q.sorts[0]
+        let index = if sort.output is .Some(slot) { slots[slot] }
+                    else { direct_field(sort.item) ?? return .None }
+        if index != key || sort.desc { return .None }
+    }
+    let p = hc_lex(s, params.len()) ?? return .None
+    let binds = Vec.new<u64>()
+    for i in 1u64..p.tokens.len() {
+        let token = p.tokens[i]
+        if token.kind != .Bind { continue }
+        let op = if !span { "=" } else if binds.is_empty() { ">=" } else { "<" }
+        if p.tokens[i-1].kind != .Symbol || p.tokens[i-1].text != op { return .None }
+        binds.push(token.slot)
+    }
+    if binds.len() != (if span { 2u64 } else { 1u64 }) { return .None }
+    .Some(DirectRead { statement: s.clone(), table: q.sources[0].table, order, key,
+        columns: hc_columns(q.items), slots, arity: params.len(), first: binds[0],
+        last: if span { .Some(binds[1]) } else { .None }, limit: q.limit, offset: q.offset })
+}
+
+priv fn integer_lower(t: HcTable, plan: DirectRead, key: i64) -> u64 {
+    let order = t.orders[plan.order].rows
+    let lo = 0u64
+    let hi = order.len()
+    while lo < hi {
+        let mid = lo + (hi-lo)/2
+        if t.rows[order[mid]].vals[plan.key] is .Int(v) && v < key { lo = mid+1 }
+        else { hi = mid }
+    }
+    lo
+}
+
+priv fn direct_read(db: Catalog, p: DirectRead, params: [sql.Val]) -> Option<sql.BatchOut> {
+    if p.arity != params.len() { return .None }
+    for x in params { if !(x is .Int(_)) { return .None } }
+    let .Int(first) = params[p.first] else { return .None }
+    let t = db.tables[p.table]
+    let order = t.orders[p.order].rows
+    let lo = integer_lower(t, p, first)
+    let hi = lo
+    if p.last is .Some(slot) {
+        let .Int(last) = params[slot] else { return .None }
+        if last > first { hi = integer_lower(t, p, last) }
+    } else if lo < order.len() && t.rows[order[lo]].vals[p.key] is .Int(actual) && actual == first {
+        hi += 1
+    }
+    // A 4 KiB input repeated in 32 projection positions for 64 matches
+    // stays below both the 1 MiB row and 32 MiB stage limits, even before
+    // LIMIT/OFFSET. Larger candidate sets use the general bounded executor.
+    if hi - lo > 64 { return .None }
+    let start = lo + std.num.min(p.offset, hi - lo)
+    let count = std.num.min(p.limit, hi - start)
+    let rows = sql.Rows { columns: p.columns.clone(), items: Vec.with_capacity<sql.Record>(count) }
+    for i in start..start+count {
+        let vals = Vec.with_capacity<sql.Val>(p.slots.len())
+        let row = t.rows[order[i]]
+        for slot in p.slots { vals.push(row.vals[slot].clone()) }
+        rows.items.push(sql.Record { vals })
+    }
+    .Some(.Rows { rows })
+}

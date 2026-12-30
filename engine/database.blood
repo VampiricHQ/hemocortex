@@ -19,6 +19,7 @@ priv struct Working {
 priv struct Database {
     path: str
     visible: Catalog
+    plans: Vec<DirectRead> = []
     position: Position
     next_id: u64 = 1
     active: Vec<Working> = []
@@ -97,6 +98,7 @@ priv fn finish_tx(fd: std.os.Fd, mut db: Database, id: u64, commit: bool)
         },
     }
     let done = db.active.swap_remove(i) ?? fail .Internal
+    db.plans.truncate(0)
     db.visible = move done.snapshot
 }
 
@@ -123,6 +125,16 @@ priv fn stage(mut tx: Working, kind: sql.BatchKind, s: str, params: [sql.Val], m
 priv fn run_statement(fd: std.os.Fd, mut db: Database, scope: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val])
     -> sql.BatchOut needs { std.sys.Fs } fails { sql.Error } {
     if db.poisoned { fail .Connection }
+    if kind == .Query && scope is .Auto && !db.plans.is_empty() {
+        for plan in db.plans {
+            if plan.statement != s { continue }
+            for other in db.active {
+                if other.mode == .Exclusive { fail .Busy }
+            }
+            if direct_read(db.visible, plan, params) is .Some(output) { return move output }
+            break
+        }
+    }
     let tree = hc_parse(kind, s, params)?
     if scope is .In(id) {
         let i = find_tx(db, id)?
@@ -131,7 +143,17 @@ priv fn run_statement(fd: std.os.Fd, mut db: Database, scope: sql.TxScope, kind:
     for other in db.active {
         if other.mode == .Exclusive { fail .Busy }
     }
-    if kind == .Query { return hc_execute(mut db.visible, move tree)? }
+    if kind == .Query {
+        let .Select(select) = move tree else { fail sql.Error.Usage }
+        let query = hc_bind_select(db.visible, move select)?
+        if direct_plan(db.visible, s, params, query) is .Some(plan) {
+            if !db.plans.any(|x: DirectRead| x.statement == s) {
+                if db.plans.len() == 8 { let _ = db.plans.swap_remove(0) ?? fail sql.Error.Internal }
+                db.plans.push(move plan)
+            }
+        }
+        return hc_select(db.visible, move query)?
+    }
     let id = start_tx(mut db, .Immediate)?
     let n = db.active.len() - 1
     errdefer { db.active.truncate(n) }

@@ -50,3 +50,11 @@ blood test --engine native -k Q04
 The [versioned fixtures](workloads.md) compare the forced scan, automatic access and separately opened SQL journal against explicit expected rows. With no votes the first two one-story pages are 7 and 42. One vote for 42 reverses them and leaves the score for 7 at zero. The author without a story remains in the grouped result. Withdrawing Sol's friendship removes Mira's post from the feed, count and direct lookup, including after reopening. Mira and Ren retain access.
 
 Additional cases cover duplicate and null aggregate inputs, empty groups, null ordering and three-valued logic. Small deterministic budgets exercise exact boundaries and one-byte overruns for joined input, grouping, sorting and results. These tests measure correctness. They provide no comparative throughput or resident-memory measurements.
+
+## Repeated integer key reads
+
+The default journal provider can reuse up to eight [direct plans](../engine/prepared.blood) per store. The first execution uses the normal parser, schema binder and executor. A subsequent autocommit query with identical SQL bytes can bind new signed integer values and search a required, unique single-column integer order directly. A point read needs one lower bound and an equality check. A half-open range needs two lower bounds and ascending order on that same key. Projecting owned column values from the ordinals avoids building intermediate join rows, groups and sort keys.
+
+The cache contains no result rows or bound values. Any published mutation drops all entries, including after DDL. Explicit transactions retain the ordinary evaluator, and exclusive ownership still blocks readers. Entries require at most 1,024 bytes of statement text, one table, at most 32 direct output fields, and a conservative 4 KiB input row ceiling. Ranges with more than 64 matches before limiting use the general executor to preserve work and size bounds. Noninteger inputs, expressions, grouping and dynamic limits use that executor too. The paged catalog and plan inspector are unchanged.
+
+[Parity tests](../engine/prepared_tests.blood) compare changed bindings, projection order, aliases, missing keys, empty and reversed intervals, limits and offsets with a forced scan. File tests also cover rollback, exclusive admission, a changed star projection and deletion.

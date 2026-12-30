@@ -1,0 +1,86 @@
+namespace hemocortex
+
+priv fn prepare_fixture(db: Catalog, s: str, params: [sql.Val]) -> Option<DirectRead> fails { sql.Error } {
+    let .Select(tree) = hc_parse(.Query, s, params)? else { fail .Usage }
+    direct_plan(db, s, params, hc_bind_select(db, move tree)?)
+}
+
+priv fn small_plan_catalog() -> Catalog fails { sql.Error } {
+    let db = empty_catalog()
+    let _ = hc_test_exec(mut db, "CREATE TABLE items (key_id BIGINT PRIMARY KEY, title TEXT, weight INTEGER)", [])?
+    let _ = hc_test_exec(mut db, "INSERT INTO items VALUES (8,'Café',-4),(1,NULL,4),(3,'Red',0),(-9,'A',4)", [])?
+    move db
+}
+
+test "direct reads reuse column positions but rebind every key and return owned projected values" {
+    let db = small_plan_catalog()?
+    for s in ["SELECT * FROM items WHERE key_id=?",
+              "SELECT title AS name,weight,title FROM items WHERE key_id=$$1 LIMIT 1",
+              "SELECT key_id AS id FROM items WHERE key_id=? ORDER BY id LIMIT 0"] {
+        let .Some(plan) = prepare_fixture(db, s, [.Int(8)])? else { fail sql.Error.Internal }
+        for key in [-9i64, 1, 8, 0, 15, -10, std.i64.MIN, std.i64.MAX] {
+            let actual = direct_read(db, plan, [.Int(key)])
+            let .Some(.Rows { rows }) = actual else { fail sql.Error.Internal }
+            assert rows == db.inspect(s, [.Int(key)], .Reference)?.rows
+        }
+        assert direct_read(db, plan, [.Null]).is_none()
+        assert direct_read(db, plan, [.Text("8")]).is_none()
+        assert direct_read(db, plan, []).is_none()
+    }
+}
+
+test "direct ordered ranges respect aliases, reversed binds, limits, empty ranges and offsets" {
+    let db = small_plan_catalog()?
+    for s in ["SELECT title FROM items WHERE key_id>=$$2 AND key_id<$$1 ORDER BY key_id LIMIT 3 OFFSET 1",
+              "SELECT key_id AS k,title FROM items WHERE key_id>=$$2 AND key_id<$$1 ORDER BY k",
+              "SELECT title FROM items WHERE key_id>=$$2 AND key_id<$$1 ORDER BY key_id LIMIT 1 OFFSET 90"] {
+        let .Some(plan) = prepare_fixture(db, s, [.Int(1),.Int(1)])? else { fail sql.Error.Internal }
+        for lo in -11i64..10 {
+            for hi in [-9i64,0,2,3,4,9] {
+                let args: Vec<sql.Val> = [.Int(hi), .Int(lo)]
+                let .Some(.Rows { rows }) = direct_read(db, plan, args) else { fail sql.Error.Internal }
+                assert rows == db.inspect(s, args, .Reference)?.rows
+            }
+        }
+    }
+}
+
+test "direct reads decline dynamic limits, expressions, nonunique order, mismatched order and wide ranges" {
+    let db = small_plan_catalog()?
+    for s in ["SELECT title FROM items WHERE key_id=8 LIMIT ?", "SELECT ? FROM items WHERE key_id=1",
+              "SELECT title FROM items WHERE weight=?", "SELECT weight+1 FROM items WHERE key_id=?",
+              "SELECT key_id AS k FROM items WHERE key_id=? ORDER BY k DESC", "SELECT count(*) FROM items WHERE key_id=?"] {
+        assert prepare_fixture(db, s, [.Int(1)])?.is_none()
+    }
+    let db2 = planner_fixture()?
+    let s = "SELECT id,score FROM posts WHERE id>=? AND id<? ORDER BY id LIMIT 10"
+    let .Some(plan) = prepare_fixture(db2, s, [.Int(0),.Int(9)])? else { fail sql.Error.Internal }
+    assert direct_read(db2, plan, [.Int(0),.Int(64)]).is_some()
+    assert direct_read(db2, plan, [.Int(0),.Int(65)]).is_none()
+}
+
+test "direct read cache follows publication, admission and rollback across DDL and data changes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let db = Store.open(dir.join("rebind.hcx")?)?
+        defer Store.close(move db)
+        db.exec_script("CREATE TABLE people (id BIGINT PRIMARY KEY); INSERT INTO people VALUES (1),(2)")?
+        let s = "SELECT * FROM people WHERE id=?"
+        let _ = db.run(.Auto, .Query, s, [.Int(1)])?
+        let id = db.begin(.Exclusive)?
+        assert (try db.run(.Auto, .Query, s, [.Int(2)])) is .Err(.Busy)
+        let _ = db.run(.In(id), .Exec, "DELETE FROM people WHERE id=?", [.Int(2)])?
+        let .Rows { rows: empty } = db.run(.In(id), .Query, s, [.Int(2)])? else { fail sql.Error.Internal }
+        assert empty.items.is_empty()
+        db.rollback(id)?
+        let .Rows { rows: visible } = db.run(.Auto, .Query, s, [.Int(2)])? else { fail sql.Error.Internal }
+        assert visible.items == [.{ vals: [.Int(2)] }]
+        db.exec_script("ALTER TABLE people ADD COLUMN name TEXT; UPDATE people SET name='Ren' WHERE id=2")?
+        let .Rows { rows } = db.run(.Auto, .Query, s, [.Int(2)])? else { fail sql.Error.Internal }
+        assert rows.columns == ["id","name"] && rows.items == [.{ vals: [.Int(2), .Text("Ren")] }]
+        let _ = db.run(.Auto, .Exec, "DELETE FROM people WHERE id=?", [.Int(2)])?
+        let .Rows { rows: missing } = db.run(.Auto, .Query, s, [.Int(2)])? else { fail sql.Error.Internal }
+        assert missing.items.is_empty()
+    }
+}
