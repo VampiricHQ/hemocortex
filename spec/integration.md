@@ -6,6 +6,20 @@ The [Blood runner and reproduction guide](../bench/journeys/) cover all three ap
 
 The [first run](../bench/journeys/results/initial.csv) returned one conflict when two votes arrived together on MongoDB. A bounded wait after definite write aborts corrected that case. The complete rerun retained both requests and the one-vote invariant. The database comparison remains a separate experiment.
 
+## Two-reader live views
+
+On December 29, 2026, three [two-profile browser tests](https://github.com/VampiricHQ/web/blob/4078f6e4d177091d2cf69d66cebbaa313a64cfcc/framework/test/browser/live_demo_tests.blood) passed six local workflows. Each app ran twice, once embedded and once against a separate Hemocortex process. The two profiles exchanged roles between runs. Both used Chromium and ChromeDriver 159.0.8154.112 on Linux with scripts disabled. One profile used the desktop layout, the other Chromium's 390 × 844 mobile viewport and touch emulation. These runs did not use an Android or iOS device.
+
+| App and tested revision | Observed in the browser |
+| --- | --- |
+| [Nightwire](https://github.com/VampiricHQ/nightwire/tree/fc1da3033227d080605d4b6a3fe0ad3181ced513) | No notice for another private board's vote or a rolled-back blank reply. One shared vote changed 0 to 1 with one notice. Reopening a missed comment returned the latest discussion and still one vote. Leaving in another tab ended the old view before the next shared update could appear. |
+| [Coven](https://github.com/VampiricHQ/coven/tree/169894855ca0687d55656cf4acbecb59fd07cd78) | A new friend saw one post with one notice. Removing the friendship closed the live view. |
+| [Fangmates](https://github.com/VampiricHQ/fangmates/tree/ae10f5613a732087522586f9469d708a27e481cd) | A mutual like revealed the match. A preset note appeared once. Blocking closed the conversation. |
+
+Follow the [build and replay instructions](https://github.com/VampiricHQ/web/blob/4078f6e4d177091d2cf69d66cebbaa313a64cfcc/framework/live/README.md#run-the-two-reader-tests) at these revisions. On a new Blood cache run `blood pkg fetch` in each checkout first. An early Fangmates test hit a duplicate control in the swipe panel. The passing journey selects the always-visible Like button. The app suites separately passed 42, 45 and 53 native tests respectively with PostgreSQL and MySQL enabled. They include an explicit transactional rollback and checks on invalidated permissions, stale forms and expired watches.
+
+**Watch live** opens a read-only page that rechecks session, scope and visible data every two seconds. A change issues a scoped 303 and the browser requests the current page again. Several commits may collapse to one update. A manual link remains available. Reload the last watch after a browser network error. This feature uses the SQL demo builds. The benchmark builds have no live reader traffic. The results establish local behavior only and carry no throughput score.
+
 ## Demo expiry and restart
 
 On December 29, 2026, the native app suites passed 131 checks with both PostgreSQL and MySQL opt-ins enabled, zero failures and zero skips. We ran each checkout separately after a parallel attempt failed in each MySQL test during concurrent native builds. The individual results were [Nightwire, 40](https://github.com/VampiricHQ/nightwire/blob/089b56ab8c0f8ffd3c5682e686ff9efc2459da26/test/demo_lifecycle_tests.blood), [Coven, 41](https://github.com/VampiricHQ/coven/blob/993bd98ae86e8e0af999df61919f9314fe3f13c9/test/demo_lifecycle_tests.blood) and [Fangmates, 50](https://github.com/VampiricHQ/fangmates/blob/1cf583471e342adf145fb0791df8606cab47b3a8/test/demo_lifecycle_tests.blood).
