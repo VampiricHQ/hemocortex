@@ -1,0 +1,98 @@
+diff --git 1/baseline/engine/crash_tests.blood 2/candidate/engine/crash_tests.blood
+index 5105c11..e3a527b 100644
+--- 1/baseline/engine/crash_tests.blood
++++ 2/candidate/engine/crash_tests.blood
+@@ -67,2 +67,2 @@ test "short writes, exhausted space and failed sync cannot publish a partial tra
+-        // Fault indices include setup. Legacy writes one additional buffer
+-        // for the replacement file. Both finish by syncing the directory.
++        // Indices include setup. Legacy still emits three frame buffers
++        // and a replacement head. Both v2 frames fit a single write.
+@@ -70,4 +70,4 @@ test "short writes, exhausted space and failed sync cannot publish a partial tra
+-            let first_write = if version == .Legacy { 7u64 } else { 5u64 }
+-            let after_writes = if version == .Legacy { 11u64 } else { 8u64 }
+-            let first_sync = if version == .Legacy { 14u64 } else { 11u64 }
+-            let final_sync = if version == .Legacy { 21u64 } else { 17u64 }
++            let first_write = if version == .Legacy { 7u64 } else { 3u64 }
++            let after_writes = if version == .Legacy { 11u64 } else { 4u64 }
++            let first_sync = if version == .Legacy { 14u64 } else { 9u64 }
++            let final_sync = if version == .Legacy { 21u64 } else { 13u64 }
+diff --git 1/candidate/engine/small_write_tests.blood 2/candidate/engine/small_write_tests.blood
+new file mode 100644
+index 0000000..be63f6f
+--- /dev/null
++++ 2/candidate/engine/small_write_tests.blood
+@@ -0,0 +1,74 @@
++namespace hemocortex
++
++priv layer FrameCalls(calls: std.sync.Atomic<u64>, shorten: u64): std.sys.Fs needs { std.sys.Fs } {
++    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
++        let ordinal = calls.fetch_add(1, .SeqCst) + 1
++        if ordinal == shorten { return std.sys.Fs.write_at(fd, at, bytes[0..bytes.len()-1])? }
++        std.sys.Fs.write_at(fd, at, bytes)?
++    }
++    ..
++}
++
++priv fn observe_frame(calls: std.sync.Atomic<u64>, fault: u64, fd: std.os.Fd, path: str, body: [u8])
++    -> Position needs { std.sys.Fs } fails { sql.Error } {
++    provide { FrameCalls(calls, fault) } { durable_commit(fd, path, Position {}, body)? }
++}
++
++priv fn short_update(calls: std.sync.Atomic<u64>, store: Store) needs { std.sys.Fs } fails { sql.Error } {
++    provide { FrameCalls(calls, 1) } {
++        let _ = store.run(.Auto, .Exec, "UPDATE stories SET score=? WHERE id=?", [.Int(99), .Int(1)])?
++    }
++}
++
++test "one exact write through 4096 bytes, three above, with a real short write at every ordinal" {
++    provide { std.sys.SystemFs, std.sys.SystemEnv } {
++        let temp = std.r#test.TempDir.new()?
++        defer temp.close_quiet()
++        for total in [110u64, 4096, 4097] {
++            let count = if total > 4096 { 3u64 } else { 1u64 }
++            let body = std.bytes.Bytes.new()
++            for _ in 0u64..(total-PREFIX-TRAILER) { body.push_byte(7) }
++            for fault in 0u64..(count+1) {
++                let path = temp.join("test-$total-$fault.hcx")?
++                let fd = acquire(path)?
++                defer close_file(move fd)
++                let calls = std.sync.Atomic.new<u64>(0)
++                let out = try observe_frame(calls, fault, fd, path, body.view_of())
++                let size = std.sys.Fs.size(fd)?
++                let tip = committed_tip(path, size)?
++                if fault != 0 {
++                    assert calls.load(.SeqCst) == fault
++                    assert out is .Err(.Connection)
++                    assert tip == Position {} && size < total + 16
++                } else {
++                    assert calls.load(.SeqCst) == count
++                    assert out is .Ok(_) && tip.sequence == 1
++                    assert tip.offset == size && size == total + 16
++                    assert test_end(fd, size)? == tip
++                }
++            }
++        }
++    }
++}
++
++test "a score update torn inside its sole write poisons the owner and cannot surface on reopen" {
++    provide { std.sys.SystemFs, std.sys.SystemEnv } {
++        let temp = std.r#test.TempDir.new()?
++        defer temp.close_quiet()
++        let path = temp.join("scores.hcx")?
++        {
++            let store = Store.open(path)?
++            defer Store.close(move store)
++            seed_update(store)?
++            let calls = std.sync.Atomic.new<u64>(0)
++            assert (try short_update(calls, store)) is .Err(.Connection)
++            assert calls.load(.SeqCst) == 1
++            assert (try update_state(store, .Auto)) is .Err(.Connection)
++        }
++        for _ in 0..2 {
++            let store = Store.open(path)?
++            defer Store.close(move store)
++            assert update_state(store, .Auto)? == 5
++        }
++    }
++}
