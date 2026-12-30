@@ -1,5 +1,7 @@
 # Hemocortex development build bc7a0a4
 
+**[Decision and replay instructions](decision.md)** · Stay opt-in. The isolated performance comparisons are pending.
+
 **30 December 2026 · Linux x86-64.** After changing how readers share snapshots during [duplicate votes](../../../spec/performance.md), we rebuilt the three apps with the [same engine](https://github.com/VampiricHQ/hemocortex/tree/bc7a0a4cf82acad02de6f2f0d74998df6f2be4f8) for embedded and server mode. The [manifest](manifest.json) records those builds, the [Vampiric adapter](https://github.com/VampiricHQ/vamp_hemocortex/tree/6f7f7bc57bc3c814ec057a7799df56be6ad95093), the framework and the tools used to check them.
 
 This is a development snapshot. The [0.0.1 release](../../0.0.1/) and its original manifest remain available. Both builds report `0.0.1`, use journal version 2 for new files and speak wire version 1. The current [verifier](../../0.0.1/verify/) checks the exact public manifest and executable hashes and prints the development commit for this snapshot. The original download only verifies the original release.

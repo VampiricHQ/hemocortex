@@ -162,6 +162,8 @@ The [benchmark runner](https://github.com/VampiricHQ/vampiric.dev/blob/f92a06bce
 
 The [development build after the duplicate vote change](releases/candidates/bc7a0a4/) passed both recovery suites and six disk exhaustion checks. Two isolated Ubuntu replays verified all three apps with both launchers. The [matching app and driver records](https://github.com/VampiricHQ/vampiric.dev/tree/602e1088c0b4556a87a3a7fcd63e2f37df74b763/benchmarks/database/results/qualification-v2) now cover 18 browser journeys, six simultaneous-like races, three worker handoffs and 18 process crashes across 1,800 scheduled actions. A separate driver rebuild reproduced the executable digest. These are correctness results. B04 still needs capacity pilots and measured windows on an isolated host. B05, B06, R03 and R04 remain open.
 
+The [candidate review](releases/candidates/bc7a0a4/decision.md) matched all three public application builds. It found no measured windows and left Hemocortex opt-in. The [static report exporter](https://github.com/VampiricHQ/vampiric.dev/blob/45eb6a37120a08d8a031526fcd68372f76074959/site/README.md#capacity-study) now accepts reviewed per-load summaries. Private test data exercised 117 pages, a missing baseline and a rejected CSV change. Those tests supplied no database scores. Publish the capacity pages only after independent replay of the actual study.
+
 ## What counts as a win
 
 Test the same user journeys with Hemocortex embedded, Hemocortex server, SQLite, PostgreSQL, MySQL and MongoDB. Count the app and its database together under **1 core / 512 MB**, **1 core / 1 GB** and **2 cores / 4 GB**. A machine that cannot finish a trial earns a published explanation.
