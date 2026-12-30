@@ -113,3 +113,15 @@ The following isolated packages each passed 3/3 tests with a separate disposable
 | [Fangmates](https://github.com/maplepreneur/fangmates/tree/50eab0a4c72cb47816d9316e886b2b8f76e8cbac/mongodb) | Two simultaneous likes, one stored match, replay, blocking and rollback |
 
 Run `(cd mongodb/replica && blood run replica.main --frozen)` from each checkout with the native dependencies in place and a local Docker image named `mongo:8.0`. Each app's MongoDB README lists the exact requirements. These are native model checks. The full MongoDB HTTP workflows and the 18-case release suite are still open.
+
+## Moderated local playgrounds
+
+| Checkout | Native cases | Controls |
+| --- | ---: | --- |
+| [Nightwire 6a70da2](https://github.com/maplepreneur/nightwire/blob/6a70da2bf97f4c5c4e1bd0370b9db72e1be290e5/PLAYGROUND.md) | 35 | Shared story replies, reporting, hiding and block lists |
+| [Coven 7ecd1e3](https://github.com/maplepreneur/coven/blob/7ecd1e3c2bdee65b9917eb753aaa677989497c97/PLAYGROUND.md) | 36 | Post audience, friendship withdrawal and moderation |
+| [Fangmates 09a698f](https://github.com/maplepreneur/fangmates/blob/09a698fa7a8de1ee60b38b8902e52c9606f91123/PLAYGROUND.md) | 44 | Mutual matches, preset greetings, reports and blocked contact |
+
+From clean public revisions with disposable PostgreSQL 18.6 and MySQL 8.4.13 enabled, all 115 tests passed natively with no skips. A separate private-session runner exercised all 12 combinations of three apps with embedded Hemocortex, standalone Hemocortex, SQLite and PostgreSQL. It checked the resulting pages again after restart. PostgreSQL readback showed one vote and two replies, one post and one friendship, and one match and one message. MySQL exercised real HTTP in the native suites.
+
+The first harness attempts omitted a PostgreSQL playground fixture and expected two migrations. The revised harness provisions a distinct database for the playground case and requires the third migration. Every case above used a new database. Hosts must explicitly opt in and configure a separate moderator key. The operator can pause the playground separately from private mode. Public shared hosting remains closed.
