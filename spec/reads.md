@@ -12,6 +12,10 @@ let scanned = tx.read(query, [.Int(0)], .Reference)?
 
 `Automatic` can seek an equality prefix and an optional range on the next column for a single source or a join. The candidate list preserves input order and every candidate still runs the original predicate. An unsupported predicate, an uncertain resource check or an oversized ordinal list falls back to a scan. `Reference` forces scans and a full sort with the same bindings, leaving indexes and constraints intact. The two paths share expression, grouping and ordering semantics. See the [plan inspection examples](../bench/queries/README.md) for access paths, bounded top-N sorting, candidate visits, page reads and logical memory charges.
 
+`MultiSeek` expands one positive `IN` predicate on an integer index column into disjoint intervals. For example, an index on `(world, author, id)` supports `WHERE world=? AND author IN (?,?,?) AND id<?`. A list can have up to 16 bound integers or literal integers, including repeated entries and nulls. Only distinct non-null values need an index lookup. The executor merges the hits in original row order before checking the entire predicate. This preserves ties, offsets and the effect of nulls. A second compatible list stays in the predicate, so the number of probes cannot multiply. A complete single-row key still takes precedence.
+
+The inspection report counts one outer row as one probe. `equality_columns` includes the expanded column and `index_steps` counts comparisons across all intervals. The [parity tests](../engine/in_seek_tests.blood) cover cursor bounds, hidden authors, duplicate keys, large integers and fallback for expressions, negation and mixed types.
+
 ## Observable semantics
 
 * Source names and aliases bind before scanning. Projection labels and `alias.*` preserve column order. An ORDER BY projection label or one-based ordinal uses the projected value. Ambiguous aliases fail with `Usage`.

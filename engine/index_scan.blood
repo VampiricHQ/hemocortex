@@ -14,36 +14,63 @@ priv fn read_candidates(t: HcTable, expr: HcExpr, outer: sql.Record, lookup: Opt
     let .Some(seek) = lookup else { return .None }
     read_operands(expr, outer, limits.workspace_bytes)?
     let order = t.orders[seek.order]
-    let key = Vec.new<sql.Val>()
-    for at in seek.equal {
-        let v = seek_value(expr, at, outer)?
-        if v is .Null { return .Some([]) }
-        key.push(move v)
+    if seek.list is .Some(list) {
+        let seen = Vec.new<i64>()
+        let hits = Vec.new<u64>()
+        for at in list.first..list.first + list.count {
+            let .Literal(v) = expr.steps[at] else { fail sql.Error.Internal }
+            if v is .Null { continue }
+            let .Int(value) = v else { fail sql.Error.Internal }
+            if seen.contains(value) { continue }
+            seen.push(value)
+            let (start, end) = seek_interval(t, expr, outer, seek, at, mut source.index_steps)?
+            // Disjoint index intervals keep the combined hits within the
+            // same one-ordinal-per-table-row budget as a single seek.
+            if start < end {
+                for row in order.rows[start..end] { hits.push(row) }
+            }
+        }
+        hits.sort()
+        return .Some(move hits)
     }
-    let start = 0u64
-    if seek.lower is .Some(edge) {
-        let v = seek_value(expr, edge.at, outer)?
-        if v is .Null { return .Some([]) }
-        key.push(move v)
-        start = measured_bound(t.rows, order, key, !edge.inclusive, mut source.index_steps)?
-    } else if seek.upper.is_some() {
-        // NULL sorts first in an index, but NULL < value never matches.
-        key.push(.Null)
-        start = measured_bound(t.rows, order, key, true, mut source.index_steps)?
-    } else { start = measured_bound(t.rows, order, key, false, mut source.index_steps)? }
-    key.truncate(seek.equal.len())
-    let end = order.rows.len()
-    if seek.upper is .Some(edge) {
-        let v = seek_value(expr, edge.at, outer)?
-        if v is .Null { return .Some([]) }
-        key.push(move v)
-        end = measured_bound(t.rows, order, key, edge.inclusive, mut source.index_steps)?
-    } else if !key.is_empty() {
-        end = measured_bound(t.rows, order, key, true, mut source.index_steps)?
-    }
+    let (start, end) = seek_interval(t, expr, outer, seek, 0, mut source.index_steps)?
     if start >= end { return .Some([]) }
     let hits = order.rows[start..end].to_vec()
     // The reference executor uses ordinal order, including ties and LIMIT.
     if seek.equal.len() < order.slots.len() { hits.sort() }
     .Some(move hits)
+}
+
+priv fn seek_interval(t: HcTable, expr: HcExpr, outer: sql.Record, seek: IndexSeek,
+    alternative: u64, mut steps: u64) -> (u64, u64) fails { sql.Error } {
+    let order = t.orders[seek.order]
+    let key = Vec.new<sql.Val>()
+    for at in seek.equal {
+        let operand = if seek.list is .Some(list) && at == list.first { alternative } else { at }
+        let v = seek_value(expr, operand, outer)?
+        if v is .Null { return (0, 0) }
+        key.push(move v)
+    }
+    let start = 0u64
+    if seek.lower is .Some(edge) {
+        let v = seek_value(expr, edge.at, outer)?
+        if v is .Null { return (0, 0) }
+        key.push(move v)
+        start = measured_bound(t.rows, order, key, !edge.inclusive, mut steps)?
+    } else if seek.upper.is_some() {
+        // NULL sorts first in an index, but NULL < value never matches.
+        key.push(.Null)
+        start = measured_bound(t.rows, order, key, true, mut steps)?
+    } else { start = measured_bound(t.rows, order, key, false, mut steps)? }
+    key.truncate(seek.equal.len())
+    let end = order.rows.len()
+    if seek.upper is .Some(edge) {
+        let v = seek_value(expr, edge.at, outer)?
+        if v is .Null { return (0, 0) }
+        key.push(move v)
+        end = measured_bound(t.rows, order, key, edge.inclusive, mut steps)?
+    } else if !key.is_empty() {
+        end = measured_bound(t.rows, order, key, true, mut steps)?
+    }
+    (start, end)
 }

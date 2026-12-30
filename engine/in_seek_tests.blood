@@ -1,0 +1,132 @@
+namespace hemocortex
+
+// The insertion order differs from both the IN list and index order.
+// World 2 deliberately shares post IDs and authors with world 1.
+priv fn in_fixture() -> Catalog fails { sql.Error } {
+    let db = empty_catalog()
+    let _ = hc_test_exec(mut db, "CREATE TABLE posts (
+        world INT, id INT, author INT, score INT, PRIMARY KEY(world,id))", [])?
+    let _ = hc_test_exec(mut db, "CREATE INDEX by_author ON posts(world,author,id)", [])?
+    let _ = hc_test_exec(mut db, "INSERT INTO posts VALUES
+        (1,90,22,5),(1,13,11,5),(2,90,22,5),(1,88,NULL,2),(1,9,33,5),
+        (1,71,22,5),(2,88,11,5),(1,15,11,5),(1,4,44,5),(1,6,11,5),(2,15,NULL,2)", [])?
+    move db
+}
+
+test "Q05 IN merges author prefixes once per physical row for both a feed and its count" {
+    let db = in_fixture()?
+    let where_clause = "FROM posts WHERE world=? AND author IN (?,?,?,?)"
+    let args: Vec<sql.Val> = [.Int(1), .Int(22), .Int(11), .Int(22), .Int(999)]
+    let read = compare_paths(db, "SELECT id $where_clause ORDER BY id DESC LIMIT 50", args)?
+    assert read.rows.items == [
+        .{ vals: [.Int(90)] }, .{ vals: [.Int(71)] }, .{ vals: [.Int(15)] },
+        .{ vals: [.Int(13)] }, .{ vals: [.Int(6)] },
+    ]
+    assert read.plan.sources[0].access == .MultiSeek && read.plan.sources[0].equality_columns == 2
+    assert read.plan.sources[0].index == .Some("by_author")
+    assert read.plan.sources[0].index_steps > 0 && read.plan.sources[0].visited == 5
+    assert read.plan.rows_visited == 5 && read.plan.candidate_bytes == 40
+    let count = compare_paths(db, "SELECT COUNT(*) $where_clause", args)?
+    assert count.plan.sources[0].access == .MultiSeek
+    assert count.plan.rows_visited == 5 && count.rows.items == [.{ vals: [.Int(5)] }]
+    // LIMIT cuts through equal sort keys. Compare the reference tie
+    // handling directly instead of assuming a particular order in SQL.
+    let tied = compare_paths(db, "SELECT id $where_clause ORDER BY score LIMIT 1 OFFSET 1", args)?
+    assert tied.plan.top_n == .Some(2) && tied.rows.items.len() == 1
+    let miss = compare_paths(db, "SELECT id FROM posts WHERE world=1 AND author IN (77,98)")?
+    assert miss.plan.sources[0].access == .MultiSeek
+    assert miss.rows.items.is_empty() && miss.plan.rows_visited == 0 && miss.plan.candidate_bytes == 0
+}
+
+test "Q05 IN probes respect the cursor and SQL NULL never matches a NULL author" {
+    let db = in_fixture()?
+    let source = "SELECT id FROM posts WHERE author IN (11,NULL,22,11) AND world=1"
+    let names = compare_paths(db, "$source ORDER BY id")?
+    assert names.plan.sources[0].access == .MultiSeek
+    assert names.plan.rows_visited == 5 && names.rows.items.len() == 5
+    let distinct = compare_paths(db, "SELECT id FROM posts WHERE author IN (11,22) AND world=1 ORDER BY id")?
+    assert distinct.rows == names.rows && distinct.plan.sources[0].index_steps == names.plan.sources[0].index_steps
+    let page = compare_paths(db, "$source AND id<71 ORDER BY id DESC")?
+    assert page.plan.sources[0].access == .MultiSeek
+    assert page.rows.items == [.{ vals: [.Int(15)] }, .{ vals: [.Int(13)] }, .{ vals: [.Int(6)] }]
+    assert page.plan.rows_visited == 3 && page.plan.candidate_bytes == 24
+    let bounded = compare_paths(db, "$source AND id BETWEEN 13 AND 71 ORDER BY id")?
+    assert bounded.plan.sources[0].access == .MultiSeek
+    assert bounded.rows.items == [.{ vals: [.Int(13)] }, .{ vals: [.Int(15)] }, .{ vals: [.Int(71)] }]
+    assert bounded.plan.rows_visited == 3
+    let absent = compare_paths(db, "SELECT id FROM posts WHERE world=1 AND author IN (?,?)", [.Null, .Int(77)])?
+    assert absent.rows.items.is_empty() && absent.plan.rows_visited == 0
+    let empty = compare_paths(db, "SELECT id FROM posts WHERE world=1 AND author IN (NULL,NULL)")?
+    assert empty.plan.sources[0].access == .MultiSeek && empty.plan.sources[0].index_steps == 0
+    assert empty.rows.items.is_empty() && empty.plan.rows_visited == 0
+}
+
+test "Q05 signed integer probes keep adjacent values above exact floating point precision distinct" {
+    let db = in_fixture()?
+    let values: Vec<sql.Val> = [.Int(-1), .Int(0), .Int(9007199254740992), .Int(9007199254740993)]
+    let _ = hc_test_exec(mut db, "INSERT INTO posts VALUES (1,101,?,0),(1,102,?,0),(1,103,?,0),(1,104,?,0)", values)?
+    let read = compare_paths(db, "SELECT id FROM posts WHERE world=1 AND author IN (?,?,?,?) ORDER BY id", values)?
+    assert read.plan.sources[0].access == .MultiSeek && read.plan.rows_visited == 4
+    assert read.rows.items == [.{ vals: [.Int(101)] }, .{ vals: [.Int(102)] },
+                               .{ vals: [.Int(103)] }, .{ vals: [.Int(104)] }]
+}
+
+test "Q05 IN can precede an equality prefix and leaves a second list as a residual" {
+    let db = in_fixture()?
+    let lead = compare_paths(db, "SELECT world,id FROM posts WHERE world IN (2,1,2) AND author=22 AND id>=90")?
+    assert lead.plan.sources[0].access == .MultiSeek && lead.plan.sources[0].index == .Some("by_author")
+    assert lead.plan.rows_visited == 2 && lead.rows.items.len() == 2
+    let pair = compare_paths(db, "SELECT id FROM posts WHERE world=1 AND author IN (11,22) AND id IN (13,4,6)")?
+    assert pair.plan.sources[0].access == .MultiSeek && pair.plan.sources[0].equality_columns == 2
+    assert pair.plan.rows_visited == 3 && pair.rows.items.len() == 2
+}
+
+test "Q05 a direct primary lookup with IN still enforces author visibility after updates and deletes" {
+    let db = in_fixture()?
+    let query = "SELECT id FROM posts WHERE world=1 AND author IN (11,22) AND id=4"
+    let denied = compare_paths(db, query)?
+    assert denied.plan.sources[0].access == .PrimaryPoint
+    assert denied.plan.rows_visited == 1 && denied.rows.items.is_empty()
+    let feed = "SELECT id FROM posts WHERE world=1 AND author IN (11,22) ORDER BY id DESC"
+    assert hc_test_exec(mut db, "UPDATE posts SET author=11 WHERE world=1 AND id=4", [])? == 1
+    assert compare_paths(db, query)?.rows.items == [.{ vals: [.Int(4)] }]
+    assert compare_paths(db, feed)?.plan.rows_visited == 6
+    assert hc_test_exec(mut db, "DELETE FROM posts WHERE world=1 AND id=4", [])? == 1
+    assert compare_paths(db, query)?.plan.rows_visited == 0
+    assert compare_paths(db, feed)?.plan.rows_visited == 5
+}
+
+test "Q05 IN limits probe fanout and falls back for nonconjunctive or computed operands" {
+    let db = in_fixture()?
+    let prefix = "SELECT id FROM posts WHERE world=1 AND"
+    let sixteen = "(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16)"
+    let exact = compare_paths(db, "$prefix id IN $sixteen ORDER BY id")?
+    assert exact.plan.sources[0].access == .MultiSeek
+    assert exact.plan.rows_visited == 5 && exact.rows.items.len() == 5
+    for predicate in [
+        "author NOT IN (11,NULL,22)",
+        "(author IN (11,22) OR author=33)",
+        "author IN (11,22+1)",
+        "author IN (11,id)",
+        "author IN (11,22.0)",
+        "id IN (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17)",
+    ] {
+        let read = compare_paths(db, "$prefix $predicate ORDER BY id")?
+        assert read.plan.sources[0].access == .Scan
+        assert read.plan.rows_visited == 11
+    }
+}
+
+test "Q05 an IN miss must not hide type, evaluation or workspace failures" {
+    let db = in_fixture()?
+    let prefix = "SELECT id FROM posts WHERE world=99 AND"
+    for path in [ReadPath.Reference, ReadPath.Automatic] {
+        assert (try db.inspect("$prefix author IN (11,'wrong')", [], path)) is .Err(.Constraint)
+        assert (try db.inspect("$prefix author IN (11,1/(id-4))", [], path)) is .Err(.Constraint)
+        assert (try db.inspect("$prefix author IN (11,22) AND 1/(id-4)=1", [], path)) is .Err(.Constraint)
+        assert (try db.inspect("$prefix author IN (11,22,33,44,55,66,77)", [], path,
+                               .{ workspace_bytes: 512 })) is .Err(.Usage)
+        assert (try db.inspect("SELECT id FROM posts WHERE world=1 AND author IN (11,22)", [], path,
+                               .{ rows: 4 })) is .Err(.Usage)
+    }
+}

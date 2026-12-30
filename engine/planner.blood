@@ -6,8 +6,12 @@ namespace hemocortex
 priv struct SeekEdge { at: u64, inclusive: bool }
 
 @derive(Copy)
+priv struct SeekList { first: u64, count: u64 }
+
+@derive(Copy)
 priv struct SeekColumn {
     equal: Option<u64> = .None
+    list: Option<SeekList> = .None
     lower: Option<SeekEdge> = .None
     upper: Option<SeekEdge> = .None
 }
@@ -15,6 +19,7 @@ priv struct SeekColumn {
 priv struct IndexSeek {
     order: u64
     equal: Vec<u64> = []
+    list: Option<SeekList> = .None
     lower: Option<SeekEdge> = .None
     upper: Option<SeekEdge> = .None
 }
@@ -38,6 +43,28 @@ priv fn seek_term(expr: HcExpr, a: u64, b: u64, op: str, outer: [CatalogType],
     else if op == "<" || op == "<=" { bounds[k].upper = .Some(edge) }
     else { return false }
     true
+}
+
+// Bound parameters have become literals by this point. Restrict lists to
+// exact integers so distinct probes cannot overlap through numeric coercion.
+priv fn seek_list(expr: HcExpr, i: u64, width: u64, t: HcTable, mut bounds: Vec<SeekColumn>)
+    -> Option<u64> {
+    let .Slot(slot) = expr.steps[i] else { return .None }
+    if slot < width || slot >= width + t.columns.len() { return .None }
+    let k = slot - width
+    if catalog_kind(t.columns[k]) != .Integer { return .None }
+    let j = i + 1
+    while j < expr.steps.len() && j <= i + 17 {
+        if expr.steps[j] is .In(n) {
+            if n == 0 || n != j - i - 1 { return .None }
+            bounds[k].list = .Some(SeekList { first: i + 1, count: n })
+            return .Some(j + 1)
+        }
+        let .Literal(value) = expr.steps[j] else { return .None }
+        if !(value is .Int(_) | .Null) { return .None }
+        j += 1
+    }
+    .None
 }
 
 // Only ANDs of simple, total comparisons can prune candidates. The original
@@ -64,6 +91,8 @@ priv fn seek_terms(expr: HcExpr, outer: [CatalogType], t: HcTable, mut bounds: V
             if !seek_term(expr, i, i+1, ">=", outer, t, mut bounds)? ||
                !seek_term(expr, i, i+2, "<=", outer, t, mut bounds)? { return false }
             i += 4
+        } else if seek_list(expr, i, outer.len(), t, mut bounds) is .Some(next) {
+            i = next
         } else { return false }
         terms += 1
     }
@@ -106,6 +135,12 @@ priv fn choose_seek(t: HcTable, expr: HcExpr, outer: [CatalogType], left_max: u6
         let seek = IndexSeek { order: k }
         for slot in order.slots {
             if bounds[slot].equal is .Some(at) { seek.equal.push(at) }
+            else if seek.list.is_none() && bounds[slot].list is .Some(list) {
+                // Expand one list per index. Any remaining IN terms are
+                // residuals, so the number of intervals cannot multiply.
+                seek.list = .Some(list)
+                seek.equal.push(list.first)
+            }
             else {
                 seek.lower = bounds[slot].lower
                 seek.upper = bounds[slot].upper
@@ -114,9 +149,10 @@ priv fn choose_seek(t: HcTable, expr: HcExpr, outer: [CatalogType], left_max: u6
         }
         // A complete unique key wins. Otherwise maximize equality width,
         // then a usable range on the following column. Break ties by DDL order.
-        if order.unique && seek.equal.len() == order.slots.len() { return .Some(move seek) }
-        let rank = 2 * seek.equal.len()
-        if seek.lower.is_some() || seek.upper.is_some() { rank += 1 }
+        if order.unique && seek.list.is_none() && seek.equal.len() == order.slots.len() { return .Some(move seek) }
+        let rank = 4 * seek.equal.len()
+        if seek.list.is_some() { rank -= 1 }
+        if seek.lower.is_some() || seek.upper.is_some() { rank += 2 }
         if rank > score { score = rank; best = move seek }
     }
     if score == 0 { return .None }
@@ -129,7 +165,8 @@ priv fn describe_source(db: Catalog, t: HcTable, lookup: Option<IndexSeek>) -> S
     let order = t.orders[seek.order]
     for slot in order.slots { plan.columns.push(t.columns[slot].name.clone()) }
     plan.equality_columns = seek.equal.len()
-    if seek.lower.is_some() || seek.upper.is_some() { plan.access = .Range }
+    if seek.list.is_some() { plan.access = .MultiSeek }
+    else if seek.lower.is_some() || seek.upper.is_some() { plan.access = .Range }
     else if order.unique && seek.equal.len() == order.slots.len() {
         plan.access = if plan.columns == t.primary { .PrimaryPoint } else { .UniquePoint }
     } else { plan.access = .Prefix }
