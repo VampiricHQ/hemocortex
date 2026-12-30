@@ -148,6 +148,8 @@ The [MySQL follow-up](https://github.com/VampiricHQ/vampiric.dev/tree/c68ba14e6a
 
 The [Nightwire append experiment](https://github.com/VampiricHQ/vampiric.dev/tree/7a2519f4f468c0acea7aefae2df5cff3f76b6437/benchmarks/database/results/appends-v1/) changed the writer and kept the load generator fixed. The earlier embedded build ran out of memory twice. Both updated attempts completed with the usual allocator. On the server, reply p95 improved by factors of 1.99 and 1.69. Vote latency moved in the other direction. Profile the indexed score update and keep the slower votes and second-pair p99 visible.
 
+The [Nightwire vote follow-up](https://github.com/VampiricHQ/vampiric.dev/tree/0726359f74263bbe31170147f35dd1a95effc4ef/benchmarks/database/results/votes-v1/) keeps one private row for an eligible indexed score change. All eight repeat runs finished 600 actions and verified 260,174 records after reopening. Vote p95 improved by 1.92–1.94× embedded and 1.02–1.44× on the server. Two votes arriving together still took about 8% longer on average on the server, with more time spent on the follow-up page. Measure the wait for a read after both submissions and separate queueing, snapshot creation and query work. Preserve the earlier 503 and late driver as exclusions. These fixed-load experiments leave B04–B06 and R03–R04 open.
+
 The [driver controls](https://github.com/VampiricHQ/vampiric.dev/tree/7a2519f4f468c0acea7aefae2df5cff3f76b6437/benchmarks/database/results/client-pool-v1/) exercise the revised 16–64 client pool. Neither the quick controls nor the single-rate app measurements count as B04 pilots. Confirm driver headroom on the isolated host before starting the full study.
 
 ## What counts as a win
