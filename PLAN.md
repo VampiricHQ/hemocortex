@@ -65,7 +65,7 @@ Vampiric’s existing tests offer three starting points. The [adapter tests](htt
 
 ## Example applications
 
-Each app must run from a fresh checkout without the other two apps or a shared account service. Use fictional data and common testing conventions. Proposed repositories under `maplepreneur` are `nightwire`, `coven` and `fangmates`. The names and workflows below are proposals.
+Each app must run from a fresh checkout without the other two apps or a shared account service. Use fictional data and common testing conventions. The public repositories are [Nightwire](https://github.com/VampiricHQ/nightwire), [Coven](https://github.com/VampiricHQ/coven) and [Fangmates](https://github.com/VampiricHQ/fangmates).
 
 | App | What a visitor can try | What the tests prove |
 | --- | --- | --- |

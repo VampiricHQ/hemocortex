@@ -35,7 +35,7 @@ Each row identifies an outcome to review. Use the individual task’s **Requires
 
 ## Ownership and handoff
 
-These are public GitHub projects under `maplepreneur`. Each app owns its data, tests and installation. The existing projects keep their current responsibilities.
+These are public GitHub projects under [VampiricHQ](https://github.com/VampiricHQ). Each app owns its data, tests and installation. The existing projects keep their current responsibilities.
 
 | Repository | Deliverable | First task |
 | --- | --- | --- |
@@ -103,7 +103,8 @@ For code changes, check unfamiliar APIs with `blood show`. In each affected Bloo
 - [x] D01 [Private sandbox verification](spec/integration.md#private-sandbox-verification) covers independent visitors, colliding record IDs, direct links, reload, persisted state and cross-session forms in all three apps.
 - [x] D02 [Moderated local playgrounds](spec/integration.md#moderated-local-playgrounds) cover private and shared audiences, permissions, quotas, reporting, hiding, blocking and an independent pause control.
 - [x] D03 [Reset and expiry checks](spec/integration.md#demo-expiry-and-restart) cover simultaneous cleanup workers, stale requests, rollback and a server killed during a reset. All three apps exercise embedded and standalone Hemocortex.
-- [x] B01 [Protocol v3](spec/benchmark-v3/protocol.json) fixes the workloads and comparison rules. The Blood generator in the Vampiric website working tree reproduced all [20 digests](spec/benchmark-v3/inputs.sha256) including the 54-case matrix. These are inputs only.
+- [x] B01 [Protocol v3](spec/benchmark-v3/protocol.json) fixes the workloads and comparison rules. The [published Blood generator](https://github.com/VampiricHQ/vampiric.dev/tree/85a01bd/benchmarks/database/harness) reproduced all [20 digests](spec/benchmark-v3/inputs.sha256) including the 54-case matrix. These are inputs only.
+- [x] B02 [Resource enforcement and HTTP driver](https://github.com/VampiricHQ/vampiric.dev/blob/85a01bd/benchmarks/database/host/CONTROLS.md) recorded 36 exploratory controls across all three apps and resource profiles on embedded and standalone Hemocortex, SQLite and PostgreSQL. The verifier retained 19 failed controls including two HTTP failures. The driver rejects missing limits, untracked database processes, incomplete timings and excessive dispatch delay. B03 still needs MySQL and MongoDB integration in the same runner and independent outcome checks across all 18 application and provider pairs. The shared development machine produced no scores.
 - [x] R01 [Experimental release 0.0.1](releases/0.0.1/) passed the recovery suites and all 18 browser journeys. A second Linux environment recovered the same joined rows and verified all three apps with both server launchers. A fresh download replayed both modes with the [published manifest](releases/0.0.1/manifest.json). SQLite remains the default.
 - [x] R02 [Offline recovery](docs/operations.md) verified both journal formats, the SQL page store, upgrades on copies, 15 process interruptions and 3,824 simulated storage checks. [Restored app fixtures](bench/journeys/RESTORE.md) passed in both modes. [Six full-disk trials](docs/pressure.md) recovered and resumed writes. The longer endurance runs are proposed and remain unmeasured.
 
