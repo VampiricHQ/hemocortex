@@ -113,7 +113,9 @@ For code changes, check unfamiliar APIs with `blood show`. In each affected Bloo
 
 The [D06 local HTTPS rehearsal](spec/integration.md#local-https-release-rehearsal) passed six packaged browser workflows. Public deployment and verification of each live link remain open.
 
-For B04, [twelve short controls](https://github.com/VampiricHQ/vampiric.dev/blob/b205dae8747a8aca9c781e59efb2f2f4e6003c09/benchmarks/database/host/CONTROLS.md#checks-after-a-clean-restart) replayed 1,200 actions on embedded and standalone Hemocortex, native SQLite and PostgreSQL. Each app recovered the same logical rows across all four configurations. Timing at scale, visibility during overlapping requests and combined resource accounting for MySQL and MongoDB remain open.
+For B04, [twelve short controls](https://github.com/VampiricHQ/vampiric.dev/blob/b205dae8747a8aca9c781e59efb2f2f4e6003c09/benchmarks/database/host/CONTROLS.md#checks-after-a-clean-restart) replayed 1,200 actions on embedded and standalone Hemocortex, native SQLite and PostgreSQL. Each app recovered the same logical rows across all four configurations.
+
+The [large restart checks](https://github.com/VampiricHQ/vampiric.dev/blob/815cb80ef9c043db4ce5d99380a11b62f53a491e/benchmarks/database/host/CONTROLS.md#large-fixture-restart-checks) recovered 260,029 Nightwire rows, 260,020 Coven rows and 260,031 Fangmates rows with standalone Hemocortex. The first Nightwire export failed and stays excluded. Its rerun missed the proposed p95 threshold. Isolated capacity trials, read visibility during overlapping requests and combined resource accounting for MySQL and MongoDB remain open.
 
 ## What counts as a win
 
