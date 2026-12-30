@@ -1,0 +1,135 @@
+namespace hemocortex
+
+priv fn seed_writer_points(db: Store) needs { std.sys.Fs } fails { sql.Error } {
+    db.exec_script("CREATE TABLE stories(space INT, id INT, points INT NOT NULL CHECK(points>=0),
+        PRIMARY KEY(space,id));
+        CREATE INDEX ranking ON stories(space,points,id);
+        INSERT INTO stories VALUES (1,2,4),(2,1,20),(1,1,2)")?
+}
+
+priv fn assert_leader(db: Store, scope: sql.TxScope, id: i64, points: i64)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let s = "SELECT id,points FROM stories WHERE space=1 ORDER BY points DESC,id ASC LIMIT 1"
+    let .Rows { rows } = db.run(scope, .Query, s, [])? else { fail .Internal }
+    assert rows.items == [.{ vals: [.Int(id),.Int(points)] }]
+}
+
+priv const CHANGE_RANK: str = "UPDATE stories SET points=points+? WHERE space=1 AND id=?"
+
+test "writer point publishes a new vote and rank together and never exposes a failed score" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        {
+            let db = Store.open("votes.hcx")?
+            defer Store.close(move db)
+            seed_writer_points(db)?
+            db.exec_script("CREATE TABLE votes(member INT, story INT, PRIMARY KEY(member,story));
+                INSERT INTO votes VALUES (1,2)")?
+            let tx = db.begin(.Immediate)?
+            let scope = sql.TxScope.In(tx)
+            let _ = db.run(scope, .Exec, "INSERT INTO votes VALUES (2,1)", [])?
+            assert (try db.run(scope, .Exec, CHANGE_RANK, [.Int(-3),.Int(1)])) is .Err(.Constraint)
+            assert private_rows(db, tx) == 1 && writer_count(db, scope, "votes")? == 2
+            let _ = db.run(scope, .Exec, CHANGE_RANK, [.Int(3),.Int(1)])?
+            assert private_rows(db, tx) == 2 && writer_count(db, .Auto, "votes")? == 1
+            assert_leader(db, scope, 1, 5)?
+            assert_leader(db, .Auto, 2, 4)?
+            db.commit(tx)?
+            assert_leader(db, .Auto, 1, 5)?
+            assert writer_count(db, .Auto, "votes")? == 2
+        }
+        let db = Store.open("votes.hcx")?
+        defer Store.close(move db)
+        assert writer_count(db, .Auto, "votes")? == 2
+        assert_leader(db, .Auto, 1, 5)?
+    }
+}
+
+test "writer point keeps two generations pinned through repeated changes to the same and different ranks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let file = tmp.join("leaders.hcx")?
+        {
+            let db = Store.open(file)?
+            defer Store.close(move db)
+            seed_writer_points(db)?
+            let one = db.begin(.Immediate)?
+            let _ = db.run(.In(one), .Exec, CHANGE_RANK, [.Int(3),.Int(1)])?
+            assert_leader(db, .In(one), 1, 5)?
+            let original = db.begin(.ReadOnly)?
+            assert_leader(db, .Auto, 2, 4)?
+            db.commit(one)?
+            let middle = db.begin(.ReadOnly)?
+            let two = db.begin(.Immediate)?
+            let _ = db.run(.In(two), .Exec, CHANGE_RANK, [.Int(-2),.Int(1)])?
+            assert_leader(db, .In(two), 2, 4)?
+            let _ = db.run(.In(two), .Exec, CHANGE_RANK, [.Int(1),.Int(1)])?
+            assert_leader(db, .In(two), 1, 4)?
+            let _ = db.run(.In(two), .Exec, CHANGE_RANK, [.Int(2),.Int(2)])?
+            assert_leader(db, .In(two), 2, 6)?
+            db.commit(two)?
+            assert_leader(db, .In(middle), 1, 5)?
+            db.rollback(middle)?
+            assert_leader(db, .In(original), 2, 4)?
+            db.commit(original)?
+            assert_leader(db, .Auto, 2, 6)?
+        }
+        let reopened = Store.open(file)?
+        defer Store.close(move reopened)
+        assert_leader(reopened, .Auto, 2, 6)?
+        let .Rows { rows } = reopened.run(.Auto, .Query, "SELECT points FROM stories WHERE id=1 ORDER BY space", [])?
+            else { fail sql.Error.Internal }
+        assert rows.items == [.{ vals: [.Int(4)] }, .{ vals: [.Int(20)] }]
+    }
+}
+
+test "writer point and append compose in either order across failed checks and savepoint rollback" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let up = "UPDATE stories SET points=8 WHERE space=1 AND id=1"
+        let add = "INSERT INTO stories VALUES (1,3,7)"
+        for (path, first, second) in [("up.hcx", up.clone(), add.clone()), ("add.hcx", add, up)] {
+            let db = Store.open(path)?
+            defer Store.close(move db)
+            seed_writer_points(db)?
+            let id = db.begin(.Immediate)?
+            let scope = sql.TxScope.In(id)
+            let _ = db.run(scope, .Exec, first, [])?
+            let _ = db.run(scope, .Exec, second, [])?
+            assert (try db.run(scope, .Exec, CHANGE_RANK, [.Int(-9),.Int(1)])) is .Err(.Constraint)
+            assert_leader(db, scope, 1, 8)?
+            db.save(id, .Save, 1)?
+            let _ = db.run(scope, .Exec, CHANGE_RANK, [.Int(4),.Int(3)])?
+            assert_leader(db, scope, 3, 11)?
+            db.save(id, .Rollback, 1)?
+            assert_leader(db, scope, 1, 8)?
+            db.save(id, .Release, 1)?
+            let _ = db.run(scope, .Exec, CHANGE_RANK, [.Int(-3),.Int(1)])?
+            assert_leader(db, scope, 3, 7)?
+            assert_leader(db, .Auto, 2, 4)?
+            db.rollback(id)?
+            assert_leader(db, .Auto, 2, 4)?
+        }
+    }
+}
+
+test "writer point keeps the prior rank after a failed journal commit and crash" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        {
+            let db = Store.open("rank.hcx")?
+            defer Store.close(move db)
+            seed_writer_points(db)?
+            let id = db.begin(.Immediate)?
+            let _ = db.run(.In(id), .Exec, CHANGE_RANK, [.Int(7),.Int(1)])?
+            assert_leader(db, .In(id), 1, 9)?
+            std.sim.Disk.faults(.{ space: 1, eio_at: 0 })
+            let result = try db.commit(id)
+            std.sim.Disk.faults(.{ space: 0, eio_at: 0 })
+            assert result is .Err(.Connection)
+            db.rollback(id)?
+        }
+        std.sim.Disk.crash(11)
+        let db = Store.open("rank.hcx")?
+        defer Store.close(move db)
+        assert_leader(db, .Auto, 2, 4)?
+    }
+}

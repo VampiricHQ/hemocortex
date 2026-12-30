@@ -67,6 +67,43 @@ test "an append writer owns only new payloads between statements and restores ea
     }
 }
 
+test "a ranked writer owns one existing record only for a proven point change" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let db = Store.open("ranked.hcx")?
+        defer Store.close(move db)
+        db.exec_script("CREATE TABLE stories(space INT, id INT, points INT, title TEXT,
+                PRIMARY KEY(space,id));
+            CREATE INDEX ranking ON stories(space,points,id);
+            INSERT INTO stories VALUES (1,1,3,'one'),(1,2,7,'two'),(2,1,1,'elsewhere')")?
+        let id = db.begin(.Immediate)?
+        let change = "UPDATE stories SET points=points+8 WHERE space=? AND id=?"
+        let scope = sql.TxScope.In(id)
+        let args: Vec<sql.Val> = [.Int(2), .Int(1)]
+        let invalid = "$change RETURNING 1/(points-9)"
+        assert (try db.run(scope, .Returning, invalid, args)) is .Err(.Constraint)
+        assert private_rows(db, id) == 0
+        let _ = db.run(scope, .Exec, change, args)?
+        assert private_rows(db, id) == 1
+        let read = "SELECT points FROM stories WHERE space=2 AND id=1"
+        for (tx, score) in [(scope, 9i64), (sql.TxScope.Auto, 1i64), (scope, 9i64)] {
+            let .Rows { rows } = db.run(tx, .Query, read, [])? else { fail sql.Error.Internal }
+            assert rows.items == [.{ vals: [.Int(score)] }]
+        }
+        assert private_rows(db, id) == 1
+        db.rollback(id)?
+        for statement in [
+            "UPDATE stories SET points=0 WHERE space=1",
+            "UPDATE stories SET points=0, title='note' WHERE space=1 AND id=2",
+            "UPDATE stories SET points=0, id=5 WHERE space=1 AND id=2",
+        ] {
+            let other = db.begin(.Immediate)?
+            let _ = db.run(.In(other), .Exec, statement, [])?
+            assert private_rows(db, other) == 3
+            db.rollback(other)?
+        }
+    }
+}
+
 test "an immediate writer owns only edited tables and restores committed state on all exits" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let tmp = std.r#test.TempDir.new()?

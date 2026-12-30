@@ -3,42 +3,81 @@ namespace hemocortex
 // An immediate writer excludes publication by any other transaction.
 // While it holds that reservation the committed catalog is its stable base.
 // Only modified tables need private storage between statements.
+@derive(Copy)
+priv enum EditRows {
+    Full,
+    Append(u64), // Number of committed records before the new rows.
+    Point(u64),  // Ordinal of the one privately held record.
+}
+
 priv struct TableEdit {
     slot: u64
     table: HcTable
-    // A positive prefix borrows the first N immutable records from the
-    // committed table. Index ordinals already refer to the combined rows.
-    prefix: u64 = 0
+    rows: EditRows = .Full
 }
 
-priv fn prepare_edit(mut tx: Working, slot: u64, mut base: HcTable, append: bool) {
+// Only inspect a table the immediate writer has not yet changed. The
+// ordinary evaluator binds again against that same table under the same
+// mutex. A failed proof must leave error ordering to the evaluator.
+priv fn writer_rows(visible: Catalog, slot: u64, tree: HcStatement, append: bool) -> EditRows {
+    let t = visible.tables[slot]
+    if t.rows.is_empty() { return .Full }
+    if append { return .Append(t.rows.len()) }
+    let .Update(change) = tree else { return .Full }
+    let bound = hc_bind_change(visible, change.clone()) ?? return .Full
+    let hits = update_candidates(t, bound.predicate) ?? return .Full
+    if !can_move_point(update_targets(t, bound.updates), hits) { return .Full }
+    let .Some(ids) = hits else { return .Full }
+    .Point(ids[0])
+}
+
+priv fn prepare_edit(mut tx: Working, slot: u64, mut visible: Catalog, tree: HcStatement) {
+    let append = tree is .Insert(insert) && append_only(insert)
     for edit in mut tx.edits {
         if edit.slot != slot { continue }
-        if edit.prefix > 0 && !append {
-            // UPDATE and conflict replacement may overwrite the prefix.
-            let rows = base.rows.clone()
+        if edit.rows is .Full || (append && edit.rows is .Append(_)) { return }
+        // A second write may change a different row. Promote before
+        // evaluating it, preserving the earlier edit even on failure.
+        let rows = visible.tables[slot].rows.clone()
+        if edit.rows is .Point(at) {
+            std.mem.swap(mut rows[at], mut edit.table.rows[0])
+        } else {
             rows.append_move(std.mem.take(mut edit.table.rows))
-            edit.table.rows = move rows
-            edit.prefix = 0
         }
+        edit.table.rows = move rows
+        edit.rows = .Full
         return
     }
-    if append && !base.rows.is_empty() {
-        // Clone schema, counters and order vectors without cloning any
-        // payloads. No call into the evaluator while rows are detached.
-        let rows = std.mem.take(mut base.rows)
-        let table = base.clone()
-        base.rows = move rows
-        tx.edits.push(TableEdit { slot, table, prefix: base.rows.len() })
-    } else { tx.edits.push(TableEdit { slot, table: base.clone() }) }
+    let rows = writer_rows(visible, slot, tree, append)
+    if rows is .Full {
+        tx.edits.push(TableEdit { slot, table: visible.tables[slot].clone() })
+        return
+    }
+    // Keep independent schema and ordinal vectors. Both sparse cases
+    // refer to the original positions in the complete row vector.
+    let records = std.mem.take(mut visible.tables[slot].rows)
+    let table = visible.tables[slot].clone()
+    visible.tables[slot].rows = move records
+    if rows is .Point(at) { table.rows.push(visible.tables[slot].rows[at].clone()) }
+    tx.edits.push(TableEdit { slot, table, rows })
+}
+
+// A point edit owns one row, its counterpart owns the whole vector.
+// Swapping the same ordinal twice restores both rows and both orders.
+priv fn exchange_table(mut live: HcTable, mut edit: TableEdit) {
+    std.mem.swap(mut live, mut edit.table)
+    if edit.rows is .Point(at) {
+        std.mem.swap(mut live.rows, mut edit.table.rows)
+        std.mem.swap(mut live.rows[at], mut edit.table.rows[0])
+    }
 }
 
 // Reuse the committed vector under the mutex. A successful statement
 // already grew it to hold the suffix, so publication needs no index work.
 priv fn attach_edits(mut catalog: Catalog, mut edits: Vec<TableEdit>) {
     for edit in mut edits {
-        std.mem.swap(mut catalog.tables[edit.slot], mut edit.table)
-        if edit.prefix == 0 { continue }
+        exchange_table(mut catalog.tables[edit.slot], mut edit)
+        if !(edit.rows is .Append(_)) { continue }
         let tail = std.mem.take(mut catalog.tables[edit.slot].rows)
         std.mem.swap(mut catalog.tables[edit.slot].rows, mut edit.table.rows)
         catalog.tables[edit.slot].rows.append_move(move tail)
@@ -47,13 +86,13 @@ priv fn attach_edits(mut catalog: Catalog, mut edits: Vec<TableEdit>) {
 
 priv fn detach_edits(mut catalog: Catalog, mut edits: Vec<TableEdit>) {
     for edit in mut edits {
-        std.mem.swap(mut catalog.tables[edit.slot], mut edit.table)
-        if edit.prefix == 0 { continue }
-        for k in edit.prefix..edit.table.rows.len() {
+        exchange_table(mut catalog.tables[edit.slot], mut edit)
+        let .Append(prefix) = edit.rows else { continue }
+        for k in prefix..edit.table.rows.len() {
             let row = std.mem.replace(mut edit.table.rows[k], sql.Record { vals: [] })
             catalog.tables[edit.slot].rows.push(move row)
         }
-        edit.table.rows.truncate(edit.prefix)
+        edit.table.rows.truncate(prefix)
         std.mem.swap(mut catalog.tables[edit.slot].rows, mut edit.table.rows)
     }
 }
@@ -66,7 +105,7 @@ priv fn materialize_writer(mut tx: Working, visible: Catalog) {
     for slot in 0u64..visible.tables.len() {
         let owned = for edit in tx.edits {
             if edit.slot != slot { continue }
-            let rows = if edit.prefix > 0 { visible.tables[slot].rows.clone() } else { [] }
+            let rows = if edit.rows is .Full { [] } else { visible.tables[slot].rows.clone() }
             snapshot.tables.push(HcTable { name: "", rows })
             break true
         } else { false }
@@ -91,8 +130,7 @@ priv fn stage_writer(mut tx: Working, mut visible: Catalog, kind: sql.BatchKind,
     }
     let before = tx.edits.len()
     if target is .Some(slot) {
-        let append = tree is .Insert(insert) && append_only(insert)
-        prepare_edit(mut tx, slot, mut visible.tables[slot], append)
+        prepare_edit(mut tx, slot, mut visible, tree)
     }
     // The first statement on a table can discard its entire edit on error.
     // Later statements must preserve preceding writes to that table.
