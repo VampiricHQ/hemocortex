@@ -14,3 +14,30 @@ blood build hc_commits.main --release --frozen -o "$d/measure"
 Each row is in nanoseconds. The first stable file sync covers the journal. The next covers the replacement head when one is necessary. The directory sync makes the new name durable. Remaining wall time includes planning, snapshot work, writes, rename, execution, scheduling and the observer itself. It is not a CPU counter.
 
 For a pair of nine-round runs named `1-v1.csv` through `9-v1.csv` and `1-v2.csv` through `9-v2.csv`, run `"$d/measure" --summarize DIRECTORY`. It checks sample numbering, expected sync categories and time accounting. Each configuration has 576 observations. The component means add to the total mean within rounding error. Component medians need not sum to the total median. Use the uninstrumented preview for cross-database comparisons.
+
+## Where the time went
+
+On December 29, 2026, we ran four release builds on the same Linux Btrfs volume with the client pinned to logical CPU 2 of a Ryzen AI 9 HX 370. Nine rounds rotated the first build in this order. Each configuration used a fresh database, one client and 576 separately acknowledged transactions across the rounds. The only change to journal frame bytes across configurations was the journal version in the file header. We compared every round's frame region byte for byte and reopened each database for validation.
+
+| Changes from baseline | Samples | p50 | p95 | Median speedup |
+| --- | --- | ---: | ---: | ---: |
+| [Baseline 2c0a313](https://github.com/maplepreneur/hemocortex/tree/2c0a3131a94139ba1be8bcc17fba59895a81999a) | [combined v1](combined/) | 1.598 ms | 2.027 ms | 1.00× |
+| New marker only | [isolated v2](isolated/) | 1.055 ms | 1.581 ms | 1.52× |
+| [SQL changes only 71dfd82](https://github.com/maplepreneur/hemocortex/tree/71dfd826cc5661a1f76748fbcac0267c6e5f5279) | [isolated v1](isolated/) | 1.470 ms | 1.924 ms | 1.09× |
+| [Both changes 860d7cd](https://github.com/maplepreneur/hemocortex/tree/860d7cdb43cec4db24e9a4a384fb1182da647bab) | [combined v2](combined/) | 0.927 ms | 1.160 ms | 1.72× |
+
+The marker-only build applies the changes to `engine/format.blood` and the replay cursor in `engine/database.blood` from 860d7cd to the baseline. Build the same `hc_commits.main` in each checkout. The [isolated summary](isolated/summary.csv) pairs SQL-only with marker-only so both files still use their actual format label. The [combined summary](combined/summary.csv) pairs the original with the final build.
+
+| Time per transaction, arithmetic mean | Baseline | Both changes |
+| --- | ---: | ---: |
+| Sync journal data | 537 µs | 520 µs |
+| Sync replacement head file | 461 µs | 0 µs |
+| Sync directory | 476 µs | 442 µs |
+| All other work | 202 µs | 35 µs |
+| Total | 1,676 µs | 997 µs |
+
+About 88% of the original mean wait came from syncs. New databases reuse a pre-synced, empty marker and encode the committed position in its filename. The engine syncs the journal, renames the marker within its directory and syncs that directory before acknowledging. The [format](../../spec/format.md) requires a local filesystem supporting durable, atomic same-directory rename. The existing format still requires three syncs. Both are covered by [recovery tests](../../spec/crash-evidence.md).
+
+For a supported point UPDATE with no other open transaction, Hemocortex resolves the unique key, prepares one replacement row, checks the constraints and prepares any RETURNING result. It installs the row under the same lock only after durable publication. Changes to indexes, identities or foreign keys and more complex predicates keep snapshot protection. An unresolved publication error still requires a fresh open and reconciliation.
+
+These are medians over pooled samples. The [uninstrumented comparison](../preview/) instead reports the median of round medians. The number of timed operations, driver and scheduling differ. Use that comparison for client latency and this experiment for attribution.

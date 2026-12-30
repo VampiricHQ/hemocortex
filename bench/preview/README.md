@@ -1,56 +1,61 @@
 # Hemocortex database comparisons
 
-A Blood client waited for one operation at a time. The labels show which database took less time for each operation. **Shorter bars are faster.** The multiplier divides the longer median wait by the shorter one, using nanoseconds before display rounding. A 2× advantage means half the wait on that workload. Request throughput under load remains unmeasured.
+A Blood client waited for one operation at a time. **Shorter bars are faster.** A 2× advantage means half the median wait for this operation. Ratios use unrounded nanoseconds. The data set fits in memory, and client code and connection paths differ. These measurements describe single-client latency. Concurrent throughput remains unmeasured.
+
+## What changed for durable commits
+
+![Single-commit latency in both modes before and after the write optimization](durable/writes.svg)
+
+| One committed score change | Previous p50 → new p50 | Previous p95 → new p95 | Faster at p50 |
+| --- | --- | --- | --- |
+| Hemocortex embedded | 1.615 → 0.999 ms | 2.266 → 1.559 ms | 1.62× |
+| Hemocortex server | 1.929 → 1.108 ms | 3.346 → 2.255 ms | 1.74× |
+
+[Engine 860d7cd](https://github.com/maplepreneur/hemocortex/tree/860d7cdb43cec4db24e9a4a384fb1182da647bab) runs the same SQL and commits each update separately. New databases sync the journal, rename a pre-synced marker and sync its directory before replying. Both modes also use the unique index to prepare just the replacement row for eligible updates. The [four-build experiment](../commits/) separates these changes. Existing v1 databases retain their three syncs and gain the SQL change. See [file compatibility](../../spec/format.md) and [recovery tests](../../spec/crash-evidence.md).
+
+The [previous engine fe67d89](https://github.com/maplepreneur/hemocortex/tree/fe67d896f6329e5911885aa32f963a9dbc2be930) ran in the same rotation. These commits needed less time at both p50 and p95. Some round distributions overlapped. Read medians moved in both directions. For example the embedded lookup took 0.210 µs on the previous build and 0.230 µs on this one. [Compare every operation](durable/summary.csv).
 
 ## Comparing Embedded Databases
 
-![Hemocortex embedded vs SQLite. Hemocortex returned reads faster. SQLite committed an update faster.](comparison/embedded.svg)
+![Hemocortex embedded vs SQLite. Hemocortex returned reads faster. SQLite committed an update faster.](durable/embedded.svg)
 
 | Median wait | Hemocortex embedded | SQLite | Faster at p50 |
 | --- | ---: | ---: | --- |
-| One story | 0.351 µs | 0.691 µs | Hemocortex 1.97× |
-| Missing ID | 0.191 µs | 0.541 µs | Hemocortex 2.83× |
-| Ten ordered stories | 0.742 µs | 1.253 µs | Hemocortex 1.69× |
-| Single commit | 1.837 ms | 0.603 ms | SQLite 3.04× |
+| One story | 0.230 µs | 0.621 µs | Hemocortex 2.70× |
+| Missing ID | 0.121 µs | 0.471 µs | Hemocortex 3.89× |
+| Ten ordered stories | 0.491 µs | 1.132 µs | Hemocortex 2.31× |
+| Single commit | 0.999 ms | 0.607 ms | SQLite 1.65× |
 
 ## Comparing Server Databases
 
-![Hemocortex server vs PostgreSQL, MySQL, MongoDB and SurrealDB for hits and misses](comparison/servers.svg)
+![Hemocortex server vs PostgreSQL, MySQL, MongoDB and SurrealDB for hits and misses](durable/servers.svg)
 
-![Ten-row ranges and individual score commits. PostgreSQL had the shortest commit time.](comparison/commits.svg)
+![Ten ordered stories and individual score commits. PostgreSQL had the shortest median commit time.](durable/commits.svg)
 
 | Server | One story (µs) | Missing ID (µs) | Ten ordered stories (µs) | Commit (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| Hemocortex server | 18.394 | 18.024 | 19.527 | 1.821 |
-| PostgreSQL | 37.460 | 35.366 | 43.081 | 0.657 |
-| MySQL | 31.499 | 30.277 | 39.605 | 1.602 |
-| MongoDB | 107.122 | 95.850 | 155.182 | 1.340 |
-| SurrealDB | 88.417 | 85.401 | 565.234 | 1.928 |
+| Hemocortex server | 16.291 | 18.094 | 17.523 | 1.108 |
+| PostgreSQL | 37.511 | 36.298 | 43.261 | 0.769 |
+| MySQL | 29.375 | 27.412 | 35.878 | 1.573 |
+| MongoDB | 105.809 | 91.472 | 149.391 | 1.575 |
+| SurrealDB | 80.652 | 78.197 | 625.037 | 2.160 |
 
-Hemocortex led these server read medians. PostgreSQL committed a score change 2.77× faster than Hemocortex. The range against SurrealDB includes an ordered numeric record range and WebSocket JSON conversion. Its ratio only describes this exact client and query. Hemocortex and SurrealDB commit medians differed by 6%, with substantial overlap between rounds.
-
-## What changed in Hemocortex
-
-[Engine fe67d89](https://github.com/maplepreneur/hemocortex/tree/fe67d896f6329e5911885aa32f963a9dbc2be930) reuses up to eight [bounded plans](../../spec/reads.md#repeated-integer-key-reads) per journal store. It uses the unique integer index to reach the selected rows and projects requested columns directly. The cached plan never contains answers or bound values. A published change invalidates the plans. Other query shapes and explicit transactions take the regular execution path. The durable commit path is unchanged.
-
-![Prior embedded engine vs optimized embedded engine, including writes](comparison/revisions.svg)
-
-We ran [engine 36de8ee](https://github.com/maplepreneur/hemocortex/tree/36de8ee33e7f0af83f65c41436eec59bcf43e743) alongside the new revision. An embedded hit went from 2.284 to 0.351 µs, a 6.51× improvement. The server hit moved from 20.178 to 18.394 µs, or 1.10×. Server commits increased from 1.782 to 1.821 ms. The two builds' commit results overlap. There is no evidence of a general write speedup.
+Hemocortex led the server read medians. For a single commit PostgreSQL was 1.44× faster than Hemocortex. Hemocortex was 1.42× faster than MySQL and MongoDB and 1.95× faster than SurrealDB. The SurrealDB path includes numeric record ranges and JSON conversion over a persistent WebSocket. These ratios apply only to this workload and these clients.
 
 ## Recompute the charts
 
-[All 81 input files](comparison/) · [Checksums](comparison/inputs.sha256) · [p50, p95 and round ranges](comparison/summary.csv) · [Blood calculations](report/main.blood) · [Graph generator](report/direct.blood)
+[All 81 input files](durable/) · [Checksums](durable/inputs.sha256) · [p50, p95 and round ranges](durable/summary.csv) · [Blood calculations](report/main.blood) · [Graph generator](report/direct.blood)
 
 From this directory, use Blood 0.0.24 without installing any comparison database.
 
 ```sh
 mkdir -p tmp
-sha256sum --check comparison/inputs.sha256
+sha256sum --check durable/inputs.sha256
 (cd report && blood check --frozen && blood lint && blood test)
-(cd report && blood run report.main -- ../comparison ../tmp --servers) > tmp/results.csv
-cmp comparison/summary.csv tmp/results.csv
-for chart in embedded servers commits revisions; do
-  cmp "comparison/$chart.svg" "tmp/$chart.svg"
+(cd report && blood run report.main -- ../durable ../tmp --servers) > tmp/results.csv
+cmp durable/summary.csv tmp/results.csv
+for chart in embedded servers commits revisions writes; do
+  cmp "durable/$chart.svg" "tmp/$chart.svg"
 done
 ```
 
@@ -67,7 +72,7 @@ On December 29, 2026 the shared host ran Linux 7.3.8-4-omarchy x86-64, AMD Ryzen
 
 ## Repeat the experiment
 
-Build the driver here with the SQLite 3, MariaDB Connector/C and MongoDB C Driver 2 development libraries and runtime libraries available. The two reference builds require separate copies. For the previous Hemocortex controls use the linked 36de8ee server checkout and a copy of the client with the two Hemocortex revisions set to 36de8ee33e7f0af83f65c41436eec59bcf43e743. Refresh that copy with `blood pkg lock`. The archived previous client predates addition of the SurrealDB branch. It used the identical Hemocortex SQL path and trace.
+Build the driver here with the SQLite 3, MariaDB Connector/C and MongoDB C Driver 2 development libraries and runtime libraries available. For the control build, use the server at fe67d896f6329e5911885aa32f963a9dbc2be930 and the client from [the previous comparison](https://github.com/maplepreneur/hemocortex/tree/e90aa0287241088531ff8733f22b52781b2d0cef/bench/preview). The trace and SQL calls are identical.
 
 ```sh
 mkdir -p tmp
@@ -95,4 +100,4 @@ Start with embedded, server, sqlite, postgres, mysql, mongo, surreal, old-embedd
 
 ## Earlier observations
 
-The [initial comparison](INITIAL.md) used five rounds and the earlier engine. The [intermediate eight-round check](direct/summary.csv) included MySQL, ran the servers on CPU 0 and observed much larger variation, especially on MongoDB. Its embedded hit ratio against SQLite was 3.70×. The nine-round comparison above includes SurrealDB and reports 1.97×. These are separate runs. All prior samples remain available. Replay the intermediate check with `(cd report && blood run report.main -- ../direct ../tmp --direct)`.
+The [initial comparison](INITIAL.md) used five rounds and the earlier engine. The [intermediate eight-round check](direct/summary.csv) included MySQL, ran the servers on CPU 0 and observed much larger variation, especially on MongoDB. Its embedded hit ratio against SQLite was 3.70×. The [first nine-round run](https://github.com/maplepreneur/hemocortex/tree/e90aa0287241088531ff8733f22b52781b2d0cef/bench/preview) compared a bounded query-plan cache against the original scan path and reported 1.97× against SQLite. Its [samples](comparison/) are preserved. This write-focused rerun observed 2.70×. These are separate runs. All prior samples remain available. Replay the intermediate check with `(cd report && blood run report.main -- ../direct ../tmp --direct)`.

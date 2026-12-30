@@ -14,7 +14,7 @@ The [ordered page tree](spec/ordered-tree.md) supports point lookups, range scan
 
 The experimental [page catalog](spec/catalog.md) stores typed rows, schema and index order in that tree. It currently materializes at most 4,095 chunks for a catalog snapshot. Try [constrained SQL writes](spec/writes.md) and [indexed or reference reads](spec/reads.md) through [page-backed SQL in either mode](server/README.md#experimental-page-backed-sql). The default SQL provider still uses the logical journal described above.
 
-[Comparing embedded and server databases](bench/preview/README.md) covers nine rounds and 254,016 individual operations, including two previous-build controls. A median lookup took 0.351 µs embedded and 18.394 µs on the server. SQLite and PostgreSQL led their groups on single commits. Read the raw results and limitations before applying these numbers to a workload. The full web application study remains open.
+[Comparing embedded and server databases](bench/preview/README.md) covers nine rounds and 254,016 individual operations, including two previous-build controls. A median lookup took 0.230 µs embedded and 16.291 µs on the server. [Two write optimizations](bench/commits/) cut single-commit latency by 38% embedded and 43% on the server. SQLite and PostgreSQL led their groups on single commits. Read the raw results and limitations before applying these numbers to a workload. The full web application study remains open.
 
 The first [storage baseline](bench/storage/README.md) contains the reproduction command, enforced limits, measured timings and write volume. It exercises the experimental page store independently of the web applications.
 

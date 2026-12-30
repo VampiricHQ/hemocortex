@@ -135,6 +135,40 @@ priv layer UpdateCuts: std.sim.CutSweepTarget needs { std.sys.Fs } {
     }
 }
 
+priv fn uncertain_update(trace: std.sync.Atomic<u64>, store: Store)
+    needs { std.sys.Fs } fails { sql.Error } {
+    provide { ObserveCommit(trace, 3) } {
+        let _ = store.run(.Auto, .Returning, UPDATE_POINT, [.Int(2),.Int(1)])?
+    }
+}
+
+test "UPDATE RETURNING reconciles a directory-sync failure without reapplying the increment" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        for version in [JournalVersion.Legacy, JournalVersion.Marker] {
+            let path = dir.join("uncertain-$version.hcx")?
+            close_file(acquire(path, version)?)
+            {
+                let store = Store.open(path)?
+                defer Store.close(move store)
+                seed_update(store)?
+                let trace = std.sync.Atomic.new<u64>(0)
+                assert (try uncertain_update(trace, store)) is .Err(.Connection)
+                assert trace.load(.SeqCst) == (if version == .Legacy { 112 } else { 12 })
+                assert (try update_state(store, .Auto)) is .Err(.Connection)
+                assert (try store.run(.Auto, .Returning, UPDATE_POINT, [.Int(2),.Int(1)])) is .Err(.Connection)
+            }
+            // The rename reached the live kernel. A fresh open stabilizes
+            // that decision and must show exactly one increment.
+            let reopened = Store.open(path)?
+            defer Store.close(move reopened)
+            assert update_state(reopened, .Auto)? == 7
+            assert committed_tip(path, std.sys.Fs.size(reopened.fd)?)?.sequence == 2
+        }
+    }
+}
+
 test "UPDATE interrupted autocommit survives two reopens without losing acknowledged replacements" {
     provide { std.sim.SimDisk(), std.sys.SimFs, UpdateCuts } {
         let sweep = std.sim.sim_fs_cut_sweep()?
