@@ -42,7 +42,7 @@ Use the [HTTP data API](README.md#connect-a-backend-over-http) for backend appli
 | `query` | Pass a single read-only SELECT in `sql`. Use LIMIT for large tables. |
 | `create_table` | Pass one CREATE TABLE statement in `sql`. Keep application schema changes in migrations too. |
 | `save` | Pass `table` and 1–100 `changes`. Inserts, updates and deletes for that table commit together. |
-| `upload` | Pass `name` and standard base64 `content` without a data URL prefix. PNG, JPEG and WebP files up to 512 KiB are supported. |
+| `upload` | Pass `name` and standard base64 `content` without a data URL prefix. PNG, JPEG, WebP and still AVIF files up to 512 KiB are supported. |
 | `assets` | Pass `{}` or `offset` to list up to 100 images. Advance by 100 when `more` is true. |
 | `asset` | Pass an image `id` to retrieve native MCP image content. |
 

@@ -6,7 +6,7 @@ Aim for Supabase workflow parity across local and hosted projects. Start with ed
 
 ## Local development preview
 
-Vampiric Web prebuilds the local interface. The [MCP tools](../studio/MCP.md) can edit the same records as the browser. Studio stores PNG, JPEG and WebP images in the development database and uses foreign keys for attachments. The static blog starter exports published records and referenced covers and galleries together. Local tools trust the machine owner. Hosted identity, object storage and tenant isolation remain separate work.
+Vampiric Web prebuilds the local interface. The [MCP tools](../studio/MCP.md) can edit the same records as the browser. Studio stores PNG, JPEG, WebP and still AVIF images in the development database and uses foreign keys for attachments. The static blog starter exports published records and referenced covers and galleries together. Local tools trust the machine owner. Hosted identity, object storage and tenant isolation remain separate work.
 
 The [Studio guide](../studio/README.md) describes the first working slice of H01 and H02. Vamp CLI 0.0.3 runs `vamp db studio` in the foreground. Ctrl+C closes its own project, and attaching to a running server leaves that server under its existing owner. The editor uses the live schema, compares original values inside each write transaction and commits one table's queued changes together. The browser also supports a local table creator, read-only SQL and a session-scoped HTTP data API.
 

@@ -6,7 +6,7 @@ Run a local Hemocortex database, open its table editor and connect your backend 
 vamp db studio
 ```
 
-Install the [Vamp CLI 0.0.3 Linux x64 bundle](https://github.com/VampiricHQ/cli/releases/tag/v0.0.3) or [build from source](#build-from-source). Use a trusted machine and disposable data. No Cloud login, database daemon, JavaScript build step or separate frontend server is required.
+Install the [latest Vamp CLI Linux x64 bundle](https://github.com/VampiricHQ/cli/releases/latest) or [build from source](#build-from-source). Use a trusted machine and disposable data. No Cloud login, database daemon, JavaScript build step or separate frontend server is required.
 
 ## Choose a database
 
@@ -48,7 +48,7 @@ The **SQL editor** runs a single read-only SELECT or SHOW COLUMNS, with in-tab h
 
 ## Store images and link them to records
 
-Open **Assets** and choose **Upload image**. Studio accepts PNG, JPEG and WebP images up to 512 KiB each. Preview, download, copy the ID or confirm deletion here. Uploads and deletions take effect immediately, independently of queued row edits. Uploading identical bytes again returns the first name and ID.
+Open **Assets** and choose **Upload image**. Studio accepts PNG, JPEG, WebP and still AVIF images up to 512 KiB each. AVIF uploads and previews in the browser require an AVIF-capable browser. Studio stores the original bytes. Preview, download, copy the ID or confirm deletion here. Uploads and deletions take effect immediately, independently of queued row edits. Uploading identical bytes again returns the first name and ID.
 
 After the first upload, choose **New table**, add a column such as `cover_id`, and select **Image** as its type. The row form offers images by name and ID prefix. Paste the full ID for an image outside the first 100 choices. The picker reads metadata only. Previewing or downloading fetches a single image.
 
@@ -146,6 +146,10 @@ BLOOD_NO_VERDICT_CACHE=1 HC_STUDIO_BROWSER=1 blood test --engine native studio/ 
 ```
 
 The [browser journey](browser_tests.blood) exercises creation, editing, SQL and API reads, restart, CSV rollback, draft recovery and delete confirmation. The [data tests](data_tests.blood) cover stale writes, constraints, composite keys and type preservation. The [HTTP tests](http_tests.blood) compare the four static files byte for byte with the desktop responses and check key isolation. The [MCP tests](mcp_tests.blood) exercise framing, database edits and image persistence. The [CLI tests](https://github.com/VampiricHQ/cli#open-vampiric-studio) cover two projects, attachment and a two-worker Nightwire restart.
+
+### AVIF check on 31 December 2026
+
+With Blood 0.0.24 on Linux, all 12 focused Studio and column tests passed. Chromium uploaded and previewed a still AVIF, attached it to a post and selected it in a gallery. The database rejected deletion while the post referenced it. After reopening, the data and MCP tests recovered the original bytes and `image/avif` MIME type. An earlier browser run returned an I/O error with a nested temporary directory. Both retries with the default temporary directory passed.
 
 ### Development check on 30 December 2026
 
