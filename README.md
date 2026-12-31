@@ -8,7 +8,7 @@
 
 ## Current status
 
-**[Vampiric Studio](studio/README.md)** ships with [Vamp CLI 0.0.3](https://github.com/VampiricHQ/cli/releases/tag/v0.0.3). Run `vamp db studio` to open a persistent local database, edit rows in a browser and connect an app to the same server. The optional Studio executable includes a local JSON API. The standalone server continues to run independently.
+**[Vampiric Studio](studio/README.md)** ships with [Vamp CLI 0.0.3](https://github.com/VampiricHQ/cli/releases/tag/v0.0.3). [Install Vamp CLI](https://vampiric.dev/cli/#install) and run `vamp db studio` to open a persistent local database, edit rows in a browser and connect an app to the same server. The optional Studio executable includes a local JSON API. The standalone server continues to run independently.
 
 **[Duplicate votes on Nightwire](spec/performance.md).** When two requests submit the same vote, a reader can keep its snapshot across the unchanged commit. The redirected page loaded 6.59× and 5.92× faster on average in two server comparisons. The complete paired vote improved by factors of 1.70 and 1.60. Overall p95 moved in opposite directions. [Inspect the graph and all four runs](https://github.com/VampiricHQ/vampiric.dev/tree/f27d111a185531dda482ceb07afed42a8067c328/benchmarks/database/results/duplicates-v1/).
 
