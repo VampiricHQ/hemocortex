@@ -1,0 +1,51 @@
+namespace studio
+
+pub const STREAM_PATH: str = "/api/v1/{id}/stream/{table}"
+
+// Keep only the session lookup digest after the API request is gone.
+pub struct Subscription {
+    pub project: i64
+    pub client: i64
+    table: str
+    origin: str
+    digest: str
+}
+
+pub fn subscription(req: http.Request) -> Option<Subscription> {
+    let project = vamp_web.positive_id(req.param(0) ?? "") ?? return .None
+    let client = vamp_web.positive_id(backend_write_header(req, "X-Client-Id") ?? return .None) ?? return .None
+    let table = req.param(1) ?? return .None
+    if !backend_name(table) { return .None }
+    let origin = ""
+    if req.header("Origin") is .Some {
+        origin = backend_write_header(req, "Origin") ?? return .None
+        if origin.is_empty() { return .None }
+    }
+    let digest = ""
+    if req.header("Authorization") is .Some {
+        let value = backend_write_header(req, "Authorization") ?? return .None
+        digest = backend_digest(value.strip_prefix("Bearer ") ?? return .None)
+    }
+    if req.header("Last-Event-ID") is .Some {
+        let _ = backend_write_header(req, "Last-Event-ID") ?? return .None
+    }
+    .Some(Subscription { project, client, table: table.clone(), origin, digest })
+}
+
+// Project, browser origin, user and table permissions are one consistent
+// read. No socket waits or open transactions survive the end of the page.
+pub fn subscription_page(reader: Subscription, cursor: str, now: i64) -> (str, str)
+    needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> (str, str) {
+        provide { sql.InTx(tx.id()) } {
+            let project = public_project(reader.project, "backend")?.id
+            let client = reader.client
+            let allowed = sql"SELECT origin FROM api_clients WHERE project=$project AND id=$client".scalar<str>()?
+            if !reader.origin.is_empty() && reader.origin != allowed { fail sql.Error.NotFound }
+            let owner = if reader.digest.is_empty() { 0i64 } else { session_grant(project, client, reader.digest, now)?.owner }
+            let actor = BackendActor { project, client, owner, now }
+            let page = change_page(actor, backend_named_table(project, reader.table)?, cursor)?
+            (page.text.clone(), page.cursor.clone())
+        }
+    })?
+}

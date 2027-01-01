@@ -1,0 +1,62 @@
+namespace studio
+
+priv fn subscription_contract(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.r#test.Asserts } fails { sql.Error } {
+    provide { hc_client.Open(port) } {
+        prepare()?
+        let client = backend_register(2, "Notes", "http://localhost:3000")?
+        let id = backend_create_table(2, "notes", "text", "owner")?
+        let table = backend_table(2, id)?
+        let auth = backend_session(2, client, 1, 100)?
+        let reader = Subscription { project: 2, client, table: "notes",
+            origin: "http://localhost:3000", digest: backend_digest(auth.token) }
+        let (initial, cursor) = subscription_page(reader, "", 101)?
+        assert initial.contains("resync")
+        let _ = backend_insert(2, table, 2, "Hidden", "Other user")?
+        let (idle, unchanged) = subscription_page(reader, cursor, 102)?
+        assert idle.contains(": current") && unchanged == cursor
+        let _ = backend_insert(2, table, 1, "Private", "Value")?
+        let (change, next) = subscription_page(reader, cursor, 103)?
+        assert change.contains("upsert") && !change.contains("Private") && !change.contains("Hidden")
+        assert next != cursor
+        let wrong = reader.clone()
+        wrong.origin = "http://localhost:3001"
+        assert (try subscription_page(wrong, cursor, 104)) is .Err(.NotFound)
+        assert (try subscription_page(reader, cursor, auth.expires)) is .Err(.NotFound)
+        backend_policy(2, id, "closed")?
+        assert (try subscription_page(reader, cursor, 105)) is .Err(.NotFound)
+        backend_policy(2, id, "public")?
+        assert subscription_page(reader, next, 106)?.0.contains("resync")
+        let public_reader = reader.clone()
+        public_reader.digest = ""
+        assert subscription_page(public_reader, "", 106)?.0.contains("resync")
+        backend_revoke(2, client)?
+        assert (try subscription_page(public_reader, "", 107)) is .Err(.NotFound)
+        assert (try subscription_page(reader, "", 107)) is .Err(.NotFound)
+    }
+}
+
+test "each live page checks audience, expiry, policy and client registration" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("subscriptions.hcx")?
+        let ready = std.sync.Channel.new<u16>(1)
+        defer ready.release()
+        let stop = std.sync.Atomic.new<bool>(false)
+        scope {
+            let owner = fork {
+                let served: Option<()> = try hc_server.serve_managed(path, ready, stop)
+                served is .Some(_)
+            }
+            let result: Result<(), sql.Error> = match ready.recv_timeout(5_000_000_000) {
+                .Ok(port) => try subscription_contract(port),
+                .Err(_) => .Err(sql.Error.Timeout),
+            }
+            stop.store(true, .SeqCst)
+            assert std.tasks.Task.join_ok(move owner)
+            result?
+        }
+    }
+}

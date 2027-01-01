@@ -1,0 +1,119 @@
+namespace hc_studio
+
+// The local server has a single reactor. Reserve most connections for API
+// requests and the editor. A client can fall back to bounded change reads.
+priv struct LocalFeed {
+    connection: u64
+    request: u64
+    reader: studio.Subscription
+    cursor: str
+    opened: u64
+    next: u64 = 0
+    heartbeat: u64 = 0
+}
+
+priv fn feed_available(feeds: [LocalFeed], reader: studio.Subscription) -> bool {
+    if feeds.len() >= 8 { return false }
+    let count = 0u64
+    for feed in feeds {
+        if feed.reader.project == reader.project && feed.reader.client == reader.client { count += 1 }
+    }
+    count < 4
+}
+
+priv fn local_page(session: BackendLaunch, feed: LocalFeed) -> (str, str)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { sql.Error } {
+    provide { hc_client.OpenVerified(session.port, session.pid) } {
+        studio.subscription_page(feed.reader, feed.cursor, std.sys.Clock.wall().ns / 1_000_000_000)?
+    }
+}
+
+priv fn release_local_feeds(move slots: std.sync.Mutex<Vec<LocalFeed>>) {
+    let _ = std.sync.Mutex.into_inner<Vec<LocalFeed>>(move slots)
+}
+
+priv layer LocalStreams(session: BackendLaunch, handle: http.ServerHandle): http.Exchange
+    needs { http.Exchange, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let slots: std.sync.Mutex<Vec<LocalFeed>> = std.sync.Mutex.new<Vec<LocalFeed>>([])
+    defer release_local_feeds(move slots)
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if req.pattern != studio.STREAM_PATH || req.method() != .Get {
+            return http.Exchange.handle(meta, mut req, body)
+        }
+        let reader = studio.subscription(req)
+        let cursor = (req.header("Last-Event-ID") ?? "").clone()
+        // Preserve the normal API admission checks, CORS and request logging.
+        let .Reply(reply) = http.Exchange.handle(meta, mut req, body) else { return .Abort }
+        if reply.status != 200 { return .Reply(move reply) }
+        let source = reader ?? return .Reply(http.Response.status(422))
+        let origin = reply.header("Access-Control-Allow-Origin")
+        let opened = std.sys.Clock.now()
+        let admitted = std.sync.Mutex.with<Vec<LocalFeed>, bool>(slots, |mut feeds: Vec<LocalFeed>| -> bool {
+            if !feed_available(feeds, source) { return false }
+            feeds.push(LocalFeed { connection: meta.conn_id.raw(), request: meta.request_id,
+                reader: source.clone(), cursor: cursor.clone(), opened })
+            true
+        })
+        if !admitted {
+            let busy = http.Response.status(503).with_header("Retry-After", "1")
+                .with_header("Vary", "Origin").with_header("Cache-Control", "private, no-store")
+            if origin is .Some(value) { busy = busy.with_header("Access-Control-Allow-Origin", value) }
+            return .Reply(move busy)
+        }
+        let head = http.ResponseHead.sse()
+        let _ = head.headers.set("Cache-Control", "private, no-store") ?? return .Abort
+        let _ = head.headers.set("Vary", "Origin") ?? return .Abort
+        let _ = head.headers.set("X-Accel-Buffering", "no") ?? return .Abort
+        if origin is .Some(value) {
+            let _ = head.headers.set("Access-Control-Allow-Origin", value) ?? return .Abort
+        }
+        .Pull { head, flight: http.FlightId.new(meta.request_id) }
+    }
+
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let current = std.sync.Mutex.with<Vec<LocalFeed>, Option<LocalFeed>>(slots, |mut feeds: Vec<LocalFeed>| -> Option<LocalFeed> {
+            for feed in feeds {
+                if feed.request == meta.request_id && feed.connection == meta.conn_id.raw() { return .Some(feed.clone()) }
+            }
+            .None
+        })
+        let feed = current ?? return http.Exchange.pull(meta, flight, mut out)
+        let now = std.sys.Clock.now()
+        if handle.is_stopping() || now >= feed.opened + 300_000_000_000 { return .Done }
+        if now < feed.next { return .Wait }
+        let page = match try local_page(session, feed) {
+            .Ok(value) => value,
+            .Err(.NotFound) => { http.sse_event(mut out, "revoked", "", "{}"); return .Done },
+            .Err(_) => return .Abort,
+        }
+        feed.next = now + 750_000_000
+        if page.1 != feed.cursor || now >= feed.heartbeat {
+            out.push_str(page.0)
+            feed.cursor = page.1.clone()
+            feed.heartbeat = now + 8_000_000_000
+        }
+        std.sync.Mutex.with<Vec<LocalFeed>, ()>(slots, |mut feeds: Vec<LocalFeed>| {
+            for i in 0..feeds.len() {
+                if feeds[i].request == feed.request && feeds[i].connection == feed.connection {
+                    feeds[i] = feed.clone()
+                    return
+                }
+            }
+        })
+        .Wait
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        std.sync.Mutex.with<Vec<LocalFeed>, ()>(slots, |mut feeds: Vec<LocalFeed>| {
+            for i in 0..feeds.len() {
+                if feeds[i].request == meta.request_id && feeds[i].connection == meta.conn_id.raw() {
+                    let _ = feeds.swap_remove(i) ?? return
+                    return
+                }
+            }
+        })
+        http.Exchange.on_close(meta, reason)
+    }
+    ..
+}

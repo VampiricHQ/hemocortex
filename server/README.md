@@ -6,6 +6,8 @@ For [backend mode](../studio/backend/README.md), attach with `vamp db studio --b
 
 Run from the workspace root with Blood 0.0.24.
 
+The development executable accepts `hc_server --version --json` without opening a file or listener. Report version 1 includes the component, engine release, wire version and `show_columns` capability. This describes the executable on disk. An attached server is a separate process. Studio checks the expected process ID on the connection used by the backend, including after a reconnect. This guards against accidental port reuse on a trusted machine.
+
 The journal listener can [share a durable publication](../spec/format.md#group-commit) across eligible autocommit writes that are ready in the same poll turn. It checks session permissions before grouping, queues at most eight writes and 256 KiB of wire data, and flushes before a read or transaction command. A single ready event goes directly to dispatch. No wire change or intentional delay is required. Custom `serve` providers and the page server continue to dispatch serially. See the [loopback comparison](../bench/commits/sync/).
 
 ```sh

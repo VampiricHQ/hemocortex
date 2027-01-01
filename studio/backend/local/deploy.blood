@@ -1,0 +1,88 @@
+namespace studio
+
+// Same wire report as vamp db schema push. Only the primary local project
+// participates. Staging remains a separate owner-reviewed workflow.
+@derive(std.Json)
+priv struct LocalSchemaReport {
+    project: i64 = 2
+    name: str
+    state: str
+    additions: Vec<str> = []
+    conflicts: Vec<str> = []
+    approval: str = ""
+}
+
+priv fn local_schema_change(raw: str, name: str, grant: str, code: Option<str>)
+    -> LocalSchemaReport needs { sql.Db } fails { sql.Error } {
+    let destination = project_schema(2, LOCAL_OWNER)?
+    let revision = schema_file_basis(destination)
+    let source = schema_file_decode(raw)?
+    let binding = backend_digest("local-deploy/v1/2/$grant/${backend_digest(raw)}")
+    let approval = backend_digest("$binding/$revision")
+    let result = LocalSchemaReport { name: name.clone(), state: "current" }
+    if code is .Some(value) && value != approval {
+        let receipt = schema_file_receipt(backend_digest("$binding/$value"), revision)
+        if sql"SELECT COUNT(*) FROM activity WHERE project_id=2 AND actor=$LOCAL_OWNER
+            AND action=$receipt".scalar<i64>()? != 1 { fail .Transaction }
+        result.state = "replayed"
+        return result
+    }
+    let diff = schema_diff(source, destination)
+    result.additions = diff.plan.additions.clone()
+    if !diff.plan.conflicts.is_empty() {
+        result.state = "conflict"
+        result.conflicts = diff.plan.conflicts.clone()
+    } else if !diff.changes.is_empty() {
+        if code is .None {
+            result.state = "review"
+            result.approval = approval.clone()
+        } else {
+            apply_schema_additions(2, diff)?
+            let after = schema_file_basis(project_schema(2, LOCAL_OWNER)?)
+            let receipt = schema_file_receipt(backend_digest("$binding/$approval"), after)
+            audit(2, receipt, result.additions.len().to_i64(), LOCAL_OWNER)?
+            result.state = "applied"
+        }
+    }
+    result
+}
+
+priv fn local_schema_request(req: http.Request, key: str, name: str) -> http.Response
+    needs { sql.Db } fails { sql.Error } {
+    if key.len() != 64 || req.param(0) != .Some("2") ||
+       !req.query().is_empty() || req.header("Cookie") is .Some || req.header("Origin") is .Some ||
+       req.header("X-HTTP-Method-Override") is .Some { return http.Response.status(403) }
+    let credential = backend_write_header(req, "Authorization") ?? return http.Response.status(403)
+    if !std.crypto.ct_eq(credential, "Bearer $key") { return http.Response.status(403) }
+    if req.method() == .Get {
+        if req.header("X-Schema-Approval") is .Some || !req.body_bytes().is_empty() { fail .Usage }
+        let document = sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> str {
+            provide { sql.InTx(tx.id()) } { schema_file_encode(project_schema(2, LOCAL_OWNER)?)? }
+        })?
+        return http.Response { status: 200, content_type: "application/json", headers: "", body: .Text(document) }
+            .with_header("X-Schema-Project", "2")
+    }
+    if req.method() != .Post { return http.Response.status(403) }
+    if backend_write_header(req, "Content-Type")?.split(";")[0].trim() != "application/json" { fail .Usage }
+    let code = req.header("X-Schema-Approval")
+    if code is .Some && backend_write_header(req, "X-Schema-Approval")?.len() != 64 { fail .Usage }
+    let raw = std.bytes.to_str(req.body_bytes()) ?? fail sql.Error.Usage
+    let grant = backend_digest(key)
+    let report = sql.tx_with(.Immediate, |mut tx: sql.Tx| -> LocalSchemaReport {
+        provide { sql.InTx(tx.id()) } { local_schema_change(raw, name, grant, code)? }
+    })?
+    http.Response { status: 200, content_type: "application/json", headers: "", body: .Text(std.json.encode(report)) }
+}
+
+pub fn deploy_local(req: http.Request, key: str, name: str) -> http.Response needs { sql.Db } {
+    try {
+        local_schema_request(req, key, name)?
+    } catch {
+        sql.Error.NotFound => http.Response.status(403),
+        sql.Error.Usage | sql.Error.Constraint => http.Response.status(422),
+        sql.Error.Transaction | sql.Error.UniqueViolation => http.Response.status(409),
+        sql.Error.Busy | sql.Error.Connection | sql.Error.Timeout => http.Response.status(503),
+        sql.Error.Syntax { .. } | sql.Error.Decode | sql.Error.Internal | sql.Error.ForeignKeyViolation |
+        sql.Error.MigrationMismatch { .. } => http.Response.status(500)
+    }
+}

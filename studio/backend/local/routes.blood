@@ -11,7 +11,7 @@ priv fn app_route(mut table: RouteTable, method: http.Method, pattern: str, name
     } })
 }
 
-priv fn app_routes(editor: bool) -> RouteTable {
+priv fn app_routes(editor: bool, streams: bool = false) -> RouteTable {
     let table = RouteTable {}
     app_route(mut table, .Get, "/assets/{file}", "assets")
     if editor {
@@ -19,6 +19,10 @@ priv fn app_routes(editor: bool) -> RouteTable {
         studio_editor_routes(mut table)
     }
     studio_public_routes(mut table)
+    if streams {
+        app_route(mut table, .Get, STREAM_PATH, "backend_stream")
+        app_route(mut table, .Options, STREAM_PATH, "backend_preflight_stream")
+    }
     table
 }
 
@@ -31,25 +35,31 @@ priv fn register_routes(mut router: http.RouterBuilder, table: RouteTable) fails
     for i in 0..table.routes.len() {
         let row = table.routes[i]
         let limit = if row.info.pattern.starts_with("/api/") { vamp_web.MAX_API_BYTES } else { vamp_web.MAX_FORM_BYTES }
-        router.add(row.method, row.info.pattern, (i + 1).to_u32(), .{ max_body: .Some(limit) })?
+        let policy = http.RoutePolicy { max_body: .Some(limit) }
+        if row.info.name == "backend_stream" { policy.route_kind = .Sse }
+        router.add(row.method, row.info.pattern, (i + 1).to_u32(), policy)?
     }
 }
 
-pub fn routes(mut router: http.RouterBuilder) fails { http.RouteConflict } {
-    register_routes(mut router, app_routes(true))?
+@derive(Copy, Eq)
+pub enum Changes { Batch, Continuous }
+
+pub fn routes(mut router: http.RouterBuilder, changes: Changes = .Batch) fails { http.RouteConflict } {
+    register_routes(mut router, app_routes(true, changes == .Continuous))?
 }
 
 // The listener resolves only the loopback owner's browser session.
 // Application clients authenticate independently on API routes.
-priv fn dispatch(req: http.Request, host: str, token: str, project: str, authorized: bool, secure: bool = false)
+priv fn dispatch(req: http.Request, host: str, token: str, project: str, authorized: bool, secure: bool = false,
+                 streams: bool = false)
     -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
-    let table = app_routes(true)
+    let table = app_routes(true, streams)
     let index = req.route_id.to_u64()
     if index == 0 || index > table.routes.len() { fail .NotFound }
     let route = table.routes[index - 1].info
     let action = route.name
     if action == "assets" { return local_asset(req.param(0) ?? "") }
-    if !route.editor { return studio_public(req, action, false)? }
+    if !route.editor { return studio_public(req, action, streams)? }
     if !authorized || token.is_empty() {
         if req.head.method == .Get { return go("/auth") }
         return http.Response.status(403)
@@ -63,15 +73,15 @@ priv fn dispatch(req: http.Request, host: str, token: str, project: str, authori
         provide { sql.InTx(tx.id()) } {
             let current = owned_project(id, "backend", LOCAL_OWNER)?
             if id == 2 && !project.is_empty() { current.name = project.clone() }
-            database_dispatch(req, current, token, false, editor.secure)?
+            database_dispatch(req, current, token, streams, editor.secure)?
         }
     })?
 }
 
-pub fn handle(req: http.Request, host: str, token: str, project: str, authorized: bool)
+pub fn handle(req: http.Request, host: str, token: str, project: str, authorized: bool, changes: Changes = .Batch)
     -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
     try {
-        dispatch(req, host, token, project, authorized)?
+        dispatch(req, host, token, project, authorized, false, changes == .Continuous)?
     } catch {
         sql.Error.NotFound => http.Response.status(404),
         sql.Error.Usage => http.Response.text(422, "Check the form fields and try again."),
