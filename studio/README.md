@@ -1,12 +1,14 @@
-# Vampiric Studio
+# Hemocortex Studio
 
-Run a local Hemocortex database, open its table editor and connect your backend to the same data.
+Hemocortex Studio is an open-source [MIT-licensed](../LICENSE) database GUI built with Blood and Vampiric Web. It runs on loopback. Use a trusted machine and disposable data.
 
-```sh
-vamp db studio
-```
+| To work with | Start with | Default target |
+| --- | --- | --- |
+| An application's SQL tables, relationships, CSV and local developer API | `vamp db studio` | The example's development database or `tmp/development.hcx` |
+| A dedicated database with typed tables, [worksheets](backend/README.md#combine-edits-and-inserts), app users, policies, storage and a project API | [`vamp db studio --backend`](backend/README.md) | `tmp/backend.hcx` |
+| A local [MCP client](MCP.md) using raw database tools | `vamp db studio --mcp` | The development target over standard input and output |
 
-Install the [latest Vamp CLI Linux x64 bundle](https://github.com/VampiricHQ/cli/releases/latest) or [build from source](#build-from-source). Use a trusted machine and disposable data. No Cloud login, database daemon, JavaScript build step or separate frontend server is required.
+Install [Vamp CLI 0.0.18 for Linux x64](https://github.com/VampiricHQ/cli/releases/tag/v0.0.18) or [build from source](#build-from-source) for both browser modes. You can run the local tools without an account, a separate frontend server or a preinstalled database service.
 
 ## Choose a database
 
@@ -19,9 +21,25 @@ Install the [latest Vamp CLI Linux x64 bundle](https://github.com/VampiricHQ/cli
 
 The default ports are ephemeral, so two projects can run together. The CLI resolves relative paths at the nearest `package.blood` or the current directory outside a project. An existing SQLite or PostgreSQL app keeps its configured provider. Studio only manages Hemocortex.
 
-Keep the terminal running. Use **Connect** to see the file or attached server and copy the native address. Press Ctrl+C to stop Studio and any database it started. An attached server keeps running. Restarting Studio rotates both HTTP keys and preserves committed data. The browser's queued edits are temporary.
+Keep the terminal running. In the raw editor, use **Connect** to see the file or attached server and copy the native address. Press Ctrl+C to stop Studio and any database it started. An attached server keeps running. Restarting the raw editor rotates both HTTP keys and preserves committed data. The browser's queued edits are temporary.
 
-## Work with an app
+## Open the local backend
+
+For a dedicated database with an HTTP API, run
+
+```sh
+vamp db studio --backend --database tmp/backend.hcx --no-open
+```
+
+Open the printed loopback URL ending in `/auth`. Paste the **Studio key** from the same terminal and choose **Open Studio**. Restarting rotates the launch key and owner sessions. The native database port has no authentication. Keep both listeners and the terminal output private.
+
+A new backend starts with an empty schema in project 2. [Create a typed table, test permissions and try the API](backend/README.md#create-a-table-and-check-access). To copy just table and column definitions, [transfer a schema file](backend/README.md#transfer-a-schema-file) through **Schema**. From **Usage & export**, download the [private database JSON](backend/README.md#export-private-data). If startup refuses an earlier mixed journal, [preserve it and choose a separate file](backend/README.md#keep-an-older-journal-safe).
+
+## Use the raw editor
+
+The following workflows use `vamp db studio` without `--backend`. The raw editor opens the application's own schema. Its HTTP keys grant broad database access. Keep backend project journals separate from raw editor workflows.
+
+### Work with an app
 
 If the app already owns the file in embedded mode, stop it before opening the file. To edit live data, start Studio first and pass the printed `hc://` address to your Hemocortex-enabled app. For example, in a second terminal in a Vamp project, replace the sample port with the one from **Connect**.
 
@@ -33,7 +51,7 @@ vamp server --database "$db"
 
 Refresh the table list after applying migrations. Use the native address for Hemocortex clients. The browser link and data API use a different port. A new journal uses the current development format. Older embedded readers may require an older format. See [support and recovery](../spec/support.md).
 
-## Edit rows
+### Edit rows
 
 1. Select a table or use **New table**. The dialog previews SQL and creates the table directly in this local database. For application schemas, keep the DDL in a versioned app migration.
 2. Click a column header to sort. **Filter** supports comparisons, null tests and case-sensitive text matching. In **Columns**, review key membership, defaults and references.
@@ -46,13 +64,11 @@ Updates and deletes require a primary key. Studio checks every original value in
 
 The **SQL editor** runs a single read-only SELECT or SHOW COLUMNS, with in-tab history and CSV export. Check the [SQL dialect](../spec/sql.md) and [result limits](../server/README.md). Use smaller pages or narrower projections for large rows.
 
-## Store images and link them to records
+### Store images and link them to records
 
 Open **Assets** and choose **Upload image**. Studio accepts PNG, JPEG, WebP and still AVIF images up to 512 KiB each. AVIF uploads and previews in the browser require an AVIF-capable browser. Studio stores the original bytes. Preview, download, copy the ID or confirm deletion here. Uploads and deletions take effect immediately, independently of queued row edits. Uploading identical bytes again returns the first name and ID.
 
 After the first upload, choose **New table**, add a column such as `cover_id`, and select **Image** as its type. The row form offers images by name and ID prefix. Paste the full ID for an image outside the first 100 choices. The picker reads metadata only. Previewing or downloading fetches a single image.
-
-In a generated static blog, open **post_images** and choose **Insert row**. Select a post by title below **post_id** and an image by filename below **asset_id**. Switch **position** and **alt** from **Default** to **Value** to set the order and description. Queue, review and save. Reopening the row shows the saved selections. Rebuild the site to publish the gallery on a published post.
 
 For a versioned migration, use the same reserved table and foreign key as Studio.
 
@@ -60,14 +76,14 @@ For a versioned migration, use the same reserved table and foreign key as Studio
 CREATE TABLE IF NOT EXISTS studio_assets (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, mime TEXT NOT NULL, bytes BLOB NOT NULL
 );
-CREATE TABLE posts (
-  id INTEGER PRIMARY KEY, title TEXT NOT NULL, cover_id TEXT REFERENCES studio_assets(id)
+CREATE TABLE stations (
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, cover_id TEXT REFERENCES studio_assets(id)
 );
 ```
 
-The project database holds the actual bytes. IDs are lowercase SHA-256 hex digests. The database rejects deletion while a post references the image with the default foreign key behavior. Studio checks file signatures and the browser decodes previews. The asset store is for small, trusted development images. There are no public file URLs or hosted buckets.
+The project database holds the actual bytes. IDs are lowercase SHA-256 hex digests. The default foreign key behavior prevents deleting an image while a station references it. Studio checks file signatures and the browser decodes previews. The asset store is for small, trusted development images. There are no public file URLs or hosted buckets.
 
-## Connect a backend over HTTP
+### Connect a backend over HTTP
 
 Open **Data API** to try reads and copy a curl example. Set `HC_DATA_KEY` privately in the backend process using **Copy data key**. The key can read every table and write application rows for this session. Use **Assets** for image uploads and deletions. Keep the key out of frontend source, logs and Git. The browser owner key also permits the SQL console and table creation. Never forward either listener. The native SQL port has no authentication or encryption. The HTTP keys only protect the Studio routes.
 
@@ -92,7 +108,7 @@ curl -sS "$api/rows" -H "Authorization: Bearer $HC_DATA_KEY" \
 
 All cells are JSON strings or null, including 64-bit integers, finite reals, `"true"`, `"false"` and hex bytes. Requests require an application/json content type, a fixed length and a body no larger than 1 MiB. Application errors return an `error` message. Check the HTTP status before using any response. A stale row returns 409. Transport and admission errors can have empty bodies.
 
-This is a local developer API. Per-user authorization, remote access, managed backups and hosted projects are [future milestones](../roadmap/09-studio.md).
+This developer API uses a single application data key. For project-scoped requests with per-user row access, use the [backend API](backend/README.md#connect-a-local-app) in a dedicated database.
 
 ## Connect an MCP client
 
@@ -117,13 +133,15 @@ vamp help db studio
 
 The CLI searches beside its executable on Linux and then on PATH. An absolute `VAMP_HC_STUDIO` overrides discovery. For direct development, run `blood run hc_studio.main -- --database ./trial.hcx --no-open` in a private writable directory in the workspace.
 
-Studio is a [Vampiric Web app](vendor/README.md). Its [named routes and middleware](config/routes.blood), [controller](app/controllers/studio.blood), [HTML view](app/views/studio.blood), CSS and JavaScript compile into one executable. [Vampiric Web serves the app](http.blood) over Blood HTTP. Requests use the native client against a [managed loopback listener](../server/lifecycle.blood) or the attached database.
+Both modes use [Vampiric Web](vendor/README.md). The raw editor's [named routes and middleware](config/routes.blood), [controller](app/controllers/studio.blood), [HTML view](app/views/studio.blood), CSS and JavaScript compile into the same executable as the [server-rendered backend](backend/README.md#implementation-and-checks). Requests use the native client against a [managed loopback listener](../server/lifecycle.blood) or the attached database.
 
-The standalone `hc_server` executable runs without the CLI, Studio or any HTTP listener. The workspace lockfile now includes Blood's HTTP, HTML, schedule, TLS and TLS I/O packages. A fresh source checkout needs these cached even for a server-only build.
+The standalone `hc_server` executable runs without the CLI, Studio or any HTTP listener. The workspace lockfile includes Blood's HTTP, HTML, SQL, time, schedule, TLS and TLS I/O packages. A fresh source checkout needs these cached even for a server-only build.
 
 ### Generate the static interface
 
-From the Hemocortex root, with the development CLI on PATH, run
+This optional build produces the raw editor's interface. Backend mode renders its pages inside the running server.
+
+From the Hemocortex root, with Vamp CLI 0.0.18 on PATH, run
 
 ```sh
 cd studio
@@ -136,6 +154,8 @@ The desktop executable uses those same compiled sources to generate its four res
 
 ## Checks
 
+The [schema selection tests](backend/local/schema_pick_model_tests.blood) cover subset limits, permissions, rollback and retry after reopening the journal. The [review screen tests](backend/local/schema_pick_view_tests.blood) check blocked tables, required parents and corrections. Try [choosing individual additions](backend/README.md#choose-individual-additions) in a disposable backend.
+
 Run from the Hemocortex root. The browser test requires Chromium and a matching ChromeDriver on PATH.
 
 ```sh
@@ -147,6 +167,8 @@ BLOOD_NO_VERDICT_CACHE=1 HC_STUDIO_BROWSER=1 blood test --engine native studio/ 
 
 The [browser journey](browser_tests.blood) exercises creation, editing, SQL and API reads, restart, CSV rollback, draft recovery and delete confirmation. The [data tests](data_tests.blood) cover stale writes, constraints, composite keys and type preservation. The [HTTP tests](http_tests.blood) compare the four static files byte for byte with the desktop responses and check key isolation. The [MCP tests](mcp_tests.blood) exercise framing, database edits and image persistence. The [CLI tests](https://github.com/VampiricHQ/cli#open-vampiric-studio) cover two projects, attachment and a two-worker Nightwire restart.
 
+The [backend browser journey](backend_browser_tests.blood) signs in, creates a table, inserts and edits a row, then checks that staging starts empty. It copies a Studio-owned row, edits another and inserts a blank row in one [worksheet](backend/README.md#combine-edits-and-inserts), revises the draft and saves on a phone. It reviews a single table and [applies two access changes together](backend/README.md#review-access-across-tables) on a phone-sized screen. The [raw table editor journey](browser_tests.blood) exercises creation, editing, SQL and API reads, restart, CSV rollback, draft recovery and delete confirmation. [Data tests](data_tests.blood) cover stale writes, constraints, composite keys and type preservation. [HTTP tests](http_tests.blood) compare the four raw editor assets byte for byte with the desktop responses and check key isolation. [MCP tests](mcp_tests.blood) exercise framing, database edits and image persistence.
+
 ### AVIF check on 31 December 2026
 
 With Blood 0.0.24 on Linux, all 12 focused Studio and column tests passed. Chromium uploaded and previewed a still AVIF, attached it to a post and selected it in a gallery. The database rejected deletion while the post referenced it. After reopening, the data and MCP tests recovered the original bytes and `image/avif` MIME type. An earlier browser run returned an I/O error with a nested temporary directory. Both retries with the default temporary directory passed.
@@ -155,8 +177,6 @@ With Blood 0.0.24 on Linux, all 12 focused Studio and column tests passed. Chrom
 
 With Blood 0.0.24 on Linux, the workspace passed 289 tests with the browser journey enabled. An earlier run failed four nested server builds while the icon declaration was incomplete. The complete rerun passed. Both native CLI journeys passed against the Vampiric Web build. An edit to a seeded story appeared in Nightwire immediately and survived restarting both processes. The wider CLI suite reported 397 passes and two skips, but Blood rejected its overall result after another run took the same compiler slot. The focused CLI checks passed in a separate slot.
 
-## Publication check · 30 December 2026
+### Local verification · 30 December 2026
 
-The standalone UI export contained the same four files as the running Studio server. A local browser attached a PNG to a post through a foreign key and the database refused deletion of the referenced image. In the generated static starter, a draft and its file were absent until publication. Withdrawal removed both from the next output. An invalid slug left the previous release intact. File and loopback builds agreed byte for byte.
-
-The first workspace regression run hit the 30-second server group-commit test deadline under concurrent compiles. With two build jobs, browser checks enabled and a 120-second allowance for that test, all 292 workspace tests passed. An additional uncached native run passed all 11 Studio and catalog tests. The test timeout change affected only the invocation. The database durability settings were unchanged.
+The five focused native checks for [database initialization](backend/local/database_tests.blood), [launch and sign-in](backend_launcher_tests.blood) and [project API behavior](backend_product_tests.blood) passed on disposable loopback databases. They covered refusal of unrelated and older mixed journals, typed rows after restart, field visibility, app sessions, private files, request logs, cleanup and the owner-only database export. The Chromium test passed both the backend staging journey and the raw table editor restart journey.

@@ -1,0 +1,68 @@
+namespace studio
+
+@derive(std.Json, Copy)
+priv struct RowInvalidation { id: i64, version: i64 }
+
+// A cursor selects a point in a single authorized history. It never grants
+// access. A mismatch causes a fresh snapshot, including after schema changes.
+priv fn change_offset(cursor: str, prefix: str, head: i64) -> Option<i64> {
+    let raw = cursor.strip_prefix(prefix) ?? return .None
+    let offset = std.num.parse_i64(raw) ?? return .None
+    if offset < 0 || offset > head || raw != "$offset" || head - offset > CHANGE_HISTORY { return .None }
+    .Some(offset)
+}
+
+priv fn change_batch(scope: sql.Query, prefix: str, cursor: str, head: i64)
+    -> Vec<BackendChange> needs { sql.Db } fails { sql.Error } {
+    let offset = change_offset(cursor, prefix, head) ?? return []
+    let items = sql"SELECT position,row_id,version,operation FROM api_changes
+        $scope AND position > $offset ORDER BY position ASC LIMIT $CHANGE_PAGE".query_as<BackendChange>()?
+    let expected = offset
+    for item in items {
+        expected += 1
+        if item.position != expected { return [] }
+    }
+    if items.len().to_i64() < CHANGE_PAGE && expected != head { return [] }
+    items
+}
+
+priv struct ChangePage { text: str, cursor: str }
+
+// The continuous transport and bounded reads have exactly one cursor format.
+// Advancing to the head instead of the last delivered event would skip pages.
+priv fn change_page(actor: BackendActor, table: BackendTable, cursor: str) -> ChangePage
+    needs { sql.Db } fails { sql.Error } {
+    let _ = backend_visible(actor.project, table, actor.owner)?
+    if cursor.len() > 96 { fail .Usage }
+    let audience = if table.policy == "public" { 0i64 } else { actor.owner }
+    let scope = change_scope(actor.project, table.id, audience)
+    let epoch = sql"SELECT feed_epoch FROM api_tables WHERE project=${actor.project} AND id=${table.id}".scalar<i64>()?
+    let tag = backend_digest("${actor.project}/${table.id}/$audience/$epoch")
+    let prefix = "$tag."
+    let head = change_head(scope)?
+    let next = "$prefix$head"
+    let out = std.bytes.Bytes.new()
+    out.push_str("retry: 1000\n")
+    if cursor == "$prefix$head" {
+        out.push_str(": current\n\n")
+    } else {
+        let items = change_batch(scope, prefix, cursor, head)?
+        if items.is_empty() {
+            http.sse_event(mut out, "resync", "$prefix$head", "{}")
+        } else {
+            for item in items {
+                let data = RowInvalidation { id: item.row_id, version: item.version }
+                next = "$prefix${item.position}"
+                http.sse_event(mut out, item.operation, next, std.json.encode(data))
+            }
+        }
+    }
+    ChangePage { text: out.to_str() ?? fail sql.Error.Decode, cursor: next }
+}
+
+priv fn backend_changes(req: http.Request, actor: BackendActor, table: BackendTable) -> http.Response
+    needs { sql.Db } fails { sql.Error } {
+    let page = change_page(actor, table, req.header("Last-Event-ID") ?? "")?
+    http.Response.text(200, page.text.clone())
+        .with_header("Content-Type", "text/event-stream; charset=utf-8")
+}

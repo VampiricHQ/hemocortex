@@ -1,0 +1,330 @@
+namespace studio
+
+priv struct CmsQuery {
+    text: str = ""
+    filter: str = "all"
+    sort: str = "newest"
+    page: i64 = 1
+    viewer: str = ""
+}
+
+priv struct CmsPage {
+    query: CmsQuery
+    matches: i64 = 0
+    pages: i64 = 1
+}
+
+priv struct CmsRecords {
+    page: CmsPage
+    rows: Vec<BackendRow> = []
+}
+
+priv struct CmsPreview {
+    page: CmsPage
+    allowed: bool = false
+    writes: bool = false
+    rows: Vec<BackendVisibleRow> = []
+}
+
+priv fn cms_window(query: CmsQuery) -> vamp_web.ReaderWindow fails { sql.Error } {
+    if query.page < 1 || query.page > 10 { fail .Usage }
+    let order = match query.sort {
+        "oldest" => "id",
+        "newest" => "-id",
+        "title" => "title",
+        "reverse" => "-title",
+        _ => fail .Usage,
+    }
+    vamp_web.reader_window(order, "title", 10, (query.page - 1) * 10) ?? fail sql.Error.Usage
+}
+
+// Apply the selected reader's scope before sorting, filtering or counting.
+// With a hard 100-row table cap, one bounded scan can support a case-insensitive
+// literal search without giving % and _ wildcard semantics.
+priv fn cms_records(scope: sql.Query, query: CmsQuery) -> CmsRecords needs { sql.Db } fails { sql.Error } {
+    let window = cms_window(query)?
+    let order = match window.order {
+        .Id => sql"ORDER BY id",
+        .IdDesc => sql"ORDER BY id DESC",
+        .Label => sql"ORDER BY title, id",
+        .LabelDesc => sql"ORDER BY title DESC, id DESC",
+    }
+    let filter = match query.filter {
+        "all" => sql"",
+        "edited" => sql"AND version>1",
+        "original" => sql"AND version=1",
+        "studio" => {
+            if !query.viewer.is_empty() { fail .Usage }
+            sql"AND owner=0"
+        },
+        "apps" => {
+            if !query.viewer.is_empty() { fail .Usage }
+            sql"AND owner>0"
+        },
+        _ => fail .Usage,
+    }
+    let entries = sql"SELECT id,owner,title,body,version FROM api_rows $scope $filter $order LIMIT 100".query_as<BackendRow>()?
+    let term = query.text.lower()
+    let records = CmsRecords { page: CmsPage { query: query.clone() } }
+    for row in entries {
+        if !term.is_empty() && !row.title.lower().contains(term) && !row.body.lower().contains(term) { continue }
+        if records.page.matches >= window.offset && records.rows.len().to_i64() < window.limit {
+            records.rows.push(row.clone())
+        }
+        records.page.matches += 1
+    }
+    if records.page.matches > 0 { records.page.pages = 1 + (records.page.matches - 1) / window.limit }
+    if query.page > records.page.pages { fail .Usage }
+    records
+}
+
+// This models the table policy for a registered client. No login is attempted,
+// no ticket is approved and no session is created, changed or read.
+priv fn cms_preview(project: i64, table: BackendTable, query: CmsQuery) -> CmsPreview needs { sql.Db } fails { sql.Error } {
+    let viewer = 0i64
+    if query.viewer != "public" {
+        viewer = vamp_web.positive_id(query.viewer) ?? fail sql.Error.NotFound
+        if sql"SELECT COUNT(*) FROM api_users WHERE project=$project AND id=$viewer".scalar<i64>()? != 1 { fail .NotFound }
+    }
+    let output = CmsPreview { page: CmsPage { query: query.clone() } }
+    let scope = backend_visible(project, table, viewer) ?? return output
+    let records = cms_records(scope, query)?
+    let specs = field_specs(project, table.id, true)?
+    output.allowed = true
+    output.writes = (try backend_visible(project, table, viewer, true)) is .Ok(_)
+    output.page = records.page.clone()
+    for row in records.rows { output.rows.push(backend_wire(project, table, specs, row)?) }
+    output
+}
+
+// CSV review and row editing both bind to this owner and table snapshot.
+// Include omitted columns and the access epoch so a change back is still stale.
+@derive(std.Json)
+priv struct ImportTarget {
+    project: i64
+    actor: i64
+    transfer: i64
+    table: SchemaTable
+    columns: Vec<SchemaColumn>
+}
+
+priv fn import_target(project: i64, table: i64, actor: i64) -> ImportTarget needs { sql.Db } fails { sql.Error } {
+    let _ = owned_project(project, "backend", actor)?
+    ImportTarget {
+        project, actor, transfer: schema_transfer(project)?,
+        table: sql"SELECT id,name,kind,policy,feed_epoch FROM api_tables
+            WHERE project=$project AND id=$table".query_one<SchemaTable>()?,
+        columns: sql"SELECT id,collection,name,kind,exposed FROM api_columns
+            WHERE project=$project AND collection=$table ORDER BY id".query_as<SchemaColumn>()?,
+    }
+}
+
+priv fn cms_edit_row(project: i64, table: i64, id: i64) -> BackendRow needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id,owner,title,body,version FROM api_rows WHERE project=$project AND collection=$table AND id=$id"
+        .query_one<BackendRow>()?
+}
+
+// Deliberately independent of the new contents. An old form may compare
+// versions only while ownership, policy and the entire field contract agree.
+priv fn cms_guard(target: ImportTarget, row: BackendRow, version: i64) -> str {
+    backend_digest("edit/v1/${row.id}/${row.owner}/$version/${std.json.encode(target)}")
+}
+
+priv fn cms_edit_guard(project: i64, table: i64, row: i64, actor: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let target = import_target(project, table, actor)?
+    let current = cms_edit_row(project, table, row)?
+    cms_guard(target, current, current.version)
+}
+
+priv struct CmsEdit {
+    id: i64
+    version: i64
+    guard: str
+    values: Vec<str> = []
+    against: i64 = 0
+    receipt: str = ""
+    selected: Vec<str> = []
+}
+
+priv struct CmsDifference {
+    key: str
+    label: str
+    current: Option<str>
+    proposed: Option<str>
+}
+
+priv struct CmsComparison {
+    draft: str
+    review: str
+    items: Vec<CmsDifference>
+}
+
+priv fn cms_review_values(table: BackendTable, specs: [FieldSpec], row: BackendRow,
+    cells: [FieldCell], edit: CmsEdit) -> CmsComparison fails { sql.Error } {
+    let items: Vec<CmsDifference> = [
+        CmsDifference { key: "use_title", label: "Title · text", current: .Some(row.title.clone()),
+            proposed: .Some(edit.values[0].clone()) },
+        CmsDifference { key: "use_body", label: "Body · ${cms_field_type(table.kind)}", current: .Some(row.body.clone()),
+            proposed: .Some(edit.values[1].clone()) },
+    ]
+    for i in 0..specs.len() {
+        let spec = specs[i]
+        let stored: Option<str> = .None
+        for cell in cells {
+            if cell.row_id == row.id && cell.field_id == spec.id { stored = .Some(cell.content.clone()) }
+        }
+        let value = edit.values[i + 2]
+        let proposed: Option<str> = if value.is_empty() { .None } else { .Some(value.clone()) }
+        let access = if spec.exposed == 0 { "Studio only" } else { "In API" }
+        items.push(CmsDifference { key: "use_${cms_field_key(spec)}",
+            label: "${spec.name} · ${cms_field_type(spec.kind)} · $access", current: stored, proposed })
+    }
+    // No draft table or URL. Values are validated, NUL-free and bounded.
+    // A delimiter keeps even a maximally escaped draft inside the form limit.
+    let raw = ""
+    for i in 0..edit.values.len() {
+        if i > 0 { raw.push("\0") }
+        raw.push(edit.values[i])
+    }
+    let draft = std.enc.base64_str(raw, .Standard)
+    let snapshot = std.json.encode(row)
+    let fields = field_object(specs, cells, row.id)?.encode()
+    let review = backend_digest("review/v1/${edit.guard}/$draft/${backend_digest(snapshot)}/$fields")
+    CmsComparison { draft, review, items }
+}
+
+// The enclosing dashboard transaction rolls back the row, event, audit and
+// cells together. A reviewed save leaves every unchecked cell untouched.
+priv fn cms_write_edit(project: i64, table: BackendTable, specs: [FieldSpec], row: BackendRow, edit: CmsEdit)
+    -> i64 needs { sql.Db } fails { sql.Error } {
+    let all = edit.against == 0
+    let title = if all || edit.selected.contains("use_title") { edit.values[0] } else { row.title }
+    let body = if all || edit.selected.contains("use_body") { edit.values[1] } else { row.body }
+    let data = std.json.object()
+    for i in 0..specs.len() {
+        let spec = specs[i]
+        if !all && !edit.selected.contains("use_${cms_field_key(spec)}") { continue }
+        let value = edit.values[i + 2]
+        if value.is_empty() { data.push(spec.name, .Null) }
+        else { data.push(spec.name, field_typed(spec, value)?) }
+    }
+    let version = if all { edit.version } else { edit.against }
+    let id = backend_save(project, table.id, edit.id, version, title, body)?
+    if !specs.is_empty() { field_write(project, table.id, id, data.finish())? }
+    id
+}
+
+priv struct ImportIssue { message: str }
+priv struct ImportRow { values: Vec<str>, fields: std.json.Value }
+priv struct ImportBatch { columns: Vec<FieldSpec>, rows: Vec<ImportRow> = [] }
+
+priv fn import_columns(target: ImportTarget, record: csv.OwnedRecord) -> Vec<FieldSpec> fails { ImportIssue } {
+    if record.len() < 2 || (std.bytes.to_str(record.field(0)) ?? "") != "title" ||
+       (std.bytes.to_str(record.field(1)) ?? "") != "body" {
+        fail ImportIssue { message: "Start the header with title,body in that order." }
+    }
+    let columns: Vec<FieldSpec> = [
+        FieldSpec { id: 0, name: "title", kind: "text", exposed: 1 },
+        FieldSpec { id: 0, name: "body", kind: target.table.kind.clone(), exposed: 1 },
+    ]
+    for i in 2..record.len() {
+        let key = std.bytes.to_str(record.field(i)) ?? ""
+        for mapped in columns {
+            if mapped.name == key { fail ImportIssue { message: "Column ${i + 1} repeats a header. Use each name once." } }
+        }
+        for spec in target.columns {
+            if spec.name != key { continue }
+            columns.push(FieldSpec { id: spec.id, name: spec.name.clone(), kind: spec.kind.clone(), exposed: spec.exposed })
+            break
+        }
+        if columns.len() == i {
+            fail ImportIssue { message: "Column ${i + 1} must match an optional column on this table." }
+        }
+    }
+    columns
+}
+
+priv fn import_row(columns: [FieldSpec], record: csv.OwnedRecord, index: u64) -> ImportRow fails { ImportIssue } {
+    if record.len() != columns.len() {
+        fail ImportIssue { message: "Row $index has ${record.len()} cells. The header has ${columns.len()}." }
+    }
+    let values: Vec<str> = []
+    let fields = std.json.object()
+    for i in 0..columns.len() {
+        let spec = columns[i]
+        let value = std.bytes.to_str(record.field(i)) ?? fail ImportIssue { message: "Row $index needs UTF-8 text." }
+        let cell = "Row $index · ${spec.name}"
+        if i == 0 {
+            if value.trim().is_empty() || value.len() > 160 || value.contains("\n") {
+                fail ImportIssue { message: "$cell needs a single line of text up to 160 bytes." }
+            }
+        } else if i == 1 || !value.is_empty() {
+            let hint = match spec.kind {
+                "number" => "a whole number without a leading zero",
+                "boolean" => "true or false",
+                _ => if i == 1 { "text up to 4,096 bytes" } else { "text up to 512 bytes" },
+            }
+            let issue = ImportIssue { message: "$cell needs $hint." }
+            if i == 1 {
+                if value.is_empty() { fail issue }
+                backend_validate(spec.kind, spec.name, value) ?? fail issue
+            } else {
+                let typed = field_typed(spec, value) ?? fail issue
+                let _ = field_content(spec, typed) ?? fail issue
+                fields.push(spec.name, typed)
+            }
+        }
+        values.push(value)
+    }
+    ImportRow { values, fields: fields.finish() }
+}
+
+priv const IMPORT_BYTES: u64 = 16_384
+priv const IMPORT_ROWS: u64 = 25
+
+priv fn import_batch(target: ImportTarget, raw: str) -> ImportBatch fails { ImportIssue } {
+    if raw.len() > IMPORT_BYTES || raw.contains("\0") {
+        fail ImportIssue { message: "Paste up to 16 KiB of CSV without null bytes." }
+    }
+    let text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    let opts = csv.Options { strict_quotes: true, max_fields_per_row: 14, max_field_bytes: IMPORT_BYTES }
+    let cursor = csv.Cursor.new(csv.bom_len(text), 1)
+    let record = csv.OwnedRecord.new()
+    let header = cursor.next_record(text, opts, mut record) ?? fail ImportIssue { message: "Check header quotes and the 14-column limit." }
+    if header is .None { fail ImportIssue { message: "Paste a header and at least one data row." } }
+    let batch = ImportBatch { columns: import_columns(target, record)? }
+    loop {
+        let index = batch.rows.len() + 1
+        let next = cursor.next_record(text, opts, mut record) ??
+            fail ImportIssue { message: "Row $index has invalid quotes or more than 14 columns." }
+        if next is .None { break }
+        if index > IMPORT_ROWS { fail ImportIssue { message: "Split this batch into groups of at most 25 rows." } }
+        batch.rows.push(import_row(batch.columns, record, index)?)
+    }
+    if batch.rows.is_empty() { fail ImportIssue { message: "Include at least one data row below the header." } }
+    batch
+}
+
+priv fn import_approval(target: ImportTarget, raw: str) -> str {
+    backend_digest("csv-review/1/${std.json.encode(target)}/${backend_digest(raw)}")
+}
+
+// Keep only a one-way receipt in activity. Bind it to this owner's tenure and
+// table, independently of later policy edits, row edits and deletions.
+priv fn import_event(target: ImportTarget, raw: str) -> str {
+    let scope = "${target.project}/${target.actor}/${target.transfer}/${target.table.id}"
+    let receipt = backend_digest("csv-receipt/1/$scope/${backend_digest(raw)}")
+    "Imported CSV into ${target.table.name} · $receipt"
+}
+
+// The caller holds the editor's write transaction. Do not catch a failure
+// here, since it must roll back all cells, notifications and the receipt.
+priv fn import_write(target: ImportTarget, batch: ImportBatch, event: str) needs { sql.Db } fails { sql.Error } {
+    let project = target.project
+    let table = backend_table(project, target.table.id)?
+    for row in batch.rows {
+        let id = backend_insert(project, table, 0, row.values[0], row.values[1])?
+        if batch.columns.len() > 2 { field_write(project, table.id, id, row.fields)? }
+    }
+    audit(project, event, batch.rows.len().to_i64(), target.actor)?
+}

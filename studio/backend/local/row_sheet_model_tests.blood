@@ -1,0 +1,302 @@
+namespace studio
+
+priv fn sheet_model_new() -> SheetLine {
+    SheetLine { mode: "new", pick: .{ id: 0, version: 0, guard: "" }, values: [] }
+}
+
+priv fn sheet_model_blank(target: ImportTarget) -> SheetEdit {
+    SheetEdit { scope: sheet_scope(target), nonce: backend_digest("fictional sheet"), lines: [sheet_model_new()] }
+}
+
+test "a sheet names the invalid cell without echoing submitted data and counts raw UTF-8 bytes" {
+    let target = csv_fixture_target()
+    let edit = sheet_model_blank(target)
+    edit.lines[0].values = ["Ridge", "Daylight", "false", "Dry", "-1"]
+    edit.lines.push(sheet_model_new())
+    let valid: Vec<str> = ["Trail", "Route", "", "", ""]
+    edit.lines[1].values = valid.clone()
+    assert sheet_validate_values(target, edit).is_empty()
+    for (i, bad, label) in [(0u64, "Two\nlines", "Title"), (1u64, "bad\0body", "Body"),
+                             (2u64, "False", "clear"), (3u64, std.text.repeat("é", 257), "memo"),
+                             (4u64, "0007", "elevation")] {
+        edit.lines[1].values[i] = bad.clone()
+        let issue = sheet_validate_values(target, edit)
+        assert issue.contains("2") && issue.contains(label) && !issue.contains(bad)
+        edit.lines[1].values[i] = ""
+        if i < 2 { edit.lines[1].values[i] = valid[i].clone() }
+    }
+    edit.lines = []
+    assert !sheet_validate_values(target, edit).is_empty()
+    for _ in 0..4 {
+        let line = sheet_model_new()
+        line.values = ["é", std.text.repeat("z", 4094), "", "", ""]
+        edit.lines.push(move line)
+    }
+    assert sheet_validate_values(target, edit).is_empty()
+    edit.lines[3].values[4] = "0"
+    assert !sheet_validate_values(target, edit).is_empty()
+    edit.lines[3].values = valid.clone()
+    edit.lines.push(edit.lines[3].clone())
+    assert sheet_validate_values(target, edit).is_empty()
+    edit.lines.push(sheet_model_new())
+    assert !sheet_validate_values(target, edit).is_empty()
+}
+
+priv fn sheet_model_commit(target: ImportTarget, edit: SheetEdit, approval: str)
+    needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { sheet_write(target, edit, approval)? }
+    })?
+}
+
+priv fn sheet_model_picker(target: ImportTarget) -> SheetEdit needs { sql.Db } fails { sql.Error } {
+    let picks = batch_test_edit(target, [1, 3, 2], "", "")?.picks
+    SheetEdit { scope: sheet_scope(target), nonce: backend_digest("fictional worksheet"), lines: [
+        .{ mode: "edit", pick: picks[0].clone(), values: [] },
+        .{ mode: "copy", pick: picks[1].clone(), values: [] },
+        sheet_model_new(),
+        .{ mode: "edit", pick: picks[2].clone(), values: [] },
+    ] }
+}
+
+priv fn sheet_model_guards(target: ImportTarget, picker: SheetEdit)
+    needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    let bad = picker.clone()
+    bad.lines[0].mode = "copy"
+    assert (try sheet_prepare(target, bad)) is .Err(.Usage)
+    bad.lines[0].mode = "delete"
+    assert (try sheet_prepare(target, bad)) is .Err(.Usage)
+    bad = picker.clone()
+    bad.lines[3].pick = picker.lines[1].pick.clone()
+    assert (try sheet_prepare(target, bad)) is .Err(.Usage)
+    bad = picker.clone()
+    bad.lines[2].pick.version = 1
+    assert (try sheet_prepare(target, bad)) is .Err(.Usage)
+    bad.lines[2].pick.version = 0
+    bad.lines[2].pick.guard = "spoof"
+    assert (try sheet_prepare(target, bad)) is .Err(.Usage)
+    bad = picker.clone()
+    bad.lines[1].pick.version += 1
+    assert (try sheet_prepare(target, bad)) is .Err(.Transaction)
+    bad = picker.clone()
+    bad.lines[0].pick.guard = picker.lines[3].pick.guard.clone()
+    assert (try sheet_prepare(target, bad)) is .Err(.Transaction)
+    bad = picker.clone()
+    bad.nonce = std.text.repeat("z", 64)
+    assert (try sheet_prepare(target, bad)) is .Err(.Usage)
+    bad.nonce = "abcd"
+    assert (try sheet_prepare(target, bad)) is .Err(.Usage)
+    bad = picker.clone()
+    bad.scope = backend_digest("elsewhere")
+    assert (try sheet_prepare(target, bad)) is .Err(.Transaction)
+    let blank = sheet_model_blank(target)
+    let first = sheet_prepare(target, blank)?
+    assert first.lines[0].values == ["", "", "", "", "", ""]
+    assert (try sheet_prepare(target, first)) is .Err(.Usage)
+    let _ = sql"UPDATE api_rows SET owner=2 WHERE id=1".exec()?
+    assert (try sheet_prepare(target, picker)) is .Err(.Transaction)
+    let _ = sql"UPDATE api_rows SET owner=1 WHERE id=1".exec()?
+}
+
+priv fn sheet_model_conflict(target: ImportTarget, picker: SheetEdit) -> SheetReview
+    needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    let edit = sheet_prepare(target, picker)?
+    assert edit.lines[0].values == ["Before", "1", "Studio secret", "false", "7", ""]
+    assert edit.lines[1].values == ["Garden", "8", "North", "true", "", ""]
+    assert edit.lines[2].values == ["", "", "", "", "", ""]
+    let unchanged = edit.clone()
+    unchanged.lines = [edit.lines[0].clone()]
+    let noop = sheet_review(target, unchanged)?
+    assert noop.changed == 0 && !noop.entries[0].changed
+    sheet_model_commit(target, unchanged, noop.fingerprint)?
+    assert cms_edit_row(2, 1, 1)?.version == 1 && change_head(change_scope(2, 1, 0))? == 0
+    edit.lines[0].values = ["Updated", "11", "", "true", "-4", ""]
+    edit.lines[2].values = ["Stream", "-7", "Private note", "", "6", "New"]
+    let plan = sheet_review(target, edit)?
+    assert !plan.stale && plan.changed == 3 && plan.entries[0].owner == 1
+    assert plan.entries[1].owner == 0 && plan.entries[1].changed && plan.entries[2].before.is_empty()
+    assert !plan.entries[3].changed && plan.fingerprint.len() == 64
+    let bad = edit.clone()
+    bad.lines[0].mode = "copy"
+    assert (try sheet_review(target, bad)) is .Err(.Usage)
+    bad = edit.clone()
+    bad.lines[3].values[3] = "yes"
+    assert (try sheet_model_commit(target, bad, plan.fingerprint)) is .Err(.Usage)
+    bad.lines[3].values = ["Missing body"]
+    assert (try sheet_review(target, bad)) is .Err(.Usage)
+    bad = edit.clone()
+    bad.lines.swap(1, 2)
+    assert (try sheet_model_commit(target, bad, plan.fingerprint)) is .Err(.Transaction)
+    bad = edit.clone()
+    bad.lines[2].values[0] = "Fork"
+    assert (try sheet_model_commit(target, bad, plan.fingerprint)) is .Err(.Transaction)
+    bad = edit.clone()
+    bad.nonce = backend_digest("new worksheet")
+    assert (try sheet_model_commit(target, bad, plan.fingerprint)) is .Err(.Transaction)
+    let _ = backend_save(2, 1, 3, 1, "Rock garden", "19")?
+    assert (try sheet_prepare(target, picker)) is .Err(.Transaction)
+    let stale = sheet_review(target, edit)?
+    assert stale.stale && stale.entries[1].stale && !stale.entries[0].stale
+    assert stale.entries[1].before[0] == "Rock garden" && stale.edit.lines[1].values[0] == "Garden"
+    assert stale.edit.lines[1].pick.version == 2 && stale.edit.lines[1].pick.guard == cms_edit_guard(2, 1, 3, LOCAL_OWNER)?
+    assert (try sheet_model_commit(target, edit, plan.fingerprint)) is .Err(.Transaction)
+    assert (try sheet_model_commit(target, edit, stale.fingerprint)) is .Err(.Transaction)
+    let fresh = sheet_review(target, stale.edit)?
+    assert !fresh.stale && fresh.fingerprint == stale.fingerprint
+    fresh
+}
+
+priv fn sheet_model_rollback(target: ImportTarget, plan: SheetReview)
+    needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    // Leave a single slot. The edit and copy succeed in the transaction
+    // before the final insert hits the quota and must unwind both.
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            for _ in 0..96 {
+                let _ = sql"INSERT INTO api_rows(project,collection,owner,title,body,version)
+                    VALUES(2,1,0,'Temporary','1',1)".exec()?
+            }
+        }
+    })?
+    let count = sql"SELECT count(*) FROM activity".scalar<i64>()?
+    assert (try sheet_model_commit(target, plan.edit, plan.fingerprint)) is .Err(.Constraint)
+    assert !sheet_replayed(target, plan.edit, plan.fingerprint)?
+    assert sql"SELECT count(*) FROM activity".scalar<i64>()? == count && backend_rows(2, 1)?.len() == 99
+    assert cms_edit_row(2, 1, 1)?.version == 1 && field_values(2, 1, 1)?.encode().contains("Studio secret")
+    assert change_head(change_scope(2, 1, 0))? == 1
+    let _ = sql"DELETE FROM api_rows WHERE project=2 AND collection=1 AND title='Temporary'".exec()?
+    sheet_model_commit(target, plan.edit, plan.fingerprint)?
+    assert sheet_replayed(target, plan.edit, plan.fingerprint)?
+    assert sql"SELECT count(*) FROM activity".scalar<i64>()? == count + 1
+    assert sql"SELECT revision FROM activity ORDER BY id DESC LIMIT 1".scalar<i64>()? == 3
+    let audit_text = sql"SELECT action FROM activity ORDER BY id DESC LIMIT 1".scalar<str>()?
+    assert !audit_text.contains("Private note") && !audit_text.contains(plan.edit.nonce)
+    let rows = backend_rows(2, 1)?
+    assert rows.len() == 5 && rows[0].owner == 0 && rows[1].owner == 0
+    assert rows[0].title == "Stream" && rows[1].title == "Garden" && rows[2].title == "Rock garden"
+    assert rows[2].version == 2 && rows[3].version == 1 && rows[4].version == 2
+    assert rows[4].owner == 1 && rows[4].title == "Updated" && rows[4].body == "11"
+    assert field_values(2, 1, 1)?.encode() == r#"{"featured":true,"rank":-4,"label":""}"#
+    assert field_values(2, 1, rows[1].id)?.encode() == r#"{"memo":"North","featured":true}"#
+    assert field_values(2, 1, rows[0].id, true)?.encode() == r#"{"rank":6,"label":"New"}"#
+    let changes = change_batch(change_scope(2, 1, 0), "t-", "t-1", 4)?
+    assert changes.len() == 3 && changes[0].row_id == 1 && changes[0].version == 2
+    assert changes[1].row_id == rows[1].id && changes[2].row_id == rows[0].id
+}
+
+priv fn sheet_model_reopen(target: ImportTarget, plan: SheetReview)
+    needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    let count = sql"SELECT count(*) FROM activity".scalar<i64>()?
+    assert sheet_replayed(target, plan.edit, plan.fingerprint)?
+    sheet_model_commit(target, plan.edit, plan.fingerprint)?
+    assert backend_rows(2, 1)?.len() == 5 && change_head(change_scope(2, 1, 0))? == 4
+    let altered = plan.edit.clone()
+    altered.lines = [plan.edit.lines[2].clone()]
+    altered.lines[0].values[0] = "Different"
+    assert !sheet_replayed(target, altered, plan.fingerprint)?
+    assert (try sheet_review(target, altered)) is .Err(.Transaction)
+    assert (try sheet_model_commit(target, altered, plan.fingerprint)) is .Err(.Transaction)
+    assert (try sheet_model_commit(target, plan.edit, backend_digest("wrong"))) is .Err(.Transaction)
+    assert sql"SELECT count(*) FROM activity".scalar<i64>()? == count
+    altered.nonce = backend_digest("independent")
+    let next = sheet_review(target, altered)?
+    assert next.changed == 1
+    let _ = sql"UPDATE projects SET owner_id=12 WHERE id=2".exec()?
+    assert (try sheet_model_commit(target, plan.edit, plan.fingerprint)) is .Err(.NotFound)
+    let _ = sql"UPDATE projects SET owner_id=11 WHERE id=2".exec()?
+    field_expose(2, 1, 1, true)?
+    field_expose(2, 1, 1, false)?
+    assert (try sheet_replayed(target, plan.edit, plan.fingerprint)) is .Err(.Transaction)
+    let fresh = import_target(2, 1, LOCAL_OWNER)?
+    assert (try sheet_model_commit(fresh, altered, next.fingerprint)) is .Err(.Transaction)
+    assert backend_rows(2, 1)?.len() == 5
+}
+
+priv fn sheet_model_line_breaks() needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    let table = backend_create_table(2, "walks", "text", "public")?
+    let _ = field_add(2, table, "memo", "text")?
+    let target = import_target(2, table, LOCAL_OWNER)?
+    let body = "A\r\nB\rC\nD"
+    let memo = "Left\rRight\r\n"
+    let edit = SheetEdit { scope: sheet_scope(target), nonce: backend_digest("line breaks"), lines: [] }
+    for mode in ["edit", "copy", "edit"] {
+        let id = backend_insert(2, backend_table(2, table)?, 0, "Walk", body)?
+        let data = std.json.object()
+        data.push("memo", .Str { value: memo.clone() })
+        field_write(2, table, id, data.finish())?
+        let guard = cms_edit_guard(2, table, id, LOCAL_OWNER)?
+        edit.lines.push(.{ mode: mode.clone(), pick: .{ id, version: 1, guard },
+            values: ["Walk", "A\nB\nC\nD", "Left\nRight\n"] })
+    }
+    edit.lines[0].values[0] = "New name"
+    let plan = sheet_review(target, edit)?
+    assert plan.changed == 2 && !plan.entries[2].changed
+    for line in plan.edit.lines { assert line.values[1] == body && line.values[2] == memo }
+    assert sheet_review(target, plan.edit)?.fingerprint == plan.fingerprint
+    sheet_model_commit(target, edit, plan.fingerprint)?
+    assert sheet_replayed(target, plan.edit, plan.fingerprint)?
+    sheet_model_commit(target, plan.edit, plan.fingerprint)?
+    let rows = backend_rows(2, table)?
+    assert rows.len() == 4 && rows[3].title == "New name" && rows[3].version == 2
+    assert rows[1].version == 1 && change_head(change_scope(2, table, 0))? == 5
+    for row in rows {
+        assert row.body == body
+        assert sql"SELECT content FROM api_cells WHERE row_id=${row.id}".scalar<str>()? == memo
+    }
+    edit.nonce = backend_digest("stale line breaks")
+    edit.lines[1].values[1] = "New\ntext"
+    let stale = sheet_review(target, edit)?
+    assert stale.entries[0].stale && stale.edit.lines[0].values[1] == "A\nB\nC\nD"
+    assert stale.edit.lines[1].values[1] == "New\ntext" && stale.edit.lines[1].values[2] == memo
+}
+
+priv fn sheet_model_session(port: u16, previous: Option<SheetReview>) -> Option<SheetReview>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.r#test.Asserts } fails { sql.Error } {
+    provide { hc_client.Open(port) } {
+        prepare()?
+        if previous is .Some(saved) {
+            sheet_model_reopen(import_target(2, 1, LOCAL_OWNER)?, saved)?
+            sheet_model_line_breaks()?
+            return .None
+        }
+        edit_example()?
+        let _ = backend_insert(2, backend_table(2, 1)?, 0, "Garden", "8")?
+        field_write(2, 1, 3, std.json.Value.parse(r#"{"memo":"North","featured":true}"#) ?? fail sql.Error.Decode)?
+        backend_policy(2, 1, "public")?
+        let target = import_target(2, 1, LOCAL_OWNER)?
+        let picker = sheet_model_picker(target)?
+        sheet_model_guards(target, picker)?
+        let plan = sheet_model_conflict(target, picker)?
+        sheet_model_rollback(target, plan)?
+        .Some(plan)
+    }
+}
+
+test "a worksheet treats guarded edits, copies, cells, inserts, notifications and retries as one commit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("sheet-model.hcx")?
+        let previous: Option<SheetReview> = .None
+        for _ in 0..2 {
+            let ready = std.sync.Channel.new<u16>(1)
+            defer ready.release()
+            let stop = std.sync.Atomic.new<bool>(false)
+            scope {
+                let owner = fork {
+                    let served: Option<()> = try hc_server.serve_managed(path, ready, stop)
+                    served is .Some(_)
+                }
+                let result: Result<Option<SheetReview>, sql.Error> = match ready.recv_timeout(5_000_000_000) {
+                    .Ok(port) => try sheet_model_session(port, previous),
+                    .Err(_) => .Err(sql.Error.Timeout),
+                }
+                stop.store(true, .SeqCst)
+                assert std.tasks.Task.join_ok(move owner)
+                previous = result?
+            }
+        }
+        assert previous is .None
+    }
+}

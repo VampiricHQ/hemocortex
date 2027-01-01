@@ -1,0 +1,137 @@
+namespace studio
+
+priv fn interrupt_file_deletion(project: Project, picks: Vec<StudioFilePick>, approval: str)
+    needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            studio_file_delete(project, picks, approval)?
+            fail sql.Error.Connection
+        }
+    })?
+}
+
+priv fn studio_full_library(path: str) needs { sql.Db, http.App, std.r#test.Asserts } fails { sql.Error } {
+    let body = std.text.repeat("x", 32_768)
+    let max = std.enc.base64_str(std.bytes.of_str(body), .Standard)
+    let ids: Vec<i64> = []
+    for i in 1..33 {
+        ids.push(backend_store(2, 1, "sample-$i", max)?)
+    }
+    let page = listener_text(path, "Host: 127.0.0.1:4121")
+    assert page.contains("32 of 32 files") && !page.contains(max)
+    let selection: Vec<(str, str)> = []
+    for id in ids {
+        selection.push(("file_$id", import_header(page, "file_$id")?))
+    }
+    let bytes = import_post("$path/${ids[31]}", [("operation","download"), ("version",selection[31].1.clone())])
+    assert bytes.status == 200 && (std.bytes.to_str(bytes.body.as_bytes()) ?? "") == body
+    let preview = import_post("$path/review", selection)
+    assert preview.status == 200
+    let review = std.bytes.to_str(preview.body.as_bytes()) ?? fail sql.Error.Decode
+    assert review.contains("1048576 bytes") && !review.contains(max)
+    selection.push(("confirm","delete"))
+    selection.push(("approval",import_header(review, "approval")?))
+    assert import_post("$path/delete", selection).status == 303
+    assert backend_files(2)?.is_empty()
+}
+
+priv fn studio_file_review_fixture(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.r#test.Asserts } fails { sql.Error } {
+    let host = "127.0.0.1:4121"
+    provide { hc_client.Open(port), ListenerTest(LocalEditor { host: host.clone(), token: "fixture" }) } {
+        prepare()?
+        let project = owned_project(2, "backend")?
+        let client = backend_register(2, "Atlas", "http://localhost:4711")?
+        function_set(project, 0, 1)?
+        let auth = listener_auth(2, client, "reader@garden.test")?
+        let path = "/backends/2/files"
+        let api = "/api/v1/2/files"
+        let data = r#"{"name":"<draft>.txt","content":"AAEC/w=="}"#
+        let upload = http.call(.Post, api, "$auth\r\nIdempotency-Key: a", data)
+        assert upload.status == 201
+        let tag = upload.header("ETag") ?? fail sql.Error.Decode
+        assert http.call(.Post, api, "$auth\r\nIdempotency-Key: b", r#"{"name":"map.txt","content":"c2t5"}"#).status == 201
+        let list = listener_text(path, "Host: $host")
+        assert list.contains("&lt;draft&gt;.txt") && !list.contains("AAEC/w==")
+        let first = import_header(list, "file_1")?
+        let second = import_header(list, "file_2")?
+        assert first.len() == 64 && second.len() == 64
+        let download: Vec<(str, str)> = [("operation","download"), ("version", first.clone())]
+        let bytes = import_post("$path/1", download)
+        assert bytes.status == 200 && bytes.header("Cache-Control") == .Some("private, no-store")
+        assert (bytes.header("Content-Disposition") ?? "").starts_with("attachment;")
+        assert !(bytes.header("Content-Disposition") ?? "").contains("draft")
+        assert std.enc.base64_str(bytes.body.as_bytes(), .Standard) == "AAEC/w=="
+        assert import_post("$path/1", []).status == 422
+        assert import_post("$path/review", []).status == 422
+        assert import_post("$path/review", [("file_1", first.clone()), ("file_1", first.clone())]).status == 422
+        assert import_post("$path/review", [("file_01", first.clone())]).status == 422
+        let selection: Vec<(str, str)> = [("file_1", first.clone()), ("file_2", second.clone())]
+        let preview = import_post("$path/review", selection)
+        assert preview.status == 200 && preview.header("Cache-Control") == .Some("private, no-store")
+        let page = std.bytes.to_str(preview.body.as_bytes()) ?? fail sql.Error.Decode
+        assert page.contains("7 bytes") && page.contains("map.txt") && !page.contains("c2t5")
+        let approval = import_header(page, "approval")?
+        let delete = selection.clone()
+        delete.push(("approval",approval))
+        assert import_post("$path/delete", delete).status == 422
+        delete.push(("confirm","delete"))
+        assert backend_files(2)?.len() == 2
+        let headers = "$auth\r\nIdempotency-Key: replace\r\nIf-Match: $tag"
+        assert http.call(.Patch, "$api/1", headers, data).status == 200
+        assert import_post("$path/1", download).status == 409
+        assert import_post("$path/review", selection).status == 409
+        assert import_post("$path/delete", delete).status == 409
+        assert backend_files(2)?.len() == 2 && function_runs(2)?.len() == 2
+        let current = import_header(listener_text(path, "Host: $host"), "file_1")?
+        assert current != first
+        let fresh: Vec<(str, str)> = [("file_2",second), ("file_1",current)]
+        let review = import_post("$path/review", fresh)
+        let valid = import_header(std.bytes.to_str(review.body.as_bytes()) ?? "", "approval")?
+        let ordered: Vec<StudioFilePick> = [
+            StudioFilePick { id: 1, version: fresh[1].1.clone() },
+            StudioFilePick { id: 2, version: fresh[0].1.clone() },
+        ]
+        let before = sql"SELECT count(*) FROM activity".scalar<i64>()?
+        assert (try interrupt_file_deletion(project, ordered, valid)) is .Err(.Connection)
+        assert sql"SELECT count(*) FROM activity".scalar<i64>()? == before
+        assert backend_files(2)?.len() == 2 && function_runs(2)?.len() == 2
+        fresh.push(("confirm","delete"))
+        fresh.push(("approval",valid))
+        let swap = fresh[0].clone()
+        fresh[0] = fresh[1].clone()
+        fresh[1] = swap
+        for _ in 0..2 {
+            assert import_post("$path/delete", fresh).status == 303
+            assert backend_files(2)?.is_empty() && function_runs(2)?.is_empty()
+        }
+        assert http.call(.Get, "$api/1", auth).status == 404
+        assert import_post("$path/1", download).status == 404
+        studio_full_library(path)?
+    }
+}
+
+test "Studio downloads the observed bytes and a same-byte replacement invalidates the entire delete review" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("files.hcx")?
+        let ready = std.sync.Channel.new<u16>(1)
+        defer ready.release()
+        let stop = std.sync.Atomic.new<bool>(false)
+        scope {
+            let owner = fork {
+                let served: Option<()> = try hc_server.serve_managed(path, ready, stop)
+                served is .Some(_)
+            }
+            let result: Result<(), sql.Error> = match ready.recv_timeout(10_000_000_000) {
+                .Ok(port) => try studio_file_review_fixture(port),
+                .Err(_) => .Err(sql.Error.Timeout),
+            }
+            stop.store(true, .SeqCst)
+            assert std.tasks.Task.join_ok(move owner)
+            result?
+        }
+    }
+}

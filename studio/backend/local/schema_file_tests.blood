@@ -1,0 +1,118 @@
+namespace studio
+
+priv fn file_schema_fixture() -> ProjectSchema {
+    ProjectSchema {
+        project: 87, owner: 31, name: "Private trail notes", transfer: 45,
+        tables: [
+            SchemaTable { id: 7, name: "paths", kind: "text", policy: "public", feed_epoch: 6 },
+            SchemaTable { id: 35, name: "peaks", kind: "number", policy: "owner", feed_epoch: 4 },
+            SchemaTable { id: 47, name: "alerts", kind: "boolean", policy: "closed", feed_epoch: 2 },
+        ],
+        columns: [
+            SchemaColumn { id: 51, name: "open", kind: "boolean", collection: 7, exposed: 1 },
+            SchemaColumn { id: 52, name: "length_km", kind: "number", collection: 7, exposed: 0 },
+            SchemaColumn { id: 81, name: "open", kind: "text", collection: 35, exposed: 1 },
+        ],
+    }
+}
+
+priv fn file_schema_document(tables: str) -> str {
+    "{\"format\":\"hemocortex-schema\",\"version\":1,\"tables\":[$tables]}"
+}
+
+priv fn file_schema_paths(columns: str) -> str {
+    "{\"name\":\"paths\",\"kind\":\"text\",\"columns\":[$columns]}"
+}
+
+test "schema document omits all private metadata and restores only ordered names and types" {
+    let original = file_schema_fixture()
+    let raw = schema_file_encode(original)?
+    let paths = file_schema_paths("{\"name\":\"open\",\"kind\":\"boolean\"},{\"name\":\"length_km\",\"kind\":\"number\"}")
+    let peaks = "{\"name\":\"peaks\",\"kind\":\"number\",\"columns\":[{\"name\":\"open\",\"kind\":\"text\"}]}"
+    let alerts = "{\"name\":\"alerts\",\"kind\":\"boolean\",\"columns\":[]}"
+    assert raw == file_schema_document("$paths,$peaks,$alerts")
+    let loaded = schema_file_decode(" \n$raw\r\n")?
+    assert loaded.project == 0 && loaded.owner == 0 && loaded.transfer == 0 && loaded.name.is_empty()
+    assert loaded.tables.len() == 3 && loaded.columns.len() == 3
+    for i in 0..loaded.tables.len() {
+        assert loaded.tables[i].id == i.to_i64() + 1 && loaded.tables[i].policy == "closed"
+        assert loaded.tables[i].feed_epoch == 0
+    }
+    for i in 0..loaded.columns.len() {
+        assert loaded.columns[i].id == i.to_i64() + 1 && loaded.columns[i].exposed == 0
+    }
+    assert loaded.columns[0].collection == 1 && loaded.columns[1].collection == 1
+    assert loaded.columns[2].collection == 2
+    assert schema_file_encode(loaded)? == raw
+    let empty = schema_file_decode("{\"tables\":[],\"version\":1,\"format\":\"hemocortex-schema\"}")?
+    assert schema_file_encode(empty)? == file_schema_document("")
+}
+
+test "schema document rejects extra or duplicate JSON keys, invalid types and missing members at each level" {
+    let field = "{\"name\":\"open\",\"kind\":\"boolean\"}"
+    let table = file_schema_paths(field)
+    let valid = file_schema_document(table)
+    for bad in ["", "null", "[]", "{}", "$valid{}", valid.replace("schema", "database"),
+                valid.replace("\"tables\"", "\"rows\""), valid.replace("\"tables\"", "\"owner\":7,\"tables\""),
+                valid.replace("\"version\":1,", ""), valid.replace("\"version\"", "\"version\":1,\"version\""),
+                valid.replace("\"version\"", "\"\\u0076ersion\":1,\"version\""),
+                valid.replace("\"columns\"", "\"rows\":[],\"columns\""),
+                valid.replace("\"columns\"", "\"policy\":\"public\",\"columns\""),
+                valid.replace("\"columns\"", "\"columns\":[],\"columns\""),
+                valid.replace("\"columns\"", "\"extra\""), valid.replace("[$field]", "null"),
+                valid.replace("\"open\"", "\"open\",\"name\":\"open\""),
+                valid.replace("\"open\"", "\"open\",\"exposed\":true"), valid.replace("\"open\"", "42"),
+                valid.replace("\"boolean\"", "\"boolean\",\"id\":1"), valid.replace(field, "{\"name\":\"open\"}")] {
+        assert (try schema_file_decode(bad)) is .Err(.Usage)
+    }
+    for version in ["0", "2", "1.0", "1e0", "\"1\"", "true", "null", "[]"] {
+        assert (try schema_file_decode(valid.replace(":1,", ":$version,"))) is .Err(.Usage)
+    }
+}
+
+test "schema names, supported types and uniqueness use Studio rules on both sides" {
+    let field = "{\"name\":\"open\",\"kind\":\"boolean\"}"
+    let table = file_schema_paths(field)
+    let valid = file_schema_document(table)
+    for name in ["", "0x", "_x", "Trail", "two words", "café", "a.b", "a-b", std.text.repeat("a", 49)] {
+        assert (try schema_file_decode(valid.replace("paths", name))) is .Err(.Usage)
+        assert (try schema_file_decode(valid.replace("open", name))) is .Err(.Usage)
+    }
+    for name in ["id", "title", "body", "owner", "version", "fields", "project", "collection"] {
+        assert (try schema_file_decode(valid.replace("open", name))) is .Err(.Usage)
+    }
+    assert (try schema_file_decode(valid.replace("text", "bytes"))) is .Err(.Usage)
+    assert (try schema_file_decode(valid.replace("boolean", "integer"))) is .Err(.Usage)
+    assert (try schema_file_decode(file_schema_document("$table,$table"))) is .Err(.Usage)
+    assert (try schema_file_decode(file_schema_document(file_schema_paths("$field,$field")))) is .Err(.Usage)
+    let original = file_schema_fixture()
+    original.columns[0].collection = 999
+    assert (try schema_file_encode(original)) is .Err(.Usage)
+    original.columns[0].collection = 7
+    original.columns[0].name = "title"
+    assert (try schema_file_encode(original)) is .Err(.Usage)
+    original.columns[0].name = "open"
+    original.tables[0].name = "peaks"
+    assert (try schema_file_encode(original)) is .Err(.Usage)
+}
+
+test "schema file supports a full 32 by 12 catalog and enforces record and raw byte limits" {
+    let prefix = std.text.repeat("x", 46)
+    let columns: Vec<str> = []
+    for i in 10..22 { columns.push("{\"name\":\"$prefix$i\",\"kind\":\"boolean\"}") }
+    let base = file_schema_paths(std.text.join(columns, ",")).replace("text", "boolean")
+    let tables: Vec<str> = []
+    for i in 10..42 { tables.push(base.replace("paths", "$prefix$i")) }
+    let raw = file_schema_document(std.text.join(tables, ","))
+    let schema = schema_file_decode(raw)?
+    assert schema.tables.len() == 32 && schema.columns.len() == 384
+    assert raw.len() < 40_960 && schema_file_encode(schema)? == raw
+    let padded = "$raw${std.text.repeat(" ", 40_960 - raw.len())}"
+    assert schema_file_decode(padded)?.tables.len() == 32
+    assert (try schema_file_decode("$padded ")) is .Err(.Usage)
+    tables.push(file_schema_paths(""))
+    assert (try schema_file_decode(file_schema_document(std.text.join(tables, ",")))) is .Err(.Usage)
+    columns.push("{\"name\":\"extra\",\"kind\":\"text\"}")
+    let too_many = file_schema_paths(std.text.join(columns, ","))
+    assert (try schema_file_decode(file_schema_document(too_many))) is .Err(.Usage)
+}

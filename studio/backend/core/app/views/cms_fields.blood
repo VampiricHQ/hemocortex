@@ -1,0 +1,170 @@
+namespace studio
+
+priv fn cms_field_type(kind: str) -> str {
+    if kind == "number" { "integer" } else { kind.clone() }
+}
+
+priv fn cms_edit_expired(link: str) -> html.Html {
+    html"""
+      <section class="cms-card cms-stack">
+        <h1>Reopen the table</h1>
+        <p>The selected row, table settings or access changed. No edits were applied.</p>
+        <a class="button" href="$link">View current rows</a>
+      </section>
+    """
+}
+
+priv fn cms_compare_cell(value: Option<str>, label: str) -> html.Html {
+    let .Some(text) = value else { return html"<em>Unset</em>" }
+    if text.is_empty() { return html"<em>Empty text</em>" }
+    if text.len() <= 42 && text == text.trim() && !text.contains("\n") && !text.contains("  ") {
+        return html"<code>$text</code>"
+    }
+    html"<textarea rows=\"3\" class=\"cms-request\" readonly aria-label=\"$label\">$text</textarea>"
+}
+
+priv fn cms_conflict_page(target: ImportTarget, row: BackendRow, edit: CmsEdit, comparison: CmsComparison,
+    token: str, missing: bool) -> html.Html {
+    let rows: Vec<html.Html> = []
+    let different = false
+    for item in comparison.items {
+        let control = if item.current == item.proposed { html"<span>Same</span>" } else {
+            different = true
+            html"""
+              <label><input type="checkbox" name="${item.key}" value="yes" aria-label="Apply my change to ${item.label}"> Use mine</label>
+            """
+        }
+        rows.push(html"""
+          <tr>
+            <th scope="row">${item.label}</th>
+            <td>${cms_compare_cell(item.current, "Current ${item.label}")}</td>
+            <td>${cms_compare_cell(item.proposed, "Submitted ${item.label}")}</td>
+            <td>$control</td>
+          </tr>
+        """)
+    }
+    let path = "/backends/${target.project}"
+    let record = "$path/tables/${target.table.id}?row=${row.id}"
+    let intro = if !different { "The current values already match your edit. There is nothing to apply." }
+        else if missing { "Choose at least one field to apply or keep the current row." }
+        else if edit.against != 0 { "The row changed again. Review the latest values and make your selections again." }
+        else { "This row changed after you opened it. Select only the fields you want to replace. Unchecked fields keep their current values." }
+    let submit = if different { html"<button class=\"primary\">Apply selected changes</button>" } else { html.Html.empty() }
+    html"""
+      <section class="cms-stack">
+        <header class="cms-head"><div>
+          <small>${target.table.name} · Row ${row.id}</small>
+          <h1>Review conflicting edits</h1>
+        </div></header>
+        <p role="alert">$intro</p>
+        <form class="cms-stack" action="$path/rows/${target.table.id}" method="post">
+          ${cms_token(token)}
+          <input type="hidden" name="id" value="${row.id}">
+          <input type="hidden" name="version" value="${edit.version}">
+          <input type="hidden" name="guard" value="${edit.guard}">
+          <input type="hidden" name="against" value="${row.version}">
+          <input type="hidden" name="draft" value="${comparison.draft}">
+          <input type="hidden" name="review" value="${comparison.review}">
+          <div class="cms-grid">
+            <table>
+              <thead><tr><th>Column</th><th>Current · v${row.version}</th><th>Your edit · from v${edit.version}</th><th>Apply</th></tr></thead>
+              <tbody>${html.Html.concat(rows)}</tbody>
+            </table>
+          </div>
+          <div class="vc-row"><a class="button" href="$record">Keep current row</a>$submit</div>
+        </form>
+      </section>
+    """
+}
+
+priv fn cms_cell_text(cells: [FieldCell], row: i64, id: i64) -> str {
+    if row > 0 {
+        for cell in cells {
+            if cell.row_id == row && cell.field_id == id { return cell.content.clone() }
+        }
+    }
+    ""
+}
+
+priv fn cms_cells(specs: [FieldSpec], cells: [FieldCell], row: i64) -> html.Html {
+    let parts: Vec<html.Html> = []
+    for spec in specs {
+        let value = if row == 0 { "${spec.name} · ${cms_field_type(spec.kind)}" }
+            else { cms_cell_text(cells, row, spec.id) }
+        parts.push(html"<span>$value</span>")
+    }
+    html.Html.concat(parts)
+}
+
+priv fn cms_field_controls(specs: [FieldSpec], cells: [FieldCell], row: i64) -> html.Html {
+    let parts: Vec<html.Html> = []
+    for spec in specs {
+        let key = cms_field_key(spec)
+        let value = cms_cell_text(cells, row, spec.id)
+        let access = if spec.exposed == 0 { "Studio only" } else { "In API" }
+        let input = if spec.kind == "boolean" {
+            vamp_web.select_input(key, [("", "Unset"), ("true", "True"), ("false", "False")], value)
+        } else if spec.kind == "number" {
+            html"<input name=\"$key\" type=\"number\" step=\"1\" value=\"$value\">"
+        } else {
+            html"<textarea rows=\"2\" maxlength=\"512\" name=\"$key\">$value</textarea>"
+        }
+        parts.push(html"""
+          <label>${spec.name} · ${cms_field_type(spec.kind)} · $access $input</label>
+        """)
+    }
+    if !specs.is_empty() { parts.push(html"<p>Leave an optional field blank to clear it.</p>") }
+    html.Html.concat(parts)
+}
+
+priv fn cms_schema(id: i64, table: BackendTable, specs: [FieldSpec], token: str) -> html.Html {
+    let columns: Vec<html.Html> = []
+    for spec in specs {
+        let access = if spec.exposed == 0 { "Studio only" } else { "Table policy" }
+        let change = if spec.exposed == 0 {
+            html"<button name=\"access\" value=\"api\">Allow in API</button>"
+        } else {
+            html"<button name=\"access\" value=\"studio\">Restrict to Studio</button>"
+        }
+        columns.push(html"""
+          <tr>
+            <td><code>${spec.name}</code></td>
+            <td>${cms_field_type(spec.kind)}</td>
+            <td>$access</td>
+            <td>
+              <form action="/backends/$id/exposure/${table.id}" method="post">
+                ${cms_token(token)}
+                <input type="hidden" name="id" value="${spec.id}">
+                <input type="hidden" name="policy" value="${table.policy}">
+                $change
+              </form>
+            </td>
+          </tr>
+        """)
+    }
+    let list = if columns.is_empty() { html.Html.empty() } else {
+        html"""
+          <div class="cms-grid"><table>
+            <thead><tr><th>Name</th><th>Type</th><th>Access</th><th></th></tr></thead>
+            <tbody>${html.Html.concat(columns)}</tbody>
+          </table></div>
+        """
+    }
+    let add = if specs.len() == 12 { html"<p>This table has reached its limit of 12 optional columns.</p>" } else {
+        html"""
+          <form class="cms-field-add" method="post" action="/backends/$id/columns/${table.id}">
+            ${cms_token(token)}
+            <label>Column name<input name="name" required maxlength="48" pattern="[a-z][a-z0-9_]*" placeholder="reading_time"></label>
+            <label>Type<select name="kind"><option value="text">Text · 512 bytes</option><option value="number">Integer</option><option value="boolean">Boolean</option></select></label>
+            <button>Add column</button>
+          </form>
+        """
+    }
+    html"""
+      <section id="columns" class="cms-schema">
+        <h2>Optional columns</h2>
+        <p>New columns are permanent and start private. Allowing API access applies the table’s policy to existing and future values. Public reads make those values visible to all registered clients.</p>
+        $list $add
+      </section>
+    """
+}

@@ -1,0 +1,438 @@
+namespace hc_studio
+
+// Read both lines in one buffer. They can arrive in the same pipe read.
+// Never use credentials or the complete notice as assertion messages.
+priv fn browser_backend_login(mut child: std.sys.IoChild) -> (str, str)
+    needs { std.sys.Clock } fails { std.sys.IoError } {
+    let output = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    while output.len() < 4096 {
+        let now = std.sys.Clock.now()
+        if now >= deadline || child.read_stdout_within(mut output, deadline - now)? == 0 { break }
+        let text = output.to_str() ?? continue
+        let location = text.split_once("Studio      http://127.0.0.1:") ?? continue
+        let parts = location.after.split_once("/auth\nStudio key  ") ?? continue
+        let port = std.num.parse_u16(parts.before) ?? continue
+        let key = parts.after.split_once("\n") ?? continue
+        if key.before.len() == 64 { return ("http://127.0.0.1:$port/auth", key.before.clone()) }
+    }
+    fail std.sys.io(.Invalid, "Backend did not announce its login")
+}
+
+priv fn browser_backend_explorer(session: str, login: str)
+    needs { http.Client, std.sys.Clock } fails { http.ClientError, std.sys.IoError } {
+    let location = login.split_once("/auth") ?? fail std.sys.io(.Invalid, "Studio login path")
+    let endpoint = "${location.before}/api/v1/2"
+    browser_click(session, "a[href='/backends/2/clients']")?
+    let _ = wait_control(session, "input[readonly][value='$endpoint']")?
+    browser_fill(session, "input[name=name]", "Beacon")?
+    browser_fill(session, "input[name=origin]", "https://localhost:4682")?
+    browser_click(session, "button", "Register client")?
+    let _ = wait_control(session, "td code", "https://localhost:4682")?
+    browser_click(session, "a", "Explore")?
+    let _ = wait_control(session, "input[readonly][value='$endpoint/tables/stations?limit=20&order=asc']")?
+    browser_click(session, "button", "Send GET")?
+    let _ = wait_control(session, "strong", "HTTP 200")?
+}
+
+priv fn browser_backend_import(session: str)
+    needs { http.Client, std.sys.Clock } fails { http.ClientError, std.sys.IoError } {
+    browser_click(session, "a", "Import CSV")?
+    browser_fill(session, "textarea[name=csv]", "title,body\nEcho,\"North, west\"\nBay,\"A \"\"quote\"\"\"")?
+    browser_click(session, "button", "Preview rows")?
+    let _ = wait_control(session, "td", "North, west")?
+    let _ = wait_control(session, "td", "A \"quote\"")?
+    browser_fill(session, "input[name=confirm]", "IMPORT 2")?
+    browser_click(session, "button", "Import 2 rows")?
+    let _ = wait_control(session, "#row-2 summary strong", "Echo")?
+    let _ = wait_control(session, "#row-3 summary strong", "Bay")?
+}
+
+// Leave the original edit open while a second tab changes both fields.
+// The first tab then reapplies the body and keeps the other tab's title.
+priv fn browser_edit_conflict(session: str, login: str)
+    needs { http.Client, std.sys.Clock } fails { http.ClientError, std.sys.IoError } {
+    let base = (login.split_once("/auth") ?? fail std.sys.io(.Invalid, "Studio login path")).before
+    let original = webdriver("GET", "$session/window")?
+    let created = webdriver("POST", "$session/window/new", r#"{"type":"tab"}"#)?
+    let next = created.get("handle") ?? fail std.sys.io(.Invalid, "Second Studio tab")
+    let _ = webdriver("POST", "$session/window", "{\"handle\":${next.encode()}}")?
+    let _ = webdriver("POST", "$session/url", "{\"url\":\"$base/backends/2/tables/1?row=1\"}")?
+    browser_fill(session, "input[name=title]", "Hilltop outlook")?
+    browser_fill(session, "textarea[name=body]", "Breezy")?
+    browser_click(session, "button", "Save changes")?
+    let _ = wait_control(session, "#row-1 summary span", "Breezy")?
+    let _ = webdriver("DELETE", "$session/window")?
+    let _ = webdriver("POST", "$session/window", "{\"handle\":${original.encode()}}")?
+    browser_click(session, "#row-1 button", "Save changes")?
+    let _ = wait_control(session, "h1", "Review conflicting edits")?
+    let _ = wait_control(session, "td code", "Breezy")?
+    let _ = wait_control(session, "td code", "Windy")?
+    browser_click(session, "input[name=use_body]")?
+    browser_click(session, "button", "Apply selected changes")?
+    let _ = wait_control(session, "#row-1 summary strong", "Hilltop outlook")?
+    let _ = wait_control(session, "#row-1 summary span", "Windy")?
+}
+
+// Review two rows, race the second from another tab, then confirm only
+// after Studio has shown the latest values. All records are disposable.
+priv fn browser_batch_rows(session: str, login: str)
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.r#test.Asserts }
+    fails { http.ClientError, std.sys.IoError } {
+    let base = (login.split_once("/auth") ?? fail std.sys.io(.Invalid, "Studio login path")).before
+    browser_click(session, ".row-batch-open a")?
+    browser_click(session, "input[name=row_2]")?
+    browser_click(session, "input[name=row_3]")?
+    let action = "select[name=action]"
+    browser_select_next(session, action)?
+    browser_select_next(session, action)?
+    browser_fill(session, ".row-batch-picker textarea[name=value]", "Clear overnight")?
+    browser_capture(session, "backend-batch-selection")?
+    browser_click(session, ".row-batch-picker button.primary")?
+    let _ = wait_control(session, ".row-batch-apply button")?
+    browser_capture(session, "backend-batch-review")?
+
+    let original = webdriver("GET", "$session/window")?
+    let other = webdriver("POST", "$session/window/new", r#"{"type":"tab"}"#)?
+    let handle = other.get("handle") ?? fail std.sys.io(.Invalid, "Other Studio tab")
+    let _ = webdriver("POST", "$session/window", "{\"handle\":${handle.encode()}}")?
+    let _ = webdriver("POST", "$session/url", "{\"url\":\"$base/backends/2/tables/1?row=3\"}")?
+    browser_fill(session, "input[name=title]", "Bay station")?
+    browser_fill(session, "textarea[name=body]", "Fog at dusk")?
+    browser_click(session, "button", "Save changes")?
+    let _ = wait_control(session, "#row-3 summary strong", "Bay station")?
+    let _ = webdriver("DELETE", "$session/window")?
+    let _ = webdriver("POST", "$session/window", "{\"handle\":${original.encode()}}")?
+    browser_click(session, ".row-batch-apply button")?
+    let _ = wait_control(session, ".row-batch-review [role=alert]")?
+    browser_capture(session, "backend-batch-conflict")?
+    let _ = webdriver("POST", "$session/window/rect", r#"{"width":390,"height":844}"#)?
+    let doc = wait_control(session, "html")?
+    assert webdriver("GET", "$doc/property/scrollWidth")? == webdriver("GET", "$doc/property/clientWidth")?
+    browser_capture(session, "backend-batch-mobile")?
+    browser_click(session, ".row-batch-apply button")?
+    let _ = wait_control(session, "#row-3 summary strong", "Bay station")?
+    let _ = wait_control(session, "#row-3 summary span", "Clear overnight")?
+    let _ = wait_control(session, "#row-2 summary span", "Clear overnight")?
+    let _ = wait_control(session, "#row-1 summary span", "Windy")?
+    let _ = webdriver("POST", "$session/window/rect", r#"{"width":1440,"height":960}"#)?
+}
+
+// A copy retains its source values in the composer. Review all three
+// operations together, revise without losing drafts, then save on a phone.
+priv fn browser_worksheet(session: str)
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs }
+    fails { http.ClientError, std.sys.IoError } {
+    browser_click(session, ".row-sheet-open a")?
+    browser_click(session, ".row-sheet-picker input[name=copy_3]")?
+    browser_click(session, ".row-sheet-picker input[name=edit_2]")?
+    browser_select_next(session, ".row-sheet-picker select[name=inserts]")?
+    browser_capture(session, "worksheet-picker")?
+    browser_click(session, ".row-sheet-picker button.primary")?
+    let copy = wait_control(session, "textarea[name=value_0_0]")?
+    if webdriver("GET", "$copy/property/value")? != .Str("Bay station") {
+        fail std.sys.io(.Invalid, "Worksheet did not copy the source title")
+    }
+    browser_fill(session, "textarea[name=value_0_0]", "East bay")?
+    browser_fill(session, "textarea[name=value_1_0]", "Echo pass")?
+    browser_fill(session, "textarea[name=value_1_1]", "Afternoon rain")?
+    browser_fill(session, "textarea[name=value_2_0]", "Creek")?
+    browser_fill(session, "textarea[name=value_2_1]", "Early fog")?
+    browser_capture(session, "worksheet-compose")?
+    browser_click(session, ".row-sheet-compose button.primary")?
+    let _ = wait_control(session, ".row-sheet-apply button.primary")?
+    browser_capture(session, "worksheet-review")?
+    browser_click(session, ".row-sheet-revise button")?
+    let inserted = wait_control(session, "textarea[name=value_2_1]")?
+    if webdriver("GET", "$inserted/property/value")? != .Str("Early fog") {
+        fail std.sys.io(.Invalid, "Worksheet revision lost the insert")
+    }
+    let _ = webdriver("POST", "$session/window/rect", r#"{"width":390,"height":844}"#)?
+    browser_fill(session, "textarea[name=value_2_1]", "Late frost")?
+    for phase in ["compose", "review"] {
+        let _ = wait_control(session, ".row-sheet-$phase")?
+        let doc = wait_control(session, "html")?
+        if webdriver("GET", "$doc/property/scrollWidth")? != webdriver("GET", "$doc/property/clientWidth")? {
+            fail std.sys.io(.Invalid, "Worksheet $phase exceeds the phone viewport")
+        }
+        browser_capture(session, "worksheet-$phase-mobile")?
+        if phase == "compose" { browser_click(session, ".row-sheet-compose button.primary")? }
+    }
+    browser_click(session, ".row-sheet-apply button.primary")?
+    let _ = wait_control(session, "#row-2 summary strong", "Echo pass")?
+    let _ = wait_control(session, "#row-2 summary span", "Afternoon rain")?
+    let _ = wait_control(session, "#row-3 summary strong", "Bay station")?
+    let _ = wait_control(session, "main summary strong", "East bay")?
+    let _ = wait_control(session, "main summary span", "Late frost")?
+    let _ = webdriver("POST", "$session/window/rect", r#"{"width":1440,"height":960}"#)?
+}
+
+// A native option has no client rectangle when its select is closed.
+// Let WebDriver choose it by value rather than relying on display order.
+priv fn browser_mixed_action(session: str, id: i64, action: str)
+    needs { http.Client, std.sys.Clock } fails { http.ClientError, std.sys.IoError } {
+    let select = wait_control(session, ".row-batch-compose select[name=action_$id]")?
+    let option = webdriver("POST", "$select/element", "{\"using\":\"css selector\",\"value\":\"option[value='$action']\"}")?
+    let element = option.get("element-6066-11e4-a52e-4f735466cecf") ?? fail std.sys.io(.Invalid, "Missing row action")
+    let key = element.as_str() ?? fail std.sys.io(.Invalid, "Missing option ID")
+    let _ = webdriver("POST", "$session/element/$key/click")?
+}
+
+// Two temporary stations exercise different operations in one approval.
+// Remove the surviving station before the explorer and staging walkthroughs.
+priv fn browser_mixed_rows(session: str)
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs }
+    fails { http.ClientError, std.sys.IoError } {
+    browser_click(session, "a", "Import CSV")?
+    browser_fill(session, "textarea[name=csv]", "title,body\nSummit,Morning fog\nOrchard,Light frost")?
+    browser_click(session, "button", "Preview rows")?
+    browser_fill(session, "input[name=confirm]", "IMPORT 2")?
+    browser_click(session, "button", "Import 2 rows")?
+    let _ = wait_control(session, "#row-4 summary strong", "Summit")?
+    let _ = wait_control(session, "#row-5 summary strong", "Orchard")?
+    browser_click(session, ".row-batch-open a")?
+    browser_click(session, ".row-batch-picker input[name=row_4]")?
+    browser_click(session, ".row-batch-picker input[name=row_5]")?
+    browser_click(session, ".row-batch-picker button[name=compose]")?
+    browser_mixed_action(session, 4, "set:body")?
+    browser_mixed_action(session, 5, "delete:row")?
+    let field = ".row-batch-compose textarea[name=value_4]"
+    let first = "Low cloud\nClearing by noon"
+    browser_fill(session, field, first)?
+    browser_capture(session, "backend-mixed-compose")?
+    browser_click(session, ".row-batch-compose button")?
+    let entry = ".row-batch-review .row-batch-entry"
+    let _ = wait_control(session, "$entry strong", "Orchard")?
+    let _ = wait_control(session, "$entry code", "Morning fog")?
+    browser_click(session, ".row-batch-revise button")?
+    let _ = wait_control(session, "select[name=action_4]:has(option[value='set:body']:checked)")?
+    let _ = wait_control(session, "select[name=action_5]:has(option[value='delete:row']:checked)")?
+    let restored = wait_control(session, field)?
+    if webdriver("GET", "$restored/property/value")? != .Str(first) {
+        fail std.sys.io(.Invalid, "Revising the mixed changes lost the multiline body")
+    }
+    browser_fill(session, field, "Clear by noon")?
+    browser_click(session, ".row-batch-compose button")?
+    let _ = wait_control(session, "$entry code", "Clear by noon")?
+    let _ = wait_control(session, "$entry strong", "Orchard")?
+    browser_capture(session, "backend-mixed-review")?
+
+    // Two changes are pending, but only one of them deletes a row.
+    let confirm = ".row-batch-apply input[name=confirm]"
+    browser_fill(session, confirm, "DELETE 2")?
+    browser_click(session, ".row-batch-apply button")?
+    let _ = wait_control(session, ".row-batch-review [role=alert]")?
+    let _ = wait_control(session, "$entry code", "Morning fog")?
+    let _ = wait_control(session, "$entry code", "Clear by noon")?
+    let _ = wait_control(session, "$entry strong", "Orchard")?
+    let _ = webdriver("POST", "$session/window/rect", r#"{"width":390,"height":844}"#)?
+    let doc = wait_control(session, "html")?
+    if webdriver("GET", "$doc/property/scrollWidth")? != webdriver("GET", "$doc/property/clientWidth")? {
+        fail std.sys.io(.Invalid, "Mixed batch review exceeds the phone viewport")
+    }
+    browser_fill(session, confirm, "DELETE 1")?
+    browser_capture(session, "backend-mixed-phone")?
+    browser_click(session, ".row-batch-apply button")?
+    let _ = wait_control(session, "#row-4 summary span", "Clear by noon")?
+    let _ = webdriver("POST", "$session/window/rect", r#"{"width":1440,"height":960}"#)?
+    let _ = wait_control(session, "main:not(:has(#row-5)) #row-4 summary span", "v2")?
+    let _ = wait_control(session, "#row-4 summary strong", "Summit")?
+    let _ = wait_control(session, "#row-3 summary span", "Clear overnight")?
+
+    browser_click(session, "#row-4 > summary")?
+    browser_click(session, "#row-4 .cms-row-edit summary")?
+    browser_click(session, "#row-4 button.danger")?
+    let _ = wait_control(session, "main:not(:has(#row-4,#row-5)) #row-3 summary strong", "Bay station")?
+}
+
+// Add a public staging table, then copy just one of its fields. The
+// destination table must be created privately, without the sibling field.
+priv fn browser_schema_picker(session: str)
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs }
+    fails { http.ClientError, std.sys.IoError } {
+    browser_click(session, "a[href='/backends/3/schema']")?
+    browser_click(session, "a[href='/backends/3/tables/new']")?
+    browser_fill(session, "input[name=name]", "waypoints")?
+    browser_select_next(session, "select[name=policy]")?
+    browser_select_next(session, "select[name=policy]")?
+    browser_click(session, "button", "Create table")?
+    let _ = wait_control(session, "summary", "Policy · public")?
+    for field in ["elevation", "region"] {
+        browser_fill(session, ".cms-field-add input[name=name]", field)?
+        if field == "elevation" { browser_select_next(session, ".cms-field-add select[name=kind]")? }
+        browser_click(session, ".cms-field-add button")?
+        let _ = wait_control(session, "#columns td code", field)?
+    }
+    browser_click(session, "#columns tbody tr:first-child button", "Allow in API")?
+    let _ = wait_control(session, "#columns tbody tr:first-child button", "Restrict to Studio")?
+    browser_click(session, "a[href='/backends/3/schema']")?
+    browser_click(session, "a", "Review staging changes")?
+    browser_click(session, ".schema-pick button")?
+    let _ = wait_control(session, ".schema-pick-restart [role=alert]")?
+    browser_click(session, ".schema-pick-restart a")?
+    browser_click(session, ".schema-pick label strong", "region")?
+    browser_click(session, ".schema-pick button")?
+    let _ = wait_control(session, ".schema-pick-required code", "waypoints")?
+    browser_click(session, ".schema-pick-apply a", "Edit selection")?
+    browser_click(session, ".schema-pick label:has(input:checked) strong", "region")?
+    browser_click(session, ".schema-pick label strong", "elevation")?
+    browser_capture(session, "backend-schema-picker")?
+    browser_click(session, ".schema-pick button")?
+    let _ = wait_control(session, ".schema-pick-required code", "waypoints")?
+    let _ = wait_control(session, ".schema-pick-review li", "Add field waypoints.elevation · integer · hidden")?
+    let _ = wait_control(session, ".schema-pick label:has(input:not(:checked)) strong", "region")?
+    browser_capture(session, "backend-schema-review")?
+    let _ = webdriver("POST", "$session/window/rect", r#"{"width":390,"height":844}"#)?
+    let doc = wait_control(session, "html")?
+    if webdriver("GET", "$doc/property/scrollWidth")? != webdriver("GET", "$doc/property/clientWidth")? {
+        fail std.sys.io(.Invalid, "Schema review exceeds the viewport")
+    }
+    browser_capture(session, "backend-schema-phone")?
+    browser_click(session, ".schema-pick-apply button")?
+    let _ = webdriver("POST", "$session/window/rect", r#"{"width":1440,"height":960}"#)?
+    let _ = wait_control(session, ".schema-pick label strong", "region")?
+    browser_click(session, ".cms-schema h2 a", "waypoints ↗")?
+    let _ = wait_control(session, "summary", "Policy · closed")?
+    let _ = wait_control(session, "a[href='#columns']", "Columns · 1 of 12")?
+    let _ = wait_control(session, "#columns td code", "elevation")?
+    let _ = wait_control(session, "#columns td", "integer")?
+    let _ = wait_control(session, "#columns td", "Studio only")?
+    browser_click(session, "a[href='/backends/2/schema']")?
+    browser_click(session, "a", "Review staging changes")?
+}
+
+priv fn browser_group_access(session: str, login: str)
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs }
+    fails { http.ClientError, std.sys.IoError } {
+    let base = (login.split_once("/auth") ?? fail std.sys.io(.Invalid, "Studio login path")).before
+    for backend in ["2", "3"] {
+        for table in ["routes", "forecasts"] {
+            let _ = webdriver("POST", "$session/url", "{\"url\":\"$base/backends/$backend/tables/new\"}")?
+            browser_fill(session, "input[name=name]", table)?
+            if (backend == "3" && table == "routes") || (backend == "2" && table == "forecasts") {
+                browser_select_next(session, "select[name=policy]")?
+                browser_select_next(session, "select[name=policy]")?
+            }
+            browser_click(session, "button", "Create table")?
+            let _ = wait_control(session, "main h1", table)?
+        }
+    }
+    browser_schema_picker(session)?
+    browser_click(session, ".access-group-picker input[name=table_3]")?
+    browser_click(session, ".access-group-picker input[name=table_4]")?
+    browser_capture(session, "backend-access-picker")?
+    browser_click(session, ".access-group-picker button")?
+    let _ = wait_control(session, ".access-group-table h2", "routes")?
+    let _ = wait_control(session, ".access-group-table h2", "forecasts")?
+    let _ = wait_control(session, ".access-group-apply code", "WIDEN 2 TABLES")?
+    let notice = wait_control(session, ".access-group-apply p")?
+    let message = webdriver("GET", "$notice/text")?
+    if !(message.as_str() ?? "").contains("take effect together in Field guide") {
+        fail std.sys.io(.Invalid, "Access review lost the original project name")
+    }
+    browser_capture(session, "backend-access-review")?
+    let _ = webdriver("POST", "$session/window/rect", r#"{"width":390,"height":844}"#)?
+    let doc = wait_control(session, "html")?
+    if webdriver("GET", "$doc/property/scrollWidth")? != webdriver("GET", "$doc/property/clientWidth")? {
+        fail std.sys.io(.Invalid, "Access review exceeds the viewport")
+    }
+    browser_fill(session, ".access-group-apply input[name=confirm]", "WIDEN 2 TABLES")?
+    browser_capture(session, "backend-access-phone")?
+    browser_click(session, ".access-group-apply button")?
+    let _ = webdriver("POST", "$session/window/rect", r#"{"width":1440,"height":960}"#)?
+    for id in ["3", "4"] {
+        browser_click(session, "a[href='/backends/2/tables/$id']")?
+        let policy = if id == "3" { "public" } else { "closed" }
+        let _ = wait_control(session, "summary", "Policy · $policy")?
+    }
+}
+
+// Exercise the browser's real multipart boundary and hidden confirmation
+// fields, then verify a second review offers no duplicate changes.
+priv fn browser_schema_file(session: str, file: str)
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { http.ClientError, std.sys.IoError } {
+    let schema = r#"{"format":"hemocortex-schema","version":1,"tables":[{"name":"depots","kind":"text","columns":[{"name":"capacity","kind":"number"}]}]}"#
+    std.sys.write_text(file, schema)?
+    browser_click(session, "a[href='/backends/2/schema']")?
+    let _ = wait_control(session, "#schema-file a[href='/backends/2/export/schema']")?
+    for first in [true, false] {
+        let upload = wait_control(session, ".schema-file-upload input[type=file]")?
+        let _ = webdriver("POST", "$upload/value", "{\"text\":${std.json.encode(file)}}")?
+        browser_click(session, ".schema-file-upload button", "Review file")?
+        if !first {
+            let _ = wait_control(session, ".schema-file-review:not(:has(form)) h1", "No additions needed")?
+            break
+        }
+        let _ = wait_control(session, ".schema-file-review li", "Add field depots.capacity · integer · hidden")?
+        let _ = webdriver("POST", "$session/window/rect", r#"{"width":390,"height":844}"#)?
+        let doc = wait_control(session, "html")?
+        if webdriver("GET", "$doc/property/scrollWidth")? != webdriver("GET", "$doc/property/clientWidth")? {
+            fail std.sys.io(.Invalid, "Schema file review exceeds the viewport")
+        }
+        browser_capture(session, "backend-schema-file")?
+        browser_click(session, ".schema-file-apply input[name=confirm]")?
+        browser_click(session, ".schema-file-apply button")?
+        let _ = wait_control(session, ".cms-grid h2 a", "depots ↗")?
+        let _ = wait_control(session, ".cms-grid td", "capacity")?
+        let _ = webdriver("POST", "$session/window/rect", r#"{"width":1440,"height":960}"#)?
+    }
+}
+
+priv fn browser_backend(session: str, executable: str, path: str)
+    needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.r#test.Asserts }
+    fails { http.ClientError, std.sys.IoError } {
+    let cmd = std.sys.command(executable)
+    cmd.args = ["--backend", "--no-open", "--database", path.clone(), "--project", "Field guide"]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    defer child.abort()
+    let (url, key) = browser_backend_login(mut child)?
+    let _ = webdriver("POST", "$session/url", "{\"url\":${std.json.encode(url)}}")?
+    browser_fill(session, "input[name=key]", key)?
+    browser_click(session, "button", "Open Studio")?
+    errdefer { let _: Option<()> = try browser_capture(session, "backend-failure") }
+    let _ = wait_control(session, "main h1", "Schema")?
+    browser_click(session, "a[href='/backends/2/tables/new']")?
+    browser_fill(session, "input[name=name]", "stations")?
+    browser_click(session, "button", "Create table")?
+    let _ = wait_control(session, "main h1", "stations")?
+    browser_click(session, "summary", "+ Insert row")?
+    browser_fill(session, "input[name=title]", "Hilltop")?
+    browser_fill(session, "textarea[name=body]", "Sunny")?
+    browser_click(session, "button", "Insert row")?
+    let _ = wait_control(session, "#row-1 summary strong", "Hilltop")?
+    browser_capture(session, "backend-table")?
+    browser_click(session, "#row-1 summary")?
+    browser_fill(session, "#row-1 textarea[name=body]", "Windy")?
+    browser_edit_conflict(session, url)?
+    browser_click(session, "a[href='/backends/2/schema']")?
+    let _ = wait_control(session, "button", "Create staging backend")?
+    browser_capture(session, "backend-schema")?
+    browser_click(session, "button", "Create staging backend")?
+    let _ = wait_control(session, "a[href='/backends/3/tables/2']")?
+    browser_click(session, "a[href='/backends/3/tables/2']")?
+    let _ = wait_control(session, "p", "No matching rows.")?
+    browser_click(session, "summary", "Policy · closed")?
+    browser_select_next(session, "select[name=policy]")?
+    browser_select_next(session, "select[name=policy]")?
+    browser_click(session, "button", "Apply policy to all rows")?
+    let _ = wait_control(session, "summary", "Policy · public")?
+    browser_click(session, "a[href='/backends/3/schema']")?
+    browser_click(session, "a", "Review staging changes")?
+    browser_click(session, "a[href='/backends/2/schema/1?source=3']")?
+    let _ = wait_control(session, "code", "WIDEN stations")?
+    browser_fill(session, "input[name=confirm]", "WIDEN stations")?
+    browser_click(session, "button", "Apply access to stations")?
+    let _ = wait_control(session, "strong", "Access matches. No changes are pending.")?
+    browser_click(session, "a[href='/backends/2/tables/1']")?
+    let _ = wait_control(session, "summary", "Policy · public")?
+    let _ = wait_control(session, "#row-1 summary span", "Windy")?
+    browser_backend_import(session)?
+    browser_batch_rows(session, url)?
+    browser_mixed_rows(session)?
+    browser_worksheet(session)?
+    browser_backend_explorer(session, url)?
+    browser_group_access(session, url)?
+    browser_schema_file(session, "$path.json")?
+    std.sys.Process.kill(child.pid().to_u64(), std.os.SIGTERM) ?? fail std.sys.io(.Invalid, "Backend shutdown")
+    assert child.wait_within(5_000_000_000)? == .Some(.Code(0))
+}

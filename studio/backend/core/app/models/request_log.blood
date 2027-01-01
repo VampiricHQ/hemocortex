@@ -1,0 +1,84 @@
+namespace studio
+
+@derive(sql.Row, Copy)
+priv struct RequestWindow { id: i64 = 0, expires: i64 = 0, recorded: i64 = 0 }
+
+@derive(sql.Row)
+priv struct RequestEvent { ordinal: i64, client: i64, operation: str, status: i64, micros: i64 }
+
+priv const REQUEST_CAPACITY: i64 = 64
+
+priv fn request_window(project: i64, owner: i64) -> RequestWindow needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id,expires,recorded FROM request_windows WHERE project=$project AND owner=$owner"
+        .query_opt<RequestWindow>()? ?? RequestWindow {}
+}
+
+priv fn request_recording(window: RequestWindow, now: i64) -> bool {
+    window.id > 0 && window.expires > now && window.recorded < REQUEST_CAPACITY
+}
+
+// Called inside the owner command, archive or transfer transaction.
+priv fn clear_request_log(project: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM request_events WHERE project=$project".exec()?
+    let _ = sql"DELETE FROM request_windows WHERE project=$project".exec()?
+}
+
+priv fn manage_request_log(backend: Project, expected: i64, operation: str, now: i64)
+    needs { sql.Db } fails { sql.Error } {
+    let project = owned_project(backend.id, "backend", backend.actor)?.id
+    let current = request_window(project, backend.actor)?
+    if expected != current.id { fail .Transaction }
+    if operation == "start" && expected == 0 {
+        let _ = sql"INSERT INTO request_windows(project,owner,expires,recorded)
+            VALUES ($project,${backend.actor},${now + 300},0)".exec()?
+    } else if operation == "stop" && expected > 0 {
+        let _ = sql"UPDATE request_windows SET expires=0 WHERE project=$project AND id=$expected".exec()?
+    } else if operation == "clear" && expected > 0 {
+        clear_request_log(project)?
+    } else { fail .Usage }
+    audit(project, "API recording · $operation", current.id, backend.actor)?
+}
+
+// Use a closed list of labels. No request paths, tokens, query strings, body,
+// table names, error text or personal identifiers can become event messages.
+priv fn request_label(action: str) -> str {
+    match action {
+        "backend_create" => "Create row",
+        "backend_list" => "List rows",
+        "backend_show" => "Read row",
+        "backend_update" => "Update row",
+        "backend_delete" => "Delete row",
+        "backend_auth" => "Authentication",
+        "backend_changes" => "Table changes",
+        "backend_stream" => "Open stream",
+        "backend_files" => "List files",
+        "backend_upload" => "Upload file",
+        "backend_replace" => "Replace file",
+        "backend_download" => "Download file",
+        "backend_remove" => "Delete file",
+        "backend_function" => "Run function",
+        _ => host_api_label(action),
+    }
+}
+
+// The normal request transaction has already committed or rolled back.
+// Admission is repeated after acquiring the writer, including the generation,
+// so an in-flight request cannot land in a later recording.
+priv fn append_request_event(project: Project, expected: i64, event: RequestEvent, now: i64)
+    needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let id = owned_project(project.id, "backend", project.owner_id)?.id
+            let window = request_window(id, project.owner_id)?
+            if window.id != expected || !request_recording(window, now) { return }
+            if sql"SELECT count(*) FROM api_clients WHERE project=$id AND id=${event.client}".scalar<i64>()? != 1 {
+                return
+            }
+            let ordinal = window.recorded + 1
+            if sql"UPDATE request_windows SET recorded=$ordinal WHERE project=$id AND id=$expected
+                AND recorded=${window.recorded}".exec()? != 1 { fail sql.Error.Transaction }
+            let _ = sql"INSERT INTO request_events(project,ordinal,client,operation,status,micros)
+                VALUES ($id,$ordinal,${event.client},${event.operation},${event.status},${event.micros})".exec()?
+        }
+    })?
+}

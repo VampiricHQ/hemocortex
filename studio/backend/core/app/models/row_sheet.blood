@@ -1,0 +1,190 @@
+namespace studio
+
+priv fn sheet_scope(target: ImportTarget) -> str {
+    backend_digest("sheet-scope/v1/${std.json.encode(target)}")
+}
+
+// Never echo a submitted value in a diagnostic. Limits apply to the raw
+// cells, independent of how a browser encoded them for this review.
+priv fn sheet_value_limits(target: ImportTarget, edit: SheetEdit) -> str {
+    if edit.lines.is_empty() || edit.lines.len() > 5 { return "Choose one to five rows." }
+    let bytes = 0u64
+    for i in 0..edit.lines.len() {
+        let values = edit.lines[i].values
+        if values.len() != 2 + target.columns.len() { return "Line ${i + 1} must include every column." }
+        for j in 0..values.len() {
+            if values[j].contains("\0") {
+                let label = if j == 0 { "Title" } else if j == 1 { "Body" } else { target.columns[j - 2].name }
+                return "Line ${i + 1} · $label cannot contain a NUL character."
+            }
+            bytes += values[j].len()
+            if bytes > 16_384 { return "Line ${i + 1} exceeds the worksheet limit of 16,384 bytes. Choose fewer rows or shorten the values." }
+        }
+    }
+    ""
+}
+
+priv fn sheet_validate_values(target: ImportTarget, edit: SheetEdit) -> str {
+    let issue = sheet_value_limits(target, edit)
+    if !issue.is_empty() { return issue }
+    for i in 0..edit.lines.len() {
+        let values = edit.lines[i].values
+        for j in 0..values.len() {
+            let column = if j == 0 { "title" } else if j == 1 { "body" } else { "field_${target.columns[j - 2].id}" }
+            let operation = if j >= 2 && values[j].is_empty() { "clear" } else { "set" }
+            let step = RowBatchEdit { operation, column, value: values[j].clone(), picks: [] }
+            if (try row_batch_column(target, step)) is .Ok(_) { continue }
+            if j == 0 { return "Line ${i + 1} · Title must be nonblank, on one line and at most 160 bytes." }
+            let label = if j == 1 { "Body" } else { target.columns[j - 2].name }
+            let kind = if j == 1 { target.table.kind } else { target.columns[j - 2].kind }
+            let format = if kind == "number" { "a whole number without leading zeros" }
+                else if kind == "boolean" { "true or false" }
+                else if j == 1 { "nonblank text up to 4,096 bytes" } else { "nonblank text up to 512 bytes" }
+            return "Line ${i + 1} · $label must be $format."
+        }
+    }
+    ""
+}
+
+// Keep one receipt in the existing activity log. The nonce identifies a
+// worksheet even after revisions change. The second digest binds its exact
+// submitted values, order, approval, ownership period and table contract.
+priv fn sheet_event(target: ImportTarget, edit: SheetEdit, approval: str) -> str {
+    let nonce = backend_digest("sheet-nonce/v1/${edit.nonce}")
+    let receipt = backend_digest("sheet-receipt/v1/${std.json.encode(edit)}/$approval")
+    "Saved worksheet in ${target.table.name} · $nonce/$receipt"
+}
+
+priv fn sheet_receipt(target: ImportTarget, edit: SheetEdit) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    row_batch_target(target)?
+    if edit.scope != sheet_scope(target) { fail .Transaction }
+    if !file_digest_valid(edit.nonce) { fail .Usage }
+    let nonce = backend_digest("sheet-nonce/v1/${edit.nonce}")
+    let pattern = "Saved worksheet in % · $nonce/%"
+    sql"SELECT action FROM activity WHERE project_id=${target.project} AND actor=${target.actor}
+        AND action LIKE $pattern LIMIT 1".scalar_opt<str>()?
+}
+
+priv fn sheet_replayed(target: ImportTarget, edit: SheetEdit, approval: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let saved = sheet_receipt(target, edit)? ?? return false
+    file_digest_valid(approval) && saved == sheet_event(target, edit, approval)
+}
+
+priv fn sheet_textarea(value: str) -> str {
+    value.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+// A fresh picker may never acknowledge a newer version on the owner's
+// behalf. A review retains submitted values and refreshes only stale guards.
+priv fn sheet_load(target: ImportTarget, edit: SheetEdit, preparing: bool)
+    -> SheetReview needs { sql.Db } fails { sql.Error } {
+    if sheet_receipt(target, edit)? is .Some(_) { fail .Transaction }
+    if edit.lines.is_empty() || edit.lines.len() > 5 { fail .Usage }
+    if !preparing && !sheet_validate_values(target, edit).is_empty() { fail .Usage }
+    let plan = SheetReview { edit: edit.clone(), entries: [], fingerprint: "", changed: 0, stale: false }
+    let ids: Vec<i64> = []
+    let snapshots: Vec<str> = []
+    for i in 0..edit.lines.len() {
+        let line = edit.lines[i]
+        let pick = line.pick
+        if preparing && !line.values.is_empty() { fail .Usage }
+        if line.mode == "new" {
+            if pick.id != 0 || pick.version != 0 || !pick.guard.is_empty() { fail .Usage }
+            if preparing {
+                for _ in 0..(target.columns.len() + 2) { plan.edit.lines[i].values.push("") }
+            }
+            plan.entries.push(.{ owner: 0, before: [], changed: true, stale: false })
+            plan.changed += 1
+            continue
+        }
+        if line.mode != "copy" && line.mode != "edit" { fail .Usage }
+        if pick.id < 1 || pick.version < 1 || ids.contains(pick.id) { fail .Usage }
+        ids.push(pick.id)
+        let row = row_batch_record(target, pick)?
+        if line.mode == "copy" && row.owner != 0 { fail .Usage }
+        let stale = row.version != pick.version
+        if stale {
+            if preparing { fail .Transaction }
+            plan.stale = true
+            plan.edit.lines[i].pick = .{ id: row.id, version: row.version, guard: cms_guard(target, row, row.version) }
+        }
+        let cells = field_cells(target.project, target.table.id, false, row.id)?
+        let before: Vec<str> = [row.title.clone(), row.body.clone()]
+        for column in target.columns {
+            let value = ""
+            for cell in cells {
+                if cell.field_id == column.id { value = cell.content.clone(); break }
+            }
+            before.push(value)
+        }
+        if preparing { plan.edit.lines[i].values = before.clone() }
+        else if !stale {
+            // Textareas normalize CRLF and lone CR. Preserve the exact bytes
+            // the owner opened, never borrowing text from a newer version.
+            for j in 1..before.len() {
+                let kind = if j == 1 { target.table.kind } else { target.columns[j - 2].kind }
+                if kind != "text" || line.values[j] == before[j] { continue }
+                if sheet_textarea(line.values[j]) == sheet_textarea(before[j]) {
+                    plan.edit.lines[i].values[j] = before[j].clone()
+                }
+            }
+        }
+        let changed = line.mode == "copy" || before != plan.edit.lines[i].values
+        if changed { plan.changed += 1 }
+        snapshots.push(backend_digest(std.json.encode(before)))
+        plan.entries.push(.{ owner: row.owner, before, changed, stale })
+    }
+    // Restoring line endings can increase the raw byte count.
+    if !sheet_value_limits(target, plan.edit).is_empty() { fail .Usage }
+    if !preparing {
+        plan.fingerprint = backend_digest("sheet-review/v1/${std.json.encode(plan.edit)}/${std.json.encode(snapshots)}")
+    }
+    plan
+}
+
+priv fn sheet_prepare(target: ImportTarget, edit: SheetEdit) -> SheetEdit needs { sql.Db } fails { sql.Error } {
+    let plan = sheet_load(target, edit, true)?
+    plan.edit
+}
+
+priv fn sheet_review(target: ImportTarget, edit: SheetEdit) -> SheetReview needs { sql.Db } fails { sql.Error } {
+    sheet_load(target, edit, false)?
+}
+
+// The caller holds an immediate transaction across all rows and the receipt.
+// Use one versioned base write per changed line, even on a cell-only edit.
+priv fn sheet_write(target: ImportTarget, edit: SheetEdit, approval: str) needs { sql.Db } fails { sql.Error } {
+    if sheet_replayed(target, edit, approval)? { return }
+    let plan = sheet_review(target, edit)?
+    if plan.stale || plan.fingerprint != approval { fail .Transaction }
+    if plan.changed == 0 { return }
+    let project = target.project
+    let table = backend_table(project, target.table.id)?
+    let scope = sql"WHERE project=$project AND collection=${table.id}"
+    for i in 0..plan.edit.lines.len() {
+        let entry = plan.entries[i]
+        if !entry.changed { continue }
+        let line = plan.edit.lines[i]
+        let values = line.values
+        let id = if line.mode == "edit" {
+            backend_change(scope, line.pick.id, line.pick.version, table.kind, values[0], values[1], false)?
+            line.pick.id
+        } else { backend_insert(project, table, 0, values[0], values[1])? }
+        let data = std.json.object()
+        for j in 0..target.columns.len() {
+            let field = target.columns[j]
+            let value = values[j + 2]
+            // An app can store empty text. Leaving that control blank must
+            // not silently convert an untouched empty string into null.
+            if line.mode == "edit" && value == entry.before[j + 2] { continue }
+            if value.is_empty() {
+                if line.mode == "edit" { data.push(field.name, .Null) }
+            } else {
+                let spec = FieldSpec { id: field.id, name: field.name.clone(), kind: field.kind.clone(), exposed: field.exposed }
+                data.push(field.name, field_typed(spec, value)?)
+            }
+        }
+        if !target.columns.is_empty() { field_write(project, table.id, id, data.finish())? }
+    }
+    audit(project, sheet_event(target, plan.edit, approval), plan.changed, target.actor)?
+}

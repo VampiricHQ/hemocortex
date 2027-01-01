@@ -1,0 +1,67 @@
+namespace studio
+
+// The loopback editor has one machine owner. Application users are scoped to
+// API requests and never become local project owners or collaborators.
+priv const LOCAL_OWNER: i64 = 11
+
+@derive(sql.Row)
+priv struct Project {
+    id: i64
+    name: str
+    kind: str
+    owner_id: i64 = LOCAL_OWNER
+    actor: i64 = LOCAL_OWNER
+    role: str = "owner"
+}
+
+@derive(sql.Row, Copy)
+priv struct ProjectId { id: i64 }
+
+priv fn public_project(id: i64, kind: str) -> Project needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT id,name,kind,owner_id,owner_id AS actor,'owner' AS role
+        FROM projects WHERE id=$id AND owner_id=$LOCAL_OWNER AND archived=0".query_opt<Project>()?
+        ?? fail sql.Error.NotFound
+    if !kind.is_empty() && row.kind != kind { fail .NotFound }
+    row
+}
+
+priv fn owned_project(id: i64, kind: str, actor: i64 = LOCAL_OWNER) -> Project needs { sql.Db } fails { sql.Error } {
+    if actor != LOCAL_OWNER { fail .NotFound }
+    public_project(id, kind)?
+}
+
+priv fn accessible_project(id: i64, kind: str, actor: i64) -> Project needs { sql.Db } fails { sql.Error } {
+    owned_project(id, kind, actor)?
+}
+
+priv fn workspace_projects(actor: i64 = LOCAL_OWNER) -> Vec<Project> needs { sql.Db } fails { sql.Error } {
+    if actor != LOCAL_OWNER { fail .NotFound }
+    let ids = sql"SELECT id FROM projects WHERE owner_id=$LOCAL_OWNER AND archived=0 ORDER BY id".query_as<ProjectId>()?
+    let projects: Vec<Project> = []
+    for row in ids { projects.push(owned_project(row.id, "", actor)?) }
+    projects
+}
+
+priv fn audit(project_id: i64, action: str, revision: i64, by: i64 = 0) needs { sql.Db } fails { sql.Error } {
+    let actor = if by == 0 { LOCAL_OWNER } else { by }
+    let _ = owned_project(project_id, "", actor)?
+    let _ = sql"INSERT INTO activity(project_id,actor,action,revision)
+        VALUES ($project_id,$actor,$action,$revision)".exec()?
+}
+
+// Only staging creates additional projects. The caller holds the transaction
+// that also copies the schema and records the source link.
+priv fn new_project(kind: str, input: str, actor: i64 = LOCAL_OWNER) -> i64 needs { sql.Db } fails { sql.Error } {
+    if actor != LOCAL_OWNER { fail .NotFound }
+    let name = input.trim()
+    if kind != "backend" || name.is_empty() || name.len() > 80 || name.contains("\n") || name.contains("\r") { fail .Usage }
+    let id = sql"INSERT INTO projects(owner_id,name,kind) VALUES ($actor,$name,$kind)
+        RETURNING id".returning_one<ProjectId>()?.id
+    audit(id, "Created project", 0, actor)?
+    id
+}
+
+priv fn schema_transfer(project: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let _ = owned_project(project, "backend")?
+    0
+}

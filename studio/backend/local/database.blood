@@ -1,0 +1,93 @@
+namespace studio
+
+priv fn local_migrations() -> Vec<sql.Migration> {
+    let host = sql.Migration {
+        version: 1, name: "hc_studio_database",
+        up: "CREATE TABLE hc_studio_backend (
+                 id INTEGER PRIMARY KEY CHECK(id=1), catalog TEXT NOT NULL
+             );
+             CREATE TABLE projects (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL,
+                 name TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind='backend'),
+                 archived INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE activity (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL REFERENCES projects(id),
+                 actor INTEGER NOT NULL, action TEXT NOT NULL, revision INTEGER NOT NULL
+             );
+             CREATE INDEX project_activity ON activity(project_id,id);
+             INSERT INTO projects (id,owner_id,name,kind) VALUES (2,$LOCAL_OWNER,'Local database','backend')",
+    }
+    [
+        host, backend_003(), fields_005(), changes_007(),
+        functions_009(), app_sessions_011(), create_request_windows_013(), create_staging_links_014(),
+        create_cleanups_015(),
+    ]
+}
+
+@derive(sql.Row, std.Json)
+priv struct LocalColumn {
+    table_name: str
+    column_name: str
+    data_type: str
+    nullable: bool
+    primary_key: bool
+    identity: bool
+    has_default: bool
+    reference_table: str
+    reference_column: str
+}
+
+@derive(sql.Row)
+priv struct LocalMigration { version: i64, name: str, checksum: str }
+
+// SHOW COLUMNS lists tables and columns in definition order. Keep the stamp
+// independent of record contents, including application rows and private files.
+priv fn local_catalog() -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SHOW COLUMNS".query_as<LocalColumn>()?
+    if rows.is_empty() { return .None }
+    let marker = false
+    let ledger = false
+    for row in rows {
+        if row.table_name == "hc_studio_backend" { marker = true }
+        if row.table_name == "schema_migrations" { ledger = true }
+    }
+    if !marker || !ledger { fail .Usage }
+    .Some(std.enc.hex_32(std.crypto.sha256(std.json.encode(rows))))
+}
+
+priv fn local_pending(steps: [sql.Migration]) -> bool needs { sql.Db } fails { sql.Error } {
+    let stamp = local_catalog()? ?? return true
+    let stored = sql"SELECT catalog FROM hc_studio_backend WHERE id=1".scalar_opt<str>()? ?? fail sql.Error.Usage
+    if stamp != stored { fail .Usage }
+    let applied = sql"SELECT version,name,checksum FROM schema_migrations ORDER BY version".query_as<LocalMigration>()?
+    if applied.is_empty() || applied.len() > steps.len() { fail .Usage }
+    for i in 0..applied.len() {
+        let row = applied[i]
+        let step = steps[i]
+        if row.version != step.version || row.name != step.name || row.checksum != sql.Migration.checksum(step.up) {
+            fail sql.Error.MigrationMismatch { version: row.version }
+        }
+    }
+    let _ = owned_project(2, "backend")?
+    applied.len() < steps.len()
+}
+
+// Reserve the writer before inspecting the catalog. A foreign database never
+// reaches sql.migrate, which would otherwise create a ledger before validation.
+priv fn local_prepare(steps: [sql.Migration]) needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.Exclusive, |mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            if local_pending(steps)? {
+                let _ = sql.migrate(steps)?
+                let stamp = local_catalog()? ?? fail sql.Error.Transaction
+                let _ = sql"INSERT INTO hc_studio_backend (id,catalog) VALUES (1,$stamp)
+                    ON CONFLICT(id) DO UPDATE SET catalog=excluded.catalog".exec()?
+            }
+        }
+    })?
+}
+
+pub fn prepare() needs { sql.Db } fails { sql.Error } {
+    local_prepare(local_migrations())?
+}

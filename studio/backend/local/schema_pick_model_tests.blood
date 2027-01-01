@@ -1,0 +1,228 @@
+namespace studio
+
+priv struct PickSubmission { keys: Vec<str>, basis: str, approval: str }
+
+priv fn pick_submit(submission: PickSubmission, actor: i64 = LOCAL_OWNER, abort: bool = false)
+    needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let result = promote_schema_picks(3, 2, actor, submission.keys, submission.basis, submission.approval)?
+            if result is .Stale { fail sql.Error.Transaction }
+            if abort { fail sql.Error.Connection }
+        }
+    })?
+}
+
+priv fn pick_model_request(keys: [str]) -> PickSubmission needs { sql.Db } fails { sql.Error } {
+    let basis = schema_plan(3, 2, LOCAL_OWNER)?.basis
+    let review = review_schema_picks(3, 2, LOCAL_OWNER, keys, basis)?
+    PickSubmission { keys: review.keys, basis, approval: review.approval }
+}
+
+priv fn pick_model_conflicts(key: str) needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    let _ = backend_create_table(2, "depths", "number", "owner")?
+    let depths = backend_create_table(3, "depths", "text", "public")?
+    let tide = field_add(3, depths, "tide", "text")?
+    let original = backend_create_table(2, "parks", "text", "public")?
+    let _ = field_add(2, original, "area", "number")?
+    let parks = backend_create_table(3, "parks", "text", "public")?
+    // The missing column precedes the conflicting type in the source.
+    let ranger = field_add(3, parks, "ranger", "text")?
+    let _ = field_add(3, parks, "area", "text")?
+    let plan = schema_plan(3, 2, LOCAL_OWNER)?
+    assert plan.conflicts.len() == 2 && plan.picks.len() == 3
+    let blocked = 0u64
+    for pick in plan.picks {
+        if pick.blocked {
+            assert pick.table == "depths" || pick.table == "parks"
+            blocked += 1
+        }
+        if pick.key == key { assert !pick.fresh && pick.field == "wind" && pick.kind == "number" }
+    }
+    assert blocked == 2
+    let valid: Vec<str> = [key.clone()]
+    for bad in ["add_${depths}_$tide", "add_${parks}_$ranger"] {
+        let mixed: Vec<str> = [key.clone(), bad.clone()]
+        assert (try review_schema_picks(3, 2, LOCAL_OWNER, mixed, plan.basis)) is .Err(.Constraint)
+    }
+    assert (try review_schema_picks(3, 2, LOCAL_OWNER, [], plan.basis)) is .Err(.Usage)
+    for bad in [key.clone(), "", "add_0_0", "add_2_0", "add_999_0", "add_${depths}_$ranger"] {
+        let mixed: Vec<str> = [key.clone(), bad.clone()]
+        assert (try review_schema_picks(3, 2, LOCAL_OWNER, mixed, plan.basis)) is .Err(.Usage)
+    }
+    assert (try review_schema_picks(3, 2, 12, valid, plan.basis)) is .Err(.NotFound)
+    let before = pick_model_request(valid)?
+    assert (try pick_submit(before, 12)) is .Err(.NotFound)
+    let _ = sql"UPDATE projects SET owner_id=12 WHERE id=2".exec()?
+    assert (try pick_submit(before)) is .Err(.NotFound)
+    let _ = sql"UPDATE projects SET owner_id=11 WHERE id=2".exec()?
+    let _ = sql"UPDATE projects SET archived=1 WHERE id=3".exec()?
+    assert (try pick_submit(before)) is .Err(.NotFound)
+    let _ = sql"UPDATE projects SET archived=0 WHERE id=3".exec()?
+    let _ = sql"UPDATE staging_links SET source_transfer=1 WHERE source=2".exec()?
+    assert (try pick_submit(before)) is .Err(.Transaction)
+    let _ = sql"UPDATE staging_links SET source_transfer=0 WHERE source=2".exec()?
+    backend_policy(3, depths, "closed")?
+    assert (try review_schema_picks(3, 2, LOCAL_OWNER, valid, plan.basis)) is .Err(.Transaction)
+    assert (try pick_submit(before)) is .Err(.Transaction)
+    let after = pick_model_request(valid)?
+    let _ = field_add(2, original, "guide", "text")?
+    assert (try pick_submit(after)) is .Err(.Transaction)
+    assert field_specs(2, 1)?.len() == 2
+}
+
+priv fn pick_model_apply() -> PickSubmission needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    test_access_prepare()?
+    field_expose(2, 1, 1, true)?
+    let wind = field_add(3, 2, "wind", "number")?
+    pick_model_conflicts("add_2_$wind")?
+    field_expose(3, 2, wind, true)?
+    let _ = backend_save(3, 2, 0, 0, "Staging weather", "16")?
+    let trails = backend_create_table(3, "trails", "text", "public")?
+    let paved = field_add(3, trails, "paved", "boolean")?
+    let length = field_add(3, trails, "length", "number")?
+    let _ = field_add(3, trails, "guide", "text")?
+    field_expose(3, trails, paved, true)?
+    let _ = backend_save(3, trails, 0, 0, "Staging route", "West")?
+    let alerts = backend_create_table(3, "alerts", "boolean", "public")?
+    let _ = field_add(3, alerts, "label", "text")?
+    let plan = schema_plan(3, 2, LOCAL_OWNER)?
+    let keys: Vec<str> = ["add_2_$wind", "add_${trails}_$paved", "add_${trails}_$length", "add_${alerts}_0"]
+    let review = review_schema_picks(3, 2, LOCAL_OWNER, keys, plan.basis)?
+    assert review.conflicts.is_empty() && review.additions.len() == 5
+    assert review.required.len() == 1 && review.required[0] == "trails"
+    assert !review.approval.is_empty() && !plan.basis.is_empty()
+    let explicit = keys.clone()
+    explicit.push("add_${trails}_0")
+    let both = review_schema_picks(3, 2, LOCAL_OWNER, explicit, plan.basis)?
+    assert both.required.is_empty() && both.additions.len() == 5 && both.approval != review.approval
+    let altered = PickSubmission { keys: explicit, basis: plan.basis.clone(), approval: review.approval.clone() }
+    assert (try pick_submit(altered)) is .Err(.Transaction)
+    keys.swap(0, 3)
+    let reversed = review_schema_picks(3, 2, LOCAL_OWNER, keys, plan.basis)?
+    assert reversed.approval == review.approval && reversed.keys.len() == 4
+    for i in 0..4 { assert reversed.keys[i] == review.keys[i] }
+    assert reversed.keys[0] == keys[3] && reversed.keys[3] == keys[0]
+    let request = PickSubmission { keys, basis: plan.basis, approval: review.approval }
+    let events = sql"SELECT COUNT(*) FROM activity".scalar<i64>()?
+    assert (try pick_submit(request, LOCAL_OWNER, true)) is .Err(.Connection)
+    assert schema_plan(3, 2, LOCAL_OWNER)?.basis == request.basis
+    assert sql"SELECT COUNT(*) FROM activity".scalar<i64>()? == events
+    pick_submit(request)?
+    request
+}
+
+priv fn pick_model_replay(request: PickSubmission) needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    let events = sql"SELECT COUNT(*) FROM activity".scalar<i64>()?
+    let retry = request.clone()
+    retry.keys.swap(0, 3)
+    let _ = sql"UPDATE projects SET archived=1 WHERE id=2".exec()?
+    assert (try pick_submit(retry)) is .Err(.NotFound)
+    let _ = sql"UPDATE projects SET archived=0 WHERE id=2".exec()?
+    pick_submit(retry)?
+    assert sql"SELECT COUNT(*) FROM activity".scalar<i64>()? == events
+    assert sql"SELECT COUNT(*) FROM activity WHERE project_id=2 AND actor=11
+        AND action LIKE 'Applied selected additions%' AND revision=5".scalar<i64>()? == 1
+    let trails = backend_named_table(2, "trails")?
+    let alerts = backend_named_table(2, "alerts")?
+    assert trails.policy == "closed" && trails.kind == "text" && backend_rows(2, trails.id)?.is_empty()
+    assert alerts.policy == "closed" && alerts.kind == "boolean" && field_specs(2, alerts.id)?.is_empty()
+    let added = field_specs(2, trails.id)?
+    assert added.len() == 2 && field_specs(2, trails.id, true)?.is_empty()
+    assert added[0].name == "paved" && added[0].kind == "boolean"
+    assert added[1].name == "length" && added[1].kind == "number"
+    let weather = field_specs(2, 1)?
+    assert backend_table(2, 1)?.policy == "owner" && weather.len() == 3
+    assert weather[0].name == "internal" && weather[0].exposed == 1 && weather[1].exposed == 0
+    assert weather[2].name == "wind" && weather[2].kind == "number" && weather[2].exposed == 0
+    let original = backend_rows(2, 1)?
+    assert original.len() == 1 && original[0].title == "Original" && original[0].version == 1
+    assert backend_rows(3, 2)?[0].title == "Staging weather"
+    assert backend_named_table(3, "trails")?.policy == "public"
+    retry.approval = "unrelated"
+    assert (try pick_submit(retry)) is .Err(.Transaction)
+    let subset = request.clone()
+    subset.keys = [request.keys[0].clone()]
+    assert (try pick_submit(subset)) is .Err(.Transaction)
+    let _ = field_add(3, 2, "pressure", "number")?
+    assert (try pick_submit(request)) is .Err(.Transaction)
+}
+
+priv fn pick_model_limits() needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    // Leave one free table and one free column. The full comparison exceeds
+    // both limits, but a subset with one implicit parent fits exactly.
+    let old = backend_create_table(2, "beaches", "text", "owner")?
+    let source = backend_create_table(3, "beaches", "text", "closed")?
+    let east = field_add(3, source, "east", "text")?
+    let west = field_add(3, source, "west", "text")?
+    let bay = backend_create_table(3, "bay", "text", "public")?
+    let pier = field_add(3, bay, "pier", "boolean")?
+    let lake = backend_create_table(3, "lake", "number", "owner")?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            for i in 0..11 { let _ = field_add(2, old, "zone_$i", "text")? }
+            let count = backend_tables(2)?.len()
+            for i in count..31 { let _ = backend_create_table(2, "district_$i", "text", "closed")? }
+        }
+    })?
+    let basis = schema_plan(3, 2, LOCAL_OWNER)?.basis
+    let choices: Vec<str> = ["add_${source}_$west", "add_${bay}_$pier"]
+    let before = sql"SELECT COUNT(*) FROM activity".scalar<i64>()?
+    for extra in ["add_${source}_$east", "add_${lake}_0"] {
+        let keys = choices.clone()
+        keys.push(extra.clone())
+        let over = review_schema_picks(3, 2, LOCAL_OWNER, keys, basis)?
+        assert over.conflicts.len() == 1
+        let rejected = PickSubmission { keys, basis: basis.clone(), approval: over.approval }
+        assert (try pick_submit(rejected)) is .Err(.Constraint)
+    }
+    assert sql"SELECT COUNT(*) FROM activity".scalar<i64>()? == before
+    assert backend_tables(2)?.len() == 31 && field_specs(2, old)?.len() == 11
+    let fits = pick_model_request(choices)?
+    pick_submit(fits)?
+    assert backend_tables(2)?.len() == 32 && field_specs(2, old)?.len() == 12
+    assert backend_named_table(2, "bay")?.policy == "closed"
+    assert field_specs(2, old)?[11].name == "west"
+}
+
+priv fn pick_model_session(port: u16, previous: Option<PickSubmission>) -> Option<PickSubmission>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.r#test.Asserts } fails { sql.Error } {
+    provide { hc_client.Open(port) } {
+        prepare()?
+        if previous is .Some(saved) {
+            pick_model_replay(saved)?
+            pick_model_limits()?
+            return .None
+        }
+        .Some(pick_model_apply()?)
+    }
+}
+
+test "selected additions install hidden structure atomically and replay once after journal restart" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("picks.hcx")?
+        let previous: Option<PickSubmission> = .None
+        for _ in 0..2 {
+            let ready = std.sync.Channel.new<u16>(1)
+            defer ready.release()
+            let stop = std.sync.Atomic.new<bool>(false)
+            scope {
+                let owner = fork {
+                    let served: Option<()> = try hc_server.serve_managed(path, ready, stop)
+                    served is .Some(_)
+                }
+                let result: Result<Option<PickSubmission>, sql.Error> = match ready.recv_timeout(5_000_000_000) {
+                    .Ok(port) => try pick_model_session(port, previous),
+                    .Err(_) => .Err(sql.Error.Timeout),
+                }
+                stop.store(true, .SeqCst)
+                assert std.tasks.Task.join_ok(move owner)
+                previous = result?
+            }
+        }
+        assert previous is .None
+    }
+}

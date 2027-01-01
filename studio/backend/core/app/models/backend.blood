@@ -1,0 +1,99 @@
+namespace studio
+
+@derive(sql.Row, Copy)
+priv struct BackendId { id: i64 }
+
+@derive(sql.Row)
+priv struct BackendTable { id: i64, name: str, kind: str, policy: str }
+
+@derive(sql.Row, std.Json)
+priv struct BackendRow { id: i64, owner: i64, title: str, body: str, version: i64 }
+
+// Called under the dashboard's checked project transaction.
+priv fn backend_tables(project: i64) -> Vec<BackendTable> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id,name,kind,policy FROM api_tables WHERE project=$project ORDER BY id".query_as<BackendTable>()?
+}
+
+priv fn backend_named_table(project: i64, name: str) -> BackendTable needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id,name,kind,policy FROM api_tables WHERE project=$project AND name=$name".query_one<BackendTable>()?
+}
+
+priv fn backend_table(project: i64, id: i64) -> BackendTable needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id,name,kind,policy FROM api_tables WHERE project=$project AND id=$id".query_one<BackendTable>()?
+}
+
+priv fn backend_create_table(project: i64, name: str, kind: str, policy: str) -> i64
+    needs { sql.Db } fails { sql.Error } {
+    if !backend_name(name) || !backend_access(policy) ||
+       (kind != "text" && kind != "number" && kind != "boolean") { fail .Usage }
+    if backend_tables(project)?.len() >= 32 { fail .Constraint }
+    let id = sql"INSERT INTO api_tables(project,name,kind,policy)
+        VALUES ($project,$name,$kind,$policy) RETURNING id".returning_one<BackendId>()?.id
+    audit(project, "Created table $name ($policy)", id)?
+    id
+}
+
+priv fn backend_policy(project: i64, table: i64, policy: str) needs { sql.Db } fails { sql.Error } {
+    if !backend_access(policy) { fail .Usage }
+    let entry = backend_table(project, table)?
+    let _ = sql"UPDATE api_tables SET policy=$policy WHERE project=$project AND id=$table".exec()?
+    if entry.policy != policy { backend_reset_changes(project, table)? }
+    audit(project, "Changed ${entry.name} from ${entry.policy} to $policy", table)?
+}
+
+priv fn backend_rows(project: i64, table: i64) -> Vec<BackendRow> needs { sql.Db } fails { sql.Error } {
+    let _ = backend_table(project, table)?
+    sql"SELECT id,owner,title,body,version FROM api_rows
+        WHERE project=$project AND collection=$table ORDER BY id DESC LIMIT 100".query_as<BackendRow>()?
+}
+
+priv fn backend_insert(project: i64, table: BackendTable, owner: i64, title: str, body: str) -> i64
+    needs { sql.Db } fails { sql.Error } {
+    backend_validate(table.kind, title, body)?
+    if sql"SELECT count(*) FROM api_rows WHERE project=$project AND collection=${table.id}".scalar<i64>()? >= 100 {
+        fail .Constraint
+    }
+    let id = sql"INSERT INTO api_rows(project,collection,owner,title,body,version)
+        VALUES ($project,${table.id},$owner,$title,$body,1) RETURNING id".returning_one<BackendId>()?.id
+    backend_emit(project, table.id, owner, id, 1, false)?
+    id
+}
+
+priv fn backend_change(scope: sql.Query, id: i64, version: i64, kind: str, title: str, body: str, remove: bool)
+    needs { sql.Db } fails { sql.Error } {
+    if id < 1 || version < 1 { fail .Usage }
+    let stored = sql"SELECT project,collection,owner,version FROM api_rows $scope AND id=$id".query_one<BackendChangedRow>()?
+    if stored.version != version { fail .Transaction }
+    if remove {
+        if sql"DELETE FROM api_rows $scope AND id=$id AND version=$version".exec()? != 1 { fail .Transaction }
+    } else {
+        backend_validate(kind, title, body)?
+        if sql"UPDATE api_rows SET title=$title,body=$body,version=version+1
+            $scope AND id=$id AND version=$version".exec()? != 1 { fail .Transaction }
+    }
+    backend_emit(stored.project, stored.collection, stored.owner, id, version + 1, remove)?
+}
+
+// Studio identities and app users never share an authorization path. Checked
+// writes use the same version lock so an editor cannot silently clobber an app.
+priv fn backend_save(project: i64, table: i64, id: i64, version: i64, title: str, body: str) -> i64
+    needs { sql.Db } fails { sql.Error } {
+    let entry = backend_table(project, table)?
+    if id == 0 && version == 0 {
+        let created = backend_insert(project, entry, 0, title, body)?
+        audit(project, "Inserted row $created in ${entry.name}", 1)?
+        return created
+    }
+    let scope = sql"WHERE project=$project AND collection=$table"
+    backend_change(scope, id, version, entry.kind, title, body, false)?
+    audit(project, "Edited row $id in ${entry.name}", version + 1)?
+    id
+}
+
+priv fn backend_delete(project: i64, table: i64, id: i64, version: i64)
+    needs { sql.Db } fails { sql.Error } {
+    let entry = backend_table(project, table)?
+    let scope = sql"WHERE project=$project AND collection=$table"
+    backend_change(scope, id, version, entry.kind, "", "", true)?
+    audit(project, "Deleted row $id in ${entry.name}", version)?
+}

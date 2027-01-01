@@ -1,0 +1,148 @@
+namespace hc_studio
+
+// Drive the same named routes as a browser. Only the owner sends the cookie
+// and form proof. API clients use independent credentials and permissions.
+priv fn product_text(reply: http.Response) -> str {
+    std.bytes.to_str(reply.body.as_bytes()) ?? ""
+}
+
+priv fn product_post(path: str, header: str, fields: str, status: u16 = 303)
+    needs { http.App, std.r#test.Asserts } {
+    vamp_web.assert_status("POST", path, status, http.call(.Post, path, header, fields).status)
+}
+
+priv fn product_value(reply: http.Response, key: str) -> str fails { sql.Error } {
+    let data = std.json.decode<std.json.Value>(product_text(reply)) ?? fail sql.Error.Decode
+    let field = data.get(key) ?? fail sql.Error.Decode
+    field.as_str() ?? fail sql.Error.Decode
+}
+
+priv fn product_app_access(app: str, owner: str, proof: str) needs { http.App, std.r#test.Asserts } fails { sql.Error } {
+    let api = "/api/v1/2"
+    let json = "$app\r\nContent-Type: application/json"
+    let start = http.call(.Post, "$api/auth/start", json, "{\"email\":\"user@garden.test\"}")
+    assert start.status == 202
+    let ticket = std.json.encode(product_value(start, "ticket")?)
+    product_post("/backends/2/approve/1", owner, proof)
+    let exchange = http.call(.Post, "$api/auth/exchange", json, "{\"ticket\":$ticket}")
+    assert exchange.status == 200
+    let auth = "$json\r\nAuthorization: Bearer ${product_value(exchange, "token")?}"
+    let data = "{\"name\":\"station.txt\",\"content\":\"c2t5\"}"
+    product_post("$api/files", "$auth\r\nIdempotency-Key: station", data, 201)
+    product_post("$api/files", "$auth\r\nIdempotency-Key: station", data, 200)
+    assert http.call(.Get, "$api/files", app).status == 404
+    assert product_text(http.call(.Get, "$api/files", auth)).count("station.txt") == 1
+    product_post("/backends/2/signout/1", owner, proof)
+    assert http.call(.Get, "$api/files", auth).status == 404
+}
+
+priv fn backend_product(session: BackendLaunch, first: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.r#test.Asserts }
+    fails { sql.Error } {
+    backend_prepare(session.port)?
+    let host = "Host: ${session.host}"
+    let form = "$host\r\nOrigin: http://${session.host}\r\nContent-Type: application/x-www-form-urlencoded"
+    let app = "$host\r\nOrigin: http://localhost:4711\r\nX-Client-Id: 1"
+    provide { BackendTokens, BackendClock, vamp_web.Sessions.Memory(backend_policy()), BackendBrowser(session) } {
+        let login = http.call(.Post, "/auth", form, "key=${session.key}")
+        let cookie = (login.header("Set-Cookie") ?? fail sql.Error.Decode).split(";")[0].clone()
+        let owner = "$form\r\nCookie: $cookie"
+        let page = product_text(http.call(.Get, "/backends/2/clients", owner))
+        let token = (page.split_once("name=\"token\" value=\"") ?? fail sql.Error.Decode).after.split("\"")[0].clone()
+        assert !token.is_empty() && token != session.key && !page.contains(session.key)
+        let root = "/backends/2"
+        let prefix = "token=$token"
+        let home = product_text(http.call(.Get, root, owner))
+        assert home.contains("Hemocortex Studio") && home.contains("Schema") && home.contains("/assets/database.css")
+        assert http.call(.Get, "/assets/database.css", host).status == 200
+        for section in ["articles", "forms", "inbox", "covers", "schedules", "export/feed", "export/project", "export/inbox", "staging/1"] {
+            assert !home.contains("$root/$section")
+            vamp_web.assert_status("GET", "$root/$section", 404, http.call(.Get, "$root/$section", owner).status)
+        }
+        for path in ["/forms/1", "/forms/1/1", "/covers/2/1", "/assets/cms.css", "/assets/forms.css",
+                     "/assets/inbox.css", "/assets/nightfall.svg", "/api/v1/2/articles", "/api/v1/2/articles/fixture"] {
+            vamp_web.assert_status("GET", path, 404, http.call(.Get, path, app).status)
+        }
+        product_post("$root/articles/new", owner, prefix, 404)
+        product_post("$root/forms/new", owner, prefix, 404)
+        product_post("/forms/1", form, "", 404)
+        if first {
+            product_post("$root/clients", owner, "$prefix&name=Beacon&origin=http%3A%2F%2Flocalhost%3A4711")
+            assert product_text(http.call(.Get, "$root/explore/1", owner)).contains("No public tables")
+            product_post("$root/tables/new", owner, "$prefix&name=weather&kind=number&policy=public")
+            product_post("$root/columns/1", owner, "$prefix&name=clear&kind=boolean")
+            product_post("$root/columns/1", owner, "$prefix&name=internal&kind=text")
+            product_post("$root/exposure/1", owner, "$prefix&id=1&policy=public&access=api")
+            let cells = "field_1_1=true&field_2_0=Restricted"
+            product_post("$root/rows/1", owner, "$prefix&id=0&version=0&title=Hill&body=20&field_1_1=yes&field_2_0=", 422)
+            product_post("$root/rows/1", owner, "$prefix&id=0&version=0&title=Hill&body=20&$cells")
+            let editor = product_text(http.call(.Get, "$root/tables/1?row=1", owner))
+            let guard = (editor.split_once("name=\"guard\" value=\"") ?? fail sql.Error.Decode).after.split("\"")[0].clone()
+            let update = "$prefix&id=1&version=1&guard=$guard&title=Hill"
+            product_post("$root/rows/1", owner, "$update&body=21&$cells")
+            product_post("$root/rows/1", owner, "$update&body=22&$cells", 409)
+            let schema = product_text(http.call(.Get, "$root/schema", owner))
+            let request = (schema.split_once("name=\"request\" value=\"") ?? fail sql.Error.Decode).after.split("\"")[0].clone()
+            for _ in 0..2 { product_post("$root/staging", owner, "$prefix&request=$request") }
+            product_post("$root/requests", owner, "$prefix&window=0&operation=start")
+            product_app_access(app, owner, prefix)?
+            product_post("$root/requests", owner, "$prefix&window=1&operation=stop")
+        }
+        let log = product_text(http.call(.Get, "$root/requests", owner))
+        assert log.contains("Authentication") && log.contains("Upload file") && log.contains("Stopped")
+        assert !log.contains("user@garden.test") && !log.contains("station.txt")
+        for section in ["files", "users", "functions", "usage"] {
+            vamp_web.assert_status("GET", "$root/$section", 200, http.call(.Get, "$root/$section", owner).status)
+        }
+        let clients = product_text(http.call(.Get, "$root/clients", owner))
+        assert clients.contains("GET /api/v1/2/tables/weather") && clients.contains("/backends/2/explore/1")
+        assert !clients.contains("articles")
+        let result = product_text(http.call(.Get, "/api/v1/2/tables/weather", app))
+        assert result.contains("\"body\":21") && result.contains("Hill") && result.contains("\"clear\":true")
+        assert !result.contains("Restricted") && !result.contains("internal")
+        let schema = product_text(http.call(.Get, "/api/v1/2/openapi.json", host))
+        assert schema.contains("/tables/weather") && schema.contains("\"clear\":")
+        assert !schema.contains("\"internal\":") && !schema.contains("/articles")
+        assert http.call(.Get, "/api/v1/2/changes/weather", app).status == 200
+        let explorer = product_text(http.call(.Get, "$root/explore/1?table=weather&send=1", owner))
+        assert explorer.contains("HTTP 200") && explorer.contains("Hill") && !explorer.contains("Restricted")
+        let export = http.call(.Get, "$root/export/database", owner)
+        assert export.status == 200 && export.header("Content-Disposition") is .Some(_)
+        let snapshot = product_text(export)
+        assert snapshot.contains("weather") && snapshot.contains("Restricted") && snapshot.contains("station.txt")
+        assert !snapshot.contains("articles") && !snapshot.contains("inbox") && !snapshot.contains("user@garden.test")
+        assert http.call(.Get, "$root/export/database", app).status == 403
+        assert http.call(.Get, "$root/export/database", "$host\r\nX-Client-Id: 1").status == 303
+        let staging = product_text(http.call(.Get, "/backends/3/tables/2", owner))
+        assert staging.contains("weather") && staging.contains("closed") && !staging.contains("Hill")
+        assert http.call(.Get, "/backends/4", owner).status == 404
+        assert http.call(.Get, "/api/v1/3/tables/weather", "$host\r\nX-Client-Id: 1").status == 404
+        assert http.call(.Get, "/api/v1/2/tables/weather", "$host\r\nCookie: $cookie").status == 404
+        assert http.call(.Post, "/api/v1/query", owner, "{}").status == 404
+    }
+}
+
+test "Hemocortex Studio persists typed rows and private staging through restart, with database-only routes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("garden.hcx")?
+        for first in [true, false] {
+            let ports = std.sync.Channel.new<u16>(1)
+            defer ports.release()
+            let stop = std.sync.Atomic.new<bool>(false)
+            scope {
+                let owner = fork { run_owner(path, ports, stop) }
+                let result: Result<(), sql.Error> = match ports.recv_timeout(5_000_000_000) {
+                    .Ok(port) => try backend_product(.{ host: "127.0.0.1:43183", key: std.text.repeat("b", 64),
+                        project: "Garden", cookie: "hc_studio_43183", port, pid: std.sys.Process.pid() }, first),
+                    .Err(_) => .Err(sql.Error.Timeout),
+                }
+                stop.store(true, .SeqCst)
+                assert std.tasks.Task.join_ok(move owner).is_empty()
+                result?
+            }
+        }
+    }
+}

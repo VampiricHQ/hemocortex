@@ -1,0 +1,233 @@
+namespace studio
+
+@derive(std.Json)
+priv struct RowBatchPick { id: i64, version: i64, guard: str }
+
+@derive(std.Json)
+priv struct RowBatchAction { operation: str, column: str, value: str }
+
+@derive(std.Json)
+priv struct RowBatchEdit {
+    operation: str
+    column: str
+    value: str
+    picks: Vec<RowBatchPick>
+    // Omit this key on uniform edits to keep their original receipt bytes.
+    @std.Json(omit_empty) actions: Vec<RowBatchAction> = []
+}
+
+priv struct RowBatchEntry {
+    row: BackendRow
+    before: Option<str>
+    after: Option<str>
+    changed: bool
+    stale: bool
+    label: str = ""
+}
+
+priv struct RowBatchReview {
+    edit: RowBatchEdit
+    entries: Vec<RowBatchEntry>
+    label: str
+    fingerprint: str
+    changed: i64
+    stale: bool
+}
+
+priv struct RowBatchInput {
+    edit: RowBatchEdit
+    compose: bool = false
+    approval: str = ""
+    confirm: str = ""
+}
+
+priv fn row_batch_action(key: str, raw: str, encoded: bool) -> RowBatchAction fails { sql.Error } {
+    let field = key.split_once(":") ?? fail sql.Error.Usage
+    let value = if encoded {
+        if raw.len() > 5464 { fail .Usage }
+        let bytes = std.enc.base64_decode_vec(raw, .Standard) ?? fail sql.Error.Usage
+        if std.enc.base64_str(bytes, .Standard) != raw { fail .Usage }
+        std.bytes.to_str(bytes) ?? fail sql.Error.Usage
+    } else {
+        let text = raw.replace("\r\n", "\n")
+        if field.after == "title" { text.trim().clone() } else { text }
+    }
+    if value.len() > 4096 || value.contains("\0") { fail .Usage }
+    RowBatchAction { operation: field.before.clone(), column: field.after.clone(), value }
+}
+
+// Use row IDs to pair controls, even if the browser interleaves them. The
+// sequence of row guards determines the review and receipt order.
+priv fn row_batch_input(req: http.Request) -> RowBatchInput fails { sql.Error } {
+    let pairs = editor_pairs(req)?
+    if pairs.len() > 32 { fail .Usage }
+    let keys: Vec<str> = []
+    let picks: Vec<RowBatchPick> = []
+    let apply = false
+    let compose = ""
+    let individual = false
+    for pair in pairs {
+        if pair.0 == "approval" { apply = true }
+        if pair.0 == "compose" { compose = pair.1.clone() }
+        if pair.0.starts_with("action_") { individual = true }
+        let raw = pair.0.strip_prefix("row_") ?? continue
+        let id = vamp_web.positive_id(raw) ?? fail sql.Error.Usage
+        let stamp = pair.1.split_once(".") ?? fail sql.Error.Usage
+        let version = vamp_web.positive_id(stamp.before) ?? fail sql.Error.Usage
+        if keys.contains(pair.0) || raw != "$id" || stamp.before != "$version" || stamp.after.len() != 64 {
+            fail .Usage
+        }
+        keys.push(pair.0.clone())
+        picks.push(RowBatchPick { id, version, guard: stamp.after.clone() })
+    }
+    let count = picks.len()
+    if count > 10 || (apply && !compose.is_empty()) { fail .Usage }
+    if !compose.is_empty() && compose != (if individual { "revise" } else { "start" }) { fail .Usage }
+    let encoded = apply || compose == "revise"
+    if individual {
+        for pick in picks {
+            keys.push("action_${pick.id}")
+            keys.push(if encoded { "payload_${pick.id}" } else { "value_${pick.id}" })
+        }
+    } else {
+        keys.push("action")
+        keys.push(if apply { "payload" } else { "value" })
+    }
+    if apply { keys.push("approval"); keys.push("confirm") }
+    if !compose.is_empty() { keys.push("compose") }
+    let form = vamp_web.checked_fields(pairs, keys) ?? fail sql.Error.Usage
+    let edit = RowBatchEdit { operation: "mixed", column: "", value: "", picks }
+    if compose == "start" {
+        for _ in edit.picks { edit.actions.push(.{ operation: "skip", column: "row", value: "" }) }
+    } else if individual {
+        for i in 0..count {
+            let base = count + 2 * i
+            let action = row_batch_action(form[base], form[base + 1], encoded)?
+            if action.operation == "skip" && (encoded || action.column != "row") { fail .Usage }
+            edit.actions.push(action)
+        }
+    } else {
+        let action = row_batch_action(form[count], form[count + 1], encoded)?
+        if action.operation == "mixed" || action.operation == "skip" { fail .Usage }
+        edit.operation = action.operation
+        edit.column = action.column
+        edit.value = action.value
+    }
+    if !apply { return RowBatchInput { edit, compose: !compose.is_empty() } }
+    let end = form.len()
+    if form[end - 2].len() != 64 { fail .Usage }
+    RowBatchInput { edit, approval: form[end - 2].clone(), confirm: form[end - 1].clone() }
+}
+
+priv fn row_batch_start(project: Project, target: ImportTarget, query: CmsQuery, token: str, issue: str = "", status: u16 = 200)
+    -> http.Response needs { sql.Db } fails { sql.Error } {
+    let scope = sql"WHERE project=${target.project} AND collection=${target.table.id}"
+    let records = cms_records(scope, query)?
+    cms_table_screen(project, target, row_batch_picker(target, records, token, issue), status)?
+}
+
+// Reload labels and ownership under the original guards. Keep the submitted
+// versions so opening the form never acknowledges another writer's changes.
+priv fn row_batch_compose(project: Project, target: ImportTarget, edit: RowBatchEdit, token: str, issue: str = "")
+    -> http.Response needs { sql.Db } fails { sql.Error } {
+    let records: Vec<BackendRow> = []
+    for pick in edit.picks {
+        match try row_batch_record(target, pick) {
+            .Ok(row) => records.push(row.clone()),
+            .Err(.Transaction) => return row_batch_reset(project, target, token)?,
+            .Err(error) => fail error,
+        }
+    }
+    let panel = row_batch_composer(target, edit, records, token, issue)
+    cms_table_screen(project, target, panel, if issue.is_empty() { 200 } else { 422 })?
+}
+
+priv fn row_batch_reset(project: Project, target: ImportTarget, token: str)
+    -> http.Response needs { sql.Db } fails { sql.Error } {
+    let issue = "The table or its access changed. Select rows again to review the current values."
+    row_batch_start(project, target, CmsQuery {}, token, issue, 409)?
+}
+
+priv fn row_batch_issue(target: ImportTarget, edit: RowBatchEdit) -> str {
+    for i in 0..edit.picks.len() {
+        let step = row_batch_step(edit, i)
+        if (try row_batch_column(target, step)) is .Ok(_) { continue }
+        let row = edit.picks[i].id
+        if step.operation == "clear" || step.operation == "delete" {
+            return "Check row #$row. Leave the value blank when clearing a column or deleting a row."
+        }
+        if step.column == "title" { return "Check row #$row. Use a title on one line, between 1 and 160 bytes." }
+        return "Check row #$row. Enter a nonblank value matching the column type. Bodies allow 4,096 bytes and optional text allows 512."
+    }
+    "Check the selected rows and actions."
+}
+
+priv fn row_batch_request(req: http.Request, project: Project, table: i64, token: str)
+    -> http.Response needs { sql.Db } fails { sql.Error } {
+    let target = import_target(project.id, table, project.actor)?
+    if req.head.method == .Get { return row_batch_start(project, target, cms_query(req, false)?, token)? }
+    if req.head.method != .Post { fail .NotFound }
+    if !req.query().is_empty() { fail .Usage }
+    let input = row_batch_input(req)?
+    if input.edit.picks.is_empty() {
+        return row_batch_start(project, target, CmsQuery {}, token, "Select at least one row to review.", 422)?
+    }
+    if input.compose { return row_batch_compose(project, target, input.edit, token)? }
+    let destination = "/backends/${project.id}/tables/$table"
+    let apply = !input.approval.is_empty()
+    let edit = input.edit.clone()
+    if edit.operation == "mixed" && !apply {
+        // Skipped rows do not participate in version checks or approval.
+        edit.picks = []
+        edit.actions = []
+        for i in 0..input.edit.picks.len() {
+            let pick = input.edit.picks[i]
+            let action = input.edit.actions[i]
+            if action.operation == "skip" {
+                if !action.value.is_empty() {
+                    let issue = "Leave the value blank to skip row #${pick.id}."
+                    return row_batch_compose(project, target, input.edit, token, issue)?
+                }
+                continue
+            }
+            edit.picks.push(pick.clone())
+            edit.actions.push(action.clone())
+        }
+        if edit.picks.is_empty() {
+            return row_batch_compose(project, target, input.edit, token, "Choose a change for at least one row.")?
+        }
+    }
+    let deletes = row_batch_deletes(edit)
+    let phrase = if deletes > 0 { "DELETE $deletes" } else { "apply" }
+    // A committed deletion has no remaining rows to review. Look up the
+    // receipt under the current owner and table contract before reading them.
+    if apply && input.confirm == phrase && row_batch_replayed(target, edit, input.approval)? {
+        return go(destination)
+    }
+    let review = match try row_batch_review(target, edit) {
+        .Ok(plan) => plan,
+        .Err(.Transaction) => return row_batch_reset(project, target, token)?,
+        .Err(.Usage) => {
+            if edit.operation == "mixed" {
+                return row_batch_compose(project, target, input.edit, token, row_batch_issue(target, edit))?
+            }
+            return cms_table_screen(project, target, row_batch_correction(target, edit, token), 422)?
+        },
+        .Err(error) => fail error,
+    }
+    if review.stale {
+        return cms_table_screen(project, target, row_batch_panel(target, review, token), 409)?
+    }
+    if !apply { return cms_table_screen(project, target, row_batch_panel(target, review, token))? }
+    if review.fingerprint != input.approval {
+        return row_batch_start(project, target, CmsQuery {}, token, "The selection changed. Start a new review.", 409)?
+    }
+    if input.confirm != phrase {
+        let issue = "Enter the exact confirmation to apply this change."
+        return cms_table_screen(project, target, row_batch_panel(target, review, token, issue), 422)?
+    }
+    // Propagate errors so the host's immediate transaction rolls back the
+    // entire batch including cells, change events and the receipt.
+    row_batch_write(target, edit, input.approval)?
+    go(destination)
+}

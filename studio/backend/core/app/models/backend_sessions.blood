@@ -1,0 +1,186 @@
+namespace studio
+
+@derive(sql.Row)
+priv struct BackendClient { id: i64, name: str, origin: str }
+
+@derive(sql.Row)
+priv struct BackendUser { id: i64, email: str }
+
+@derive(sql.Row)
+priv struct BackendRequest { id: i64, email: str, client: i64, approved: i64, recovery_user: i64 }
+
+@derive(std.Json)
+priv struct BackendTicket { id: i64, ticket: str, expires: i64 }
+
+@derive(std.Json)
+priv struct BackendSession { user: i64, token: str, expires: i64 }
+
+priv fn backend_clients(project: i64) -> Vec<BackendClient> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id,name,origin FROM api_clients WHERE project=$project ORDER BY id".query_as<BackendClient>()?
+}
+
+priv fn backend_register(project: i64, name: str, origin: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    if name.trim().is_empty() || name.len() > 64 || !backend_origin(origin) { fail .Usage }
+    if backend_clients(project)?.len() >= 16 { fail .Constraint }
+    let id = sql"INSERT INTO api_clients(project,name,origin) VALUES ($project,$name,$origin)
+        RETURNING id".returning_one<BackendId>()?.id
+    audit(project, "Registered app client", id)?
+    id
+}
+
+priv fn backend_revoke(project: i64, client: i64) needs { sql.Db } fails { sql.Error } {
+    if sql"DELETE FROM api_clients WHERE project=$project AND id=$client".exec()? != 1 { fail .NotFound }
+    let _ = sql"DELETE FROM api_sessions WHERE project=$project AND client=$client".exec()?
+    let _ = sql"DELETE FROM api_requests WHERE project=$project AND client=$client".exec()?
+    audit(project, "Revoked app client", client)?
+}
+
+priv fn backend_users(project: i64) -> Vec<BackendUser> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id,email FROM api_users WHERE project=$project ORDER BY id".query_as<BackendUser>()?
+}
+
+priv fn backend_requests(project: i64, now: i64) -> Vec<BackendRequest> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id,email,client,approved,recovery_user FROM api_requests
+        WHERE project=$project AND expires > $now AND recovery_user>=0 ORDER BY id DESC".query_as<BackendRequest>()?
+}
+
+priv fn backend_approve(project: i64, id: i64, now: i64, recovery: bool = false) needs { sql.Db } fails { sql.Error } {
+    let purpose = if recovery { sql"AND recovery_user>0" } else { sql"AND recovery_user=0" }
+    if sql"UPDATE api_requests SET approved=1
+        WHERE project=$project AND id=$id AND approved=0 AND expires > $now $purpose".exec()? != 1 {
+        fail .NotFound
+    }
+    audit(project, if recovery { "Approved app recovery request" } else { "Approved app sign-in request" }, id)?
+}
+
+priv fn backend_end_sessions(project: i64, id: i64) needs { sql.Db } fails { sql.Error } {
+    let email = sql"SELECT email FROM api_users WHERE project=$project AND id=$id".scalar<str>()?
+    let _ = sql"DELETE FROM api_sessions WHERE project=$project AND owner=$id".exec()?
+    let _ = sql"DELETE FROM api_requests WHERE project=$project AND email=$email".exec()?
+}
+
+priv fn backend_signout(project: i64, id: i64) needs { sql.Db } fails { sql.Error } {
+    backend_end_sessions(project, id)?
+    audit(project, "Revoked all sessions for app user", id)?
+}
+
+// One dashboard write transaction covers confirmation, scope and cleanup.
+// An app identity never authorizes changes to a dashboard account.
+priv fn backend_delete_user(project: i64, id: i64, actor: i64, confirm: str)
+    needs { sql.Db } fails { sql.Error } {
+    let _ = owned_project(project, "backend", actor)?
+    if id <= 0 || confirm != "DELETE $id" { fail .Usage }
+    backend_end_sessions(project, id)?
+    let public_tables = sql"SELECT DISTINCT t.id FROM api_tables t JOIN api_rows r
+        ON t.project=r.project AND t.id=r.collection
+        WHERE t.project=$project AND t.policy='public' AND r.owner=$id".query_as<BackendId>()?
+    for table in public_tables { backend_reset_changes(project, table.id)? }
+    let _ = sql"DELETE FROM api_changes WHERE project=$project AND audience=$id".exec()?
+    let _ = sql"DELETE FROM api_receipts WHERE project=$project AND owner=$id".exec()?
+    let _ = sql"DELETE FROM api_files WHERE project=$project AND owner=$id".exec()?
+    // api_cells cascades with each removed row, including hidden fields.
+    let _ = sql"DELETE FROM api_rows WHERE project=$project AND owner=$id".exec()?
+    if sql"DELETE FROM api_users WHERE project=$project AND id=$id".exec()? != 1 { fail .Transaction }
+    audit(project, "Deleted app user", id, actor)?
+}
+
+priv fn backend_digest(input: str) -> str {
+    std.enc.hex_str(std.hash.blake3(input))
+}
+
+priv fn backend_secret() -> str needs { std.sys.Random } fails { sql.Error } {
+    let bytes = std.sys.Random.bytes(32) ?? fail sql.Error.Internal
+    std.enc.hex_str(bytes)
+}
+
+// Local substitute for email delivery. The owner approves a matching request
+// number in Studio. Only the requesting client can redeem its one-time ticket.
+priv fn backend_start(project: i64, client: i64, address: str, now: i64, recovery: bool = false) -> BackendTicket
+    needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let email = address.trim().lower()
+    let pieces = email.split("@")
+    if email.len() > 120 || pieces.len() != 2 || pieces[0].is_empty() ||
+        !pieces[1].ends_with(".test") || pieces[1].len() < 6 { fail .Usage }
+    for i in 0..email.len() {
+        let c = email.byte(i)
+        if (c < 'a' || c > 'z') && (c < '0' || c > '9') &&
+           c != '@' && c != '.' && c != '-' && c != '_' && c != '+' { fail .Usage }
+    }
+    let _ = sql"DELETE FROM api_requests WHERE project=$project AND expires <= $now".exec()?
+    if sql"SELECT count(*) FROM api_requests WHERE project=$project".scalar<i64>()? >= 32 { fail .Constraint }
+    let ticket = backend_secret()?
+    let digest = backend_digest(ticket)
+    let expires = now + 600
+    // Recovery binds the current account ID. Unknown addresses get the same
+    // response, but their requests cannot be approved even after later signup.
+    let user = if recovery {
+        sql"SELECT id FROM api_users WHERE project=$project AND email=$email".scalar_opt<i64>()? ?? -1i64
+    } else { 0i64 }
+    let id = sql"INSERT INTO api_requests(project,client,email,digest,approved,expires,recovery_user)
+        VALUES ($project,$client,$email,$digest,0,$expires,$user) RETURNING id".returning_one<BackendId>()?.id
+    BackendTicket { id, ticket, expires }
+}
+
+priv fn backend_session(project: i64, client: i64, user: i64, now: i64, limit: i64 = 0) -> BackendSession
+    needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let deadline = if limit == 0 { now + 86_400 } else { limit }
+    if deadline <= now { fail .NotFound }
+    let _ = sql"DELETE FROM api_sessions WHERE project=$project AND expires <= $now".exec()?
+    if sql"SELECT count(*) FROM api_sessions WHERE project=$project".scalar<i64>()? >= 128 { fail .Constraint }
+    let token = backend_secret()?
+    let digest = backend_digest(token)
+    let expires = if now + 3600 < deadline { now + 3600 } else { deadline }
+    let _ = sql"INSERT INTO api_sessions(digest,project,client,owner,expires,deadline)
+        VALUES ($digest,$project,$client,$user,$expires,$deadline)".exec()?
+    BackendSession { user, token, expires }
+}
+
+priv fn backend_exchange(project: i64, client: i64, ticket: str, now: i64) -> BackendSession
+    needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let digest = backend_digest(ticket)
+    let request = sql"SELECT id,email,client,approved,recovery_user FROM api_requests WHERE project=$project AND client=$client
+        AND digest=$digest AND approved=1 AND expires > $now AND recovery_user>=0".query_one<BackendRequest>()?
+    let email = request.email
+    if request.recovery_user > 0 {
+        let user = sql"SELECT id FROM api_users WHERE project=$project AND email=$email AND id=${request.recovery_user}".scalar<i64>()?
+        // The API transaction covers all pending requests, every old client
+        // session, the replacement and the audit. Failure restores them all.
+        backend_end_sessions(project, user)?
+        let replacement = backend_session(project, client, user, now)?
+        audit(project, "Replaced app sessions after recovery", user)?
+        return replacement
+    }
+    if sql"DELETE FROM api_requests WHERE project=$project AND client=$client AND digest=$digest".exec()? != 1 { fail .NotFound }
+    let users = sql"SELECT id,email FROM api_users WHERE project=$project AND email=$email".query_as<BackendUser>()?
+    if !users.is_empty() { return backend_session(project, client, users[0].id, now)? }
+    if sql"SELECT count(*) FROM api_users WHERE project=$project".scalar<i64>()? >= 64 { fail .Constraint }
+    let user = sql"INSERT INTO api_users(project,email) VALUES ($project,$email) RETURNING id".returning_one<BackendId>()?.id
+    backend_session(project, client, user, now)?
+}
+
+// Consume exactly one live token in the API write transaction. A refresh
+// inherits the original deadline. Logout stops after the deletion.
+priv fn backend_consume_session(actor: BackendActor, token: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let digest = backend_digest(token)
+    let scope = sql"WHERE digest=$digest AND project=${actor.project} AND client=${actor.client}
+        AND owner=${actor.owner} AND expires>${actor.now} AND deadline>${actor.now}"
+    let deadline = sql"SELECT deadline FROM api_sessions $scope".scalar<i64>()?
+    if sql"DELETE FROM api_sessions $scope".exec()? != 1 { fail .NotFound }
+    deadline
+}
+
+@derive(sql.Row, Copy)
+priv struct SessionGrant { owner: i64, expires: i64 }
+
+// Issuance caps expires at the rotation deadline. Legacy journals used
+// expires alone and migration 11 preserves that value as their deadline.
+priv fn session_grant(project: i64, client: i64, digest: str, now: i64) -> SessionGrant
+    needs { sql.Db } fails { sql.Error } {
+    sql"SELECT owner, expires FROM api_sessions WHERE digest=$digest AND project=$project
+        AND client=$client AND expires > $now".query_one<SessionGrant>()?
+}
+
+priv fn backend_owner(project: i64, client: i64, token: str, now: i64) -> i64
+    needs { sql.Db } fails { sql.Error } {
+    session_grant(project, client, backend_digest(token), now)?.owner
+}

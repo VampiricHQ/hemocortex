@@ -1,0 +1,209 @@
+namespace studio
+
+// Values are always title, body, then optional columns in schema order.
+// The scope binds that order to one table, schema, policy and ownership period.
+@derive(std.Json)
+priv struct SheetLine { mode: str, pick: RowBatchPick, values: Vec<str> }
+
+@derive(std.Json)
+priv struct SheetEdit { scope: str, nonce: str, lines: Vec<SheetLine> }
+
+priv struct SheetEntry { owner: i64, before: Vec<str>, changed: bool, stale: bool }
+
+priv struct SheetReview {
+    edit: SheetEdit
+    entries: Vec<SheetEntry>
+    fingerprint: str
+    changed: i64
+    stale: bool
+}
+
+// Keep values out of form metadata. Standard base64 carries line breaks,
+// delimiters and non-ASCII text through review without HTML normalization.
+priv fn sheet_headers(edit: SheetEdit) -> str {
+    let headers = edit.clone()
+    for i in 0..headers.lines.len() { headers.lines[i].values = [] }
+    std.enc.base64_str(std.json.encode(headers), .Standard)
+}
+
+priv fn sheet_payload(edit: SheetEdit) -> str {
+    let output = sheet_headers(edit)
+    for line in edit.lines {
+        for value in line.values {
+            output.push(".")
+            output.push(std.enc.base64_str(value, .Standard))
+        }
+    }
+    output
+}
+
+priv fn sheet_decode(value: str) -> str fails { sql.Error } {
+    if value.is_empty() { return "" }
+    let raw = std.enc.base64_decode_vec(value, .Standard) ?? fail sql.Error.Usage
+    if std.enc.base64_str(raw, .Standard) != value { fail .Usage }
+    std.bytes.to_str(raw) ?? fail sql.Error.Usage
+}
+
+priv fn sheet_draft(target: ImportTarget, draft: str, full: bool) -> SheetEdit fails { sql.Error } {
+    if draft.is_empty() || draft.len() > 25000 { fail .Usage }
+    let parts = draft.split(".")
+    if parts[0].len() > 2048 { fail .Usage }
+    let edit = std.json.decode<SheetEdit>(sheet_decode(parts[0])?) ?? fail sql.Error.Usage
+    if edit.lines.is_empty() || edit.lines.len() > 5 || sheet_headers(edit) != parts[0] { fail .Usage }
+    if edit.scope != sheet_scope(target) { fail .Transaction }
+    let width = target.columns.len() + 2
+    let size = if full { 1 + width * edit.lines.len() } else { 1 }
+    if parts.len() != size { fail .Usage }
+    if full {
+        for i in 0..edit.lines.len() {
+            for j in 0..width {
+                edit.lines[i].values.push(sheet_decode(parts[1 + i * width + j])?)
+            }
+        }
+    }
+    edit
+}
+
+priv fn sheet_selection(pairs: [(str, str)]) -> SheetEdit needs { std.sys.Random } fails { sql.Error } {
+    let names: Vec<str> = ["intent", "scope", "inserts"]
+    let lines: Vec<SheetLine> = []
+    for pair in pairs {
+        if pair.0 == "intent" || pair.0 == "scope" || pair.0 == "inserts" { continue }
+        let key = pair.0.split_once("_") ?? fail sql.Error.Usage
+        if key.before != "edit" && key.before != "copy" { fail .Usage }
+        let id = vamp_web.positive_id(key.after) ?? fail sql.Error.Usage
+        let stamp = pair.1.split_once(".") ?? fail sql.Error.Usage
+        let version = vamp_web.positive_id(stamp.before) ?? fail sql.Error.Usage
+        if key.after != "$id" || stamp.before != "$version" || stamp.after.len() != 64 { fail .Usage }
+        for line in lines { if line.pick.id == id { fail .Usage } }
+        names.push(pair.0.clone())
+        let pick = RowBatchPick { id, version, guard: stamp.after.clone() }
+        lines.push(.{ mode: key.before.clone(), pick, values: [] })
+    }
+    let form = vamp_web.checked_fields(pairs, names) ?? fail sql.Error.Usage
+    let count = cms_zero_or_id(form[2])?
+    if count > 5 || form[2] != "$count" { fail .Usage }
+    for _ in 0..count.to_u64() {
+        lines.push(.{ mode: "new", pick: .{ id: 0, version: 0, guard: "" }, values: [] })
+    }
+    SheetEdit { scope: form[1].clone(), nonce: backend_secret()?, lines }
+}
+
+priv fn sheet_cells(target: ImportTarget, draft: str, pairs: [(str, str)]) -> SheetEdit fails { sql.Error } {
+    let edit = sheet_draft(target, draft, false)?
+    let names: Vec<str> = ["intent", "draft"]
+    let width = target.columns.len() + 2
+    for i in 0..edit.lines.len() {
+        for j in 0..width { names.push("value_${i}_$j") }
+    }
+    let fields = vamp_web.checked_fields(pairs, names) ?? fail sql.Error.Usage
+    for i in 0..edit.lines.len() {
+        for j in 0..width {
+            let value = fields[2 + i * width + j].replace("\r\n", "\n")
+            if value.contains("\0") { fail .Usage }
+            edit.lines[i].values.push(value)
+        }
+    }
+    edit
+}
+
+priv fn sheet_start(project: Project, target: ImportTarget, query: CmsQuery, token: str, issue: str = "", status: u16 = 200)
+    -> http.Response needs { sql.Db } fails { sql.Error } {
+    let scope = sql"WHERE project=${target.project} AND collection=${target.table.id}"
+    let records = cms_records(scope, query)?
+    cms_table_screen(project, target, sheet_picker(target, records, token, issue), status)?
+}
+
+// Only offer the current value from a freshly checked source. The browser
+// submits a choice, never the replacement data. A second race returns a
+// new comparison before any choice can be used.
+priv fn sheet_revise(plan: SheetReview, pairs: [(str, str)]) -> SheetEdit fails { sql.Error } {
+    let edit = plan.edit.clone()
+    let names: Vec<str> = ["intent", "draft"]
+    let options: Vec<str> = []
+    let indices: Vec<(u64, u64)> = []
+    for i in 0..plan.entries.len() {
+        let current = plan.entries[i].before
+        for j in 0..current.len() {
+            if current[j] == edit.lines[i].values[j] { continue }
+            let name = "latest_${i}_$j"
+            names.push(name.clone())
+            options.push(name)
+            indices.push((i, j))
+        }
+    }
+    let fields = vamp_web.checked_fields(pairs, names, options) ?? fail sql.Error.Usage
+    for k in 0..indices.len() {
+        if fields[k + 2] == "false" { continue }
+        if fields[k + 2] != "yes" { fail .Usage }
+        let (i, j) = indices[k]
+        edit.lines[i].values[j] = plan.entries[i].before[j].clone()
+    }
+    edit
+}
+
+priv fn sheet_post(project: Project, target: ImportTarget, pairs: [(str, str)], token: str)
+    -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let intent = ""
+    let draft = ""
+    if pairs.len() > 72 { fail .Usage }
+    for pair in pairs {
+        if pair.0 == "intent" { intent = pair.1.clone() }
+        if pair.0 == "draft" { draft = pair.1.clone() }
+    }
+    if intent == "compose" {
+        let selection = sheet_selection(pairs)?
+        if selection.lines.is_empty() || selection.lines.len() > 5 {
+            return sheet_start(project, target, CmsQuery {}, token, "Choose one to five rows, including new rows.", 422)?
+        }
+        let edit = match try sheet_prepare(target, selection) {
+            .Ok(prepared) => prepared,
+            .Err(.Transaction) => return sheet_start(project, target, CmsQuery {}, token,
+                "The table or a selected row changed. Choose rows again to load the latest values.", 409)?,
+            .Err(.Usage) => return sheet_start(project, target, CmsQuery {}, token,
+                "Choose up to five rows with at most 16 KiB of values. Only Studio rows can be copied.", 422)?,
+            .Err(error) => fail error,
+        }
+        return cms_table_screen(project, target, sheet_composer(target, edit, token))?
+    }
+    let apply = intent == "apply"
+    let approval = ""
+    let edit = if intent == "review" {
+        sheet_cells(target, draft, pairs)?
+    } else {
+        if apply {
+            let form = vamp_web.checked_fields(pairs, ["intent", "draft", "approval", "confirm"]) ?? fail sql.Error.Usage
+            if form[2].len() != 64 || form[3] != "apply" { fail .Usage }
+            approval = form[2].clone()
+        } else if intent != "revise" { fail .Usage }
+        sheet_draft(target, draft, true)?
+    }
+    let issue = sheet_validate_values(target, edit)
+    if !issue.is_empty() {
+        if intent != "review" { fail .Usage }
+        return cms_table_screen(project, target, sheet_composer(target, edit, token, issue), 422)?
+    }
+    let destination = "/backends/${project.id}/tables/${target.table.id}"
+    if apply && sheet_replayed(target, edit, approval)? { return go(destination) }
+    let plan = sheet_review(target, edit)?
+    if plan.stale { return cms_table_screen(project, target, sheet_panel(target, plan, token), 409)? }
+    if intent == "revise" {
+        let revised = sheet_revise(plan, pairs)?
+        return cms_table_screen(project, target, sheet_composer(target, revised, token))?
+    }
+    if !apply { return cms_table_screen(project, target, sheet_panel(target, plan, token))? }
+    if plan.fingerprint != approval || plan.changed == 0 { fail .Transaction }
+    // Propagate every write error to the host. The immediate transaction
+    // covers the final checks, all rows and cells, events and receipt.
+    sheet_write(target, plan.edit, approval)?
+    go(destination)
+}
+
+priv fn sheet_request(req: http.Request, project: Project, table: i64, token: str)
+    -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let target = import_target(project.id, table, project.actor)?
+    if req.head.method == .Get { return sheet_start(project, target, cms_query(req, false)?, token)? }
+    if req.head.method != .Post { fail .NotFound }
+    if !req.query().is_empty() { fail .Usage }
+    sheet_post(project, target, editor_pairs(req)?, token)?
+}

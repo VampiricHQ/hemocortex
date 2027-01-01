@@ -1,0 +1,211 @@
+namespace studio
+
+priv fn cms_preview_picker(id: i64, table: i64, users: [BackendUser]) -> html.Html {
+    let choices: Vec<(str, str)> = [("public", "Public client")]
+    for user in users { choices.push(("${user.id}", "#${user.id} · ${user.email}")) }
+    html"""
+      <details class="cms-check">
+        <summary>Preview API access</summary>
+        <form action="/backends/$id/preview/$table" method="get">
+          <label>Read as${vamp_web.select_input("viewer", choices, "public")}</label>
+          <button>Preview</button>
+        </form>
+      </details>
+    """
+}
+
+priv fn cms_filters(path: str, query: CmsQuery) -> html.Html {
+    let target = html.Url.parse_local(path) ?? return html.Html.empty()
+    let viewer = if query.viewer.is_empty() { html.Html.empty() }
+        else { html"<input type=\"hidden\" name=\"viewer\" value=\"${query.viewer}\">" }
+    let clear = if query.viewer.is_empty() { path.clone() } else { "$path?viewer=${query.viewer}" }
+    let reset = html.Url.parse_local(clear) ?? return html.Html.empty()
+    let choices: Vec<(str, str)> = [("all", "All rows"), ("original", "Original version"), ("edited", "Edited")]
+    if query.viewer.is_empty() {
+        choices.push(("studio", "Studio rows"))
+        choices.push(("apps", "App user rows"))
+    }
+    let filter = vamp_web.select_input("filter", choices, query.filter)
+    let sort = vamp_web.select_input("sort", [("newest", "Newest first"), ("oldest", "Oldest first"),
+        ("title", "Title A–Z"), ("reverse", "Title Z–A")], query.sort)
+    html"""
+      <form action="$target" method="get" class="cms-filters">
+        $viewer
+        <label>Search<input type="search" name="q" maxlength="160" value="${query.text}" placeholder="Title or body"></label>
+        <label>Filter $filter</label>
+        <label>Sort by $sort</label>
+        <button class="primary">Apply</button>
+        <a href="$reset">Reset</a>
+      </form>
+    """
+}
+
+priv fn cms_page_link(path: str, query: CmsQuery, page: i64, label: str) -> html.Html {
+    let result = "$path?page=$page&filter=${query.filter}&sort=${query.sort}"
+    if !query.viewer.is_empty() { result.push("&viewer=${query.viewer}") }
+    if !query.text.is_empty() {
+        result.push("&q=")
+        std.url.encode_component(mut result, query.text)
+    }
+    let url = html.Url.parse_local(result) ?? return html.Html.empty()
+    html"<a href=\"$url\">$label</a>"
+}
+
+priv fn cms_pager(path: str, page: CmsPage) -> html.Html {
+    let query = page.query
+    let back = if query.page > 1 { cms_page_link(path, query, query.page - 1, "← Previous") }
+        else { html.Html.empty() }
+    let next = if query.page < page.pages { cms_page_link(path, query, query.page + 1, "Next →") }
+        else { html.Html.empty() }
+    let count = if page.matches == 1 { "1 result" } else { "${page.matches} results" }
+    html"""
+      <nav class="cms-pager" aria-label="Row pages">
+        <span>$count</span>$back<span>Page ${query.page} of ${page.pages}</span>$next
+      </nav>
+    """
+}
+
+priv fn cms_preview_view(id: i64, table: BackendTable, result: CmsPreview) -> html.Html {
+    let path = "/backends/$id/preview/${table.id}"
+    let viewer = result.page.query.viewer
+    let name = if viewer == "public" { "Public client" } else { "App user #$viewer" }
+    let detail = if result.allowed {
+        let writes = if result.writes { "Can create rows and change their own rows." } else { "Read-only access." }
+        let entries: Vec<html.Html> = []
+        for row in result.rows {
+            let fields = if row.fields is .Some(values) { std.json.encode(values) } else { "—" }
+            let body = row.body.as_str() ?? std.json.encode(row.body)
+            entries.push(html"""
+              <tr><td>${row.id}</td><td>${row.title}</td><td class="cms-copy">$body</td>
+                <td><code>$fields</code></td><td>${row.version}</td></tr>
+            """)
+        }
+        if entries.is_empty() { entries.push(html"<tr><td colspan=\"5\">No matching rows.</td></tr>") }
+        html"""
+          <p class="cms-verdict"><strong>Read allowed</strong> $writes</p>
+          ${cms_filters(path, result.page.query)}
+          <div class="cms-grid">
+            <table><thead><tr><th>ID</th><th>Title</th><th>Body</th><th>Fields</th><th>Version</th></tr></thead>
+              <tbody>${html.Html.concat(entries)}</tbody>
+            </table>
+          </div>
+          ${cms_pager(path, result.page)}
+        """
+    } else {
+        html"""
+          <p class="cms-verdict denied"><strong>Access denied</strong> This identity cannot read rows under the current table policy.</p>
+        """
+    }
+    html"""
+      <main class="cms-main cms-api-preview">
+        <a href="/backends/$id/tables/${table.id}">← Back to table</a>
+        <header class="cms-head">
+          <div><small>API permission preview</small><h1>${table.name}</h1></div>
+          <strong>$name</strong>
+        </header>
+        <p>Previewing the table policy for a registered client. This preview does not sign anyone in or change their data.</p>
+        $detail
+      </main>
+    """
+}
+
+priv fn import_heading(target: ImportTarget, title: str) -> html.Html {
+    html"""
+      <header class="cms-head">
+        <div><small>Table · ${target.table.name}</small><h1>$title</h1></div>
+        <a class="button" href="/backends/${target.project}/tables/${target.table.id}">Back to table</a>
+      </header>
+    """
+}
+
+priv fn import_form(target: ImportTarget, token: str, raw: str = "", issue: str = "") -> html.Html {
+    let header = "title,body"
+    for field in target.columns { header.push(",${field.name}") }
+    let example = match target.table.kind {
+        "number" => "title,body\nHill,21",
+        "boolean" => "title,body\nHill,true",
+        _ => "title,body\nHill,\"Cold, clear\"",
+    }
+    let alert = if issue.is_empty() { html.Html.empty() } else {
+        html"<p class=\"cms-verdict denied\" role=\"alert\">$issue</p>"
+    }
+    html"""
+      ${import_heading(target, "Import CSV")}
+      $alert
+      <div class="cms-pair">
+        <form class="cms-card cms-stack" method="post" action="/backends/${target.project}/import/${target.table.id}">
+          ${cms_token(token)}
+          <label>Paste CSV<textarea class="cms-request" name="csv" rows="12" maxlength="16384" required spellcheck="false" placeholder="$example">$raw</textarea></label>
+          <p>Up to 25 new rows and 16 KiB per batch. Previewing saves nothing.</p>
+          <button class="primary">Preview rows</button>
+        </form>
+        <aside class="cms-side">
+          <h2>Header for ${target.table.name}</h2>
+          <pre class="cms-request">$header</pre>
+          <p>Start with <code>title,body</code>. Each row needs a title on one line and a body of type <strong>${cms_field_type(target.table.kind)}</strong>.</p>
+          <p>Include any optional columns by name. Leave cells empty to keep those fields unset. Use <code>true</code> or <code>false</code> for booleans.</p>
+          <p>Quote values with commas or line breaks. Double a quote inside a quoted value.</p>
+        </aside>
+      </div>
+    """
+}
+
+priv fn import_duplicate(target: ImportTarget) -> html.Html {
+    html"""
+      ${import_heading(target, "Import CSV")}
+      <section class="cms-card cms-stack">
+        <h2>Batch already imported</h2>
+        <p>This exact CSV was imported into ${target.table.name}. No rows were added or restored.</p>
+        <a class="button" href="/backends/${target.project}/import/${target.table.id}">Import a different batch</a>
+      </section>
+    """
+}
+
+priv fn import_review(target: ImportTarget, batch: ImportBatch, raw: str, token: str, retry: bool = false) -> html.Html {
+    let public = target.table.policy == "public"
+    let audience = if public {
+        "Public reads are on. Connected apps and sites can display public values without a reader signing in."
+    } else { "These rows will be visible only in Studio under the current policy." }
+    let headers: Vec<html.Html> = []
+    for column in batch.columns {
+        let access = if public && column.exposed == 1 { "Public" } else { "Studio only" }
+        headers.push(html"""
+          <th scope="col"><strong>${column.name}</strong><br>${cms_field_type(column.kind)} · $access</th>
+        """)
+    }
+    let rows: Vec<html.Html> = []
+    for row in batch.rows {
+        let cells: Vec<html.Html> = []
+        for value in row.values {
+            if value.is_empty() { cells.push(html"<td><em>Unset</em></td>") }
+            else { cells.push(html"<td class=\"cms-copy\">$value</td>") }
+        }
+        rows.push(html"<tr><td>${rows.len() + 1}</td>${html.Html.concat(cells)}</tr>")
+    }
+    let count = batch.rows.len()
+    let label = if count == 1 { "1 row" } else { "$count rows" }
+    let path = "/backends/${target.project}/import/${target.table.id}"
+    let action = html.Url.parse_local(path) ?? return html.Html.empty()
+    let warning = if retry { html"<p role=\"alert\">Check the confirmation text. No changes were made.</p>" }
+        else { html.Html.empty() }
+    html"""
+      ${import_heading(target, "Review CSV")}
+      <p class="cms-verdict"><strong>Studio will own $label.</strong> $audience</p>
+      <div class="cms-grid">
+        <table>
+          <thead><tr><th>Row</th>${html.Html.concat(headers)}</tr></thead>
+          <tbody>${html.Html.concat(rows)}</tbody>
+        </table>
+      </div>
+      <form method="post" action="$action" class="cms-card cms-stack">
+        ${cms_token(token)}
+        <input type="hidden" name="batch" value="${std.enc.base64_str(raw, .Standard)}">
+        <input type="hidden" name="approval" value="${import_approval(target, raw)}">
+        $warning
+        <label>Type <code>IMPORT $count</code> to add $label to ${target.table.name}.
+          <input name="confirm" autocomplete="off" required>
+        </label>
+        <div class="vc-row"><button class="primary">Import $label</button><a href="$action">Start over</a></div>
+      </form>
+    """
+}

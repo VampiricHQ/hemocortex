@@ -1,0 +1,167 @@
+namespace studio
+
+@derive(sql.Row)
+priv struct BackendFile { id: i64, name: str, size: i64, owner: i64 }
+
+@derive(sql.Row, std.Json)
+priv struct BackendFileInfo { id: i64, name: str, size: i64 }
+
+@derive(sql.Row, std.Json)
+priv struct BackendContent { id: i64, name: str, size: i64, content: str }
+
+priv struct BackendFileState { file: BackendContent, tag: str, writes: i64 }
+
+// File receipts live at least as long as the file. Include their count so a
+// second write of identical bytes (including A -> B -> A) issues a new tag.
+priv fn backend_file_state(project: i64, owner: i64, id: i64) -> BackendFileState
+    needs { sql.Db } fails { sql.Error } {
+    let file = sql"SELECT id,name,size,content FROM api_files WHERE project=$project AND owner=$owner AND id=$id"
+        .query_one<BackendContent>()?
+    let writes = sql"SELECT count(*) FROM api_receipts WHERE project=$project AND owner=$owner AND collection=0 AND target=$id"
+        .scalar<i64>()?
+    let digest = backend_digest("file/v1/$project/$owner/$writes/${std.json.encode(file)}")
+    BackendFileState { file, writes, tag: "\"$digest\"" }
+}
+
+priv fn backend_files(project: i64) -> Vec<BackendFile> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id,name,size,owner FROM api_files WHERE project=$project ORDER BY id DESC".query_as<BackendFile>()?
+}
+
+priv fn backend_remove_file(project: i64, id: i64, actor: i64 = 0) needs { sql.Db } fails { sql.Error } {
+    if sql"DELETE FROM api_files WHERE project=$project AND id=$id".exec()? != 1 { fail .NotFound }
+    audit(project, "Deleted app file", id, actor)?
+}
+
+// Keep file bytes out of list and review markup. The API tag changes even
+// on an identical replacement. An ownership transfer also expires the form.
+priv struct StudioFile {
+    metadata: BackendFile
+    version: str
+}
+
+@derive(std.Json)
+priv struct StudioFilePick { id: i64, version: str }
+
+priv fn file_digest_valid(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..64 {
+        let byte = value.byte(i)
+        if (byte < '0' || byte > '9') && (byte < 'a' || byte > 'f') { return false }
+    }
+    true
+}
+
+priv fn studio_file_approval(scope: str, picks: Vec<StudioFilePick>) -> str {
+    backend_digest("$scope/delete/${std.json.encode(picks)}")
+}
+
+priv fn studio_file_scope(project: Project) -> str needs { sql.Db } fails { sql.Error } {
+    let _ = owned_project(project.id, "backend", project.actor)?
+    "studio-files/v1/${project.id}/${project.actor}/${schema_transfer(project.id)?}"
+}
+
+priv fn studio_file_version(scope: str, state: BackendFileState) -> str {
+    backend_digest("$scope/${state.tag}")
+}
+
+priv fn studio_file_list(project: Project, scope: str, picks: [StudioFilePick] = [])
+    -> Vec<StudioFile> needs { sql.Db } fails { sql.Error } {
+    let result: Vec<StudioFile> = []
+    for meta in backend_files(project.id)? {
+        let expected = ""
+        if !picks.is_empty() {
+            for pick in picks {
+                if pick.id == meta.id { expected = pick.version.clone(); break }
+            }
+            if expected.is_empty() { continue }
+        }
+        // One bounded file per read keeps a full library below the adapter's
+        // response limit. Never keep all the file contents in the page model.
+        let state = backend_file_state(project.id, meta.owner, meta.id)?
+        let version = studio_file_version(scope, state)
+        if !expected.is_empty() && expected != version { fail .Transaction }
+        result.push(StudioFile { metadata: meta.clone(), version })
+    }
+    if !picks.is_empty() && result.len() != picks.len() { fail .NotFound }
+    result
+}
+
+priv fn studio_file_download(project: Project, scope: str, id: i64, version: str)
+    -> http.Response needs { sql.Db } fails { sql.Error } {
+    let owner = sql"SELECT owner FROM api_files WHERE project=${project.id} AND id=$id".scalar_opt<i64>()?
+        ?? fail sql.Error.NotFound
+    let state = backend_file_state(project.id, owner, id)?
+    if studio_file_version(scope, state) != version { fail .Transaction }
+    let bytes = std.enc.base64_decode_vec(state.file.content, .Standard) ?? fail sql.Error.Decode
+    if bytes.len().to_i64() != state.file.size || bytes.is_empty() || bytes.len() > 32_768 { fail .Decode }
+    // The app user's display name must never supply a response header or
+    // decide how the owner's browser interprets these bytes.
+    http.Response.bytes(200, move bytes)
+        .with_header("Content-Type", "application/octet-stream")
+        .with_header("Content-Disposition", "attachment; filename=studio-${project.id}-file-$id.bin")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Cache-Control", "private, no-store")
+}
+
+// Call inside the owner's immediate transaction. Revalidate the entire
+// ordered selection before removing a single file or its function results.
+priv fn studio_file_delete(project: Project, picks: Vec<StudioFilePick>, approval: str)
+    needs { sql.Db } fails { sql.Error } {
+    if picks.is_empty() || picks.len() > 32 { fail .Usage }
+    let scope = studio_file_scope(project)?
+    let expected = studio_file_approval(scope, picks)
+    let receipt = backend_digest("$scope/receipt/$expected")
+    let event = "Confirmed private file deletion · $receipt"
+    if expected == approval && sql"SELECT count(*) FROM activity
+        WHERE project_id=${project.id} AND actor=${project.actor} AND action=$event".scalar<i64>()? == 1 {
+        return
+    }
+    let files = studio_file_list(project, scope, picks)?
+    if expected != approval { fail .Transaction }
+    for file in files { backend_remove_file(project.id, file.metadata.id, project.actor)? }
+    audit(project.id, event, files.len().to_i64(), project.actor)?
+}
+
+priv fn backend_store(project: i64, owner: i64, name: str, content: str, replace: i64 = 0, expected: str = "") -> i64
+    needs { sql.Db } fails { sql.Error } {
+    if owner < 1 || name.trim().is_empty() || name.len() > 120 || name.contains("/") || name.contains("\\") ||
+       name.contains("\n") || name.contains("\r") || name == "." || name == ".." { fail .Usage }
+    let bytes = std.enc.base64_decode_vec(content, .Standard) ?? fail sql.Error.Usage
+    if bytes.is_empty() || std.enc.base64_str(bytes, .Standard) != content { fail .Usage }
+    let size = bytes.len().to_i64()
+    if size > 32_768 { fail .Constraint }
+    // A savepoint inside the API write, a transaction for standalone callers.
+    // A handler failure leaves neither an orphaned file nor a success receipt.
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } {
+            if replace != 0 && backend_file_state(project, owner, replace)?.tag != expected {
+                fail sql.Error.Transaction
+            }
+            let total = size
+            let count = 1i64
+            for file in backend_files(project)? {
+                if file.id != replace {
+                    count += 1
+                    total += file.size
+                }
+            }
+            if count > 32 || total > 1_048_576 { fail sql.Error.Constraint }
+            let id = replace
+            if replace == 0 {
+                id = sql"INSERT INTO api_files(project,owner,name,size,content)
+                    VALUES ($project,$owner,$name,$size,$content) RETURNING id".returning_one<BackendId>()?.id
+            } else {
+                if sql"UPDATE api_files SET name=$name,size=$size,content=$content
+                    WHERE project=$project AND owner=$owner AND id=$id".exec()? != 1 { fail sql.Error.NotFound }
+                // Even disabled and rolled-back revisions must forget the previous bytes.
+                let _ = sql"DELETE FROM api_function_runs WHERE project=$project AND file=$id".exec()?
+            }
+            let revision = function_config(project)?.revision
+            if revision != 0 {
+                let source = if replace == 0 { "upload" } else { "replace" }
+                let _ = function_record(project, id, revision, source, bytes)?
+            }
+            id
+        }
+    })?
+}

@@ -1,0 +1,361 @@
+namespace studio
+
+priv fn batch_view_owner(row: BackendRow) -> str {
+    if row.owner == 0 { "Studio" } else { "App user #${row.owner}" }
+}
+
+priv fn batch_view_issue(issue: str) -> html.Html {
+    if issue.is_empty() { return html.Html.empty() }
+    html"<p class=\"row-batch-alert\" role=\"alert\">$issue</p>"
+}
+
+priv fn batch_view_access(policy: str, exposed: i64) -> str {
+    if exposed != 1 { return "Studio only" }
+    match policy {
+        "public" => "Public",
+        "owner" => "Row owner",
+        _ => "Studio only",
+    }
+}
+
+priv fn batch_view_choices(target: ImportTarget, action: str, row: i64 = 0) -> html.Html {
+    let policy = target.table.policy
+    let access = batch_view_access(policy, 1)
+    let prompt = if row == 0 { ("", "Choose a change") } else { ("skip:row", "Skip row") }
+    let choices: Vec<(str, str)> = [
+        prompt,
+        ("set:title", "Set title · text · $access"),
+        ("set:body", "Set body · ${cms_field_type(target.table.kind)} · $access"),
+    ]
+    for column in target.columns {
+        let info = "${column.name} · ${cms_field_type(column.kind)} · ${batch_view_access(policy, column.exposed)}"
+        choices.push(("set:field_${column.id}", "Set $info"))
+        choices.push(("clear:field_${column.id}", "Clear $info"))
+    }
+    choices.push(("delete:row", if row == 0 { "Delete entire rows" } else { "Delete entire row" }))
+    let name = if row == 0 { "action" } else { "action_$row" }
+    vamp_web.select_input(name, choices, action, true)
+}
+
+priv fn batch_view_text(value: str) -> str {
+    // HTML parsers remove the first newline after a textarea's start tag.
+    if value.starts_with("\n") { "\n$value" } else { value.clone() }
+}
+
+priv fn batch_view_controls(target: ImportTarget, action: str = "", value: str = "") -> html.Html {
+    let individual = if action.is_empty() {
+        html"<button name=\"compose\" value=\"start\" formnovalidate>Edit rows individually</button>"
+    } else { html.Html.empty() }
+    html"""
+      <div class="row-batch-controls cms-card cms-stack">
+        <h2>One change for all selected rows</h2>
+        <label>Action${batch_view_choices(target, action)}</label>
+        <label>New value<textarea name="value" rows="4" maxlength="4096">${batch_view_text(value)}</textarea>
+          <span>Required for Set. Leave blank to clear a column or delete rows.</span>
+        </label>
+        <p>Use whole numbers for integers and <code>true</code> or <code>false</code> for booleans.</p>
+        <button class="primary">Review changes</button>
+        $individual
+        <p>Nothing is saved until you confirm.</p>
+      </div>
+    """
+}
+
+priv fn batch_view_selected(edit: RowBatchEdit) -> html.Html {
+    let selected: Vec<html.Html> = []
+    for pick in edit.picks {
+        selected.push(html"""
+          <input type="hidden" name="row_${pick.id}" value="${pick.version}.${pick.guard}">
+        """)
+    }
+    html.Html.concat(selected)
+}
+
+// Correcting an invalid value carries the original row guards. It cannot
+// dismiss a competing edit or skip the subsequent before/after review.
+priv fn row_batch_correction(target: ImportTarget, edit: RowBatchEdit, token: str) -> html.Html {
+    let path = "/backends/${target.project}/batch/${target.table.id}"
+    let issue = if edit.operation == "delete" || edit.operation == "clear" {
+        "Leave the new value blank to clear a column or delete rows."
+    } else if edit.column == "title" {
+        "Enter a title on one line, between 1 and 160 bytes."
+    } else {
+        "Enter a nonblank value that matches the column type. Bodies allow 4,096 bytes and optional text allows 512."
+    }
+    let ids = ""
+    for pick in edit.picks {
+        if !ids.is_empty() { ids.push(", ") }
+        ids.push("#${pick.id}")
+    }
+    html"""
+      ${import_heading(target, "Check the batch value")}
+      <form class="row-batch-picker" method="post" action="$path">
+        ${cms_token(token)}${batch_view_selected(edit)}
+        <div class="cms-stack">
+          ${batch_view_issue(issue)}
+          <p>Selected rows · $ids</p>
+          <a href="$path">Discard and choose other rows</a>
+        </div>
+        ${batch_view_controls(target, "${edit.operation}:${edit.column}", edit.value)}
+      </form>
+    """
+}
+
+priv fn batch_view_selection(target: ImportTarget, records: CmsRecords, token: str) -> html.Html {
+    if records.rows.is_empty() {
+        return html"<p class=\"row-batch-empty\">No matching rows. Try a different search or reset the filters.</p>"
+    }
+    let rows: Vec<html.Html> = []
+    for row in records.rows {
+        let guard = cms_guard(target, row, row.version)
+        rows.push(html"""
+          <label class="row-batch-item">
+            <input type="checkbox" name="row_${row.id}" value="${row.version}.$guard">
+            <span class="row-batch-text"><strong>${row.title}</strong><span>${row.body}</span></span>
+            <span class="row-batch-meta"><code>#${row.id} · v${row.version}</code><span>${batch_view_owner(row)}</span></span>
+          </label>
+        """)
+    }
+    html"""
+      <form class="row-batch-picker" method="post" action="/backends/${target.project}/batch/${target.table.id}">
+        ${cms_token(token)}
+        <fieldset class="row-batch-list">
+          <legend>Choose up to 10 rows on this page</legend>
+          <p>Changing the page or filters clears your selection.</p>
+          ${html.Html.concat(rows)}
+        </fieldset>
+        ${batch_view_controls(target)}
+      </form>
+    """
+}
+
+priv fn row_batch_picker(target: ImportTarget, records: CmsRecords, token: str, issue: str = "") -> html.Html {
+    let table = "/backends/${target.project}/tables/${target.table.id}"
+    let path = "/backends/${target.project}/batch/${target.table.id}"
+    let query = records.page.query
+    let audience = match target.table.policy {
+        "public" => "Anyone with a public client ID can read titles, bodies and API-enabled columns.",
+        "owner" => "Signed-in app users can read their own rows. Studio rows and hidden columns stay private.",
+        _ => "This table is only visible in Studio.",
+    }
+    html"""
+      <header class="cms-head">
+        <div><small>Table · ${target.table.name}</small><h1>Batch edit</h1></div>
+        <span class="row-batch-open">${cms_page_link(table, query, query.page, "Back to table")}</span>
+      </header>
+      ${batch_view_issue(issue)}
+      <p><strong>${schema_policy(target.table.policy)}</strong> · $audience</p>
+      ${cms_filters(path, query)}
+      ${batch_view_selection(target, records, token)}
+      ${cms_pager(path, records.page)}
+    """
+}
+
+priv fn batch_view_count(count: i64) -> str {
+    if count == 1 { "1 row" } else { "$count rows" }
+}
+
+priv fn batch_view_editor(target: ImportTarget, row: BackendRow, pick: RowBatchPick, change: RowBatchAction) -> html.Html {
+    let action = "${change.operation}:${change.column}"
+    let updated = if row.version != pick.version {
+        html"<p>Changed since selection · v${pick.version}</p>"
+    } else { html.Html.empty() }
+    html"""
+      <fieldset class="row-batch-fields">
+        <legend>Row #${row.id}</legend>
+        <input type="hidden" name="row_${pick.id}" value="${pick.version}.${pick.guard}">
+        <div class="row-batch-row">
+          <code>#${row.id} · v${row.version}</code>
+          <strong>${row.title}</strong>
+          <p>Owner · ${batch_view_owner(row)}</p>
+          $updated
+        </div>
+        <label>Action${batch_view_choices(target, action, row.id)}</label>
+        <label>New value<textarea name="value_${row.id}" rows="2" maxlength="4096">${batch_view_text(change.value)}</textarea></label>
+      </fieldset>
+    """
+}
+
+priv fn row_batch_composer(target: ImportTarget, edit: RowBatchEdit, records: Vec<BackendRow>, token: str,
+    issue: str = "") -> html.Html {
+    let path = "/backends/${target.project}/batch/${target.table.id}"
+    let rows: Vec<html.Html> = []
+    for i in 0..edit.picks.len() {
+        let pick = edit.picks[i]
+        for row in records {
+            if row.id != pick.id { continue }
+            rows.push(batch_view_editor(target, row, pick, edit.actions[i]))
+            break
+        }
+    }
+    html"""
+      ${import_heading(target, "Edit rows individually")}
+      <form class="row-batch-compose" method="post" action="$path">
+        ${cms_token(token)}${batch_view_issue(issue)}
+        <div>
+          <h2>${batch_view_count(edit.picks.len().to_i64())} selected</h2>
+          <p>Choose one action per row. Enter a value for Set. Leave it blank to skip, clear or delete.</p>
+          <p>Use whole numbers for integers and <code>true</code> or <code>false</code> for booleans.</p>
+        </div>
+        ${html.Html.concat(rows)}
+        <div class="cms-actions">
+          <button class="primary">Review changes</button>
+          <a href="$path">Discard and choose other rows</a>
+        </div>
+      </form>
+    """
+}
+
+// Ownership and visibility are independent. A public table can expose
+// Studio-owned rows, but it must never expose its hidden columns.
+priv fn batch_view_audience(target: ImportTarget, column: str, owner: i64) -> str {
+    if target.table.policy == "owner" && owner == 0 { return "Studio only" }
+    if column == "title" || column == "body" || column == "row" {
+        return batch_view_access(target.table.policy, 1)
+    }
+    for field in target.columns {
+        if "field_${field.id}" == column { return batch_view_access(target.table.policy, field.exposed) }
+    }
+    "Studio only"
+}
+
+priv fn batch_view_cell(value: Option<str>, label: str) -> html.Html {
+    if value is .Some(text) && text.starts_with("\n") {
+        return cms_compare_cell(.Some(batch_view_text(text)), label)
+    }
+    cms_compare_cell(value, label)
+}
+
+priv fn batch_view_entry(target: ImportTarget, edit: RowBatchEdit, entry: RowBatchEntry, index: u64) -> html.Html {
+    let row = entry.row
+    let mixed = edit.operation == "mixed"
+    let operation = if mixed { edit.actions[index].operation } else { edit.operation }
+    let column = if mixed { edit.actions[index].column } else { edit.column }
+    let audience = batch_view_audience(target, column, row.owner)
+    let change = if mixed {
+        let label = match operation {
+            "delete" => "Delete · ${entry.label}",
+            "clear" => "Clear ${entry.label}",
+            _ => "Set ${entry.label}",
+        }
+        html"<p class=\"row-batch-change\">$label</p>"
+    } else { html.Html.empty() }
+    let status = if !entry.changed { "Unchanged" } else if operation == "delete" { "Delete" }
+        else if operation == "clear" { "Clear" } else { "Update" }
+    let style = if entry.stale { "row-batch-entry row-batch-stale" } else { "row-batch-entry" }
+    let badge = if entry.stale { html"<strong>Changed elsewhere</strong>" } else { html.Html.empty() }
+    let after = if operation == "delete" { html"<em>Will be deleted</em>" }
+        else { batch_view_cell(entry.after, "After · Row ${row.id}") }
+    html"""
+      <article class="$style">
+        <div class="row-batch-row">
+          <code>#${row.id} · v${row.version}</code>
+          <strong>${row.title}</strong>
+          $change
+          <p>Owner · ${batch_view_owner(row)}</p>
+          <p>Access · $audience</p>
+        </div>
+        <div class="row-batch-value"><small>Before</small>${batch_view_cell(entry.before, "Before · Row ${row.id}")}</div>
+        <div class="row-batch-value"><small>After</small>$after</div>
+        <div class="row-batch-status">$badge<span>$status</span></div>
+      </article>
+    """
+}
+
+// Both forms keep exactly the checked row versions and values, including
+// multiline text. Only the apply form can submit the review fingerprint.
+priv fn batch_view_payload(edit: RowBatchEdit) -> html.Html {
+    if edit.operation != "mixed" {
+        return html"""
+          ${batch_view_selected(edit)}
+          <input type="hidden" name="action" value="${edit.operation}:${edit.column}">
+          <input type="hidden" name="payload" value="${std.enc.base64_str(edit.value, .Standard)}">
+        """
+    }
+    let fields: Vec<html.Html> = []
+    for i in 0..edit.picks.len() {
+        let pick = edit.picks[i]
+        let change = edit.actions[i]
+        fields.push(html"""
+          <input type="hidden" name="row_${pick.id}" value="${pick.version}.${pick.guard}">
+          <input type="hidden" name="action_${pick.id}" value="${change.operation}:${change.column}">
+          <input type="hidden" name="payload_${pick.id}" value="${std.enc.base64_str(change.value, .Standard)}">
+        """)
+    }
+    html.Html.concat(fields)
+}
+
+priv fn batch_view_revise(target: ImportTarget, edit: RowBatchEdit, token: str) -> html.Html {
+    if edit.operation != "mixed" { return html.Html.empty() }
+    html"""
+      <form class="row-batch-revise" method="post" action="/backends/${target.project}/batch/${target.table.id}">
+        ${cms_token(token)}${batch_view_payload(edit)}
+        <button name="compose" value="revise">Edit changes</button>
+      </form>
+    """
+}
+
+priv fn batch_view_approval(target: ImportTarget, review: RowBatchReview, token: str) -> html.Html {
+    if review.changed == 0 {
+        return html"<p class=\"row-batch-empty\">The selected rows already match. There are no changes to apply.</p>"
+    }
+    let edit = review.edit
+    let rows = batch_view_count(review.changed)
+    let deletes = row_batch_deletes(edit)
+    let confirm = if deletes > 0 {
+        let submit = if deletes == review.changed { "Delete $rows" }
+            else { "Apply changes and delete ${batch_view_count(deletes)}" }
+        html"""
+          <div>
+            <strong>Deleting entire rows also removes their hidden values. This cannot be undone.</strong>
+            <label>Type DELETE $deletes to confirm
+              <input name="confirm" required autocomplete="off" spellcheck="false">
+            </label>
+          </div>
+          <button class="danger">$submit</button>
+        """
+    } else {
+        html"""
+          <input type="hidden" name="confirm" value="apply">
+          <p>All changes save together. Unchanged rows keep their current versions.</p>
+          <button class="primary">Apply to $rows</button>
+        """
+    }
+    html"""
+      <form class="row-batch-apply" method="post" action="/backends/${target.project}/batch/${target.table.id}">
+        ${cms_token(token)}${batch_view_payload(edit)}
+        <input type="hidden" name="approval" value="${review.fingerprint}">
+        $confirm
+      </form>
+    """
+}
+
+priv fn row_batch_panel(target: ImportTarget, review: RowBatchReview, token: str, issue: str = "") -> html.Html {
+    let action = match review.edit.operation {
+        "mixed" => "Individual changes",
+        "delete" => "Delete entire rows",
+        "clear" => "Clear ${review.label}",
+        _ => "Set ${review.label}",
+    }
+    let conflict = if review.stale {
+        batch_view_issue("Some rows changed since you selected them. Nothing was saved. Check the newer versions before continuing.")
+    } else { html.Html.empty() }
+    let rows: Vec<html.Html> = []
+    for i in 0..review.entries.len() { rows.push(batch_view_entry(target, review.edit, review.entries[i], i)) }
+    html"""
+      ${import_heading(target, "Review changes")}
+      <div class="row-batch-review cms-stack">
+        $conflict${batch_view_issue(issue)}
+        <div class="row-batch-summary">
+          <div><small>${schema_policy(target.table.policy)}</small><h2>$action</h2></div>
+          <p>${batch_view_count(review.entries.len().to_i64())} selected · ${review.changed} will change</p>
+        </div>
+        <div class="row-batch-entries">${html.Html.concat(rows)}</div>
+        ${batch_view_approval(target, review, token)}
+        <div class="cms-actions">
+          ${batch_view_revise(target, review.edit, token)}
+          <a href="/backends/${target.project}/batch/${target.table.id}">Discard and choose other rows</a>
+        </div>
+      </div>
+    """
+}

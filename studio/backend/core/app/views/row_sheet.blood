@@ -1,0 +1,246 @@
+namespace studio
+
+priv fn sheet_view_choice(target: ImportTarget, row: BackendRow) -> html.Html {
+    let guard = "${row.version}.${cms_guard(target, row, row.version)}"
+    let copy = if row.owner == 0 {
+        html"""
+          <label><input type="checkbox" name="copy_${row.id}" value="$guard" aria-label="Copy row #${row.id}">Copy</label>
+        """
+    } else { html.Html.empty() }
+    html"""
+      <div class="row-sheet-choice">
+        <div class="row-batch-text">
+          <strong>${row.title}</strong><span>${row.body}</span>
+          <span>#${row.id} · v${row.version} · ${batch_view_owner(row)}</span>
+        </div>
+        <div class="row-sheet-switches">
+          <label><input type="checkbox" name="edit_${row.id}" value="$guard" aria-label="Edit row #${row.id}">Edit</label>
+          $copy
+        </div>
+        <p role="alert">Choose either Edit or Copy for this row.</p>
+      </div>
+    """
+}
+
+priv fn sheet_picker(target: ImportTarget, records: CmsRecords, token: str, issue: str = "") -> html.Html {
+    let table = "/backends/${target.project}/tables/${target.table.id}"
+    let path = "/backends/${target.project}/sheet/${target.table.id}"
+    let query = records.page.query
+    let rows: Vec<html.Html> = []
+    for row in records.rows { rows.push(sheet_view_choice(target, row)) }
+    if rows.is_empty() {
+        rows.push(html"<p class=\"row-batch-empty\">No matching rows. Start with blank rows or change the filters.</p>")
+    }
+    let policy = match target.table.policy {
+        "public" => "Titles, bodies and API-enabled fields are public, including on new rows.",
+        "owner" => "App users can read their own rows. Studio rows stay private.",
+        _ => "Only Studio can read this table.",
+    }
+    let counts: Vec<(str, str)> = [("0", "None"), ("1", "1 blank row")]
+    for n in 2..6 { counts.push(("$n", "$n blank rows")) }
+    let initial = if records.rows.is_empty() { "1" } else { "0" }
+    html"""
+      <header class="cms-head">
+        <div><small>Table · ${target.table.name}</small><h1>Worksheet</h1></div>
+        <span class="row-sheet-open">${cms_page_link(table, query, query.page, "Back to table")}</span>
+      </header>
+      ${batch_view_issue(issue)}
+      <p><strong>${schema_policy(target.table.policy)}</strong> · $policy</p>
+      ${cms_filters(path, query)}
+      <form class="row-sheet-picker" method="post" action="$path">
+        ${cms_token(token)}
+        <input type="hidden" name="intent" value="compose">
+        <input type="hidden" name="scope" value="${sheet_scope(target)}">
+        <fieldset class="row-batch-list">
+          <legend>Choose rows to edit or copy</legend>
+          <p>Choose one action per row. Only Studio rows can be copied. Changing page or filters clears the selection.</p>
+          ${html.Html.concat(rows)}
+        </fieldset>
+        <div class="row-batch-controls cms-card cms-stack">
+          <h2>Build your worksheet</h2>
+          <label>Add blank rows${vamp_web.select_input("inserts", counts, initial)}</label>
+          <p>Combine up to five edits, copies and blank rows. Edits keep the owner. Studio owns all new rows.</p>
+          <button class="primary">Open worksheet</button>
+          <p>Review all fields before saving.</p>
+        </div>
+      </form>
+      ${cms_pager(path, records.page)}
+    """
+}
+
+priv fn sheet_view_label(line: SheetLine) -> str {
+    match line.mode {
+        "new" => "New row",
+        "copy" => "Copy of #${line.pick.id} · v${line.pick.version}",
+        _ => "Edit #${line.pick.id} · v${line.pick.version}",
+    }
+}
+
+priv struct SheetViewField { name: str, kind: str, access: str }
+
+// The review knows each owner. During editing an existing row, describe
+// the table's general policy until the server rechecks the actual owner.
+priv fn sheet_view_field(target: ImportTarget, index: u64, owner: i64) -> SheetViewField {
+    let name = if index == 0 { "Title" } else if index == 1 { "Body" } else { target.columns[index - 2].name.clone() }
+    let kind = if index == 0 { "text" } else if index == 1 { target.table.kind.clone() }
+        else { target.columns[index - 2].kind.clone() }
+    let exposed = if index < 2 { 1 } else { target.columns[index - 2].exposed }
+    let access = if target.table.policy == "owner" && owner == 0 { "Studio only" }
+        else { batch_view_access(target.table.policy, exposed) }
+    SheetViewField { name, kind: cms_field_type(kind), access }
+}
+
+priv fn sheet_view_fields(target: ImportTarget, line: SheetLine, index: u64) -> html.Html {
+    let fields: Vec<html.Html> = []
+    let owner = if line.mode == "edit" { -1 } else { 0 }
+    for j in 0..(target.columns.len() + 2) {
+        let column = sheet_view_field(target, j, owner)
+        let size: u64 = if j == 1 && column.kind == "text" { 3 } else { 1 }
+        let needed = if j < 2 { "Required" } else { "Optional" }
+        let attrs = html.Attrs.new().flag("required", j < 2)
+        // A number input can silently clear an invalid submitted integer.
+        // Keep the exact text available when correcting every cell.
+        let value = batch_view_text(line.values[j])
+        fields.push(html"""
+          <label>
+            <span><strong>${column.name}</strong> · ${column.kind} · $needed</span>
+            <textarea name="value_${index}_$j" rows="$size" $attrs spellcheck="false">$value</textarea>
+            <span>${column.access}</span>
+          </label>
+        """)
+    }
+    html"""
+      <fieldset class="row-sheet-line">
+        <legend>Line ${index + 1} · ${sheet_view_label(line)}</legend>
+        <div>${html.Html.concat(fields)}</div>
+      </fieldset>
+    """
+}
+
+priv fn sheet_composer(target: ImportTarget, edit: SheetEdit, token: str, issue: str = "") -> html.Html {
+    let path = "/backends/${target.project}/sheet/${target.table.id}"
+    let lines: Vec<html.Html> = []
+    for i in 0..edit.lines.len() { lines.push(sheet_view_fields(target, edit.lines[i], i)) }
+    let privacy = if target.table.policy == "owner" {
+        html"<p>Only app users who own a row can read its API fields. Studio rows stay private.</p>"
+    } else { html.Html.empty() }
+    html"""
+      ${import_heading(target, "Edit worksheet")}
+      <form class="row-sheet-compose" method="post" action="$path">
+        ${cms_token(token)}
+        <input type="hidden" name="intent" value="review">
+        <input type="hidden" name="draft" value="${sheet_headers(edit)}">
+        ${batch_view_issue(issue)}
+        <div>
+          <h2>${batch_view_count(edit.lines.len().to_i64())} · 16 KiB total</h2>
+          <p>Use a single line for titles, whole numbers for integers and <code>true</code> or <code>false</code> for booleans.
+            An empty optional field clears its value.</p>
+          $privacy
+        </div>
+        ${html.Html.concat(lines)}
+        <div class="cms-actions">
+          <button class="primary">Review changes</button>
+          <a href="$path">Discard worksheet</a>
+        </div>
+      </form>
+    """
+}
+
+priv fn sheet_view_cell(text: str, label: str) -> html.Html {
+    if text.is_empty() { return html"<em>Unset</em>" }
+    batch_view_cell(.Some(text.clone()), label)
+}
+
+priv fn sheet_view_entry(target: ImportTarget, line: SheetLine, entry: SheetEntry, index: u64) -> html.Html {
+    let owner = if entry.owner == 0 { "Studio" } else { "App user #${entry.owner}" }
+    let heading = sheet_view_label(line)
+    let status = if entry.stale { "Changed elsewhere" } else if !entry.changed { "Unchanged" }
+        else if line.mode == "edit" { "Update" } else { "Insert" }
+    let style = if entry.stale { "row-sheet-entry row-batch-stale" } else { "row-sheet-entry" }
+    let prior = if line.mode == "copy" { "Source" } else { "Before" }
+    let cells: Vec<html.Html> = []
+    for j in 0..line.values.len() {
+        let field = sheet_view_field(target, j, entry.owner)
+        let value = line.values[j]
+        let fresh = line.mode == "new"
+        let old = if fresh { "" } else { entry.before[j] }
+        let changed = value != old
+        let diff = if changed { "row-sheet-diff is-changed" } else { "row-sheet-diff" }
+        let result = if changed && !fresh { "After · Changed" } else { "After" }
+        let keep = if entry.stale && changed {
+            html"""
+              <label class="row-sheet-keep">
+                <input type="checkbox" form="worksheet-revision" name="latest_${index}_$j" value="yes"
+                    aria-label="Use latest ${field.name} on line ${index + 1}">Use latest
+              </label>
+            """
+        } else { html.Html.empty() }
+        let label = "Line ${index + 1} · ${field.name}"
+        let before = if fresh { html"<em>New row</em>" } else { sheet_view_cell(old, "$prior · $label") }
+        let after = if value.is_empty() && changed && line.mode == "edit" { html"<em>Cleared</em>" }
+            else { sheet_view_cell(value, "After · $label") }
+        cells.push(html"""
+          <dl class="$diff">
+            <dt><strong>${field.name}</strong><span>${field.kind} · ${field.access}</span></dt>
+            <dd><span>$prior</span>$before$keep</dd>
+            <dd><span>$result</span>$after</dd>
+          </dl>
+        """)
+    }
+    html"""
+      <article class="$style">
+        <header>
+          <div><h2>Line ${index + 1} · $heading</h2><p>Owner · $owner</p></div>
+          <strong>$status</strong>
+        </header>
+        ${html.Html.concat(cells)}
+      </article>
+    """
+}
+
+priv fn sheet_panel(target: ImportTarget, review: SheetReview, token: str, issue: str = "") -> html.Html {
+    let path = "/backends/${target.project}/sheet/${target.table.id}"
+    let entries: Vec<html.Html> = []
+    for i in 0..review.entries.len() {
+        entries.push(sheet_view_entry(target, review.edit.lines[i], review.entries[i], i))
+    }
+    let payload = sheet_payload(review.edit)
+    let message = if review.stale {
+        batch_view_issue("A row changed elsewhere. Nothing was saved. Select Use latest for the values you want to keep from that row. Choose Edit worksheet to check the combined draft, then review again.")
+    } else if review.changed == 0 {
+        html"<p class=\"row-batch-empty\">The rows already match. There are no changes to save.</p>"
+    } else { html.Html.empty() }
+    let save = if review.stale || review.changed == 0 { html.Html.empty() } else {
+        html"""
+          <form class="row-sheet-apply" method="post" action="$path">
+            ${cms_token(token)}
+            <input type="hidden" name="intent" value="apply">
+            <input type="hidden" name="draft" value="$payload">
+            <input type="hidden" name="approval" value="${review.fingerprint}">
+            <input type="hidden" name="confirm" value="apply">
+            <button class="primary">Save ${batch_view_count(review.changed)}</button>
+          </form>
+        """
+    }
+    html"""
+      ${import_heading(target, "Review worksheet")}
+      <div class="row-sheet-review">
+        ${batch_view_issue(issue)}$message
+        <div class="row-batch-summary">
+          <div><small>${schema_policy(target.table.policy)}</small><h2>${batch_view_count(review.changed)} to save</h2></div>
+          <p>All changes save together.</p>
+        </div>
+        ${html.Html.concat(entries)}
+        <div class="cms-actions">
+          $save
+          <form class="row-sheet-revise" id="worksheet-revision" method="post" action="$path">
+            ${cms_token(token)}
+            <input type="hidden" name="intent" value="revise">
+            <input type="hidden" name="draft" value="$payload">
+            <button>Edit worksheet</button>
+          </form>
+          <a href="$path">Discard worksheet</a>
+        </div>
+      </div>
+    """
+}

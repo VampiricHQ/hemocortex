@@ -1,0 +1,103 @@
+namespace studio
+
+priv fn conditional_delete_spec() needs { http.App, std.r#test.Asserts } fails { sql.Error } {
+    let text = listener_text("/api/v1/2/openapi.json", "Host: 127.0.0.1:4121")
+    let spec = std.json.decode<std.json.Value>(text) ?? fail sql.Error.Decode
+    let paths = spec.get("paths") ?? fail sql.Error.Decode
+    let file = paths.get("/files/{id}") ?? fail sql.Error.Decode
+    let deletion = file.get("delete") ?? fail sql.Error.Decode
+    let responses = deletion.get("responses") ?? fail sql.Error.Decode
+    for code in ["204", "404", "409", "422"] {
+        let _ = responses.get(code) ?? fail sql.Error.Decode
+    }
+    let parameters = deletion.get("parameters") ?? fail sql.Error.Decode
+    let tag = parameters.at(0) ?? fail sql.Error.Decode
+    assert backend_field(tag, "name")? == "If-Match" && backend_field(tag, "in")? == "header"
+    assert (tag.get("required") ?? fail sql.Error.Decode).as_bool() == .Some(false)
+    let schema = tag.get("schema") ?? fail sql.Error.Decode
+    assert backend_field(schema, "pattern")? == "^\"[0-9a-f]{64}\"$"
+}
+
+priv fn conditional_delete_contract(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.r#test.Asserts } fails { sql.Error } {
+    let root = "/api/v1/2/files"
+    let path = "$root/1"
+    let origin = "http://localhost:4711"
+    let payload = r#"{"name":"map.txt","content":"YQ=="}"#
+    provide { hc_client.Open(port), ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        prepare()?
+        let client = backend_register(2, "Notebook", origin)?
+        let auth = listener_auth(2, client, "reader@garden.test")?
+        let project = owned_project(2, "backend")?
+        function_set(project, 0, 1)?
+        let upload = "$auth\r\nIdempotency-Key: map"
+        let first = http.call(.Post, root, upload, payload)
+        assert first.status == 201
+        let old = first.header("ETag") ?? fail sql.Error.Decode
+        let write = "$auth\r\nIdempotency-Key: same-bytes\r\nIf-Match: $old"
+        let next = http.call(.Patch, path, write, payload)
+        assert next.status == 200
+        let current = next.header("ETag") ?? fail sql.Error.Decode
+        assert current != old
+        function_set(project, 1, 2)?
+        let _ = function_invoke(2, 1, 1)?
+        assert function_runs(2)?.len() == 2
+        let stale = http.call(.Delete, path, "$auth\r\nIf-Match: $old")
+        assert stale.status == 409 && stale.header("ETag") is .None
+        let unquoted = std.text.repeat("a", 64)
+        let upper = std.text.repeat("A", 64)
+        for invalid in ["", "*", "W/$current", unquoted.clone(), "\"$upper\"", "\"short\"", "$current, $current",
+                        "$current\r\nif-match: $current", "$current\r\nIf-Match: $old"] {
+            assert http.call(.Delete, path, "$auth\r\nIf-Match: $invalid").status == 422
+        }
+
+        let stranger = listener_auth(2, client, "second@garden.test")?
+        let other = new_project("backend", "Other database")?
+        let peer = backend_register(other, "Notebook", origin)?
+        let foreign = listener_auth(other, peer, "reader@garden.test")?
+        for user in [stranger.clone(), foreign.clone(), "Host: 127.0.0.1:4121\r\nX-Client-Id: $client"] {
+            let denied = http.call(.Delete, path, "$user\r\nIf-Match: $current")
+            assert denied.status == 404 && denied.header("ETag") is .None
+        }
+        assert http.call(.Delete, "/api/v1/$other/files/1", "$foreign\r\nIf-Match: $current").status == 404
+        let read = http.call(.Get, path, auth)
+        assert read.status == 200 && (read.header("ETag") ?? "") == current && function_runs(2)?.len() == 2
+
+        let remove = "$auth\r\nif-match: $current"
+        assert http.call(.Delete, path, remove).status == 204
+        assert function_runs(2)?.is_empty() && backend_files(2)?.is_empty()
+        assert http.call(.Delete, path, remove).status == 404
+        assert http.call(.Get, path, auth).status == 404
+        assert http.call(.Post, root, upload, payload).status == 404
+        assert http.call(.Patch, path, write, payload).status == 404
+        assert http.call(.Post, root, "$auth\r\nIdempotency-Key: another", payload).status == 201
+        assert http.call(.Delete, "$root/2", auth).status == 204
+        assert backend_files(2)?.is_empty() && function_runs(2)?.is_empty()
+        conditional_delete_spec()?
+    }
+}
+
+test "private deletion checks one optional strong file version and removes exactly its metadata" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("delete.hcx")?
+        let ready = std.sync.Channel.new<u16>(1)
+        defer ready.release()
+        let stop = std.sync.Atomic.new<bool>(false)
+        scope {
+            let owner = fork {
+                let served: Option<()> = try hc_server.serve_managed(path, ready, stop)
+                served is .Some(_)
+            }
+            let result: Result<(), sql.Error> = match ready.recv_timeout(5_000_000_000) {
+                .Ok(port) => try conditional_delete_contract(port),
+                .Err(_) => .Err(sql.Error.Timeout),
+            }
+            stop.store(true, .SeqCst)
+            assert std.tasks.Task.join_ok(move owner)
+            result?
+        }
+    }
+}

@@ -1,0 +1,48 @@
+namespace studio
+
+@derive(sql.Row)
+priv struct StagingLink { source: i64, staging: i64, source_transfer: i64, request: str }
+
+priv fn staging_link(project: i64, actor: i64) -> Option<StagingLink> needs { sql.Db } fails { sql.Error } {
+    let _ = owned_project(project, "backend", actor)?
+    let links = sql"SELECT l.source,l.staging,l.source_transfer,l.request FROM staging_links l
+        JOIN projects a ON a.id=l.source JOIN projects b ON b.id=l.staging
+        WHERE (l.source=$project OR l.staging=$project) AND l.owner=$actor
+        AND a.archived=0 AND b.archived=0 AND a.kind='backend' AND b.kind='backend'
+        AND a.owner_id=$actor AND b.owner_id=$actor".query_as<StagingLink>()?
+    for link in links {
+        if schema_transfer(link.source)? == link.source_transfer && schema_transfer(link.staging)? == 0 {
+            return .Some(link.clone())
+        }
+    }
+    .None
+}
+
+// Remember the prior ID until replacement. Retrying an old form after the
+// staging project was archived cannot silently create a replacement.
+priv fn staging_request(schema: ProjectSchema) -> str needs { sql.Db } fails { sql.Error } {
+    let prior = sql"SELECT staging FROM staging_links WHERE source=${schema.project}".scalar_opt<i64>()? ?? 0
+    std.enc.hex_32(std.crypto.sha256("staging/$prior/${std.json.encode(schema)}"))
+}
+
+// The dashboard holds one write transaction. An exact retry returns the same
+// backend without synchronizing later changes or overwriting local experiments.
+priv fn create_staging(source: i64, actor: i64, request: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    if staging_link(source, actor)? is .Some(link) {
+        if link.source == source && link.request == request { return link.staging }
+        fail .Transaction
+    }
+    let schema = project_schema(source, actor)?
+    if staging_request(schema)? != request { fail .Transaction }
+    let label = "${schema.name} · Staging"
+    let name = if label.len() <= 80 { label } else { "Staging backend" }
+    let staging = new_project("backend", name, actor)?
+    let review = schema_review(source, staging, actor)?
+    apply_schema_additions(staging, review)?
+    let _ = sql"DELETE FROM staging_links WHERE source=$source".exec()?
+    let _ = sql"INSERT INTO staging_links(source,staging,owner,source_transfer,request)
+        VALUES ($source,$staging,$actor,${schema.transfer},$request)".exec()?
+    audit(source, "Created staging backend", 0, actor)?
+    audit(staging, "Copied schema for staging", review.plan.additions.len().to_i64(), actor)?
+    staging
+}

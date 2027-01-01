@@ -1,6 +1,6 @@
-# Vampiric Studio over MCP
+# Hemocortex Studio over MCP
 
-Use an MCP client to work with a local Hemocortex database. Install the [development CLI and Studio companion](README.md#build-from-source) on a trusted machine. The client launches Studio as a subprocess and exchanges JSON-RPC messages over standard input and output.
+Use an MCP client to work with a local Hemocortex database. Install the [Vamp CLI and Studio bundle](README.md#hemocortex-studio) on a trusted machine. The client launches Studio as a subprocess and exchanges JSON-RPC messages over standard input and output. MCP uses the raw database tools. Run `--mcp` separately from `--backend`. The server still identifies itself as `vampiric-studio` for protocol compatibility.
 
 ## Attach to a running project
 
@@ -27,7 +27,7 @@ args = ["db", "studio", "--mcp", "--database", "hc://127.0.0.1:4949"]
 
 Only the native `hc://127.0.0.1:PORT` endpoint works here. The private browser link and HTTP API use a different port. Studio checks the server process ID on each connection. After restarting the database, update the address and restart the MCP client. Disconnecting the client leaves an attached database running.
 
-To work without the GUI, replace the address with an absolute path to a closed `.hcx` file. Studio opens it exclusively or creates it, runs a local database listener and closes it at end of input. Keep the sibling `.hcx.head` file with the database. If another process owns the file, attach to its native listener instead.
+To work without the GUI, replace the address with an absolute path to a closed `.hcx` file. Studio opens it exclusively or creates it, runs a local database listener and closes it at end of input. Keep the entire sibling `.hcx.head` directory or legacy marker file with the database. If another process owns the file, attach to its native listener instead.
 
 ## Access and limits
 

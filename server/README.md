@@ -1,6 +1,8 @@
 # Hemocortex loopback server
 
-For a browser editor, start this server as usual and pass its printed port to `vamp db studio --database hc://127.0.0.1:PORT`. [Vampiric Studio](../studio/README.md) runs separately and requires a server with [`SHOW COLUMNS`](../spec/sql.md#inspecting-the-live-schema). The standalone executable has no Studio runtime dependency.
+[Hemocortex Studio](../studio/README.md) runs separately. Start this server and pass its printed port to `vamp db studio --database hc://127.0.0.1:PORT` to inspect its tables. Studio requires [`SHOW COLUMNS`](../spec/sql.md#inspecting-the-live-schema). Stopping Studio leaves an attached server running.
+
+For [backend mode](../studio/backend/README.md), attach with `vamp db studio --backend --database hc://127.0.0.1:PORT` only when this server owns a dedicated empty journal or a compatible Studio backend. Studio initializes its database schema on an empty target. Keep both ports on a trusted machine.
 
 Run from the workspace root with Blood 0.0.24.
 

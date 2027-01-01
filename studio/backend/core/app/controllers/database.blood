@@ -1,0 +1,334 @@
+namespace studio
+
+priv fn cms_id(value: str) -> i64 fails { sql.Error } {
+    vamp_web.positive_id(value) ?? fail sql.Error.NotFound
+}
+
+priv fn cms_zero_or_id(value: str) -> i64 fails { sql.Error } {
+    if value == "0" { return 0 }
+    vamp_web.positive_id(value) ?? fail sql.Error.Usage
+}
+
+priv fn schema_screen(target: Project, content: html.Html, status: u16) -> http.Response
+    needs { sql.Db } fails { sql.Error } {
+    let shell = database_shell(target.id, backend_tables(target.id)?, "schema", "", content)
+    let page = studio_page(target, "database", shell)
+    page.status = status
+    page.with_header("Cache-Control", "private, no-store")
+}
+
+// Review and confirmation use the same selection. Require exactly one
+// canonical checkbox for each original table, regardless of form ordering.
+priv fn access_group_request(req: http.Request, target: Project, token: str) -> http.Response
+    needs { sql.Db } fails { sql.Error } {
+    if !req.query().is_empty() { fail .Usage }
+    let pairs = editor_pairs(req)?
+    if pairs.len() > 35 { fail .Usage }
+    let keys: Vec<str> = ["source"]
+    let tables: Vec<i64> = []
+    let apply = false
+    for pair in pairs {
+        if pair.0 == "approval" { apply = true }
+        let raw = pair.0.strip_prefix("table_") ?? continue
+        let id = vamp_web.positive_id(raw) ?? fail sql.Error.Usage
+        if raw != "$id" || pair.1 != "1" || keys.contains(pair.0) { fail .Usage }
+        keys.push(pair.0.clone())
+        tables.push(id)
+    }
+    let count = tables.len()
+    if apply { keys.push("approval"); keys.push("confirm") }
+    let fields = vamp_web.checked_fields(pairs, keys) ?? fail sql.Error.Usage
+    let source = cms_id(fields[0])?
+    let id = target.id
+    let staging = owned_project(source, "backend", target.actor)?
+    let stale = "The selection or its impact changed. Review the current access for each table."
+    if apply {
+        let approval = fields[count + 1].clone()
+        if approval.len() != 64 { fail .Usage }
+        return match promote_access_group(source, id, tables, target.actor, approval, fields[count + 2])? {
+            .Applied => go("/backends/$id/schema?source=$source"),
+            .Stale => schema_screen(target, access_group_restart(source, id, stale), 409)?,
+            .Reconfirm(review) => schema_screen(target, access_group_preview(staging, target, review, token, true), 422)?,
+        }
+    }
+    if count < 2 {
+        let issue = "Select at least two tables, or use Review access for a single table."
+        return schema_screen(target, access_group_restart(source, id, issue), 422)?
+    }
+    let review = match try review_access_group(source, id, tables, target.actor) {
+        .Ok(current) => current,
+        .Err(.Transaction) => return schema_screen(target, access_group_restart(source, id, stale), 409)?,
+        .Err(error) => fail error,
+    }
+    let content = access_group_preview(staging, target, review, token)
+    schema_screen(target, content, if review.changed == count.to_i64() { 200 } else { 409 })?
+}
+
+priv fn schema_pick_request(req: http.Request, target: Project, token: str) -> http.Response
+    needs { sql.Db } fails { sql.Error } {
+    if !req.query().is_empty() { fail .Usage }
+    let pairs = editor_pairs(req)?
+    // One checkbox per table and per field, plus source, basis and approval.
+    if pairs.len() > 32 * 13 + 3 { fail .Usage }
+    let names: Vec<str> = ["source", "basis"]
+    let keys: Vec<str> = []
+    let apply = false
+    for pair in pairs {
+        if pair.0 == "approval" { apply = true }
+        if !pair.0.starts_with("add_") { continue }
+        if pair.0.len() > 43 || pair.1 != "1" || names.contains(pair.0) { fail .Usage }
+        names.push(pair.0.clone())
+        keys.push(pair.0.clone())
+    }
+    if apply { names.push("approval") }
+    let fields = vamp_web.checked_fields(pairs, names) ?? fail sql.Error.Usage
+    let source = vamp_web.positive_id(fields[0]) ?? fail sql.Error.Usage
+    let basis = fields[1].clone()
+    if fields[0] != "$source" || basis.len() != 64 { fail .Usage }
+    let id = target.id
+    let staging = owned_project(source, "backend", target.actor)?
+    if keys.is_empty() {
+        let content = schema_pick_restart(source, id, "Select at least one table or field.")
+        return schema_screen(target, content, 422)?
+    }
+    let stale = "The schema or selection changed. Compare both backends again before selecting additions."
+    if apply {
+        let approval = fields[keys.len() + 2].clone()
+        if approval.len() != 64 { fail .Usage }
+        return match promote_schema_picks(source, id, target.actor, keys, basis, approval)? {
+            .Applied => go("/backends/$id/schema?source=$source"),
+            .Stale => schema_screen(target, schema_pick_restart(source, id, stale), 409)?,
+        }
+    }
+    let selection = match try review_schema_picks(source, id, target.actor, keys, basis) {
+        .Ok(current) => current,
+        .Err(.Transaction) => return schema_screen(target, schema_pick_restart(source, id, stale), 409)?,
+        .Err(error) => fail error,
+    }
+    let content = schema_pick_preview(staging, target, selection.plan, selection, token)
+    schema_screen(target, content, if selection.conflicts.is_empty() { 200 } else { 422 })?
+}
+
+// Use the same project and version checks for single downloads and the
+// complete set of files an owner chooses to remove.
+priv fn studio_file_selection(req: http.Request, deleting: bool) -> (Vec<StudioFilePick>, str) fails { sql.Error } {
+    let pairs = editor_pairs(req)?
+    let keys: Vec<str> = []
+    let picks: Vec<StudioFilePick> = []
+    for pair in pairs {
+        let raw = pair.0.strip_prefix("file_") ?? continue
+        let id = vamp_web.positive_id(raw) ?? fail sql.Error.Usage
+        if raw != "$id" || keys.contains(pair.0) || !file_digest_valid(pair.1) || picks.len() >= 32 { fail .Usage }
+        keys.push(pair.0.clone())
+        // Match reordered forms to the same reviewed selection.
+        let i = picks.len()
+        picks.push(StudioFilePick { id, version: pair.1.clone() })
+        while i > 0 && picks[i - 1].id > id {
+            picks[i] = picks[i - 1].clone()
+            i -= 1
+        }
+        picks[i] = StudioFilePick { id, version: pair.1.clone() }
+    }
+    if picks.is_empty() { fail .Usage }
+    if deleting { keys.push("approval"); keys.push("confirm") }
+    let fields = vamp_web.checked_fields(pairs, keys) ?? fail sql.Error.Usage
+    if !deleting { return (picks, "") }
+    let approval = fields[picks.len()].clone()
+    if !file_digest_valid(approval) || fields[picks.len() + 1] != "delete" { fail .Usage }
+    (picks, approval)
+}
+
+priv fn studio_file_request(req: http.Request, current: Project, item: str, token: str)
+    -> http.Response needs { sql.Db } fails { sql.Error } {
+    if !req.query().is_empty() { fail .Usage }
+    let project = current.id
+    let scope = studio_file_scope(current)?
+    let content = html.Html.empty()
+    if req.head.method == .Get {
+        if !item.is_empty() { fail .NotFound }
+        content = cms_files(project, studio_file_list(current, scope)?, token)
+    } else if req.head.method != .Post {
+        fail .NotFound
+    } else if item == "review" || item == "delete" {
+        let deleting = item == "delete"
+        let (picks, approval) = studio_file_selection(req, deleting)?
+        if deleting {
+            studio_file_delete(current, picks, approval)?
+            return go("/backends/$project/files")
+        }
+        let files = studio_file_list(current, scope, picks)?
+        content = studio_file_review(current, files, studio_file_approval(scope, picks), token)
+    } else {
+        let id = cms_id(item)?
+        let fields = form_fields(req, ["operation", "version"])?
+        if fields[0] != "download" || !file_digest_valid(fields[1]) { fail .Usage }
+        return studio_file_download(current, scope, id, fields[1])?
+    }
+    let shell = database_shell(project, backend_tables(project)?, "files", "", content)
+    studio_page(current, "database", shell).with_header("Cache-Control", "private, no-store")
+}
+
+// The dashboard holds the write reservation across the access check and mutation.
+priv fn database_save(req: http.Request, context: Project, section: str, item: str, token: str) -> http.Response
+    needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let project = context.id
+    let current = accessible_project(project, "backend", context.actor)?
+    if current.role != "owner" { fail .NotFound }
+    let root = "/backends/$project"
+    if section == "requests" && item.is_empty() {
+        let input = form_fields(req, ["window", "operation"])?
+        manage_request_log(current, cms_zero_or_id(input[0])?, input[1], std.sys.Clock.wall().ns / 1_000_000_000)?
+        return go("$root/requests")
+    }
+    if section == "staging" && item.is_empty() {
+        let request = form_fields(req, ["request"])?[0]
+        let staging = create_staging(project, current.actor, request)?
+        return go("/backends/$staging/schema")
+    }
+    if section == "schema" && item == "batch" {
+        current.name = context.name.clone()
+        return access_group_request(req, current, token)?
+    }
+    if section == "schema" && item == "additions" {
+        current.name = context.name.clone()
+        return schema_pick_request(req, current, token)?
+    }
+    if section == "schema" && !item.is_empty() {
+        let table = cms_id(item)?
+        let fields = form_fields(req, ["source", "approval", "confirm"])?
+        let source = cms_id(fields[0])?
+        promote_access(source, project, table, current.actor, fields[1], fields[2])?
+        return go("$root/schema/$table?source=$source")
+    }
+    if section == "schema" {
+        let fields = form_fields(req, ["source", "fingerprint"])?
+        let source = cms_id(fields[0])?
+        promote_schema(source, project, current.actor, fields[1])?
+        return go("$root/schema?source=$source")
+    }
+    if section == "cleanup" && item.is_empty() {
+        return cleanup_post(req, current, job_now())?
+    }
+    if section == "functions" && item.is_empty() {
+        let fields = form_fields(req, ["generation", "target"])?
+        let generation = cms_zero_or_id(fields[0])?
+        let target = if fields[1] == "restore" { -1i64 } else { cms_zero_or_id(fields[1])? }
+        function_set(current, generation, target)?
+        return go("$root/functions")
+    }
+    if section == "tables" && item == "new" {
+        let fields = form_fields(req, ["name", "kind", "policy"])?
+        let id = backend_create_table(project, fields[0].trim(), fields[1], fields[2])?
+        return go("$root/tables/$id")
+    }
+    if section == "columns" {
+        let table = cms_id(item)?
+        let fields = form_fields(req, ["name", "kind"])?
+        let _ = field_add(project, table, fields[0].trim(), fields[1])?
+        return go("$root/tables/$table#columns")
+    }
+    if section == "exposure" {
+        let table = cms_id(item)?
+        let fields = form_fields(req, ["id", "policy", "access"])?
+        if backend_table(project, table)?.policy != fields[1] { fail .Transaction }
+        if fields[2] != "api" && fields[2] != "studio" { fail .Usage }
+        field_expose(project, table, cms_id(fields[0])?, fields[2] == "api")?
+        return go("$root/tables/$table#columns")
+    }
+    if section == "policy" {
+        let id = cms_id(item)?
+        let fields = form_fields(req, ["previous", "policy"])?
+        if backend_table(project, id)?.policy != fields[0] { fail .Transaction }
+        backend_policy(project, id, fields[1])?
+        return go("$root/tables/$id")
+    }
+    if section == "rows" { return cms_save_record(req, current, cms_id(item)?, token)? }
+    if section == "delete" {
+        let table = cms_id(item)?
+        let fields = form_fields(req, ["id", "version"])?
+        backend_delete(project, table, cms_id(fields[0])?, cms_id(fields[1])?)?
+        return go("$root/tables/$table")
+    }
+    if section == "clients" && item.is_empty() {
+        let fields = form_fields(req, ["name", "origin"])?
+        let _ = backend_register(project, fields[0].trim(), fields[1])?
+        return go("$root/clients")
+    }
+    if section == "delete-user" {
+        let fields = form_fields(req, ["confirm"])?
+        backend_delete_user(project, cms_id(item)?, current.actor, fields[0])?
+        return go("$root/users")
+    }
+    if section != "clients" && section != "approve" &&
+        section != "recover" && section != "signout" { fail .NotFound }
+    let _ = form_fields(req, [])?
+    let id = cms_id(item)?
+    if section == "clients" {
+        backend_revoke(project, id)?
+        return go("$root/clients")
+    }
+    if section == "approve" || section == "recover" {
+        backend_approve(project, id, std.sys.Clock.wall().ns / 1_000_000_000, section == "recover")?
+    }
+    else if section == "signout" { backend_signout(project, id)? }
+    else { fail .NotFound }
+    go("$root/users")
+}
+
+// Both hosts resolve their own user and begin the transaction before dispatch.
+priv fn database_dispatch(req: http.Request, project: Project, token: str, change_stream: bool, secure: bool = false)
+    -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if project.kind != "backend" || project.role != "owner" { fail .NotFound }
+    let id = project.id
+    let section = req.param(1) ?? "schema"
+    let item = req.param(2) ?? ""
+    if section == "schema" && item == "import" && req.head.method == .Post {
+        return schema_file_request(req, project, token)?
+    }
+    if section == "files" { return studio_file_request(req, project, item, token)? }
+    if section == "import" { return cms_import(req, project, cms_id(item)?, token)? }
+    if section == "batch" { return row_batch_request(req, project, cms_id(item)?, token)? }
+    if section == "sheet" { return sheet_request(req, project, cms_id(item)?, token)? }
+    if req.head.method == .Post { return database_save(req, project, section, item, token)? }
+    if req.head.method != .Get { fail .NotFound }
+    if section == "export" {
+        if item == "schema" { return schema_file_download(id, project.actor)? }
+        if item == "database" { return database_export(id, project.actor)? }
+        let table = cms_id(item)?
+        return cms_export_rows(id, table)?
+            .with_header("Content-Disposition", "attachment; filename=studio-$id-$table.json")
+    }
+    if section == "preview" {
+        let table = backend_table(id, cms_id(item)?)?
+        let result = cms_preview(id, table, cms_query(req, true)?)?
+        return studio_page(project, "database", cms_preview_view(id, table, result))
+    }
+    let tables = backend_tables(id)?
+    if section == "explore" {
+        let explorer = explorer_page(req, id, cms_id(item)?, tables, secure)?
+        return studio_page(project, "database", database_shell(id, tables, "clients", item, explorer))
+    }
+    let content = if section == "schema" && !item.is_empty() {
+        let source = cms_id(query_value(req, "source", "")?)?
+        let review = review_access(source, id, cms_id(item)?, project.actor)?
+        access_preview(owned_project(source, "backend", project.actor)?, project, review, token)
+    } else if section == "tables" {
+        if item == "new" { cms_new_table(id, token) }
+        else { cms_console(req, project, item, token)? }
+    } else if !item.is_empty() { fail sql.Error.NotFound }
+    else if section == "requests" { request_log_page(project, token, std.sys.Clock.wall().ns / 1_000_000_000)? }
+    else if section == "schema" {
+        let source = cms_zero_or_id(query_value(req, "source", "0")?)?
+        schema_console(project, tables, source, token)?
+    }
+    else if section == "clients" {
+        cms_clients(id, backend_clients(id)?, token, req.header("Host") ?? fail sql.Error.NotFound, tables, change_stream, secure)
+    }
+    else if section == "users" { cms_users(id, backend_users(id)?, backend_requests(id, std.sys.Clock.wall().ns / 1_000_000_000)?, token) }
+    else if section == "functions" {
+        html.Html.concat([cms_functions(id, function_config(id)?, function_runs(id)?, token), cleanup_page(project, token, job_now())?])
+    }
+    else if section == "usage" { cms_usage_page(id, cms_usage(id, tables)?) }
+    else { fail sql.Error.NotFound }
+    studio_page(project, "database", database_shell(id, tables, section, item, content))
+}
