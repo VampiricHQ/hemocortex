@@ -6,7 +6,7 @@ Use this exercise with disposable local data on Linux. **Stop every writer first
 
 ## Try one backup
 
-Use Blood 0.0.24 with native compilation. Run from the checkout root on a trusted filesystem with working file and directory sync. Keep the shell variables for the following exercises. No external services are required.
+Use Blood 0.0.30 with native compilation. Run from the checkout root on a trusted filesystem with working file and directory sync. Keep the shell variables for the following exercises. No external services are required.
 
 ```sh
 set -eu
@@ -17,7 +17,7 @@ example="$work/hc_example"
 server="$work/hc_server"
 blood build hc_maintain.main --frozen --release -o "$maint"
 blood build hc_example.main --frozen --release -o "$example"
-blood build hc_server.main --frozen --release -o "$server"
+blood build hc_server_cli.main --frozen --release -o "$server"
 "$example" "$work/live.hcx" init
 "$example" "$work/live.hcx" reply
 "$maint" backup "$work/live.hcx" "$work/snapshot" > "$work/capture.json"

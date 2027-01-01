@@ -29,7 +29,7 @@ The [pressure harness](../releases/candidates/bc7a0a4/pressure/) ran against the
 
 ## Recheck
 
-Use a disposable Btrfs temporary directory on Linux x86-64 and the pinned Blood 0.0.24 compiler. From the checkout root, run the following commands. The optional [provider checks](../test/corpus/#required-provider-comparison) use local SQLite and a disposable loopback PostgreSQL container. The runs here added `--memory=1g --memory-swap=1g --cpus=1` to its Docker creation arguments in a temporary export.
+Use a disposable Btrfs temporary directory on Linux x86-64 and the pinned Blood 0.0.30 compiler. From the checkout root, run the following commands. The optional [provider checks](../test/corpus/#required-provider-comparison) use local SQLite and a disposable loopback PostgreSQL container. The runs here added `--memory=1g --memory-swap=1g --cpus=1` to its Docker creation arguments in a temporary export.
 
 ```sh
 export BLOOD_NO_VERDICT_CACHE=1 BLOOD_JOBS=2

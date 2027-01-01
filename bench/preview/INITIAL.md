@@ -22,7 +22,7 @@ SQLite had the lowest median latency in every column. Among the three server con
 
 [Raw records](evidence/) · [Digests](evidence.sha256) · [Round ranges and medians in nanoseconds](summary.csv) · [Blood reducer](report/main.blood)
 
-On Linux with Blood 0.0.24, from this directory, without running any database services:
+On Linux with Blood 0.0.30, from this directory, without running any database services:
 
 ```sh
 sha256sum --check evidence.sha256

@@ -124,7 +124,7 @@ The MCP process communicates over standard input and output. It can read data, c
 
 ## Build from source
 
-Build the [development Vamp CLI](https://github.com/VampiricHQ/cli#build-from-source) with the Studio command. Keep its `VAMP_CLI` variable set to the absolute executable path. From the Hemocortex workspace root with Blood 0.0.24, run the following.
+Build the [development Vamp CLI](https://github.com/VampiricHQ/cli#build-from-source) with the Studio command. Keep its `VAMP_CLI` variable set to the absolute executable path. From the Hemocortex workspace root with Blood 0.0.30, run the following.
 
 ```sh
 blood pkg fetch

@@ -53,13 +53,13 @@ Use one owner per database file. Hold an exclusive file lock while the embedded 
 
 Make the commit record and all preceding transaction records durable before reporting success. Keep enough log history to recover until the replacement checkpoint and its metadata are durable. A failed sync must never produce a success response. Distinguish an incomplete final write from corruption of committed data. Report unexplained corruption instead of silently discarding data.
 
-Blood 0.0.24 provides `std.sys.Fs` locking, positional I/O, `std.os.SyncMode.Stable` and directory sync. Test abrupt process exits and simulate loss of unsynced writes, partial writes, failed syncs and disk exhaustion. Document the tested filesystems and assumptions about storage honoring flushes. Process termination alone cannot establish power-loss safety.
+Blood 0.0.30 provides `std.sys.Fs` locking, positional I/O, `std.os.SyncMode.Stable` and directory sync. Test abrupt process exits and simulate loss of unsynced writes, partial writes, failed syncs and disk exhaustion. Document the tested filesystems and assumptions about storage honoring flushes. Process termination alone cannot establish power-loss safety.
 
 Run Blood’s `std.sim.sim_fs_cut_sweep` through `std.sys.SimFs` to interrupt storage operations at repeatable points. Separately, adapt the [Journal restart tests](https://github.com/VampiricHQ/web/blob/main/framework/test/journal_smoke_tests.blood) to terminate the embedded app or server at known commit stages. Track successful responses outside the database process so recovery can be checked independently.
 
 ## Vampiric compatibility
 
-Blood 0.0.24’s `sql.Db` receives SQL text and bound values. Its dialect choices are SQLite, PostgreSQL, MySQL and DuckDB. The extension needs to support a documented subset of one dialect in either deployment mode.
+Blood 0.0.30’s `sql.Db` receives SQL text and bound values. Its dialect choices are SQLite, PostgreSQL, MySQL and DuckDB. The extension needs to support a documented subset of one dialect in either deployment mode.
 
 Vampiric’s existing tests offer three starting points. The [adapter tests](https://github.com/VampiricHQ/web/blob/main/framework/web/database_tests.blood) check bound values and constraints. The [paging tests](https://github.com/VampiricHQ/web/blob/main/framework/journal/test/query_tests.blood) check stable ordering. The [transaction tests](https://github.com/VampiricHQ/web/blob/main/framework/journal/test/transaction_tests.blood) check nested rollback and notifications after commit.
 

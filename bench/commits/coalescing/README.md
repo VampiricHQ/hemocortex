@@ -21,7 +21,7 @@ The initial crash test failed because it numbered the old individual writes, inc
 
 ## Reproduce
 
-Run from the repository root with Blood 0.0.24, Git history including 860d7cd, tar, patch and taskset. Use a fresh directory for each run.
+Run from the repository root with Blood 0.0.30, Git history including 860d7cd, tar, patch and taskset. Use a fresh directory for each run.
 
 ```sh
 set -eu

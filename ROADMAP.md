@@ -75,7 +75,7 @@ These are public GitHub projects under [VampiricHQ](https://github.com/VampiricH
 | [vamp_mongodb](https://github.com/VampiricHQ/vamp_mongodb) | Document queries, reusable clients and atomic application operations | A06 |
 | [vampiric.dev](https://github.com/VampiricHQ/vampiric.dev) | Example tutorials, extension listing, live links and reproducible database reports | B01, D05 |
 
-Each task names files relative to its repository. Use the existing [MySQL extension](https://github.com/VampiricHQ/vamp_mysql) with the migration path in A05. Keep new project code, generators, harnesses, tests and browser logic in Blood 0.0.24. Native dependencies used by reference connectors belong to their comparison builds. Use fictional public fixtures throughout.
+Each task names files relative to its repository. Use the existing [MySQL extension](https://github.com/VampiricHQ/vamp_mysql) with the migration path in A05. Keep new project code, generators, harnesses, tests and browser logic in Blood 0.0.30. Native dependencies used by reference connectors belong to their comparison builds. Use fictional public fixtures throughout.
 
 ## How to run the plan
 

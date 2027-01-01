@@ -2,12 +2,12 @@
 
 This small Blood example plays one side of a reciprocal like. It uses the same SQL commands in the embedded process or through the loopback server. Use a fresh disposable directory on a trusted local machine. The page format is experimental.
 
-Build both programs at the workspace root with Blood 0.0.24.
+Build both programs at the workspace root with Blood 0.0.30.
 
 ```sh
 mkdir -p tmp
 blood build hc_fang.main --frozen --release -o tmp/hc_fang
-blood build hc_server.main --frozen --release -o tmp/hc_server
+blood build hc_server_cli.main --frozen --release -o tmp/hc_server
 tmp/hc_fang --create tmp/pair 42
 ```
 

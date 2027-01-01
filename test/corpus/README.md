@@ -4,7 +4,7 @@
 
 ## Offline run
 
-From the workspace root with Blood 0.0.24, run the engine and model tests without Docker, SQLite or PostgreSQL.
+From the workspace root with Blood 0.0.30, run the engine and model tests without Docker, SQLite or PostgreSQL.
 
 ```sh
 blood check --frozen

@@ -4,7 +4,7 @@ This Blood program measures the experimental [page tree](../../spec/ordered-tree
 
 ## Repeat on Linux
 
-Build from the repository root with Blood 0.0.24. Use an unused directory on the filesystem being studied. The following command requires a user systemd manager with CPU and memory accounting and permission to run on CPU 0.
+Build from the repository root with Blood 0.0.30. Use an unused directory on the filesystem being studied. The following command requires a user systemd manager with CPU and memory accounting and permission to run on CPU 0.
 
 ```sh
 mkdir -p tmp

@@ -87,7 +87,7 @@ All 281 tests passed in the [default](reliability/default.txt), [native debug](r
 
 ## Repeat and audit
 
-Export the reference revision into a new directory. Copy `bench/commits/{main,group_sync,group_report}.blood` from this checkout into its matching directory to build the identical embedded driver. From each root build `hc_commits.main` and `hc_server.main` with `blood build TARGET --frozen --release -o OUTPUT`. Keep the [same server driver](../../group_server/README.md) for both. For embedded, repeat the following with a fresh directory and the corresponding executable, using `--serial` on the reference and `--grouped` on the candidate. The flags select the expected barrier counts. Both execute the same SQL batch API.
+Export the reference revision into a new directory. Copy `bench/commits/{main,group_sync,group_report}.blood` from this checkout into its matching directory to build the identical embedded driver. From each root build `hc_commits.main` and the server entry (`hc_server_cli.main` in this checkout, `hc_server.main` on the reference revision) with `blood build TARGET --frozen --release -o OUTPUT`. Keep the [same server driver](../../group_server/README.md) for both. For embedded, repeat the following with a fresh directory and the corresponding executable, using `--serial` on the reference and `--grouped` on the candidate. The flags select the expected barrier counts. Both execute the same SQL batch API.
 
 ```sh
 d=$(mktemp -d "$PWD/sync-trial-XXXXXXXX")

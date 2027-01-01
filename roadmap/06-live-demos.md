@@ -2,7 +2,7 @@
 
 [Roadmap](../ROADMAP.md) · [Application scenarios](05-applications.md)
 
-Run an example locally, join from a second browser profile on the same machine and return to a private view. Each app runs independently. The static site links directly to the three GitHub setup guides. No public demo server is planned. Use Blood 0.0.24 for server, browser and test code. Paths marked “each app” apply separately to Nightwire, Coven and Fangmates.
+Run an example locally, join from a second browser profile on the same machine and return to a private view. Each app runs independently. The static site links directly to the three GitHub setup guides. No public demo server is planned. Use Blood 0.0.30 for server, browser and test code. Paths marked “each app” apply separately to Nightwire, Coven and Fangmates.
 
 ## D01 Give each visitor a private sandbox
 

@@ -9,7 +9,7 @@ complete match. No recovered state exposed a partial pair.
 
 ## Reproduce
 
-Run from the Hemocortex workspace with Blood 0.0.24. Bypass cached verdicts to
+Run from the Hemocortex workspace with Blood 0.0.30. Bypass cached verdicts to
 print the observed counts from a fresh native run.
 
 ```sh

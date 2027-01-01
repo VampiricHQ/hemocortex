@@ -38,7 +38,7 @@ The decoder rejects malformed UTF-8, out-of-range lengths, extra bytes, invalid 
 
 ## Reproduce
 
-From the workspace root with Blood 0.0.24, run the [catalog](../engine/catalog_tests.blood) and [record](../engine/record_tests.blood) tests.
+From the workspace root with Blood 0.0.30, run the [catalog](../engine/catalog_tests.blood) and [record](../engine/record_tests.blood) tests.
 
 ```sh
 blood check --frozen

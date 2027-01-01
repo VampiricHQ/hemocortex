@@ -34,12 +34,12 @@ The first [storage baseline](bench/storage/README.md) contains the reproduction 
 
 ## Try a transaction
 
-On Linux x86-64 with Blood 0.0.24 and its native compiler, run from the repository root.
+On Linux x86-64 with Blood 0.0.30 and its native compiler, run from the repository root.
 
 ```sh
 mkdir -p tmp
 blood build hc_example.main --release -o tmp/hc_example
-blood build hc_server.main --release -o tmp/hc_server
+blood build hc_server_cli.main --release -o tmp/hc_server
 tmp/hc_example --version
 tmp/hc_server --version
 tmp/hc_example tmp/demo.hcx init
@@ -68,7 +68,7 @@ The [offline copy](spec/format.md#offline-copy-from-version-1) validates the com
 
 ## Check the project
 
-Use Blood 0.0.24 from the checkout root.
+Use Blood 0.0.30 from the checkout root.
 
 ```sh
 blood check --frozen
@@ -79,7 +79,7 @@ blood test --engine native
 
 ## Run the examples locally
 
-Clone one of the repositories below. Each guide uses Git and Blood 0.0.24 on Linux x86-64 to start a private example with embedded Hemocortex. You can also run all three at once on different loopback ports. The data stays on your machine.
+Clone one of the repositories below. Each guide uses Git and Blood 0.0.30 on Linux x86-64 to start a private example with embedded Hemocortex. You can also run all three at once on different loopback ports. The data stays on your machine.
 
 - [vamp_hemocortex](https://github.com/VampiricHQ/vamp_hemocortex) connects the two modes to Blood’s SQL interface.
 - [Nightwire](https://github.com/VampiricHQ/nightwire#run-locally) exercises voting, stable ranks and nested replies.

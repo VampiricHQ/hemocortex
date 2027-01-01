@@ -2,7 +2,7 @@
 
 [Roadmap](../ROADMAP.md) · [Resource limits](../PLAN.md#benchmark-resource-profiles)
 
-Measure what a visitor can do within a fixed budget for the whole application. The [brief](../PLAN.md) fixes the competitors and hardware profiles. The workload sizes, timings and scoring rules below are proposals to freeze before collecting results. All paths in this chapter are relative to the `vampiric.dev` repository. Use Blood 0.0.24 for the harness, verifier and site logic.
+Measure what a visitor can do within a fixed budget for the whole application. The [brief](../PLAN.md) fixes the competitors and hardware profiles. The workload sizes, timings and scoring rules below are proposals to freeze before collecting results. All paths in this chapter are relative to the `vampiric.dev` repository. Use Blood 0.0.30 for the harness, verifier and site logic.
 
 ## B01 Freeze the workloads and comparison rules
 

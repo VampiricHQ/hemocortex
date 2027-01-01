@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Pin the development workspace to Blood 0.0.30. Build the loopback server from `hc_server_cli.main`; `hc_server` remains the library that Studio and probes import. Nested journey and preview workspaces provide `tls.Tls`, `crypto.Crypto` and SQLite `Random` as Blood 0.0.27 requires.
 - [Back up a closed database](docs/operations.md) and restore it into a new directory. Verify the exact commit, schema, identity counters, indexes, typed records and archive checksums. Keep the source intact when upgrading a logical journal.
 - Exercise restored databases in all three [Vampiric apps](bench/journeys/RESTORE.md). Both modes recovered the last acknowledged transaction in six [full-disk trials](docs/pressure.md).
 

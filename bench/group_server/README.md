@@ -4,7 +4,7 @@ This Blood driver measures one active connection and eight active connections to
 
 ## Run on Linux
 
-From the workspace root with Blood 0.0.24 and the pinned local Ubuntu image, select two available logical CPUs. Keep the release driver identical across server builds. The example uses a fresh bind mount so data is on the host test volume. Keep other writes to that volume to a minimum.
+From the workspace root with Blood 0.0.30 and the pinned local Ubuntu image, select two available logical CPUs. Keep the release driver identical across server builds. The example uses a fresh bind mount so data is on the host test volume. Keep other writes to that volume to a minimum.
 
 ```sh
 set -eu
@@ -12,7 +12,7 @@ umask 077
 d=$(mktemp -d "$PWD/server-trial-XXXXXXXX")
 mkdir "$d/data"
 blood build hc_group_server.main --release --frozen -o "$d/driver"
-blood build hc_server.main --release --frozen -o "$d/server"
+blood build hc_server_cli.main --release --frozen -o "$d/server"
 docker run --rm --pull=never --network=none --memory=4g --memory-swap=4g \
   --cpus=2 --cpuset-cpus=0-1 --pids-limit=512 --read-only --cap-drop=ALL \
   --security-opt=no-new-privileges --user "$(id -u):$(id -g)" --workdir /host \

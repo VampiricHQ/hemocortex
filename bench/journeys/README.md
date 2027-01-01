@@ -31,7 +31,7 @@ Two independent sockets send requests before either response is read. The MySQL 
 
 ## Reproduce on Linux x86-64
 
-Use Blood 0.0.24 with its native compiler, Git, Chromium and matching ChromeDriver on PATH, the MySQL connector dependencies in the [app guide](https://github.com/VampiricHQ/nightwire/blob/089b56ab8c0f8ffd3c5682e686ff9efc2459da26/MYSQL.md), and the MongoDB C driver and BSON development libraries (tested with 2.5.5). For a nonstandard library directory set `LIBRARY_PATH`, `LD_LIBRARY_PATH` and `LD_RUN_PATH`. Build from clean sources. The runner verifies the checkout revision and tracked state. It cannot infer the provenance of arbitrary prebuilt executables.
+Use Blood 0.0.30 with its native compiler, Git, Chromium and matching ChromeDriver on PATH, the MySQL connector dependencies in the [app guide](https://github.com/VampiricHQ/nightwire/blob/089b56ab8c0f8ffd3c5682e686ff9efc2459da26/MYSQL.md), and the MongoDB C driver and BSON development libraries (tested with 2.5.5). For a nonstandard library directory set `LIBRARY_PATH`, `LD_LIBRARY_PATH` and `LD_RUN_PATH`. Build from clean sources. The runner verifies the checkout revision and tracked state. It cannot infer the provenance of arbitrary prebuilt executables.
 
 Run from the Hemocortex root. Keep the same shell for the following commands.
 
@@ -81,4 +81,4 @@ tmp/journeys fangmates "$apps/fangmates" embedded - --workers
 
 For a single local case use `tmp/journeys nightwire "$apps/nightwire" server - --browser`. The modes `embedded`, `server` and `sqlite` get new temporary files. The two suite commands handle external credentials and disposable services. Never point them at existing data. The separate MongoDB race executable lacks moderation and is limited to this local exercise. The private comparison builds do not establish support for public shared playgrounds.
 
-The original HTTP helpers and form journeys are adapted from the Vampiric website harness under its [MIT license](LICENSE). The browser and SQL dependencies are pinned in [package.lock](package.lock).
+The original HTTP helpers and form journeys are adapted from the Vampiric website harness under its [MIT license](LICENSE). The [vendored browser runner](vendor/README.md) is pinned to Vampiric Web `6358b3f` with the Blood 0.0.27 `tls.Tls` provide. SQL dependencies are pinned in [package.lock](package.lock).

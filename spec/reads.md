@@ -45,7 +45,7 @@ These are logical allocation charges. Each row costs 64 bytes plus 64 per value 
 
 ## Verification
 
-Run the [native tests](../engine/read_tests.blood) from the workspace root with Blood 0.0.24.
+Run the [native tests](../engine/read_tests.blood) from the workspace root with Blood 0.0.30.
 
 ```sh
 blood test --engine native -k Q04
