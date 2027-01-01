@@ -1,0 +1,131 @@
+namespace studio
+
+// A column name is a value in metadata, never an identifier in a SQL statement.
+// Only Studio creates columns. Client visibility is a separate, reversible step.
+@derive(sql.Row)
+priv struct FieldSpec { id: i64, name: str, kind: str, exposed: i64 }
+
+@derive(sql.Row)
+priv struct FieldCell { row_id: i64, field_id: i64, content: str }
+
+priv fn field_specs(project: i64, table: i64, api: bool = false) -> Vec<FieldSpec>
+    needs { sql.Db } fails { sql.Error } {
+    let visible = if api { sql"AND exposed=1" } else { sql"" }
+    sql"SELECT id,name,kind,exposed FROM api_columns WHERE project=$project AND collection=$table
+        $visible ORDER BY id".query_as<FieldSpec>()?
+}
+
+priv fn field_add(project: i64, table: i64, name: str, kind: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let entry = backend_table(project, table)?
+    if !backend_name(name) || (kind != "number" && kind != "text" && kind != "boolean") { fail .Usage }
+    for fixed in ["id", "title", "body", "owner", "version", "fields", "project", "collection"] {
+        if name == fixed { fail .Usage }
+    }
+    if field_specs(project, table)?.len() >= 12 { fail .Constraint }
+    let id = sql"INSERT INTO api_columns(project,collection,name,kind) VALUES ($project,$table,$name,$kind)
+        RETURNING id".returning_one<BackendId>()?.id
+    audit(project, "Added ${entry.name}.$name ($kind) in Studio", id)?
+    id
+}
+
+priv fn field_expose(project: i64, table: i64, id: i64, exposed: bool) needs { sql.Db } fails { sql.Error } {
+    let entry = backend_table(project, table)?
+    let target = if exposed { 1i64 } else { 0i64 }
+    let field = sql"SELECT id,name,kind,exposed FROM api_columns WHERE project=$project AND collection=$table
+        AND id=$id".query_one<FieldSpec>()?
+    if field.exposed == target { fail .Transaction }
+    if sql"UPDATE api_columns SET exposed=$target WHERE project=$project AND collection=$table
+        AND id=$id AND exposed=${field.exposed}".exec()? != 1 { fail .Transaction }
+    backend_reset_changes(project, table)?
+    let event = if exposed { "Enabled API access to" } else { "Restricted to Studio" }
+    audit(project, "$event ${entry.name}.${field.name}", id)?
+}
+
+// API callers must first resolve their row under backend_visible. Only the
+// dashboard may request all rows of a table. Hidden values never enter API results.
+priv fn field_cells(project: i64, table: i64, api: bool = false, row: i64 = 0) -> Vec<FieldCell>
+    needs { sql.Db } fails { sql.Error } {
+    if api {
+        if row <= 0 { fail .NotFound }
+        return sql"SELECT c.row_id, c.field_id, c.content FROM api_cells c
+            JOIN api_columns f ON f.project=c.project AND f.collection=c.collection AND f.id=c.field_id
+            WHERE c.project=$project AND c.collection=$table AND c.row_id=$row AND f.exposed=1
+            ORDER BY c.field_id".query_as<FieldCell>()?
+    }
+    sql"SELECT row_id,field_id,content FROM api_cells
+        WHERE project=$project AND collection=$table AND ($row=0 OR row_id=$row)
+        ORDER BY row_id,field_id".query_as<FieldCell>()?
+}
+
+priv fn field_typed(spec: FieldSpec, content: str) -> std.json.Value fails { sql.Error } {
+    if spec.kind == "text" { return .Str { value: content.clone() } }
+    backend_validate(spec.kind, spec.name, content)?
+    std.json.decode<std.json.Value>(content) ?? fail sql.Error.Decode
+}
+
+priv fn field_object(specs: [FieldSpec], cells: [FieldCell], row: i64) -> std.json.Value fails { sql.Error } {
+    let object = std.json.object()
+    for cell in cells {
+        if cell.row_id != row { continue }
+        for spec in specs {
+            if spec.id == cell.field_id {
+                object.push(spec.name, field_typed(spec, cell.content)?)
+                break
+            }
+        }
+    }
+    object.finish()
+}
+
+priv fn field_values(project: i64, table: i64, row: i64, api: bool = false) -> std.json.Value
+    needs { sql.Db } fails { sql.Error } {
+    if row <= 0 { fail .NotFound }
+    field_object(field_specs(project, table, api)?, field_cells(project, table, api, row)?, row)?
+}
+
+priv fn field_content(spec: FieldSpec, value: std.json.Value) -> str fails { sql.Error } {
+    if spec.kind == "text" {
+        let text = value.as_str() ?? fail sql.Error.Usage
+        if text.len() > 512 { fail .Usage }
+        return text
+    }
+    if (spec.kind == "number" && !value.is_number()) ||
+        (spec.kind == "boolean" && !(value is .Bool { .. })) { fail .Usage }
+    let text = std.json.encode(value)
+    backend_validate(spec.kind, spec.name, text)?
+    text
+}
+
+// Validate every key before touching storage. Absent means unchanged. Null
+// removes a cell. The caller owns the transaction and the row version check.
+priv fn field_write(project: i64, table: i64, row: i64, provided: std.json.Value, api: bool = false)
+    needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT count(*) FROM api_rows WHERE project=$project AND collection=$table
+        AND id=$row".scalar<i64>()? != 1 { fail .NotFound }
+    let specs = field_specs(project, table, api)?
+    let .Object { keys, values } = provided else { fail .Usage }
+    if keys.len() > specs.len() { fail .Usage }
+    let changes: Vec<(i64, Option<str>)> = []
+    let seen: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if seen.contains(key) { fail .Usage }
+        seen.push(key.clone())
+        for spec in specs {
+            if spec.name != key { continue }
+            let content: Option<str> = if values[i] is .Null { .None } else { .Some(field_content(spec, values[i])?) }
+            changes.push((spec.id, content))
+            break
+        }
+        if changes.len() != seen.len() { fail .Usage }
+    }
+    for change in changes {
+        let (field, content) = change
+        let _ = sql"DELETE FROM api_cells WHERE project=$project AND collection=$table
+            AND row_id=$row AND field_id=$field".exec()?
+        if content is .Some(text) {
+            let _ = sql"INSERT INTO api_cells(project,collection,row_id,field_id,content)
+                VALUES ($project,$table,$row,$field,$text)".exec()?
+        }
+    }
+}

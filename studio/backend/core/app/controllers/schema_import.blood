@@ -1,0 +1,98 @@
+namespace studio
+
+priv fn schema_file_download(id: i64, actor: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let raw = schema_file_encode(project_schema(id, actor)?)?
+    let response = http.Response { status: 200, content_type: "application/json", headers: "", body: .Text(raw) }
+    response.with_header("Content-Disposition", "attachment; filename=hemocortex-schema-$id.json")
+        .with_header("Cache-Control", "private, no-store")
+}
+
+// Only the initial review accepts a file. Confirmations go through the
+// ordinary editor form checks, including the current visit's proof.
+priv fn schema_file_upload(req: http.Request) -> bool {
+    req.pattern == "/backends/{id}/{section}/{item}" &&
+        (req.param(1) ?? "") == "schema" && (req.param(2) ?? "") == "import" &&
+        (req.header("Content-Type") ?? "").split(";")[0].trim().eq_ignore_ascii_case("multipart/form-data")
+}
+
+priv fn schema_file_basis(destination: ProjectSchema) -> str {
+    backend_digest(std.json.encode(destination))
+}
+
+priv fn schema_file_approval(project: Project, basis: str, raw: str) -> str {
+    backend_digest("schema-file/v1/${project.id}/${project.actor}/$basis/${backend_digest(raw)}")
+}
+
+priv fn schema_file_receipt(approval: str, after: str) -> str {
+    let digest = backend_digest("schema-file-receipt/v1/$approval/$after")
+    "Imported schema additions · $digest"
+}
+
+priv fn schema_file_batch(raw: str) -> str {
+    // Avoid form escaping overhead and preserve the exact original bytes.
+    std.enc.base64_str(raw, .Standard).replace("+", "-").replace("/", "_")
+}
+
+priv fn schema_file_unpack(batch: str) -> str fails { sql.Error } {
+    if batch.len() > 4 * ((SCHEMA_FILE_BYTES + 2) / 3) { fail .Usage }
+    let bytes = std.enc.base64_decode_vec(batch.replace("-", "+").replace("_", "/"), .Standard) ?? fail sql.Error.Usage
+    let raw = std.bytes.to_str(bytes) ?? fail sql.Error.Usage
+    if raw.len() > SCHEMA_FILE_BYTES || schema_file_batch(raw) != batch { fail .Usage }
+    raw
+}
+
+// Both hosts hold one immediate transaction from the current owner check
+// through the fresh comparison, all additions and the post-state receipt.
+priv fn schema_file_request(req: http.Request, target: Project, token: str) -> http.Response
+    needs { sql.Db } fails { sql.Error } {
+    if !req.query().is_empty() { fail .Usage }
+    let id = target.id
+    let destination = project_schema(id, target.actor)?
+    let current = schema_file_basis(destination)
+    let reviewing = schema_file_upload(req)
+    let raw = ""
+    let basis = current.clone()
+    let approval = ""
+    let confirmed = false
+    let stale = "The file or destination changed. Review the schema file again."
+    let invalid = "Choose a version 1 Hemocortex schema file up to 40 KiB. Check the names, types and limits."
+    if reviewing {
+        let form = studio_upload(req.header("Content-Type") ?? "", req.body_bytes(), "schema")?
+        if form.proof != token { return http.Response.status(403) }
+        if form.file.filename.is_empty() || form.file.bytes.len() > SCHEMA_FILE_BYTES {
+            return schema_screen(target, schema_file_issue(target, invalid), 422)?
+        }
+        raw = std.bytes.to_str(form.file.bytes) ?? return schema_screen(target, schema_file_issue(target, invalid), 422)?
+        approval = schema_file_approval(target, basis, raw)
+    } else {
+        let fields = vamp_web.checked_fields(editor_pairs(req)?, ["batch", "basis", "approval", "confirm"], ["confirm"])
+            ?? fail sql.Error.Usage
+        raw = schema_file_unpack(fields[0])?
+        basis = fields[1].clone()
+        approval = fields[2].clone()
+        confirmed = fields[3] == "apply"
+        if basis.len() != 64 || schema_file_approval(target, basis, raw) != approval {
+            return schema_screen(target, schema_file_issue(target, stale), 409)?
+        }
+        if basis != current {
+            let event = schema_file_receipt(approval, current)
+            let actor = target.actor
+            if confirmed && sql"SELECT COUNT(*) FROM activity WHERE project_id=$id AND actor=$actor
+                AND action=$event".scalar<i64>()? == 1 { return go("/backends/$id/schema") }
+            return schema_screen(target, schema_file_issue(target, stale), 409)?
+        }
+    }
+    let source = schema_file_decode(raw) ?? return schema_screen(target, schema_file_issue(target, invalid), 422)?
+    let review = schema_diff(source, destination)
+    let plan = review.plan
+    if !confirmed || !plan.conflicts.is_empty() || review.changes.is_empty() {
+        let issue = if reviewing { "" } else { "Confirm the permanent additions before applying this file." }
+        let form = SchemaFileConfirmation { batch: schema_file_batch(raw), basis, approval }
+        let body = schema_file_review(target, plan, form, token, issue)
+        return schema_screen(target, body, if reviewing && plan.conflicts.is_empty() { 200 } else { 422 })?
+    }
+    apply_schema_additions(id, review)?
+    let after = schema_file_basis(project_schema(id, target.actor)?)
+    audit(id, schema_file_receipt(approval, after), plan.additions.len().to_i64(), target.actor)?
+    go("/backends/$id/schema")
+}

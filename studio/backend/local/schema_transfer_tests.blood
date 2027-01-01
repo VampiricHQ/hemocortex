@@ -1,0 +1,117 @@
+namespace studio
+
+priv fn transfer_upload(raw: str, field: str = "schema") -> http.Response needs { http.App } {
+    let headers = "Host: 127.0.0.1:4121\r\nOrigin: http://127.0.0.1:4121\r\nContent-Type: multipart/form-data; boundary=transfer"
+    let body = "--transfer\r\nContent-Disposition: form-data; name=\"token\"\r\n\r\nfixture\r\n"
+    body.push("--transfer\r\nContent-Disposition: form-data; name=\"$field\"; filename=\"schema.json\"\r\n")
+    body.push("Content-Type: application/json\r\n\r\n$raw\r\n--transfer--\r\n")
+    http.call(.Post, "/backends/2/schema/import", headers, body)
+}
+
+priv fn transfer_export() -> str needs { sql.Db, http.App, std.r#test.Asserts } fails { sql.Error } {
+    let lake = backend_create_table(2, "lakes", "number", "public")?
+    let flag = field_add(2, lake, "swimming", "boolean")?
+    field_expose(2, lake, flag, true)?
+    let park = backend_create_table(2, "parks", "text", "public")?
+    let _ = field_add(2, park, "district", "text")?
+    let _ = backend_save(2, park, 0, 0, "Source record", "Private note")?
+    let download = http.call(.Get, "/backends/2/export/schema", "Host: 127.0.0.1:4121")
+    assert download.status == 200 && download.content_type == "application/json"
+    assert download.header("Cache-Control") == .Some("private, no-store")
+    assert download.header("Content-Disposition") == .Some("attachment; filename=hemocortex-schema-2.json")
+    let raw = std.bytes.to_str(download.body.as_bytes()) ?? fail sql.Error.Decode
+    assert raw.contains("swimming") && raw.contains("district")
+    assert !raw.contains("Source record") && !raw.contains("Private note") && !raw.contains("public")
+    raw
+}
+
+priv fn transfer_interrupt(raw: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let plan = schema_diff(schema_file_decode(raw)?, project_schema(2, LOCAL_OWNER)?)
+            apply_schema_additions(2, plan)?
+            let park = backend_named_table(2, "parks")?
+            if field_specs(2, park.id)?.len() != 1 || field_specs(2, 1)?.len() != 2 { fail sql.Error.Internal }
+            fail sql.Error.Connection
+        }
+    })?
+}
+
+priv fn transfer_review(raw: str) -> str needs { sql.Db, http.App, std.r#test.Asserts } fails { sql.Error } {
+    let lake = backend_create_table(2, "lakes", "number", "owner")?
+    let _ = field_add(2, lake, "local_note", "text")?
+    let _ = backend_save(2, lake, 0, 0, "Destination record", "8")?
+    let before = std.json.encode(project_schema(2, LOCAL_OWNER)?)
+    let events = sql"SELECT COUNT(*) FROM activity".scalar<i64>()?
+    assert transfer_upload(raw, "other").status == 403
+    assert transfer_upload("{}").status == 422
+    let conflict = transfer_upload(raw.replace("number", "boolean"))
+    assert conflict.status == 422 && !edit_response(conflict).contains("name=\"approval\"")
+    let review = transfer_upload(raw)
+    assert review.status == 200 && review.headers.contains("no-store")
+    let page = edit_response(review)
+    assert page.contains("lakes.swimming") && page.contains("parks.district")
+    assert schema_file_unpack(import_header(page, "batch")?)? == raw
+    assert std.json.encode(project_schema(2, LOCAL_OWNER)?) == before
+    assert (try transfer_interrupt(raw)) is .Err(.Connection)
+    assert std.json.encode(project_schema(2, LOCAL_OWNER)?) == before
+    assert sql"SELECT COUNT(*) FROM activity".scalar<i64>()? == events
+    page
+}
+
+priv fn transfer_apply(page: str) needs { sql.Db, http.App, std.r#test.Asserts } fails { sql.Error } {
+    let fields: Vec<(str, str)> = [("batch", import_header(page, "batch")?), ("basis", import_header(page, "basis")?),
+        ("approval", import_header(page, "approval")?), ("confirm", "apply")]
+    let applied = import_post("/backends/2/schema/import", fields)
+    assert applied.status == 303 && applied.header("Location") == .Some("/backends/2/schema")
+    assert sql"SELECT COUNT(*) FROM activity WHERE project_id=2 AND actor=11 AND revision=3
+        AND action LIKE 'Imported schema additions%'".scalar<i64>()? == 1
+    let lakes = backend_named_table(2, "lakes")?
+    let parks = backend_named_table(2, "parks")?
+    assert lakes.policy == "owner" && parks.policy == "closed"
+    let columns = field_specs(2, lakes.id)?
+    assert columns.len() == 2 && columns[0].name == "local_note" && columns[1].name == "swimming"
+    assert columns[1].exposed == 0 && field_specs(2, parks.id)?.len() == 1
+    let rows = backend_rows(2, lakes.id)?
+    assert rows.len() == 1 && rows[0].title == "Destination record" && rows[0].body == "8"
+    assert backend_rows(2, parks.id)?.is_empty()
+}
+
+priv fn transfer_session(port: u16, round: i64, prior: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.r#test.Asserts } fails { sql.Error } {
+    provide { hc_client.Open(port), ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        prepare()?
+        if round == 0 { return transfer_export()? }
+        let page = if round == 1 { transfer_review(prior)? } else { prior.clone() }
+        transfer_apply(page)?
+        page
+    }
+}
+
+test "schema HTTP transfer between independent journals rolls back interruptions and replays after restart" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let prior = ""
+        for round in [0i64, 1, 2] {
+            let path = if round == 0 { temp.join("source.hcx")? } else { temp.join("destination.hcx")? }
+            let ready = std.sync.Channel.new<u16>(1)
+            defer ready.release()
+            let stop = std.sync.Atomic.new<bool>(false)
+            scope {
+                let owner = fork {
+                    let served: Option<()> = try hc_server.serve_managed(path, ready, stop)
+                    served is .Some(_)
+                }
+                let result: Result<str, sql.Error> = match ready.recv_timeout(5_000_000_000) {
+                    .Ok(port) => try transfer_session(port, round, prior),
+                    .Err(_) => .Err(sql.Error.Timeout),
+                }
+                stop.store(true, .SeqCst)
+                assert std.tasks.Task.join_ok(move owner)
+                prior = result?
+            }
+        }
+    }
+}

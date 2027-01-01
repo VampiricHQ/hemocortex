@@ -1,0 +1,122 @@
+namespace hc_studio
+
+test "backend mode is explicit, leaves raw Studio as the default and cannot replace stdio MCP" {
+    let raw = parse_options(["--database", "garden.hcx"]) ?? fail std.sys.io(.Invalid, "raw mode")
+    assert raw.launch && !raw.backend && !raw.mcp && raw.port == 0
+    let protocol = parse_options(["--database", "garden.hcx", "--mcp"]) ?? fail std.sys.io(.Invalid, "MCP mode")
+    assert protocol.mcp && !protocol.backend
+    let attached = parse_options(["--backend", "--database", "hc://127.0.0.1:5511", "--port", "0",
+                                  "--project", "Garden", "--no-open"]) ?? fail std.sys.io(.Invalid, "backend mode")
+    assert attached.backend && !attached.mcp && !attached.launch && attached.project == "Garden"
+    assert parse_options(["--database", "a.hcx", "--mcp", "--backend"]) is .None
+    assert parse_options(["--backend", "--database", "a.hcx", "--backend"]) is .None
+    assert parse_options(["--backend"]) is .None
+    let auth = backend_url("127.0.0.1:43210")
+    assert auth == "http://127.0.0.1:43210/auth"
+    assert backend_public("/api/v1/{id}/tables/{table}") && !backend_public("/backends/{id}/clients")
+    assert backend_public("/assets/{file}") && !backend_public("/forms/{id}") && !backend_public("/covers/{id}/{image}")
+    assert !backend_public("/auth") && !backend_public("/apiary")
+}
+
+priv fn exercise_backend_routes(port: u16, pid: u32)
+    -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let session = BackendLaunch { host: "127.0.0.1:43182", key: std.text.repeat("a", 64),
+        project: "Garden", cookie: "hc_studio_43182", port, pid }
+    let host = "Host: ${session.host}"
+    let form = "$host\r\nOrigin: http://${session.host}\r\nContent-Type: application/x-www-form-urlencoded"
+    provide { BackendTokens, BackendClock, vamp_web.Sessions.Memory(backend_policy()), BackendBrowser(session) } {
+        let guest = http.call(.Get, "/backends/2", host)
+        if guest.status != 303 || guest.header("Location") != .Some("/auth") { return false }
+        let login = http.call(.Post, "/auth", form, "key=${session.key}")
+        let cookie = login.header("Set-Cookie") ?? return false
+        let header = "Cookie: ${cookie.split(";")[0]}"
+        let owner = "$host\r\n$header"
+        // A dashboard cookie grants neither a write proof nor any app credentials.
+        http.call(.Get, "/backends/2", owner).status == 200 &&
+            http.call(.Post, "/backends/2/tables/new", "$form\r\n$header", "token=${session.key}").status == 403 &&
+            http.call(.Get, "/api/v1/2/tables/weather", owner).status == 404 &&
+            http.call(.Get, "/assets/studio.css", "$host\r\nOrigin: http://other.test").status == 200
+    }
+}
+
+priv fn exercise_backend_owner(port: u16, raw: bool)
+    -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let owner = hc_client.identity(port)?
+    if raw {
+        provide { hc_client.Open(port) } {
+            let _ = sql"CREATE TABLE local_notes (id INTEGER PRIMARY KEY)".exec()?
+        }
+        if (try backend_prepare(port)) is .Ok(_) { return false }
+        provide { hc_client.Open(port) } {
+            return sql"SELECT COUNT(*) FROM local_notes".scalar<i64>()? == 0
+        }
+    }
+    backend_prepare(port)?
+    backend_prepare(port)?
+    backend_tick(port, owner.pid)?
+    let refused = (try backend_tick(port, owner.pid + 1)) is .Err(.Connection)
+    refused && exercise_backend_routes(port, owner.pid)
+}
+
+test "backend launch prepares only Studio storage and cleanup stays with its original owner" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        for raw in [false, true] {
+            let path = dir.join(if raw { "notes.hcx" } else { "backend.hcx" })?
+            let ports = std.sync.Channel.new<u16>(1)
+            defer ports.release()
+            let stop = std.sync.Atomic.new<bool>(false)
+            scope {
+                let owner = fork { run_owner(path, ports, stop) }
+                let result: Result<bool, sql.Error> = match ports.recv_timeout(5_000_000_000) {
+                    .Ok(port) => try exercise_backend_owner(port, raw),
+                    .Err(_) => .Err(sql.Error.Connection),
+                }
+                stop.store(true, .SeqCst)
+                assert std.tasks.Task.join_ok(move owner).is_empty()
+                assert result?
+            }
+        }
+    }
+}
+
+test "local Studio accepts the key only in a same-origin form and issues a separate scoped session" {
+    let session = BackendLaunch {
+        host: "127.0.0.1:43181", key: std.text.repeat("b", 64), project: "Garden <local>", port: 54321, pid: 77,
+        cookie: "hc_studio_43181",
+    }
+    let base = "Host: ${session.host}\r\nContent-Type: application/x-www-form-urlencoded"
+    let admin = "$base\r\nOrigin: http://${session.host}"
+    let proof = "key=${session.key}"
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+              BackendTokens, BackendClock, vamp_web.Sessions.Memory(backend_policy()), BackendBrowser(session) } {
+        let page = http.call(.Get, "/auth", base)
+        assert page.status == 200 && page.headers.contains("no-store")
+        let body = std.bytes.to_str(page.body.as_bytes())?
+        assert body.contains("Garden &lt;local&gt;") && body.contains("type=\"password\"") && body.contains("Hemocortex Studio")
+        assert !body.contains("<script") && !body.contains(session.key)
+        assert http.call(.Get, "/auth?$proof", base).status == 400
+        assert http.call(.Post, "/auth", base, proof).status == 403
+        assert http.call(.Post, "/auth", admin.replace("127.0.0.1", "example.test"), proof).status == 403
+        assert http.call(.Post, "/auth", "$admin\r\nOrigin: http://other.test", proof).status == 403
+        assert http.call(.Post, "/auth", admin, "key=wrong").status == 403
+        assert http.call(.Post, "/auth", admin, "$proof&$proof").status == 403
+        assert http.call(.Post, "/auth", admin, "$proof&extra=1").status == 403
+        assert http.call(.Post, "/auth", admin.replace("application/x-www-form-urlencoded", "text/plain"), proof).status == 403
+        let success = http.call(.Post, "/auth", admin, proof)
+        assert success.status == 303 && success.header("Location") == .Some("/")
+        let cookie = success.header("Set-Cookie") ?? fail std.sys.io(.Invalid, "session cookie")
+        assert cookie.starts_with("${session.cookie}=") && cookie.contains("SameSite=Strict") && cookie.contains("HttpOnly")
+        assert !cookie.contains(session.key)
+        let value = cookie.split(";")[0]
+        let visit = backend_visit(session.cookie, "unrelated=1; $value") ?? fail std.sys.io(.Invalid, "session visit")
+        assert !visit.form_token.is_empty() && visit.form_token != session.key && !value.contains(visit.form_token)
+        assert backend_visit(session.cookie, "$value; $value") is .None
+        assert backend_visit("hc_studio_43182", value) is .None
+        assert backend_visit(session.cookie, "${session.cookie}=${session.key}") is .None
+        assert http.call(.Get, "/", "Host: unrelated.test\r\nCookie: $value").status == 403
+        assert http.call(.Get, "/", "$base\r\nCookie: $value\r\nOrigin: http://other.test").status == 403
+    }
+}

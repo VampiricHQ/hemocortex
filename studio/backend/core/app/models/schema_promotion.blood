@@ -1,0 +1,526 @@
+namespace studio
+
+// The submitted names refer only to source identities. The target IDs, types,
+// column limits and implicit parent tables come from the current comparison.
+priv struct SchemaPick {
+    key: str
+    table: str
+    field: str = ""
+    kind: str
+    fresh: bool
+    blocked: bool = false
+}
+
+priv struct SchemaPlan {
+    fingerprint: str
+    additions: Vec<str> = []
+    conflicts: Vec<str> = []
+    access: Vec<SchemaAccess> = []
+    link: str = ""
+    basis: str = ""
+    picks: Vec<SchemaPick> = []
+    catalog: Vec<str> = []
+    table_count: u64 = 0
+}
+
+// Both reviews bind approval to the two ordered sets of metadata. Only the
+// separate access review can change existing permissions.
+@derive(sql.Row, std.Json)
+priv struct SchemaTable { id: i64, name: str, kind: str, policy: str, feed_epoch: i64 }
+
+@derive(sql.Row, std.Json)
+priv struct SchemaColumn { id: i64, collection: i64, name: str, kind: str, exposed: i64 }
+
+@derive(std.Json)
+priv struct ProjectSchema {
+    project: i64
+    name: str
+    owner: i64
+    transfer: i64
+    tables: Vec<SchemaTable>
+    columns: Vec<SchemaColumn>
+}
+
+priv fn project_schema(id: i64, actor: i64) -> ProjectSchema needs { sql.Db } fails { sql.Error } {
+    let project = owned_project(id, "backend", actor)?
+    ProjectSchema {
+        project: id, name: project.name.clone(), owner: project.owner_id, transfer: schema_transfer(id)?,
+        tables: sql"SELECT id,name,kind,policy,feed_epoch FROM api_tables
+            WHERE project=$id ORDER BY id".query_as<SchemaTable>()?,
+        columns: sql"SELECT id,collection,name,kind,exposed FROM api_columns
+            WHERE project=$id ORDER BY collection,id".query_as<SchemaColumn>()?,
+    }
+}
+
+// Only names, types and existing target IDs can cross into the write path.
+// Group additions by table so fields on a new table use its new local ID.
+priv struct SchemaAddition {
+    target_id: i64 = 0
+    occupied: u64 = 0
+    name: str
+    kind: str
+    fields: Vec<(str, str)> = []
+}
+
+priv struct SchemaReview { plan: SchemaPlan, changes: Vec<SchemaAddition> = [] }
+
+priv fn schema_table_note(name: str, kind: str) -> str {
+    "Create table $name · ${cms_field_type(kind)} body · Studio only"
+}
+
+priv fn schema_field_note(table: str, field: str, kind: str) -> str {
+    "Add field $table.$field · ${cms_field_type(kind)} · hidden"
+}
+
+priv fn schema_columns(schema: ProjectSchema, table: i64) -> Vec<SchemaColumn> {
+    let selected: Vec<SchemaColumn> = []
+    for column in schema.columns {
+        if column.collection == table { selected.push(column.clone()) }
+    }
+    selected
+}
+
+priv fn schema_review(source: i64, target: i64, actor: i64) -> SchemaReview needs { sql.Db } fails { sql.Error } {
+    if source == target { fail .Usage }
+    let staging = project_schema(source, actor)?
+    let destination = project_schema(target, actor)?
+    let review = schema_diff(staging, destination)
+    if staging_link(target, actor)? is .Some(pair) {
+        if pair.source == target && pair.staging == source {
+            review.plan.link = pair.request.clone()
+            review.plan.access = schema_access(staging, destination)
+        }
+    }
+    review.plan.basis = backend_digest("schema-pick-basis/v1/$actor/${review.plan.fingerprint}/${review.plan.link}")
+    review
+}
+
+// Compare only by names and types. A file's synthetic IDs group its own
+// columns and can never resolve a table, staging link or grant in this journal.
+priv fn schema_diff(staging: ProjectSchema, destination: ProjectSchema) -> SchemaReview {
+    let snapshot: Vec<ProjectSchema> = [staging.clone(), destination.clone()]
+    let plan = SchemaPlan { fingerprint: std.enc.hex_32(std.crypto.sha256(std.json.encode(snapshot))) }
+    let changes: Vec<SchemaAddition> = []
+    let total = destination.tables.len()
+    plan.table_count = total
+    for table in staging.tables {
+        let first = plan.picks.len()
+        let issues = plan.conflicts.len()
+        let table_key = "add_${table.id}_0"
+        plan.catalog.push(table_key.clone())
+        let change = SchemaAddition { name: table.name.clone(), kind: table.kind.clone() }
+        for existing in destination.tables {
+            if existing.name != table.name { continue }
+            change.target_id = existing.id
+            if table.kind != existing.kind {
+                plan.conflicts.push("${table.name} body is ${table.kind} in source and ${existing.kind} in target")
+            }
+            break
+        }
+        if change.target_id == 0 {
+            total += 1
+            plan.picks.push(.{ key: table_key, table: table.name.clone(), kind: table.kind.clone(), fresh: true })
+            plan.additions.push(schema_table_note(table.name, table.kind))
+        }
+        let fields = schema_columns(destination, change.target_id)
+        change.occupied = fields.len()
+        for column in schema_columns(staging, table.id) {
+            let field_key = "add_${table.id}_${column.id}"
+            plan.catalog.push(field_key.clone())
+            let present = false
+            for field in fields {
+                if field.name != column.name { continue }
+                present = true
+                if field.kind != column.kind {
+                    plan.conflicts.push("${table.name}.${column.name} is ${column.kind} in source and ${field.kind} in target")
+                }
+                break
+            }
+            if !present {
+                plan.picks.push(.{ key: field_key, table: table.name.clone(), field: column.name.clone(),
+                    kind: column.kind.clone(), fresh: change.target_id == 0 })
+                change.fields.push((column.name.clone(), column.kind.clone()))
+                plan.additions.push(schema_field_note(table.name, column.name, column.kind))
+            }
+        }
+        // A type mismatch blocks this whole table. Capacity depends on the
+        // selected subset, so it is checked again after filtering.
+        if plan.conflicts.len() != issues {
+            for i in first..plan.picks.len() { plan.picks[i].blocked = true }
+        }
+        if fields.len() + change.fields.len() > 12 {
+            plan.conflicts.push("${table.name} would exceed the 12-field limit")
+        }
+        if change.target_id == 0 || !change.fields.is_empty() { changes.push(change) }
+    }
+    if total > 32 { plan.conflicts.push("The target would exceed the 32-table limit") }
+    SchemaReview { plan, changes }
+}
+
+priv fn schema_plan(source: i64, target: i64, actor: i64) -> SchemaPlan needs { sql.Db } fails { sql.Error } {
+    schema_review(source, target, actor)?.plan
+}
+
+// The dashboard holds one immediate transaction through both ownership
+// checks, the fresh comparison, every addition and the final audit entry.
+priv fn promote_schema(source: i64, target: i64, actor: i64, fingerprint: str) needs { sql.Db } fails { sql.Error } {
+    let review = schema_review(source, target, actor)?
+    if review.plan.fingerprint != fingerprint { fail .Transaction }
+    apply_schema_additions(target, review)?
+    if !review.changes.is_empty() {
+        audit(target, "Promoted schema additions", review.plan.additions.len().to_i64(), actor)?
+    }
+}
+
+// Both an empty staging backend and a reviewed promotion install only the
+// additive metadata above. Never carry a policy or an exposure setting over.
+priv fn apply_schema_additions(target: i64, review: SchemaReview) needs { sql.Db } fails { sql.Error } {
+    if !review.plan.conflicts.is_empty() { fail .Constraint }
+    apply_schema_changes(target, review.changes)?
+}
+
+priv fn apply_schema_changes(target: i64, changes: [SchemaAddition]) needs { sql.Db } fails { sql.Error } {
+    for change in changes {
+        let id = if change.target_id == 0 {
+            backend_create_table(target, change.name, change.kind, "closed")?
+        } else { change.target_id }
+        for field in change.fields { let _ = field_add(target, id, field.0, field.1)? }
+    }
+}
+
+priv struct SchemaSelection {
+    plan: SchemaPlan
+    keys: Vec<str>
+    approval: str
+    additions: Vec<str> = []
+    conflicts: Vec<str> = []
+    required: Vec<str> = []
+    changes: Vec<SchemaAddition> = []
+}
+
+// The catalog includes existing fields so the original selection can still
+// be identified after commit. Only missing objects may enter a new review.
+priv fn schema_pick_keys(plan: SchemaPlan, keys: [str], basis: str) -> SchemaSelection fails { sql.Error } {
+    if keys.is_empty() || keys.len() > plan.catalog.len() { fail .Usage }
+    let ordered: Vec<str> = []
+    for key in plan.catalog {
+        for submitted in keys {
+            if submitted == key { ordered.push(key.clone()); break }
+        }
+    }
+    if ordered.len() != keys.len() { fail .Usage }
+    let approval = backend_digest("schema-picks/v1/$basis/${std.json.encode(ordered)}")
+    SchemaSelection { plan: plan.clone(), keys: ordered, approval }
+}
+
+priv fn selected_additions(review: SchemaReview, move result: SchemaSelection) -> SchemaSelection fails { sql.Error } {
+    let matched = 0u64
+    let total = review.plan.table_count
+    for change in review.changes {
+        let picked = SchemaAddition { name: change.name.clone(), kind: change.kind.clone(), target_id: change.target_id }
+        let explicit = false
+        for option in review.plan.picks {
+            if option.table != change.name || !result.keys.contains(option.key) { continue }
+            if option.blocked { fail .Constraint }
+            matched += 1
+            if option.field.is_empty() {
+                explicit = true
+            } else {
+                picked.fields.push((option.field.clone(), option.kind.clone()))
+            }
+        }
+        if !explicit && picked.fields.is_empty() { continue }
+        if picked.target_id == 0 {
+            total += 1
+            if !explicit { result.required.push(change.name.clone()) }
+            result.additions.push(schema_table_note(change.name, change.kind))
+        }
+        if change.occupied + picked.fields.len() > 12 {
+            result.conflicts.push("${change.name} would exceed the 12-field limit")
+        }
+        for field in picked.fields {
+            result.additions.push(schema_field_note(change.name, field.0, field.1))
+        }
+        result.changes.push(picked)
+    }
+    if matched != result.keys.len() { fail .Usage }
+    if total > 32 { result.conflicts.push("The target would exceed the 32-table limit") }
+    result
+}
+
+priv fn review_schema_picks(source: i64, target: i64, actor: i64, keys: [str], basis: str)
+    -> SchemaSelection needs { sql.Db } fails { sql.Error } {
+    let review = schema_review(source, target, actor)?
+    if basis != review.plan.basis { fail .Transaction }
+    let input = schema_pick_keys(review.plan, keys, basis)?
+    selected_additions(review, move input)?
+}
+
+priv fn schema_pick_receipt(approval: str, after: str) -> str {
+    let digest = backend_digest("schema-pick-receipt/v1/$approval/$after")
+    "Applied selected additions · $digest"
+}
+
+@derive(Copy)
+priv enum SchemaPickResult { Applied, Stale }
+
+// A lost response may be retried only while both reviewed projects still
+// match the recorded result. The host owns the transaction through audit.
+priv fn promote_schema_picks(source: i64, target: i64, actor: i64, keys: [str], basis: str, approval: str)
+    -> SchemaPickResult needs { sql.Db } fails { sql.Error } {
+    let current = schema_review(source, target, actor)?
+    let input = schema_pick_keys(current.plan, keys, basis)?
+    if input.approval != approval { return .Stale }
+    if basis != current.plan.basis {
+        let event = schema_pick_receipt(approval, current.plan.basis)
+        if sql"SELECT COUNT(*) FROM activity WHERE project_id=$target AND actor=$actor
+            AND action=$event".scalar<i64>()? == 1 { return .Applied }
+        return .Stale
+    }
+    let selection = selected_additions(current, move input)?
+    if !selection.conflicts.is_empty() { fail .Constraint }
+    apply_schema_changes(target, selection.changes)?
+    let after = schema_plan(source, target, actor)?.basis
+    audit(target, schema_pick_receipt(approval, after), selection.additions.len().to_i64(), actor)?
+    .Applied
+}
+
+priv struct SchemaFieldAccess {
+    field: SchemaColumn
+    proposed: i64
+}
+
+priv struct SchemaAccess {
+    table: SchemaTable
+    proposed: str
+    fields: Vec<SchemaFieldAccess> = []
+    blocked: bool = false
+    changed: bool = false
+    wider: bool = false
+}
+
+// Match by name and type, never by database-local IDs or column order.
+// In particular, opening a table must not accidentally expose a column
+// that exists only in the original and was absent from the review.
+priv fn schema_access(staging: ProjectSchema, original: ProjectSchema) -> Vec<SchemaAccess> {
+    let result: Vec<SchemaAccess> = []
+    for table in original.tables {
+        for candidate in staging.tables {
+            if candidate.name != table.name { continue }
+            let before = schema_columns(original, table.id)
+            let after = schema_columns(staging, candidate.id)
+            let diff = SchemaAccess {
+                table: table.clone(), proposed: candidate.policy.clone(),
+                changed: table.policy != candidate.policy,
+                wider: table.policy != candidate.policy && (table.policy == "closed" || candidate.policy == "public"),
+                blocked: table.kind != candidate.kind || before.len() != after.len() ||
+                    !backend_access(table.policy) || !backend_access(candidate.policy),
+            }
+            for field in before {
+                for column in after {
+                    if field.name != column.name || field.kind != column.kind { continue }
+                    if (field.exposed != 0 && field.exposed != 1) || (column.exposed != 0 && column.exposed != 1) {
+                        diff.blocked = true
+                    }
+                    if field.exposed != column.exposed { diff.changed = true }
+                    if field.exposed == 0 && column.exposed == 1 { diff.wider = true }
+                    diff.fields.push(SchemaFieldAccess { field: field.clone(), proposed: column.exposed })
+                    break
+                }
+            }
+            if diff.fields.len() != before.len() { diff.blocked = true }
+            result.push(diff)
+            break
+        }
+    }
+    result
+}
+
+@derive(sql.Row, std.Json, Copy)
+priv struct AccessRow { id: i64, owner: i64, version: i64 }
+
+@derive(sql.Row, std.Json)
+priv struct AccessClient { id: i64, origin: str }
+
+priv struct AccessReview {
+    diff: SchemaAccess
+    approval: str
+    rows: i64
+    user_rows: i64
+    clients: i64
+    confirmation: str
+    impact: Option<AccessImpact> = .None
+}
+
+// A host may return a subset in any order. Reject ambiguous or unrelated
+// impacts instead of presenting an approval that omits a dependency.
+priv fn bind_access_impacts(move reviews: Vec<AccessReview>, impacts: [AccessImpact])
+    -> Vec<AccessReview> fails { sql.Error } {
+    let matched = 0u64
+    for i in 0..reviews.len() {
+        if !reviews[i].diff.changed { continue }
+        for impact in impacts {
+            if impact.table != reviews[i].diff.table.id { continue }
+            if impact.fingerprint.trim().is_empty() || reviews[i].impact is .Some(_) { fail .Internal }
+            let bound = backend_digest("access-impact/v1/${reviews[i].approval}/${impact.fingerprint}")
+            reviews[i].approval = bound
+            reviews[i].impact = .Some(impact.clone())
+            matched += 1
+        }
+    }
+    if matched != impacts.len() { fail .Internal }
+    reviews
+}
+
+// Load one authorized pair of schemas and one client audience. The target
+// schema is ordered by ID, so the same selection always has the same order.
+priv fn review_access_tables(source: i64, target: i64, tables: Vec<i64>, actor: i64) -> Vec<AccessReview>
+    needs { sql.Db } fails { sql.Error } {
+    if source == target { fail .NotFound }
+    let plan = schema_plan(source, target, actor)?
+    if plan.link.is_empty() { fail .NotFound }
+    let clients = sql"SELECT id,origin FROM api_clients WHERE project=$target ORDER BY id".query_as<AccessClient>()?
+    let audience = std.json.encode(clients)
+    let reviews: Vec<AccessReview> = []
+    let pending = false
+    for diff in plan.access {
+        let table = diff.table.id
+        if !tables.contains(table) { continue }
+        if diff.blocked { fail .Transaction }
+        if diff.changed { pending = true }
+        let rows = sql"SELECT id,owner,version FROM api_rows WHERE project=$target AND collection=$table
+            ORDER BY id".query_as<AccessRow>()?
+        let user_rows = 0i64
+        for row in rows { if row.owner > 0 { user_rows += 1 } }
+        let scope = "access/${plan.link}/${plan.fingerprint}/$table"
+        let approval = backend_digest("$scope/${std.json.encode(rows)}/$audience")
+        let verb = if diff.wider { "WIDEN" } else { "APPLY" }
+        reviews.push(AccessReview {
+            diff: diff.clone(), rows: rows.len().to_i64(), user_rows, clients: clients.len().to_i64(),
+            approval, confirmation: "$verb ${diff.table.name}",
+        })
+    }
+    if reviews.len() != tables.len() { fail .NotFound }
+    // Receipts compare the committed database state. Pending host effects
+    // belong only to the pre-apply decision, never to a post-apply retry.
+    if !pending { return reviews }
+    let impacts = host_access_impacts(target, actor, reviews)?
+    bind_access_impacts(move reviews, impacts)?
+}
+
+priv fn review_access(source: i64, target: i64, table: i64, actor: i64) -> AccessReview
+    needs { sql.Db } fails { sql.Error } {
+    review_access_tables(source, target, [table], actor)?[0].clone()
+}
+
+// The host holds one immediate transaction. The ordinary setters also
+// invalidate change cursors and record each policy or exposure change.
+priv fn apply_access_diff(target: i64, diff: SchemaAccess) needs { sql.Db } fails { sql.Error } {
+    let table = diff.table.id
+    for change in diff.fields {
+        if change.proposed != change.field.exposed {
+            field_expose(target, table, change.field.id, change.proposed == 1)?
+        }
+    }
+    if diff.table.policy != diff.proposed { backend_policy(target, table, diff.proposed)? }
+}
+
+// The activity entry is also a receipt. Bind the exact submission to the
+// committed state, including its new feed epoch. A manual policy change
+// followed by a change back cannot revive a previous confirmation.
+priv fn access_receipt(plan: AccessReview, approval: str, confirm: str) -> str {
+    let digest = backend_digest("receipt/$approval/$confirm/${plan.approval}")
+    "Applied staging access to ${plan.diff.table.name} · $digest"
+}
+
+priv fn promote_access(source: i64, target: i64, table: i64, actor: i64, approval: str, confirm: str)
+    needs { sql.Db } fails { sql.Error } {
+    let review = review_access(source, target, table, actor)?
+    if !review.diff.changed {
+        let event = access_receipt(review, approval, confirm)
+        if sql"SELECT COUNT(*) FROM activity WHERE project_id=$target AND actor=$actor
+            AND action=$event AND revision=$table".scalar<i64>()? == 1 { return }
+        fail .Transaction
+    }
+    if review.approval != approval { fail .Transaction }
+    if review.confirmation != confirm { fail .Usage }
+    apply_access_diff(target, review.diff)?
+    let applied = review_access(source, target, table, actor)?
+    if applied.diff.changed { fail .Transaction }
+    audit(target, access_receipt(applied, approval, confirm), table, actor)?
+}
+
+priv struct AccessGroup {
+    reviews: Vec<AccessReview>
+    approval: str
+    confirmation: str
+    wider: i64
+    changed: i64
+    rows: i64
+    user_rows: i64
+    clients: i64
+}
+
+priv fn review_access_group(source: i64, target: i64, tables: [i64], actor: i64) -> AccessGroup
+    needs { sql.Db } fails { sql.Error } {
+    if tables.len() < 2 || tables.len() > 32 { fail .Usage }
+    let ids: Vec<i64> = []
+    for table in tables {
+        if table < 1 || ids.contains(table) { fail .Usage }
+        ids.push(table)
+    }
+    let reviews = review_access_tables(source, target, ids, actor)?
+    let group = AccessGroup { reviews, approval: "", confirmation: "", wider: 0, changed: 0,
+        rows: 0, user_rows: 0, clients: 0 }
+    let approvals: Vec<str> = []
+    for review in group.reviews {
+        if review.diff.wider { group.wider += 1 }
+        if review.diff.changed { group.changed += 1 }
+        group.rows += review.rows
+        group.user_rows += review.user_rows
+        approvals.push(review.approval.clone())
+    }
+    group.clients = group.reviews[0].clients
+    let verb = if group.wider > 0 { "WIDEN" } else { "APPLY" }
+    group.confirmation = "$verb ${tables.len()} TABLES"
+    // Each approval includes its table ID and both schemas. The ordered
+    // list binds the exact selection even when impact totals are identical.
+    group.approval = backend_digest("access-group/v1/$source/$target/$actor/${std.json.encode(approvals)}")
+    group
+}
+
+priv fn access_group_receipt(applied: AccessGroup, approval: str, confirm: str) -> str {
+    let digest = backend_digest("access-group-receipt/v1/$approval/$confirm/${applied.approval}")
+    "Applied staging access to ${applied.reviews.len()} tables · $digest"
+}
+
+// Only decisions made before the first write can return a correction page.
+// A storage error must reach the host to roll back the entire transaction.
+priv enum AccessGroupResult {
+    Applied
+    Stale
+    Reconfirm(AccessGroup)
+}
+
+priv fn promote_access_group(source: i64, target: i64, tables: [i64], actor: i64, approval: str, confirm: str)
+    -> AccessGroupResult needs { sql.Db } fails { sql.Error } {
+    let group = match try review_access_group(source, target, tables, actor) {
+        .Ok(current) => current,
+        .Err(.Transaction) => return .Stale,
+        .Err(error) => fail error,
+    }
+    let count = group.reviews.len().to_i64()
+    if group.changed == 0 {
+        let event = access_group_receipt(group, approval, confirm)
+        if sql"SELECT COUNT(*) FROM activity WHERE project_id=$target AND actor=$actor
+            AND action=$event AND revision=$count".scalar<i64>()? == 1 { return .Applied }
+        return .Stale
+    }
+    if group.changed != count || group.approval != approval { return .Stale }
+    if group.confirmation != confirm { return .Reconfirm(group.clone()) }
+    for review in group.reviews { apply_access_diff(target, review.diff)? }
+    let applied = review_access_group(source, target, tables, actor)?
+    if applied.changed != 0 { fail .Transaction }
+    audit(target, access_group_receipt(applied, approval, confirm), count, actor)?
+    .Applied
+}

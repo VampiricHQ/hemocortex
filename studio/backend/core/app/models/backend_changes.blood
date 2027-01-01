@@ -1,0 +1,47 @@
+namespace studio
+
+// Invalidate cursors and outstanding notifications whenever the public
+// projection changes. The caller holds the same writer as the metadata edit.
+priv fn backend_reset_changes(project: i64, table: i64) needs { sql.Db } fails { sql.Error } {
+    if sql"UPDATE api_tables SET feed_epoch=feed_epoch+1 WHERE project=$project AND id=$table".exec()? != 1 {
+        fail .NotFound
+    }
+    let _ = sql"DELETE FROM api_changes WHERE project=$project AND collection=$table".exec()?
+}
+
+// Private counters advance independently per author. Public tables have one
+// shared audience. Unpublished and Studio-only rows create no client history.
+priv const CHANGE_HISTORY: i64 = 64
+priv const CHANGE_PAGE: i64 = 16
+
+@derive(sql.Row, Copy)
+priv struct BackendChangedRow { project: i64, collection: i64, owner: i64, version: i64 }
+
+@derive(sql.Row)
+priv struct BackendChange { position: i64, row_id: i64, version: i64, operation: str }
+
+priv fn change_scope(project: i64, table: i64, audience: i64) -> sql.Query {
+    sql"WHERE project=$project AND collection=$table AND audience=$audience"
+}
+
+priv fn change_head(scope: sql.Query) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT position FROM api_changes $scope ORDER BY position DESC LIMIT 1".scalar_opt<i64>()? ?? 0
+}
+
+// Called inside the API or Studio writer transaction. An invalid custom field,
+// stale version, failed receipt or failed audit rolls back the notification too.
+priv fn backend_emit(project: i64, table: i64, owner: i64, id: i64, version: i64, removed: bool)
+    needs { sql.Db } fails { sql.Error } {
+    let policy = sql"SELECT policy FROM api_tables WHERE project=$project AND id=$table".scalar<str>()?
+    if policy != "public" && (policy != "owner" || owner < 1) { return }
+    let audience = if policy == "public" { 0i64 } else { owner }
+    let scope = change_scope(project, table, audience)
+    let position = change_head(scope)? + 1
+    let operation = if removed { "delete" } else { "upsert" }
+    let _ = sql"INSERT INTO api_changes(project,collection,audience,position,row_id,version,operation)
+        VALUES ($project,$table,$audience,$position,$id,$version,$operation)".exec()?
+    if position > CHANGE_HISTORY {
+        let floor = position - CHANGE_HISTORY
+        let _ = sql"DELETE FROM api_changes $scope AND position <= $floor".exec()?
+    }
+}

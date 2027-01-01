@@ -1,0 +1,152 @@
+namespace studio
+
+priv fn attachment_boundaries(auth: str, old: str, other: str) needs { sql.Db, http.App, std.r#test.Asserts }
+    fails { sql.Error } {
+    let payload = r#"{"name":"photo.png","content":"iVBORw0KGgo="}"#
+    let path = "/api/v1/2/files/1"
+    let key = "$auth\r\nIdempotency-Key: photo"
+    let write = "$key\r\nIf-Match: $old"
+    let preflight = http.call(.Options, path, auth)
+    assert preflight.status == 204 && (preflight.header("Access-Control-Allow-Headers") ?? "").contains("If-Match")
+    assert http.call(.Patch, path, key, payload).status == 422
+    assert http.call(.Patch, path, "$auth\r\nIf-Match: $old", payload).status == 422
+    for invalid in ["*", "W/$old", "$old, $old", "$old\r\nif-match: *"] {
+        assert http.call(.Patch, path, "$key\r\nIf-Match: $invalid", payload).status == 422
+    }
+    assert http.call(.Patch, path, "$write\r\nidempotency-key: different", payload).status == 422
+    let guest = "Host: 127.0.0.1:4121\r\nX-Client-Id: 1"
+    for headers in [guest, other.clone()] {
+        let denied = http.call(.Patch, path, "$headers\r\nIdempotency-Key: photo\r\nIf-Match: $old", payload)
+        assert denied.status == 404 && denied.header("ETag") is .None
+    }
+    assert http.call(.Patch, path, write, r#"{"name":"bad","content":"?"}"#).status == 422
+    assert http.call(.Patch, path, write, r#"{"name":"../photo","content":"YQ=="}"#).status == 422
+    let oversized = std.enc.base64_str(std.bytes.of_str(std.text.repeat("a", 32_769)), .Standard)
+    assert http.call(.Patch, path, write, "{\"name\":\"big\",\"content\":\"$oversized\"}").status == 429
+    // Force a handler failure after the update. No receipt or invalidation may survive.
+    let _ = sql"UPDATE api_function_config SET revision=99 WHERE project=2".exec()?
+    assert http.call(.Patch, path, write, payload).status == 500
+    assert sql"SELECT count(*) FROM api_receipts".scalar<i64>()? == 1
+    assert function_runs(2)?.len() == 2
+    assert (http.call(.Get, path, auth).header("ETag") ?? "") == old
+    let _ = sql"UPDATE api_function_config SET revision=2 WHERE project=2".exec()?
+}
+
+priv fn attachment_contract(first: bool, old: str) -> str
+    needs { sql.Db, http.App, std.sys.Clock, std.sys.Random, std.r#test.Asserts } fails { sql.Error } {
+    let origin = "http://localhost:4711"
+    let root = "/api/v1/2/files"
+    let path = "$root/1"
+    let initial = r#"{"name":"map.txt","content":"YQ=="}"#
+    let payload = r#"{"name":"photo.png","content":"iVBORw0KGgo="}"#
+    let project = owned_project(2, "backend")?
+    if first {
+        let _ = backend_register(2, "Notebook", origin)?
+        let _ = backend_register(2, "Archive", origin)?
+        function_set(project, 0, 1)?
+        let spec = listener_text("/api/v1/2/openapi.json", "Host: 127.0.0.1:4121")
+        assert spec.contains("replacePrivateFile") && spec.contains("If-Match") && spec.contains("FileWrite")
+        assert spec.count("\"ETag\"") == 4 && spec.contains("\"replace\"")
+        assert !spec.contains("FILE_TAG")
+        let files = listener_text("/backends/2/files", "Host: 127.0.0.1:4121")
+        assert files.contains("PATCH") && files.contains("If-Match") && files.contains("1,048,576")
+    }
+    let auth = listener_auth(2, if first { 1 } else { 2 }, "user@garden.test")?
+    let upload = "$auth\r\nIdempotency-Key: original"
+    let tag = old.clone()
+    if first {
+        let reply = http.call(.Post, root, upload, initial)
+        assert reply.status == 201 && (reply.header("Access-Control-Expose-Headers") ?? "") == "ETag"
+        tag = (reply.header("ETag") ?? fail sql.Error.Decode).clone()
+        assert tag.len() == 66 && tag.starts_with("\"") && tag.ends_with("\"")
+        assert (http.call(.Post, root, upload, initial).header("ETag") ?? "") == tag
+        function_set(project, 1, 2)?
+        let _ = function_invoke(2, 1, 1)?
+        let other = listener_auth(2, 1, "other@garden.test")?
+        attachment_boundaries(auth, tag, other)?
+        let _ = new_project("backend", "Other database")?
+        let client = backend_register(3, "Notebook", origin)?
+        let foreign = listener_auth(3, client, "user@garden.test")?
+        let cross = "$foreign\r\nIdempotency-Key: photo\r\nIf-Match: $tag"
+        assert http.call(.Patch, "/api/v1/3/files/1", cross, payload).status == 404
+        assert http.call(.Patch, path, cross, payload).status == 404
+    }
+    let write = "$auth\r\nIdempotency-Key: photo\r\nIf-Match: $tag"
+    let reply = http.call(.Patch, path, write, payload)
+    assert reply.status == 200
+    let next = reply.header("ETag") ?? fail sql.Error.Decode
+    assert next != tag && (reply.header("Access-Control-Expose-Headers") ?? "") == "ETag"
+    let metadata = std.json.decode<BackendFileInfo>(std.bytes.to_str(reply.body.as_bytes()) ?? "") ?? fail sql.Error.Decode
+    assert metadata.id == 1 && metadata.size == 8 && metadata.name == "photo.png"
+    let read = http.call(.Get, path, auth)
+    assert read.status == 200 && (read.header("ETag") ?? "") == next
+    let file = std.json.decode<BackendContent>(std.bytes.to_str(read.body.as_bytes()) ?? "") ?? fail sql.Error.Decode
+    assert file.id == 1 && file.name == metadata.name && file.content == "iVBORw0KGgo="
+    assert sql"SELECT count(*) FROM api_receipts".scalar<i64>()? == 2
+    let runs = function_runs(2)?
+    assert runs.len() == 1 && runs[0].revision == 2 && runs[0].source == "replace" && runs[0].size == 8
+    assert function_invoke(2, 1, 1)?.checksum == runs[0].checksum
+    if first { return tag }
+    // An exact replay via another client survived restart without running again.
+    assert runs[0].id == 3
+    assert http.call(.Post, root, upload, initial).status == 409
+    assert http.call(.Patch, path, write, "$payload ").status == 409
+    let fresh = "$auth\r\nIdempotency-Key: restore"
+    assert http.call(.Patch, path, "$fresh\r\nIf-Match: $tag", initial).status == 409
+    assert http.call(.Patch, path, "$auth\r\nIdempotency-Key: photo\r\nIf-Match: $next", payload).status == 409
+    function_set(project, 2, 0)?
+    let back = http.call(.Patch, path, "$fresh\r\nIf-Match: $next", initial)
+    let restored = back.header("ETag") ?? fail sql.Error.Decode
+    assert back.status == 200 && restored != tag && restored != next && function_runs(2)?.is_empty()
+    assert http.call(.Patch, path, write, payload).status == 409
+    assert http.call(.Patch, path, "$auth\r\nIdempotency-Key: stale\r\nIf-Match: $tag", payload).status == 409
+    function_set(project, 3, 1)?
+    let measured = function_invoke(2, 1, 1)?
+    assert measured.source == "manual" && measured.size == 1
+    let max = std.enc.base64_str(std.bytes.of_str(std.text.repeat("a", 32_768)), .Standard)
+    for _ in 0..31 { let _ = backend_store(2, 2, "quota", max)? }
+    assert http.call(.Post, root, "$auth\r\nIdempotency-Key: full", initial).status == 429
+    let grow = "$auth\r\nIdempotency-Key: grow\r\nIf-Match: $restored"
+    assert http.call(.Patch, path, grow, "{\"name\":\"max\",\"content\":\"$max\"}").status == 200
+    assert sql"SELECT sum(size) FROM api_files WHERE project=2".scalar<i64>()? == 1_048_576
+    assert http.call(.Delete, path, auth).status == 204
+    assert http.call(.Patch, path, grow, "{\"name\":\"max\",\"content\":\"$max\"}").status == 404
+    assert http.call(.Get, path, auth).status == 404
+    tag
+}
+
+priv fn attachment_check(port: u16, first: bool, old: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.r#test.Asserts } fails { sql.Error } {
+    provide { hc_client.Open(port), ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        prepare()?
+        attachment_contract(first, old)?
+    }
+}
+
+test "private replacements keep file identity, enforce the observed version and replay once after restart" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("attachments.hcx")?
+        let old = ""
+        for first in [true, false] {
+            let ready = std.sync.Channel.new<u16>(1)
+            defer ready.release()
+            let stop = std.sync.Atomic.new<bool>(false)
+            scope {
+                let owner = fork {
+                    let served: Option<()> = try hc_server.serve_managed(path, ready, stop)
+                    served is .Some(_)
+                }
+                let result: Result<str, sql.Error> = match ready.recv_timeout(5_000_000_000) {
+                    .Ok(port) => try attachment_check(port, first, old),
+                    .Err(_) => .Err(sql.Error.Timeout),
+                }
+                stop.store(true, .SeqCst)
+                assert std.tasks.Task.join_ok(move owner)
+                old = result?
+            }
+        }
+    }
+}

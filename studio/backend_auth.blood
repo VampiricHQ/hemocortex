@@ -1,0 +1,90 @@
+namespace hc_studio
+
+// This launch key stays out of URLs, cookies and the shared backend. Each
+// successful exchange gets an independent session and CSRF token.
+priv struct BackendLaunch {
+    host: str
+    key: str
+    cookie: str
+    project: str
+    port: u16
+    pid: u32
+}
+
+priv fn backend_policy() -> vamp_web.SessionPolicy {
+    vamp_web.SessionPolicy { secure: false }
+}
+
+priv layer BackendTokens: vamp_web.SessionTokens needs { std.sys.Random } {
+    fn issue() -> str fails { vamp_web.SessionError } {
+        std.enc.hex_str(std.sys.Random.bytes(32) ?? fail vamp_web.SessionError.Unavailable)
+    }
+
+    fn matches(stored: str, supplied: str) -> bool { std.crypto.ct_eq(stored, supplied) }
+}
+
+priv layer BackendClock: vamp_web.SessionClock needs { std.sys.Clock } {
+    fn now_ms() -> u64 { std.sys.Clock.now() / 1_000_000 }
+}
+
+// Browser cookies are shared across ports. A distinct name lets two local
+// projects coexist without replacing each other's browser session.
+priv fn backend_visit(name: str, cookies: str) -> Option<vamp_web.SessionVisit> needs { vamp_web.Sessions } {
+    if cookies.len() > 8192 || cookies.contains("\r") || cookies.contains("\n") { return .None }
+    let handle: Option<str> = .None
+    for part in cookies.split(";") {
+        let crumb = part.trim()
+        if crumb == name { return .None }
+        let pair = crumb.split_once("=") ?? continue
+        if pair.before.trim() != name { continue }
+        if pair.before != name || handle is .Some { return .None }
+        handle = .Some(pair.after.clone())
+    }
+    let value = handle ?? return .None
+    let visit = vamp_web.Sessions.visit(value, .None) ?? return .None
+    .Some(move visit)
+}
+
+priv fn backend_sign_in(project: str, denied: bool = false) -> http.Response {
+    let error = if denied {
+        html"<p role=\"alert\">The key did not match. Use the key from this Studio process.</p>"
+    } else { html.Html.empty() }
+    let doc = html"""
+      <!doctype html>
+      <html lang="en"><head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>Sign in · Hemocortex Studio</title>
+        <link rel="stylesheet" href="/assets/studio.css">
+      </head><body>
+        <main class="vc-wrap">
+          <small>Hemocortex Studio · Local development · Owner</small>
+          <h1>$project</h1>
+          <section class="vc-panel">
+            <h2>Open the local database</h2>
+            <p>Paste the Studio key from the terminal where you started this project.</p>
+            $error
+            <form action="/auth" method="post" class="vc-row">
+              <label>Studio key<input type="password" name="key" autocomplete="off" minlength="64" maxlength="64" required autofocus></label>
+              <button class="primary">Open Studio</button>
+            </form>
+          </section>
+        </main>
+      </body></html>
+      """
+    http.Response.html(if denied { 403 } else { 200 }, move doc)
+}
+
+priv fn backend_auth(session: BackendLaunch, req: http.Request) -> http.Response needs { vamp_web.Sessions } {
+    if !req.query().is_empty() { return http.Response.status(400) }
+    if req.method() != .Post { return backend_sign_in(session.project) }
+    let _ = vamp_server.session_input(req, session.host, false) ?? return http.Response.status(403)
+    let body = vamp_web.form_text(req.header("Content-Type") ?? "", req.body_bytes()) ?? return http.Response.status(403)
+    let fields = http.parse_query_pairs(body) ?? return http.Response.status(403)
+    let values = vamp_web.checked_fields(fields, ["key"]) ?? return http.Response.status(403)
+    if !std.crypto.ct_eq(values[0], session.key) { return backend_sign_in(session.project, true) }
+    let visit = vamp_web.Sessions.create() ?? return http.Response.status(503)
+    let cookie = vamp_web.session_cookie(visit.handle, backend_policy()) ?? return http.Response.status(503)
+    http.Response.empty(303).with_header("Location", "/")
+        .with_header("Set-Cookie", cookie.replace("vamp_session=", "${session.cookie}="))
+}

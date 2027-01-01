@@ -1,0 +1,126 @@
+namespace studio
+
+test "client origins use the canonical HTTP or HTTPS loopback scheme, hostname and port" {
+    for origin in ["http://localhost", "https://localhost", "https://127.0.0.1",
+                   "https://127.0.0.1:80", "http://localhost:443", "https://localhost:65535"] {
+        assert backend_origin(origin)
+    }
+    for origin in ["http://127.0.0.1:80", "https://localhost:443", "https://localhost:0443",
+                   "https://127.0.0.1:04179", "https://localhost:", "https://localhost:0",
+                   "https://localhost:65536", "https://localhost:12:34", "https://localhost/",
+                   "https://localhost:123/", "https://localhost:123?x", "https://localhost#fragment",
+                   "https://localhost.test", "https://localhost@127.0.0.1", "https://127.1",
+                   "HTTPS://localhost", "https://LOCALHOST", "https://localhost ", "wss://localhost"] {
+        assert !backend_origin(origin)
+    }
+}
+
+// Simulate a trusted embedding listener with the same route table and session
+// proof as the standalone host. No request header chooses the transport.
+priv layer ListenerTest(editor: LocalEditor): http.App needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    fn routes(mut router: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut router, app_routes(true))?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        try {
+            dispatch(req, editor.host, editor.token, "", true, editor.secure)?
+        } catch {
+            error => backend_failure(error),
+        }
+    }
+}
+
+priv fn listener_text(path: str, header: str) -> str needs { http.App, std.r#test.Asserts } {
+    let response = http.call(.Get, path, header)
+    assert response.status == 200
+    std.bytes.to_str(response.body.as_bytes()) ?? ""
+}
+
+priv fn listener_auth(project: i64, client: i64, email: str) -> str
+    needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let request = backend_start(project, client, email, now)?
+    backend_approve(project, request.id, now)?
+    let session = backend_exchange(project, client, request.ticket, now)?
+    "Host: 127.0.0.1:4121\r\nOrigin: http://localhost:4711\r\nX-Client-Id: $client\r\nAuthorization: Bearer ${session.token}\r\nContent-Type: application/json"
+}
+
+priv fn listener_contract(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.r#test.Asserts } fails { sql.Error } {
+    let host = "127.0.0.1:4140"
+    let headers = "Host: $host\r\nContent-Type: application/x-www-form-urlencoded"
+    let clients = "/backends/2/clients"
+    let explorer = "/backends/2/explore/1?table=weather&send=1"
+    let target = "/api/v1/2/tables/weather"
+    let fields = "token=fixture&name=Beacon&origin=https%3A%2F%2Flocalhost%3A4444"
+    provide { hc_client.Open(port) } {
+        prepare()?
+        let _ = backend_create_table(2, "weather", "text", "public")?
+        provide { ListenerTest(LocalEditor { host: host.clone(), token: "fixture", secure: true }) } {
+            let tls = "$headers\r\nForwarded: proto=http\r\nX-Forwarded-Proto: http"
+            let proof = "$tls\r\nOrigin: https://$host"
+            assert http.call(.Post, clients, "$tls\r\nOrigin: http://$host", fields).status == 403
+            assert http.call(.Post, clients, "$tls\r\nOrigin: https://localhost:4140", fields).status == 403
+            assert http.call(.Post, clients, tls, fields).status == 403
+            assert http.call(.Post, clients, proof, "$fields%20").status == 422
+            assert http.call(.Post, clients, proof, fields).status == 303
+            let page = listener_text(clients, tls)
+            assert page.contains("https://$host/api/v1/2") && page.contains("https://$host$target?limit=20")
+            assert !page.contains("http://$host")
+            let preview = listener_text(explorer, tls)
+            assert preview.contains("https://$host$target?limit=20&amp;order=asc")
+            assert preview.contains("Origin: https://localhost:4444") && preview.contains("HTTP 200")
+            let good = "$headers\r\nOrigin: https://localhost:4444\r\nX-Client-Id: 1"
+            let denied = "$headers\r\nOrigin: http://localhost:4444\r\nX-Client-Id: 1"
+            assert http.call(.Get, "$target?limit=1", good).status == 200
+            assert http.call(.Get, "$target?extra=1", good).status == 422
+            for resource in ["$target/1", "/api/v1/2/openapi.json", "/api/v1/2/files", "/api/v1/2/changes/weather"] {
+                assert http.call(.Get, "$resource?limit=1", good).status == 422
+            }
+            assert !host_query_allowed("unregistered")
+            for method in [http.Method.Get, http.Method.Options] {
+                let result = http.call(method, target, good)
+                assert result.status == 200 || result.status == 204
+                assert (result.header("Access-Control-Allow-Origin") ?? "") == "https://localhost:4444"
+                let blocked = http.call(method, target, denied)
+                assert blocked.status == 403 && blocked.header("Access-Control-Allow-Origin") is .None
+            }
+        }
+        provide { ListenerTest(LocalEditor { host: host.clone(), token: "fixture" }) } {
+            let plain = "$headers\r\nForwarded: proto=https\r\nX-Forwarded-Proto: https"
+            assert http.call(.Post, clients, "$plain\r\nOrigin: https://$host", fields).status == 403
+            assert listener_text(clients, plain).contains("http://$host/api/v1/2")
+            assert listener_text(explorer, plain).contains("http://$host$target?limit=20")
+            let other = "token=fixture&name=Other&origin=http%3A%2F%2Flocalhost%3A4444"
+            assert http.call(.Post, clients, "$plain\r\nOrigin: http://$host", other).status == 303
+            let mismatch = "$headers\r\nOrigin: http://localhost:4444\r\nX-Client-Id: 1"
+            assert http.call(.Get, target, mismatch).status == 403
+        }
+    }
+}
+
+test "host configuration selects the editor origin and API endpoints independently of client origins" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("listener.hcx")?
+        let ready = std.sync.Channel.new<u16>(1)
+        defer ready.release()
+        let stop = std.sync.Atomic.new<bool>(false)
+        scope {
+            let owner = fork {
+                let served: Option<()> = try hc_server.serve_managed(path, ready, stop)
+                served is .Some(_)
+            }
+            let result: Result<(), sql.Error> = match ready.recv_timeout(5_000_000_000) {
+                .Ok(port) => try listener_contract(port),
+                .Err(_) => .Err(sql.Error.Timeout),
+            }
+            stop.store(true, .SeqCst)
+            assert std.tasks.Task.join_ok(move owner)
+            result?
+        }
+    }
+}

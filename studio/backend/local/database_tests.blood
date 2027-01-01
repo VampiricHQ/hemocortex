@@ -1,0 +1,112 @@
+namespace studio
+
+priv fn local_test_staging() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } { new_project("backend", "Preview")? }
+    })?
+}
+
+priv fn local_cleanup_contract() needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    let project = owned_project(2, "backend")?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            cleanup_change(project, 0, "300", 100)?
+            let _ = sql"INSERT INTO api_requests(project,client,email,digest,approved,expires) VALUES
+                (2,1,'expired@garden.test','old',0,399),(2,1,'active@garden.test','active',0,401),
+                (3,1,'other@garden.test','other',0,399)".exec()?
+        }
+    })?
+    assert !process_cleanup(399)?
+    assert process_cleanup(400)?
+    assert !process_cleanup(400)?
+    let state = cleanup_schedule(project)?
+    assert state.runs == 1 && state.last_requests == 1 && state.next_at == 700
+    assert sql"SELECT email FROM api_requests WHERE project=2".scalar<str>()? == "active@garden.test"
+    assert sql"SELECT email FROM api_requests WHERE project=3".scalar<str>()? == "other@garden.test"
+}
+
+priv fn local_bootstrap_contract(port: u16, round: i64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.r#test.Asserts } fails { sql.Error } {
+    provide { hc_client.Open(port) } {
+        if round == 0 {
+            // Fail after the complete schema has been created. The ledger and
+            // the database project must roll back along with every other step.
+            let broken = local_migrations()
+            broken.push(.{ version: 19, name: "duplicate",
+                up: "INSERT INTO projects(id,owner_id,name,kind) VALUES (2,11,'Duplicate','backend')" })
+            assert (try local_prepare(broken)) is .Err(_)
+            assert local_catalog()? is .None
+            prepare()?
+            assert workspace_projects()?.len() == 1
+            assert (try public_project(1, "site")) is .Err(.NotFound)
+            assert owned_project(2, "backend", LOCAL_OWNER)?.role == "owner"
+            assert (try owned_project(2, "backend", 12)) is .Err(.NotFound)
+            assert (try public_project(1, "backend")) is .Err(.NotFound)
+            assert (try new_project("site", "Other")) is .Err(.Usage)
+            assert (try new_project("backend", "Other", 12)) is .Err(.NotFound)
+            assert sql"SELECT count(*) FROM api_tables".scalar<i64>()? == 0
+            let columns = sql"SHOW COLUMNS".query_as<LocalColumn>()?
+            for column in columns {
+                let name = column.table_name
+                assert name.starts_with("api_") || name == "projects" || name == "activity" ||
+                    name == "staging_links" || name == "schema_migrations" || name == "hc_studio_backend" ||
+                    name == "request_windows" || name == "request_events"
+            }
+            let staging = local_test_staging()?
+            assert staging == 3 && schema_transfer(staging)? == 0
+            local_cleanup_contract()?
+            let _ = sql"INSERT INTO api_tables(project,name,kind,policy) VALUES (2,'notes','text','closed')".exec()?
+        } else if round == 1 {
+            prepare()?
+            assert workspace_projects()?.len() == 2 && owned_project(3, "backend")?.name == "Preview"
+            assert sql"SELECT count(*) FROM activity WHERE project_id=3 AND actor=$LOCAL_OWNER".scalar<i64>()? == 1
+            assert sql"SELECT name FROM api_tables WHERE project=2".scalar<str>()? == "notes"
+            let _ = sql"UPDATE schema_migrations SET checksum='invalid' WHERE version=3".exec()?
+            assert (try prepare()) is .Err(.MigrationMismatch { version: 3 })
+        } else if round == 2 {
+            let _ = sql"CREATE TABLE entries (id INTEGER PRIMARY KEY)".exec()?
+            let _ = sql"INSERT INTO entries VALUES(42)".exec()?
+            assert (try prepare()) is .Err(.Usage)
+            let columns = sql"SHOW COLUMNS".query_as<LocalColumn>()?
+            assert columns.len() == 1 && columns[0].table_name == "entries"
+            assert sql"SELECT id FROM entries".scalar<i64>()? == 42
+        } else {
+            // A pre-split journal carries its own catalog stamp and migration
+            // ledger. Never treat it as an empty database or modify its rows.
+            let mixed = local_migrations()
+            mixed.push(.{ version: 18, name: "legacy", up:
+                "CREATE TABLE cms_heads (id INTEGER PRIMARY KEY); INSERT INTO cms_heads VALUES (7)" })
+            local_prepare(mixed)?
+            assert (try prepare()) is .Err(.Usage)
+            assert sql"SELECT id FROM cms_heads".scalar<i64>()? == 7
+            assert sql"SELECT name FROM schema_migrations WHERE version=18".scalar<str>()? == "legacy"
+        }
+    }
+}
+
+test "local backend setup rolls back, restarts cleanly and refuses an unrelated journal before creating a ledger" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        for round in 0i64..4 {
+            let path = if round >= 2 { temp.join("other-$round.hcx")? } else { temp.join("backend.hcx")? }
+            let ready = std.sync.Channel.new<u16>(1)
+            defer ready.release()
+            let stop = std.sync.Atomic.new<bool>(false)
+            scope {
+                let owner = fork {
+                    let served: Option<()> = try hc_server.serve_managed(path, ready, stop)
+                    served is .Some(_)
+                }
+                let result: Result<(), sql.Error> = match ready.recv_timeout(5_000_000_000) {
+                    .Ok(port) => try local_bootstrap_contract(port, round),
+                    .Err(_) => .Err(sql.Error.Timeout),
+                }
+                stop.store(true, .SeqCst)
+                assert std.tasks.Task.join_ok(move owner)
+                result?
+            }
+        }
+    }
+}

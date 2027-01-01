@@ -1,0 +1,86 @@
+namespace studio
+
+priv struct Route { method: http.Method, info: vamp_web.RouteInfo }
+priv struct RouteTable { routes: Vec<Route> = [] }
+priv struct LocalEditor { host: str, token: str, secure: bool = false }
+
+priv fn app_route(mut table: RouteTable, method: http.Method, pattern: str, name: str, editor: bool = false) {
+    table.routes.push(Route { method, info: vamp_web.RouteInfo {
+        method: method.name(), pattern: pattern.clone(), name: name.clone(), editor,
+        handler: "Studio.backend", origin: "core/config/studio_routes.blood",
+    } })
+}
+
+priv fn app_routes(editor: bool) -> RouteTable {
+    let table = RouteTable {}
+    app_route(mut table, .Get, "/assets/{file}", "assets")
+    if editor {
+        app_route(mut table, .Get, "/", "home", true)
+        studio_editor_routes(mut table)
+    }
+    studio_public_routes(mut table)
+    table
+}
+
+priv fn register_routes(mut router: http.RouterBuilder, table: RouteTable) fails { http.RouteConflict } {
+    let named: Vec<vamp_web.NamedRoute> = []
+    for i in 0..table.routes.len() {
+        named.push(vamp_web.named_route((i + 1).to_u32(), table.routes[i].info.clone()))
+    }
+    vamp_server.validate_routes(named)?
+    for i in 0..table.routes.len() {
+        let row = table.routes[i]
+        let limit = if row.info.pattern.starts_with("/api/") { vamp_web.MAX_API_BYTES } else { vamp_web.MAX_FORM_BYTES }
+        router.add(row.method, row.info.pattern, (i + 1).to_u32(), .{ max_body: .Some(limit) })?
+    }
+}
+
+pub fn routes(mut router: http.RouterBuilder) fails { http.RouteConflict } {
+    register_routes(mut router, app_routes(true))?
+}
+
+// The listener resolves only the loopback owner's browser session.
+// Application clients authenticate independently on API routes.
+priv fn dispatch(req: http.Request, host: str, token: str, project: str, authorized: bool, secure: bool = false)
+    -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let table = app_routes(true)
+    let index = req.route_id.to_u64()
+    if index == 0 || index > table.routes.len() { fail .NotFound }
+    let route = table.routes[index - 1].info
+    let action = route.name
+    if action == "assets" { return local_asset(req.param(0) ?? "") }
+    if !route.editor { return studio_public(req, action, false)? }
+    if !authorized || token.is_empty() {
+        if req.head.method == .Get { return go("/auth") }
+        return http.Response.status(403)
+    }
+    let editor = LocalEditor { host: host.clone(), token: token.clone(), secure }
+    if !editor_allowed(req, editor) { return http.Response.status(403) }
+    if action == "home" { return go("/backends/2") }
+    let id = cms_id(req.param(0) ?? "")?
+    let mode: sql.TxMode = if req.head.method == .Get { .ReadOnly } else { .Immediate }
+    sql.tx_with(mode, |mut tx: sql.Tx| -> http.Response {
+        provide { sql.InTx(tx.id()) } {
+            let current = owned_project(id, "backend", LOCAL_OWNER)?
+            if id == 2 && !project.is_empty() { current.name = project.clone() }
+            database_dispatch(req, current, token, false, editor.secure)?
+        }
+    })?
+}
+
+pub fn handle(req: http.Request, host: str, token: str, project: str, authorized: bool)
+    -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try {
+        dispatch(req, host, token, project, authorized)?
+    } catch {
+        sql.Error.NotFound => http.Response.status(404),
+        sql.Error.Usage => http.Response.text(422, "Check the form fields and try again."),
+        sql.Error.Constraint => http.Response.text(422, "A project limit or dependency prevents this change."),
+        sql.Error.UniqueViolation | sql.Error.Transaction =>
+            http.Response.text(409, "This version changed. Refresh before trying again."),
+        sql.Error.Busy | sql.Error.Timeout | sql.Error.Connection =>
+            http.Response.text(503, "Storage is temporarily unavailable. Try again."),
+        sql.Error.Syntax { .. } | sql.Error.Decode | sql.Error.Internal | sql.Error.ForeignKeyViolation |
+        sql.Error.MigrationMismatch { .. } => http.Response.text(500, "Could not complete this operation."),
+    }
+}

@@ -1,0 +1,131 @@
+namespace studio
+
+@derive(Copy)
+priv struct BackendActor {
+    project: i64
+    client: i64
+    owner: i64
+    now: i64
+}
+
+priv fn backend_json(req: http.Request, names: Vec<str>) -> std.json.Value fails { sql.Error } {
+    vamp_web.api_object(req.header("Content-Type") ?? "", req.body_bytes(), names) ?? fail sql.Error.Usage
+}
+
+priv fn backend_field(input: std.json.Value, key: str) -> str fails { sql.Error } {
+    let field = input.get(key) ?? fail sql.Error.Usage
+    field.as_str() ?? fail sql.Error.Usage
+}
+
+priv fn backend_no_input(req: http.Request) fails { sql.Error } {
+    if !req.body_bytes().is_empty() { let _ = backend_json(req, [])? }
+}
+
+priv fn backend_auth(req: http.Request, actor: BackendActor, token: str) -> http.Response
+    needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let op = req.param(1) ?? ""
+    let project = actor.project
+    let client = actor.client
+    if op == "start" || op == "recover" {
+        let email = backend_field(backend_json(req, ["email"])?, "email")?
+        return http.Response.json(202, backend_start(project, client, email, actor.now, op == "recover")?)
+    }
+    if op == "exchange" {
+        let ticket = backend_field(backend_json(req, ["ticket"])?, "ticket")?
+        return http.Response.json(200, backend_exchange(project, client, ticket, actor.now)?)
+    }
+    if actor.owner < 1 || (op != "refresh" && op != "logout") { fail .NotFound }
+    backend_no_input(req)?
+    let deadline = backend_consume_session(actor, token)?
+    if op == "logout" { return http.Response.empty(204) }
+    http.Response.json(200, backend_session(project, client, actor.owner, actor.now, deadline)?)
+}
+
+priv fn backend_response(req: http.Request, action: str, project: i64, now: i64, change_stream: bool)
+    -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let _ = public_project(project, "backend")?
+    if action.starts_with("backend_preflight_") {
+        return http.Response.empty(204)
+            .with_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+            .with_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Client-Id, Idempotency-Key, If-Match, Last-Event-ID")
+    }
+    // Hosts opt in only their own read endpoints. The selected resource
+    // validates its parameters after the usual client and session checks.
+    if !req.query().is_empty() {
+        if req.query().len() > BACKEND_LIST_QUERY_BYTES || req.head.method != .Get { fail .Usage }
+        if action != "backend_list" && !host_query_allowed(action) { fail .Usage }
+    }
+    if req.head.method == .Get && !req.body_bytes().is_empty() { fail .Usage }
+    if action == "backend_openapi" { return backend_openapi(project, change_stream)? }
+    let client = vamp_web.positive_id(req.header("X-Client-Id") ?? "") ?? fail sql.Error.NotFound
+    let origin = sql"SELECT origin FROM api_clients WHERE project=$project AND id=$client".scalar<str>()?
+    if (req.header("Origin") ?? origin) != origin { return vamp_server.api_error(.Denied) }
+    let owner = 0i64
+    let token = ""
+    if req.header("Authorization") is .Some(value) {
+        token = (value.strip_prefix("Bearer ") ?? fail sql.Error.NotFound).clone()
+        owner = backend_owner(project, client, token, now)?
+    }
+    let actor = BackendActor { project, client, owner, now }
+    if action == "backend_auth" { return backend_auth(req, actor, token)? }
+    if action == "backend_function" { return backend_function(req, actor)? }
+    if action == "backend_files" || action == "backend_upload" ||
+       action == "backend_download" || action == "backend_replace" || action == "backend_remove" {
+        return backend_file_response(req, action, actor)?
+    }
+    host_resource_response(req, action, actor)?
+}
+
+priv fn backend_failure(error: sql.Error) -> http.Response {
+    match error {
+        .NotFound => vamp_server.api_error(.Missing),
+        .Usage => vamp_server.api_error(.Fields),
+        .UniqueViolation | .Transaction => vamp_server.api_error(.Conflict),
+        .Constraint => http.Response.json(429, vamp_web.ApiProblem { error: "quota" }),
+        .Busy | .Connection | .Timeout => http.Response.json(503, vamp_web.ApiProblem { error: "retry" }),
+        _ => vamp_server.api_error(.Internal),
+    }
+}
+
+// Check origin for preflight and error responses too. Browser origins are never
+// credentials. The transaction rechecks current project, client and user grants.
+priv fn backend_dispatch(req: http.Request, action: str, project: Project, change_stream: bool)
+    -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    let label = request_label(action)
+    let client = vamp_web.positive_id(req.header("X-Client-Id") ?? "") ?? 0i64
+    if label.is_empty() || client < 1 { return backend_serve(req, action, project, change_stream)? }
+    let window = request_window(project.id, project.owner_id) ?? RequestWindow {}
+    if !request_recording(window, std.sys.Clock.wall().ns / 1_000_000_000) {
+        return backend_serve(req, action, project, change_stream)?
+    }
+    let start = std.sys.Clock.now()
+    let response = backend_serve(req, action, project, change_stream)?
+    let micros = (std.sys.Clock.now() - start) / 1000
+    let event = RequestEvent { ordinal: 0, client, operation: label, status: response.status.to_i64(), micros: micros.to_i64() }
+    // A logging failure must never turn a committed write into an API error.
+    append_request_event(project, window.id, event, std.sys.Clock.wall().ns / 1_000_000_000) ?? return response
+    response
+}
+
+priv fn backend_serve(req: http.Request, action: str, project: Project, change_stream: bool)
+    -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    let origin = req.header("Origin") ?? ""
+    if !origin.is_empty() {
+        if sql"SELECT count(*) FROM api_clients WHERE project=${project.id} AND origin=$origin".scalar<i64>()? == 0 {
+            return vamp_server.api_error(.Denied)
+        }
+    }
+    let mode: sql.TxMode = if req.head.method == .Get || req.head.method == .Options { .ReadOnly } else { .Immediate }
+    let result = try sql.tx_with(mode, |mut tx: sql.Tx| -> http.Response {
+        provide { sql.InTx(tx.id()) } {
+            let now = std.sys.Clock.wall().ns / 1_000_000_000
+            backend_response(req, action, project.id, now, change_stream)?
+        }
+    })
+    let response = match result { .Ok(value) => value, .Err(error) => backend_failure(error) }
+    response = response.with_header("Vary", "Origin")
+    if !origin.is_empty() {
+        return response.with_header("Access-Control-Allow-Origin", origin)
+    }
+    response
+}

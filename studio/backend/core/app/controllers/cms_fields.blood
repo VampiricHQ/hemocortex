@@ -1,0 +1,111 @@
+namespace studio
+
+// Changing exposure also changes the expected set of controls. A form opened
+// before a private field was published must be refreshed before saving it.
+priv fn cms_field_key(spec: FieldSpec) -> str { "field_${spec.id}_${spec.exposed}" }
+
+priv fn cms_edit_input(pairs: [(str, str)], specs: [FieldSpec], table: BackendTable, mut edit: CmsEdit)
+    fails { sql.Error } {
+    let retry = false
+    for pair in pairs { if pair.0 == "review" { retry = true } }
+    if retry {
+        if edit.id == 0 { fail .Usage }
+        let keys: Vec<str> = ["id", "version", "guard", "against", "draft", "review"]
+        let checks: Vec<str> = ["use_title", "use_body"]
+        for spec in specs { checks.push("use_${cms_field_key(spec)}") }
+        for key in checks { keys.push(key.clone()) }
+        let form = vamp_web.checked_fields(pairs, keys, checks) ?? fail sql.Error.Usage
+        edit.against = cms_id(form[3])?
+        if edit.against <= edit.version || form[4].len() > 14_000 { fail .Usage }
+        let raw = std.enc.base64_decode_vec(form[4], .Standard) ?? fail sql.Error.Usage
+        if std.enc.base64_str(raw, .Standard) != form[4] { fail .Usage }
+        let text = std.bytes.to_str(raw) ?? fail sql.Error.Usage
+        for value in text.split("\0") { edit.values.push(value.clone()) }
+        edit.receipt = form[5].clone()
+        for i in 0..checks.len() {
+            if form[6 + i] == "yes" { edit.selected.push(checks[i].clone()) }
+            else if form[6 + i] != "false" { fail .Usage }
+        }
+    } else {
+        let keys: Vec<str> = ["id", "version", "title", "body"]
+        for spec in specs { keys.push(cms_field_key(spec)) }
+        if edit.id != 0 { keys.push("guard") }
+        let form = vamp_web.checked_fields(pairs, keys) ?? fail sql.Error.Usage
+        edit.values.push(form[2].trim().clone())
+        for i in 3..(4 + specs.len()) { edit.values.push(form[i].replace("\r\n", "\n")) }
+    }
+    if edit.values.len() != specs.len() + 2 { fail .Usage }
+    for value in edit.values { if value.contains("\0") { fail .Usage } }
+    backend_validate(table.kind, edit.values[0], edit.values[1])?
+    for i in 0..specs.len() {
+        let value = edit.values[2 + i]
+        if value.len() > 512 { fail .Usage }
+        if !value.is_empty() { backend_validate(specs[i].kind, specs[i].name, value)? }
+    }
+}
+
+priv fn cms_save_record(req: http.Request, project: Project, table: i64, token: str)
+    -> http.Response needs { sql.Db } fails { sql.Error } {
+    let target = import_target(project.id, table, project.actor)?
+    let entry = backend_table(project.id, table)?
+    let pairs = editor_pairs(req)?
+    let identity: Vec<(str, str)> = []
+    for pair in pairs {
+        if pair.0 == "id" || pair.0 == "version" || pair.0 == "guard" { identity.push(pair.clone()) }
+    }
+    let header = vamp_web.checked_fields(identity, ["id", "version", "guard"], ["guard"]) ?? fail sql.Error.Usage
+    let id = cms_zero_or_id(header[0])?
+    let version = cms_zero_or_id(header[1])?
+    if (id == 0) != (version == 0) || (id > 0 && header[2] == "false") { fail .Usage }
+    let row = if id > 0 { cms_edit_row(project.id, table, id)? }
+        else { BackendRow { id: 0, owner: 0, version: 0, title: "", body: "" } }
+    let link = "/backends/${project.id}/tables/$table"
+    if id > 0 && (version > row.version || cms_guard(target, row, version) != header[2]) {
+        return cms_table_screen(project, target, cms_edit_expired(link), 409)?
+    }
+    let specs = field_specs(project.id, table)?
+    let edit = CmsEdit { id, version, guard: header[2].clone() }
+    cms_edit_input(pairs, specs, entry, mut edit)?
+    if edit.against > row.version { fail .Transaction }
+    if version < row.version {
+        let cells = field_cells(project.id, table, false, id)?
+        let comparison = cms_review_values(entry, specs, row, cells, edit)?
+        if edit.against < row.version {
+            // Return a normal response so the audit survives. No data,
+            // receipt or feed write has taken place on this branch.
+            audit(project.id, "Reviewed edit conflict on row $id in table $table", row.version, project.actor)?
+            let body = cms_conflict_page(target, row, edit, comparison, token, false)
+            return cms_table_screen(project, target, body, 409)?
+        }
+        if edit.receipt != comparison.review {
+            return cms_table_screen(project, target, cms_edit_expired(link), 409)?
+        }
+        if edit.selected.is_empty() {
+            let body = cms_conflict_page(target, row, edit, comparison, token, true)
+            return cms_table_screen(project, target, body, 422)?
+        }
+        for item in comparison.items {
+            if edit.selected.contains(item.key) && item.current == item.proposed { fail .Usage }
+        }
+    }
+    let saved = cms_write_edit(project.id, entry, specs, row, edit)?
+    go("$link#row-$saved")
+}
+
+@derive(std.Json)
+priv struct CmsExportRow { id: i64, owner: i64, title: str, body: str, version: i64, fields: std.json.Value }
+
+priv fn cms_export_rows(project: i64, table: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let rows = backend_rows(project, table)?
+    let specs = field_specs(project, table)?
+    if specs.is_empty() { return http.Response.json(200, rows) }
+    let cells = field_cells(project, table)?
+    let output: Vec<CmsExportRow> = []
+    for row in rows {
+        output.push(CmsExportRow {
+            id: row.id, owner: row.owner, version: row.version, title: row.title.clone(), body: row.body.clone(),
+            fields: field_object(specs, cells, row.id)?,
+        })
+    }
+    http.Response.json(200, output)
+}

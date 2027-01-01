@@ -1,0 +1,72 @@
+namespace studio
+
+priv fn go(path: str) -> http.Response {
+    http.Response.empty(303).with_header("Location", path)
+}
+
+priv fn query_value(req: http.Request, key: str, default_value: str) -> str fails { sql.Error } {
+    let raw = std.bytes.to_str(req.query()) ?? fail sql.Error.Usage
+    let pairs = http.parse_query_pairs(raw) ?? fail sql.Error.Usage
+    let found: Option<str> = .None
+    for item in pairs {
+        if item.0 != key { continue }
+        if found is .Some(_) { fail .Usage }
+        found = .Some(item.1.clone())
+    }
+    found ?? default_value.clone()
+}
+
+// editor_allowed checks origin, host and the current visit's proof first.
+priv fn form_fields(req: http.Request, names: [str]) -> Vec<str> fails { sql.Error } {
+    vamp_web.checked_fields(editor_pairs(req)?, names) ?? fail sql.Error.Usage
+}
+
+priv fn editor_pairs(req: http.Request) -> Vec<(str, str)> fails { sql.Error } {
+    let form = vamp_web.form_text(req.header("Content-Type") ?? "", req.body_bytes()) ?? fail sql.Error.Usage
+    let pairs = http.parse_query_pairs(form) ?? fail sql.Error.Usage
+    let fields: Vec<(str, str)> = []
+    for pair in pairs {
+        if pair.0 != "token" { fields.push(pair.clone()) }
+    }
+    fields
+}
+
+priv struct StudioUpload { proof: str, file: vamp_web.Upload }
+
+// This browser form has exactly two ordered parts. Keep the binary payload
+// opaque. Decode only the short proof, disposition and media type as UTF-8.
+priv fn studio_upload(content_type: str, body: [u8], field: str) -> StudioUpload fails { sql.Error } {
+    if body.len() > vamp_web.MAX_FORM_BYTES { fail .Usage }
+    let type_parts = content_type.split_once(";") ?? fail sql.Error.Usage
+    if !type_parts.before.trim().eq_ignore_ascii_case("multipart/form-data") { fail .Usage }
+    let boundary = type_parts.after.trim().strip_prefix("boundary=") ?? fail sql.Error.Usage
+    if boundary.starts_with("\"") && boundary.ends_with("\"") && boundary.len() > 2 {
+        boundary = boundary[1..boundary.len() - 1].clone()
+    }
+    if boundary.is_empty() || boundary.len() > 70 { fail .Usage }
+    for i in 0..boundary.len() {
+        let c = boundary.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && c != '.' { fail .Usage }
+    }
+    let first = "--$boundary\r\nContent-Disposition: form-data; name=\"token\"\r\n\r\n"
+    if !std.bytes.starts_with(body, first) { fail .Usage }
+    let marker = "\r\n--$boundary"
+    let at = std.bytes.find(body, first.len(), body.len(), marker)
+    if at == body.len() || at - first.len() > 128 || at == first.len() { fail .Usage }
+    let proof = std.bytes.to_str(body[first.len()..at]) ?? fail sql.Error.Usage
+    let second = "$marker\r\nContent-Disposition: form-data; name=\"$field\"; filename=\""
+    if !std.bytes.starts_with(body[at..], second) { fail .Usage }
+    let start = at + second.len()
+    let split = std.bytes.find(body, start, body.len(), b"\r\n\r\n")
+    if split == body.len() || split - start > 360 { fail .Usage }
+    let head = std.bytes.to_str(body[start..split]) ?? fail sql.Error.Usage
+    let parts = head.split_once("\"\r\nContent-Type: ") ?? fail sql.Error.Usage
+    if parts.before.contains("\"") || head.count("\r\n") != 1 { fail .Usage }
+    let data = split + 4
+    let end = std.bytes.find(body, data, body.len(), marker)
+    let closing = "$marker--"
+    if !std.bytes.eq(body[end..], closing) && !std.bytes.eq(body[end..], "$closing\r\n") { fail .Usage }
+    StudioUpload { proof, file: vamp_web.Upload {
+        filename: parts.before.clone(), content_type: parts.after.clone(), bytes: body[data..end].to_vec(),
+    } }
+}

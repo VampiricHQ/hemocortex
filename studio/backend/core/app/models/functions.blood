@@ -1,0 +1,96 @@
+namespace studio
+
+@derive(sql.Row, Copy)
+priv struct FunctionConfig { revision: i64 = 0, previous: i64 = -1, generation: i64 = 0 }
+
+@derive(sql.Row)
+priv struct FunctionRun { id: i64, file: i64, revision: i64, source: str, size: i64, kind: str, checksum: str }
+
+// Public replies exclude the journal's global run sequence and file owner.
+@derive(sql.Row, std.Json)
+priv struct FunctionResult { file: i64, revision: i64, source: str, size: i64, kind: str, checksum: str }
+
+priv fn function_config(project: i64) -> FunctionConfig needs { sql.Db } fails { sql.Error } {
+    sql"SELECT revision,previous,generation FROM api_function_config WHERE project=$project"
+        .query_opt<FunctionConfig>()? ?? FunctionConfig {}
+}
+
+// The dashboard owns the transaction. Generation never rewinds on rollback,
+// even when the selected handler revision returns to its previous value.
+priv fn function_set(project: Project, expected: i64, target: i64) needs { sql.Db } fails { sql.Error } {
+    let id = project.id
+    let _ = owned_project(id, "backend", project.actor)?
+    let current = function_config(id)?
+    if current.generation != expected { fail .Transaction }
+    let revision = if target == -1 { current.previous } else { target }
+    if revision < 0 || revision > 2 { fail .Usage }
+    if revision == current.revision { return }
+    let previous = current.revision
+    if expected == 0 {
+        let _ = sql"INSERT INTO api_function_config(project,revision,previous,generation)
+            VALUES ($id,$revision,$previous,1)".exec()?
+    } else {
+        if sql"UPDATE api_function_config SET revision=$revision,previous=$previous,generation=generation+1
+            WHERE project=$id AND generation=$expected".exec()? != 1 { fail .Transaction }
+    }
+    let action = if target == -1 { "Rolled back file metadata" } else if revision == 0 { "Disabled file metadata" }
+        else { "Enabled file metadata" }
+    audit(id, "$action · revision $revision", expected + 1, project.actor)?
+}
+
+priv fn function_runs(project: i64) -> Vec<FunctionRun> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id,file,revision,source,size,kind,checksum FROM api_function_runs
+        WHERE project=$project ORDER BY id DESC LIMIT 64".query_as<FunctionRun>()?
+}
+
+// Format hints are for display only. Never treat a file signature as proof
+// that the content is safe to render, execute or serve with a claimed MIME type.
+priv fn function_kind(bytes: [u8]) -> str {
+    if bytes.len() >= 8 && bytes[0] == 137 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G' &&
+       bytes[4] == 13 && bytes[5] == 10 && bytes[6] == 26 && bytes[7] == 10 { return "png" }
+    if bytes.len() >= 3 && bytes[0] == 255 && bytes[1] == 216 && bytes[2] == 255 { return "jpeg" }
+    if bytes.len() >= 5 && bytes[0] == '%' && bytes[1] == 'P' && bytes[2] == 'D' && bytes[3] == 'F' &&
+       bytes[4] == '-' { return "pdf" }
+    for byte in bytes {
+        if (byte < 32 && byte != 9 && byte != 10 && byte != 13) || byte == 127 { return "binary" }
+    }
+    if std.bytes.is_valid_utf8(bytes) { "text" } else { "binary" }
+}
+
+priv struct FileMetadata { size: i64, kind: str = "", checksum: str = "" }
+
+// Built-in Blood handler. No database, request, credentials, I/O, clock or
+// other capabilities enter this bounded transformation.
+priv fn file_metadata(revision: i64, bytes: [u8]) -> FileMetadata fails { sql.Error } {
+    if bytes.is_empty() || bytes.len() > 32_768 { fail .Constraint }
+    let size = bytes.len().to_i64()
+    if revision == 1 { return FileMetadata { size } }
+    if revision != 2 { fail .Internal }
+    FileMetadata { size, kind: function_kind(bytes), checksum: std.enc.hex_32(std.crypto.sha256(bytes)) }
+}
+
+priv fn function_record(project: i64, file: i64, revision: i64, source: str, bytes: [u8])
+    -> FunctionResult needs { sql.Db } fails { sql.Error } {
+    let measured = file_metadata(revision, bytes)?
+    let size = measured.size
+    let kind = measured.kind
+    let checksum = measured.checksum
+    let _ = sql"INSERT INTO api_function_runs(project,file,revision,source,size,kind,checksum)
+        VALUES ($project,$file,$revision,$source,$size,$kind,$checksum)".exec()?
+    FunctionResult { file, revision, source: source.clone(), size, kind: kind.clone(), checksum: checksum.clone() }
+}
+
+// Caller holds the same write reservation as the session check. Authorize
+// the current file before using any cached result, including after rollback.
+priv fn function_invoke(project: i64, owner: i64, file: i64) -> FunctionResult needs { sql.Db } fails { sql.Error } {
+    let revision = function_config(project)?.revision
+    if revision == 0 || owner < 1 { fail .NotFound }
+    let found = sql"SELECT r.file,r.revision,r.source,r.size,r.kind,r.checksum
+        FROM api_function_runs r JOIN api_files f ON f.id=r.file AND f.project=r.project
+        WHERE r.project=$project AND r.file=$file AND r.revision=$revision AND f.owner=$owner"
+        .query_opt<FunctionResult>()?
+    if found is .Some(run) { return run.clone() }
+    let encoded = sql"SELECT content FROM api_files WHERE project=$project AND id=$file AND owner=$owner".scalar<str>()?
+    let bytes = std.enc.base64_decode_vec(encoded, .Standard) ?? fail sql.Error.Decode
+    function_record(project, file, revision, "manual", bytes)?
+}

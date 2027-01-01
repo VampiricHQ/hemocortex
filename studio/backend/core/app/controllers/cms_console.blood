@@ -1,0 +1,118 @@
+namespace studio
+
+priv fn cms_query(req: http.Request, preview: bool) -> CmsQuery fails { sql.Error } {
+    if req.query().len() > 1024 { fail .Usage }
+    let raw = std.bytes.to_str(req.query()) ?? fail sql.Error.Usage
+    let pairs = http.parse_query_pairs(raw) ?? fail sql.Error.Usage
+    let query = CmsQuery {}
+    let seen: Vec<str> = []
+    for pair in pairs {
+        if seen.contains(pair.0) { fail .Usage }
+        seen.push(pair.0.clone())
+        match pair.0 {
+            "q" => {
+                if pair.1.len() > 160 || pair.1.contains("\0") { fail .Usage }
+                query.text = pair.1.trim().clone()
+            },
+            "page" => { query.page = vamp_web.positive_id(pair.1) ?? fail sql.Error.Usage },
+            "sort" => { query.sort = pair.1.clone() },
+            "filter" => { query.filter = pair.1.clone() },
+            "viewer" => {
+                if !preview || pair.1.is_empty() { fail .Usage }
+                query.viewer = pair.1.clone()
+            },
+            _ => fail .Usage,
+        }
+    }
+    if preview && query.viewer.is_empty() { query.viewer = "public" }
+    query
+}
+
+priv fn cms_console(req: http.Request, project: Project, item: str, token: str) -> html.Html needs { sql.Db } fails { sql.Error } {
+    let id = project.id
+    let target = import_target(id, cms_id(item)?, project.actor)?
+    let table = backend_table(id, target.table.id)?
+    let specs = field_specs(id, table.id)?
+    if req.query().len() > 1024 { fail .Usage }
+    let focus = query_value(req, "row", "")?
+    if !focus.is_empty() {
+        let raw = std.bytes.to_str(req.query()) ?? fail sql.Error.Usage
+        let pairs = http.parse_query_pairs(raw) ?? fail sql.Error.Usage
+        if pairs.len() != 1 { fail .Usage }
+        let row = cms_edit_row(id, table.id, cms_id(focus)?)?
+        let guard = cms_guard(target, row, row.version)
+        let cells = field_cells(id, table.id, false, row.id)?
+        let editor = cms_row_editor(id, table, row, token, cms_field_controls(specs, cells, row.id), guard)
+        return html"""
+          <header class="cms-head">
+            <div><small>${table.name} · Version ${row.version}</small><h1>Edit row ${row.id}</h1></div>
+            <a class="button" href="/backends/$id/tables/${table.id}">All rows</a>
+          </header>
+          $editor
+        """
+    }
+    let scope = sql"WHERE project=$id AND collection=${table.id}"
+    let records = cms_records(scope, cms_query(req, false)?)?
+    cms_table_view(id, table, records, token, specs, field_cells(id, table.id)?, backend_users(id)?, target)
+}
+
+priv fn cms_table_screen(project: Project, target: ImportTarget, content: html.Html, status: u16 = 200)
+    -> http.Response needs { sql.Db } fails { sql.Error } {
+    let page = database_shell(project.id, backend_tables(project.id)?, "tables", "${target.table.id}", content)
+    let response = studio_page(project, "database", page)
+    response.status = status
+    response.with_header("Cache-Control", "private, no-store")
+}
+
+priv fn cms_import(req: http.Request, project: Project, table: i64, token: str)
+    -> http.Response needs { sql.Db } fails { sql.Error } {
+    let id = project.id
+    let target = import_target(id, table, project.actor)?
+    if req.head.method == .Get { return cms_table_screen(project, target, import_form(target, token))? }
+    if req.head.method != .Post { fail .NotFound }
+    let pairs = editor_pairs(req)?
+    let apply = pairs.len() != 1
+    let raw = ""
+    let confirm = ""
+    if apply {
+        // Carry bytes through the browser without newline or quoting changes.
+        let form = vamp_web.checked_fields(pairs, ["batch", "approval", "confirm"]) ?? fail sql.Error.Usage
+        if form[0].len() > 4 * ((IMPORT_BYTES + 2) / 3) { fail .Usage }
+        let bytes = std.enc.base64_decode_vec(form[0], .Standard) ?? fail sql.Error.Usage
+        raw = std.bytes.to_str(bytes) ?? fail sql.Error.Usage
+        if form[1] != import_approval(target, raw) {
+            let issue = "The CSV, destination or table access changed. Review the current table and preview again."
+            return cms_table_screen(project, target, import_form(target, token, raw, issue), 409)?
+        }
+        confirm = form[2].clone()
+    } else {
+        let form = vamp_web.checked_fields(pairs, ["csv"]) ?? fail sql.Error.Usage
+        raw = form[0].clone()
+    }
+    let batch = match try import_batch(target, raw) {
+        .Ok(data) => data,
+        .Err(issue) => {
+            let input = if raw.len() > IMPORT_BYTES || raw.contains("\0") { "" } else { raw.clone() }
+            return cms_table_screen(project, target, import_form(target, token, input, issue.message), 422)?
+        },
+    }
+    let event = import_event(target, raw)
+    let count = batch.rows.len().to_i64()
+    let destination = "/backends/$id/tables/$table"
+    if apply && confirm != "IMPORT $count" {
+        return cms_table_screen(project, target, import_review(target, batch, raw, token, true), 422)?
+    }
+    if sql"SELECT count(*) FROM activity WHERE project_id=$id AND actor=${target.actor}
+        AND action=$event AND revision=$count".scalar<i64>()? > 0 {
+        if apply { return go(destination) }
+        return cms_table_screen(project, target, import_duplicate(target))?
+    }
+    let used = sql"SELECT count(*) FROM api_rows WHERE project=$id AND collection=$table".scalar<i64>()?
+    if count + used > 100 {
+        let issue = "This table holds $used of 100 rows. Reduce the batch to at most ${100 - used} rows."
+        return cms_table_screen(project, target, import_form(target, token, raw, issue), 409)?
+    }
+    if !apply { return cms_table_screen(project, target, import_review(target, batch, raw, token))? }
+    import_write(target, batch, event)?
+    go(destination)
+}

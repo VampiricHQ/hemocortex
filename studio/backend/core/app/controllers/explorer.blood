@@ -1,0 +1,148 @@
+namespace studio
+
+// Compile the public route table and make an in-process HTTP request. The owner
+// check and this public read share one snapshot. Never forward the dashboard
+// request (especially its cookie) or open a client connection to an input URL.
+priv layer ExplorerRead(routes_table: RouteTable, project: i64, now: i64, expected: str): http.App
+    needs { sql.Db, std.sys.Random } {
+    fn routes(mut router: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut router, routes_table)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let index = req.route_id.to_u64()
+        if req.head.method != .Get || index == 0 || index > routes_table.routes.len() ||
+           (req.param(0) ?? "") != "$project" { return backend_failure(.NotFound) }
+        let action = routes_table.routes[index - 1].info.name
+        if action != expected { return backend_failure(.NotFound) }
+        match try backend_response(req, action, project, now, false) {
+            .Ok(response) => response,
+            .Err(reason) => backend_failure(reason),
+        }
+    }
+}
+
+priv struct ExplorerQuery {
+    table: str = ""
+    row: str = ""
+    limit: i64 = 20
+    after: str = ""
+    title: str = ""
+    field: str = ""
+    equals: str = ""
+    order: str = "asc"
+    send: bool = false
+}
+
+priv fn explorer_query(req: http.Request) -> ExplorerQuery fails { sql.Error } {
+    if req.query().len() > BACKEND_LIST_QUERY_BYTES { fail .Usage }
+    let raw = std.bytes.to_str(req.query()) ?? fail sql.Error.Usage
+    let pairs = http.parse_query_pairs(raw) ?? fail sql.Error.Usage
+    let seen: Vec<str> = []
+    let query = ExplorerQuery {}
+    let paging = false
+    for field in pairs {
+        if seen.contains(field.0) { fail .Usage }
+        seen.push(field.0.clone())
+        let value = field.1
+        match field.0 {
+            "send" => { if value != "1" { fail .Usage }; query.send = true },
+            "table" => {
+                if !backend_name(value) { fail .NotFound }
+                query.table = value.clone()
+            },
+            "row" => {
+                if vamp_web.positive_id(value) is .None { fail .Usage }
+                query.row = value.clone()
+            },
+            "limit" => {
+                paging = true
+                query.limit = vamp_web.positive_id(value) ?? fail sql.Error.Usage
+                if query.limit > 50 { fail .Usage }
+            },
+            "order" => {
+                paging = true
+                if value != "asc" && value != "desc" { fail .Usage }
+                query.order = value.clone()
+            },
+            "after" => {
+                paging = true
+                if !value.is_empty() && vamp_web.positive_id(value) is .None { fail .Usage }
+                query.after = value.clone()
+            },
+            "title" => {
+                paging = true
+                if value.len() > 160 { fail .Usage }
+                query.title = value.clone()
+            },
+            "field" => { paging = true; query.field = value.clone() },
+            "equals" => { paging = true; query.equals = value.clone() },
+            _ => fail .Usage,
+        }
+    }
+    // Both empty controls are submitted by the unfiltered browser form.
+    if seen.contains("field") != seen.contains("equals") { fail .Usage }
+    if query.field.is_empty() && !query.equals.is_empty() { fail .Usage }
+    if query.table.is_empty() && (paging || !query.row.is_empty()) { fail .Usage }
+    if paging && !query.row.is_empty() { fail .Usage }
+    query
+}
+
+priv fn explorer_target(project: i64, query: ExplorerQuery) -> str {
+    let path = "/api/v1/$project/tables/${query.table}"
+    if !query.row.is_empty() { return "$path/${query.row}" }
+    path.push("?limit=${query.limit}&order=${query.order}")
+    if !query.after.is_empty() { path.push("&after=${query.after}") }
+    if !query.title.is_empty() {
+        path.push("&title=")
+        std.url.encode_component(mut path, query.title)
+    }
+    if !query.field.is_empty() {
+        path.push("&field=")
+        std.url.encode_component(mut path, query.field)
+        path.push("&equals=")
+        std.url.encode_component(mut path, query.equals)
+    }
+    path
+}
+
+priv fn explorer_page(req: http.Request, project: i64, client: i64, tables: [BackendTable], secure: bool = false)
+    -> html.Html needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let registration = sql"SELECT id,name,origin FROM api_clients WHERE project=$project AND id=$client".query_one<BackendClient>()?
+    if !backend_origin(registration.origin) { fail .NotFound }
+    let query = explorer_query(req)?
+    let choices: Vec<str> = []
+    for table in tables {
+        if table.policy == "public" && backend_name(table.name) { choices.push(table.name.clone()) }
+    }
+    if query.table.is_empty() {
+        if choices.is_empty() { return explorer_empty(project, registration) }
+        query.table = choices[0].clone()
+    } else if !choices.contains(query.table) { fail .NotFound }
+    let table = backend_named_table(project, query.table)?
+    let specs = field_specs(project, table.id, true)?
+    if !query.field.is_empty() { let _ = backend_match_field(specs, query.field, query.equals)? }
+    let target = explorer_target(project, query)
+    let action = if query.row.is_empty() { "backend_list" } else { "backend_show" }
+    let (request, result) = explorer_fetch(req, project, registration, target, action, query.send)?
+    let origin = database_origin(req.header("Host") ?? fail sql.Error.NotFound, secure)
+    explorer_view(project, registration, choices, query, specs, request, result, "$origin$target")
+}
+
+// Each caller selects a fixed GET action and constructs the path from validated
+// fields. The router must resolve that exact operation on the same project.
+priv fn explorer_fetch(req: http.Request, project: i64, registration: BackendClient, target: str, action: str, send: bool)
+    -> (str, html.Html) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let client = registration.id
+    let host = req.header("Host") ?? fail sql.Error.NotFound
+    let headers = "Host: $host\r\nOrigin: ${registration.origin}\r\nX-Client-Id: $client\r\nAccept: application/json"
+    let result = html.Html.empty()
+    if send {
+        let response = provide { ExplorerRead(app_routes(false), project, std.sys.Clock.wall().ns / 1_000_000_000, action) } {
+            http.call(.Get, target, headers)
+        }
+        result = explorer_result(response)?
+    }
+    let request = "GET $target HTTP/1.1\r\n$headers\r\n\r\n"
+    (request, result)
+}

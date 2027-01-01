@@ -1,0 +1,160 @@
+namespace studio
+
+priv fn filter_fixture() -> i64 needs { sql.Db } fails { sql.Error } {
+    let table = backend_create_table(2, "stations", "text", "public")?
+    let entry = backend_table(2, table)?
+    let flag = field_add(2, table, "featured", "boolean")?
+    field_expose(2, table, flag, true)?
+    for attribute in [("label", "text"), ("height", "number")] {
+        let id = field_add(2, table, attribute.0, attribute.1)?
+        field_expose(2, table, id, true)?
+    }
+    let _ = field_add(2, table, "staff_code", "text")?
+    let data = [
+        (2i64, "Station", r#"{"featured":true,"staff_code":"private","height":-2}"#),
+        (1i64, "Station", r#"{"featured":false,"label":"","height":0}"#),
+        (1i64, "Station", r#"{"label":"A & +","height":20}"#),
+        (1i64, "Station", r#"{"featured":true,"label":"a & +","height":-2}"#),
+        (1i64, "Other", r#"{"featured":true,"height":2}"#),
+        (0i64, "Station", r#"{"featured":true,"height":-20}"#),
+    ]
+    for (owner, title, json) in data {
+        let row = backend_insert(2, entry, owner, title, "reading")?
+        field_write(2, table, row, std.json.Value.parse(json) ?? fail sql.Error.Decode)?
+    }
+    let long = backend_insert(2, entry, 1, std.text.repeat("&", 160), "extended")?
+    let fields = std.json.object()
+    fields.push("label", .Str { value: std.text.repeat("&", 512) })
+    field_write(2, table, long, fields.finish())?
+    flag
+}
+
+priv fn filter_ids(query: str, headers: str) -> str needs { http.App, std.r#test.Asserts } fails { sql.Error } {
+    let body = listener_text("/api/v1/2/tables/stations?$query", headers)
+    assert !body.contains("staff_code") && !body.contains("private")
+    let rows = std.json.decode<Vec<BackendVisibleRow>>(body) ?? fail sql.Error.Decode
+    let ids: Vec<i64> = []
+    for row in rows { ids.push(row.id) }
+    std.json.encode(ids)
+}
+
+priv fn filter_public(headers: str) needs { http.App, std.r#test.Asserts } fails { sql.Error } {
+    let rows = "/api/v1/2/tables/stations"
+    let enabled = "field=featured&equals=true"
+    assert filter_ids("$enabled&limit=1&after=1", headers)? == "[4]"
+    assert filter_ids("$enabled&order=desc&after=6&title=Station&limit=1", headers)? == "[4]"
+    assert filter_ids("$enabled&order=desc&after=4&limit=2", headers)? == "[1]"
+    assert filter_ids("$enabled&after=6", headers)? == "[]"
+    assert filter_ids("field=featured&equals=false", headers)? == "[2]"
+    assert filter_ids("field=height&equals=-2", headers)? == "[1,4]"
+    assert filter_ids("equals=0&field=height", headers)? == "[2]"
+    assert filter_ids("field=label&equals=", headers)? == "[2]"
+    assert filter_ids("field=label&equals=A%20%26%20%2B", headers)? == "[3]"
+    assert filter_ids("field=label&equals=%25", headers)? == "[]"
+    let long = "title=${std.text.repeat("%26", 160)}&field=label&equals=${std.text.repeat("%26", 512)}"
+    assert filter_ids(long, headers)? == "[7]"
+    assert http.call(.Get, "$rows?$long${std.text.repeat("&", 300)}", headers).status == 422
+    let missing = http.call(.Get, "$rows?field=unknown&equals=true", headers)
+    assert missing.status == 422
+    for invalid in ["field=staff_code&equals=private", "field=title&equals=Station", "field=&equals=",
+                    "field=featured", "equals=", "$enabled&field=label", "$enabled&%65quals=true",
+                    "field=featured&equals=True", "field=featured&equals=0", "field=featured&equals=",
+                    "field=height&equals=01", "field=height&equals=2.0", "field=height&equals=-0",
+                    "field=height&equals=%2B2", "field=height&equals=9223372036854775808",
+                    "field=label&equals=${std.text.repeat("x", 513)}", "field=label&equals=%FF"] {
+        let response = http.call(.Get, "$rows?$invalid", headers)
+        assert response.status == 422 && (std.bytes.to_str(response.body.as_bytes()) ?? "") == (std.bytes.to_str(missing.body.as_bytes()) ?? "")
+    }
+}
+
+priv fn filter_explorer(host: str) needs { http.App, std.r#test.Asserts } {
+    let page = "/backends/2/explore/1?table=stations"
+    let target = "$page&field=label&equals=A%20%26%20%2B"
+    let preview = listener_text(target, host)
+    assert preview.contains("name=\"field\"") && preview.contains("name=\"equals\"")
+    assert preview.contains("featured") && preview.contains("height") && !preview.contains("staff_code")
+    assert preview.contains("field=label&amp;equals=A%20%26%20%2B") && !preview.contains("HTTP 200")
+    let result = listener_text("$target&send=1", host)
+    assert result.contains("HTTP 200") && result.count("reading") == 1
+    assert listener_text("$page&field=&equals=&send=1", host).count("reading") == 6
+    assert listener_text("$page&field=label&equals=&send=1", host).count("reading") == 1
+    for invalid in ["field=height&equals=1.0", "field=unknown&equals=true", "field=staff_code&equals=",
+                    "field=label", "equals=x", "field=&equals=x", "row=1&field=label&equals=z"] {
+        assert http.call(.Get, "$page&$invalid", host).status == 422
+    }
+    let spec = listener_text("/api/v1/2/openapi.json", host)
+    assert spec.contains("\"name\":\"field\"") && spec.contains("\"name\":\"equals\"")
+    assert spec.contains("[\"featured\",\"label\",\"height\"]") && !spec.contains("staff_code")
+    assert spec.contains("2304 bytes") && spec.contains("\"allowEmptyValue\":true")
+    let long = "title=${std.text.repeat("%26", 160)}&field=label&equals=${std.text.repeat("%26", 512)}"
+    assert listener_text("$page&$long&send=1", host).contains("extended")
+    assert http.call(.Get, "$page&$long${std.text.repeat("&", 300)}", host).status == 422
+}
+
+priv fn filter_contract(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.r#test.Asserts } fails { sql.Error } {
+    let host = "Host: 127.0.0.1:4121"
+    let app = "$host\r\nX-Client-Id: 1"
+    let match_flag = "field=featured&equals=true"
+    let rows = "/api/v1/2/tables/stations"
+    let explorer = "/backends/2/explore/1?table=stations"
+    provide { hc_client.Open(port), ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        prepare()?
+        let _ = backend_register(2, "Notebook", "http://localhost:4711")?
+        let one = listener_auth(2, 1, "first@garden.test")?
+        let two = listener_auth(2, 1, "second@garden.test")?
+        let flag = filter_fixture()?
+        filter_public(app)?
+        filter_explorer(host)
+        field_expose(2, 1, flag, false)?
+        assert http.call(.Get, "$rows?$match_flag", app).status == 422
+        assert http.call(.Get, "$explorer&$match_flag&send=1", host).status == 422
+        assert !listener_text(explorer, host).contains("featured")
+        assert !listener_text("/api/v1/2/openapi.json", host).contains("featured")
+        for spec in field_specs(2, 1, true)? { field_expose(2, 1, spec.id, false)? }
+        assert !listener_text(explorer, host).contains("name=\"field\"")
+        assert !listener_text("/api/v1/2/openapi.json", host).contains("\"name\":\"equals\"")
+        assert http.call(.Get, "$rows?field=label&equals=", app).status == 422
+        assert filter_ids("title=Station&limit=2", app)? == "[1,2]"
+        field_expose(2, 1, flag, true)?
+        let only_flag = listener_text("/api/v1/2/openapi.json", host)
+        assert only_flag.contains("[\"featured\"]") && !only_flag.contains("\"allowEmptyValue\"")
+        backend_policy(2, 1, "owner")?
+        assert http.call(.Get, "$rows?$match_flag", app).status == 404
+        assert http.call(.Get, "$rows?field=unknown&equals=oops", app).status == 404
+        assert http.call(.Get, "$explorer&$match_flag", host).status == 404
+        assert filter_ids("$match_flag&limit=1", one)? == "[4]"
+        assert filter_ids("$match_flag&order=desc&limit=1", one)? == "[5]"
+        assert filter_ids("$match_flag&after=4", one)? == "[5]"
+        assert filter_ids(match_flag, two)? == "[1]"
+        backend_signout(2, 1)?
+        assert http.call(.Get, "$rows?$match_flag", one).status == 404
+        backend_policy(2, 1, "closed")?
+        assert http.call(.Get, "$rows?$match_flag", two).status == 404
+    }
+}
+
+test "typed field filters respect current grants, owner scope, exact values and page boundaries in API and explorer" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("filters.hcx")?
+        let ready = std.sync.Channel.new<u16>(1)
+        defer ready.release()
+        let stop = std.sync.Atomic.new<bool>(false)
+        scope {
+            let owner = fork {
+                let served: Option<()> = try hc_server.serve_managed(path, ready, stop)
+                served is .Some(_)
+            }
+            let result: Result<(), sql.Error> = match ready.recv_timeout(5_000_000_000) {
+                .Ok(port) => try filter_contract(port),
+                .Err(_) => .Err(sql.Error.Timeout),
+            }
+            stop.store(true, .SeqCst)
+            assert std.tasks.Task.join_ok(move owner)
+            result?
+        }
+    }
+}

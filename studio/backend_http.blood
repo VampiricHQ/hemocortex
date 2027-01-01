@@ -1,0 +1,115 @@
+namespace hc_studio
+
+priv fn backend_url(host: str) -> str { "http://$host/auth" }
+
+// Classify the matched route pattern, never an untrusted query string.
+// API requests use client credentials and receive no Studio session.
+priv fn backend_public(pattern: str) -> bool {
+    pattern.starts_with("/api/") || pattern.starts_with("/assets/")
+}
+
+priv fn backend_open(session: BackendLaunch, req: http.Request, token: str, authorized: bool)
+    -> http.Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if hc_client.identity(session.port)?.pid != session.pid { fail .Connection }
+    provide { hc_client.Open(session.port) } {
+        studio.handle(req, session.host, token, session.project, authorized)
+    }
+}
+
+priv fn backend_request(session: BackendLaunch, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, vamp_web.Sessions } {
+    if req.header("Host") != .Some(session.host.clone()) { return http.Response.status(403) }
+    if http.unmatched_response(req) is .Some(response) { return response }
+    let token = ""
+    if !backend_public(req.pattern) {
+        let origin = req.header("Origin")
+        let safe = req.method() == .Get || req.method() == .Head
+        if (!safe || origin is .Some) && origin != .Some("http://${session.host}") { return http.Response.status(403) }
+        if req.header("X-HTTP-Method-Override") is .Some { return http.Response.status(403) }
+        if req.route_id == 10000 || req.route_id == 10001 { return backend_auth(session, req) }
+        if backend_visit(session.cookie, req.header("Cookie") ?? "") is .Some(visit) {
+            token = visit.form_token.clone()
+        }
+    }
+    backend_open(session, req, token, !token.is_empty()) ?? http.Response.status(503)
+}
+
+priv layer BackendBrowser(session: BackendLaunch): http.App
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, vamp_web.Sessions } {
+    fn routes(mut router: http.RouterBuilder) fails { http.RouteConflict } {
+        router.add(.Get, "/auth", 10000, .{})?
+        router.add(.Post, "/auth", 10001, .{ max_body: .Some(256) })?
+        studio.routes(mut router)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let phase = vamp_web.enter([.RequestId, .Headers, .Errors, .BodyLimit], std.perf.now_ns(), req.body_bytes().len())
+        let response = if phase.rejected is .Some(status) { http.Response.status(status) }
+            else { backend_request(session, req) }
+        vamp_server.finish_request(phase, .Ok(move response))
+            .with_header("Cache-Control", "private, no-store")
+            .with_header("Content-Security-Policy", "default-src 'self'; script-src 'none'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+    }
+}
+
+priv fn backend_prepare(port: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    provide { hc_client.Open(port) } { studio.prepare()? }
+}
+
+priv fn backend_tick(port: u16, pid: u32)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    if hc_client.identity(port)?.pid != pid { fail .Connection }
+    provide { hc_client.Open(port) } { studio.tick()? }
+}
+
+// A separate scoped task keeps database cleanup off the HTTP reactor. Wait
+// for it before returning control to start(), which may own the database.
+priv fn backend_cleanup(handle: http.ServerHandle, port: u16, pid: u32)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let warned = false
+    while !handle.wait_timeout(1_000_000_000) && !handle.is_stopping() {
+        if !handle.is_ready() { continue }
+        let failed = (try backend_tick(port, pid)) is .Err(_)
+        if failed && !warned { std.sys.Stdio.eprintln("Hemocortex Studio could not check database cleanup. Retrying locally.") }
+        warned = failed
+    }
+}
+
+priv fn serve_backend(config: Options, port: u16, signals: std.sys.SignalWatcher) -> u8
+    needs { std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock,
+            std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
+    let owner = hc_client.identity(port) ?? return report("Cannot reach the Hemocortex server on port $port.")
+    backend_prepare(port) ?? return report("Cannot prepare this database. Choose an empty database or an existing Hemocortex Studio database.")
+    let key = std.enc.hex_str(std.sys.Random.bytes(32) ?? return report("Cannot create Studio key."))
+    // Browsers send Origin: null on form POSTs under no-referrer. Keep
+    // same-origin form submissions verifiable without forwarding a referrer
+    // to another origin. The launch key is never part of the URL.
+    let profile = vamp_web.Profile { environment: .Development, hosts: ["127.0.0.1"], editor: true,
+                                     referrer_policy: "same-origin" }
+    let (server, handle) = vamp_server.bind(.{
+        port: config.port, max_connections: 32, drain_ms: 1000,
+        max_body_bytes: profile.max_bytes, read_ms: 10_000, write_ms: 10_000
+    }) ?? return report("Cannot bind Studio on loopback. Try --port 0.")
+    defer handle.release()
+    let host = "127.0.0.1:${handle.port()}"
+    let url = backend_url(host)
+    let notice = "Hemocortex  hc://127.0.0.1:$port\nStudio      $url\nStudio key  $key\nKeep the key private. Press Ctrl+C to stop.\n"
+    let session = BackendLaunch { host, key, port, pid: owner.pid, project: config.project.clone(), cookie: "hc_studio_${handle.port()}" }
+    provide { BackendTokens, BackendClock, vamp_web.Sessions.Memory(backend_policy()), BackendBrowser(session),
+              http.Exchange.FromApp, vamp_server.Guarded(profile),
+              http.Ticker.None, http.SseHub.None, http.PipeLane.None, http.WorkerLane.None,
+              StudioReady(notice, url, config.launch) } {
+        scope {
+            let cleanup = fork { backend_cleanup(handle, port, owner.pid) }
+            let status = try {
+                vamp_server.serve(move server, signals)?
+                0u8
+            } catch {
+                _ => report("Hemocortex Studio HTTP server failed.")
+            }
+            handle.shutdown()
+            let _ = std.tasks.Task.join_ok(move cleanup)
+            status
+        }
+    }
+}

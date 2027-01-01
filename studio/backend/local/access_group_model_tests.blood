@@ -1,0 +1,195 @@
+namespace studio
+
+priv fn group_model_submit(tables: [i64], approval: str, phrase: str, interrupt: bool = false)
+    needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            match promote_access_group(3, 2, tables, LOCAL_OWNER, approval, phrase)? {
+                .Applied => {},
+                .Stale => fail sql.Error.Transaction,
+                .Reconfirm(_) => fail sql.Error.Usage,
+            }
+            if interrupt { fail sql.Error.Connection }
+        }
+    })?
+}
+
+priv fn group_model_selection(second: i64, untouched: i64) needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    assert (try review_access_group(3, 2, [], 11)) is .Err(.Usage)
+    assert (try review_access_group(3, 2, [1], 11)) is .Err(.Usage)
+    assert (try review_access_group(3, 2, [1, 1], 11)) is .Err(.Usage)
+    assert (try review_access_group(3, 2, [1, 0], 11)) is .Err(.Usage)
+    assert (try review_access_group(3, 2, [1, -1], 11)) is .Err(.Usage)
+    let too_many: Vec<i64> = []
+    for i in 1i64..34 { too_many.push(i) }
+    assert (try review_access_group(3, 2, too_many, 11)) is .Err(.Usage)
+    assert (try review_access_group(3, 2, [1, 2], 11)) is .Err(.NotFound)
+    assert (try review_access_group(3, 2, [1, second], 12)) is .Err(.NotFound)
+    assert (try review_access_group(2, 3, [2, 4], 11)) is .Err(.NotFound)
+    assert (try review_access_group(2, 2, [1, second], 11)) is .Err(.NotFound)
+    let mixed = review_access_group(3, 2, [1, second, untouched], 11)?
+    assert mixed.changed == 2 && mixed.confirmation == "WIDEN 3 TABLES"
+    assert (try group_model_submit([1, second, untouched], mixed.approval, mixed.confirmation)) is .Err(.Transaction)
+    assert backend_table(2, 1)?.policy == "owner" && backend_table(2, second)?.policy == "public"
+}
+
+priv fn group_model_conflicts(second: i64, untouched: i64, before: AccessGroup)
+    needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    let tables: Vec<i64> = [1, second]
+    assert (try group_model_submit(tables, before.approval, "APPLY 2 TABLES")) is .Err(.Usage)
+    assert (try group_model_submit(tables, before.reviews[0].approval, before.confirmation)) is .Err(.Transaction)
+    let _ = sql"UPDATE projects SET archived=1 WHERE id=3".exec()?
+    assert (try group_model_submit(tables, before.approval, before.confirmation)) is .Err(.NotFound)
+    let _ = sql"UPDATE projects SET archived=0 WHERE id=3".exec()?
+    let _ = sql"UPDATE projects SET owner_id=12 WHERE id=2".exec()?
+    assert (try group_model_submit(tables, before.approval, before.confirmation)) is .Err(.NotFound)
+    let _ = sql"UPDATE projects SET owner_id=11 WHERE id=2".exec()?
+    let _ = sql"UPDATE staging_links SET source_transfer=1 WHERE source=2".exec()?
+    assert (try group_model_submit(tables, before.approval, before.confirmation)) is .Err(.NotFound)
+    let _ = sql"UPDATE staging_links SET source_transfer=0 WHERE source=2".exec()?
+    // Rows from unselected tables are not part of this access change.
+    let _ = backend_save(2, untouched, 0, 0, "Another trail", "Far side")?
+    assert review_access_group(3, 2, tables, 11)?.approval == before.approval
+    let _ = sql"UPDATE api_rows SET owner=8 WHERE collection=$second".exec()?
+    assert (try group_model_submit(tables, before.approval, before.confirmation)) is .Err(.Transaction)
+    let owner = review_access_group(3, 2, tables, 11)?
+    let _ = backend_save(2, second, 2, 1, "Grove", "Other gate")?
+    assert (try group_model_submit(tables, owner.approval, owner.confirmation)) is .Err(.Transaction)
+    let rows = review_access_group(3, 2, tables, 11)?
+    backend_revoke(2, 1)?
+    let _ = backend_register(2, "Guide", "http://localhost:4711")?
+    assert (try group_model_submit(tables, rows.approval, rows.confirmation)) is .Err(.Transaction)
+    let clients = review_access_group(3, 2, tables, 11)?
+    backend_policy(3, 4, "owner")?
+    backend_policy(3, 4, "closed")?
+    assert (try group_model_submit(tables, clients.approval, clients.confirmation)) is .Err(.Transaction)
+    let latest = review_access_group(3, 2, tables, 11)?
+    let _ = field_add(3, 4, "distance", "number")?
+    assert (try group_model_submit(tables, latest.approval, latest.confirmation)) is .Err(.Transaction)
+    let _ = field_add(2, second, "distance", "number")?
+    assert (try group_model_submit(tables, latest.approval, latest.confirmation)) is .Err(.Transaction)
+}
+
+priv fn group_model_apply(second: i64, untouched: i64) -> str needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    let tables: Vec<i64> = [second, 1]
+    let plan = review_access_group(3, 2, tables, 11)?
+    let events = sql"SELECT COUNT(*) FROM activity".scalar<i64>()?
+    let changes = change_head(change_scope(2, second, 0))?
+    assert changes > 0
+    assert (try group_model_submit(tables, plan.approval, plan.confirmation, true)) is .Err(.Connection)
+    assert sql"SELECT COUNT(*) FROM activity".scalar<i64>()? == events
+    assert field_specs(2, 1, true)?.is_empty() && change_head(change_scope(2, second, 0))? == changes
+    assert review_access_group(3, 2, tables, 11)?.approval == plan.approval
+    group_model_submit([1, second], plan.approval, plan.confirmation)?
+    assert backend_table(2, 1)?.policy == "public" && field_specs(2, 1, true)?[0].name == "clear"
+    assert backend_table(2, second)?.policy == "closed" && backend_table(2, untouched)?.policy == "closed"
+    assert backend_rows(2, second)?[0].body == "Other gate" && backend_rows(3, 4)?.is_empty()
+    assert change_head(change_scope(2, second, 0))? == 0
+    let applied = review_access_group(3, 2, tables, 11)?
+    assert applied.changed == 0 && applied.approval != plan.approval
+    assert applied.reviews[0].diff.table.feed_epoch == 3 && applied.reviews[1].diff.table.feed_epoch == 2
+    assert sql"SELECT COUNT(*) FROM activity WHERE project_id=2 AND actor=11
+        AND action LIKE 'Applied staging access to %' AND revision=2".scalar<i64>()? == 1
+    assert (try group_model_submit(tables, applied.approval, applied.confirmation)) is .Err(.Transaction)
+    plan.approval
+}
+
+priv fn group_model_limit() needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            for table in backend_tables(3)? { backend_policy(3, table.id, "public")? }
+            for i in 3..32 {
+                let _ = backend_create_table(2, "park_$i", "text", "public")?
+                let _ = backend_create_table(3, "park_$i", "text", "closed")?
+            }
+        }
+    })?
+    let ids: Vec<i64> = []
+    for table in backend_tables(2)? { ids.push(table.id) }
+    let plan = review_access_group(3, 2, ids, LOCAL_OWNER)?
+    assert plan.changed == 32 && plan.wider == 3 && plan.confirmation == "WIDEN 32 TABLES"
+    assert (try group_model_submit(ids[0..31], plan.approval, "WIDEN 31 TABLES")) is .Err(.Transaction)
+    ids.swap(0, 31)
+    group_model_submit(ids, plan.approval, plan.confirmation)?
+    assert review_access_group(3, 2, ids, LOCAL_OWNER)?.changed == 0
+    assert sql"SELECT COUNT(*) FROM activity WHERE project_id=2 AND actor=11
+        AND action LIKE 'Applied staging access to 32 tables%' AND revision=32".scalar<i64>()? == 1
+}
+
+priv fn group_model_retry(approval: str) needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    let before = sql"SELECT COUNT(*) FROM activity".scalar<i64>()?
+    group_model_submit([1, 3], approval, "WIDEN 2 TABLES")?
+    assert sql"SELECT COUNT(*) FROM activity".scalar<i64>()? == before
+    assert (try group_model_submit([3, 1], approval, "APPLY 2 TABLES")) is .Err(.Transaction)
+    assert (try group_model_submit([3, 1], "other", "WIDEN 2 TABLES")) is .Err(.Transaction)
+    assert (try group_model_submit([1, 5], approval, "WIDEN 2 TABLES")) is .Err(.Transaction)
+    let _ = backend_save(2, 1, 1, 1, "Weather", "19")?
+    assert (try group_model_submit([3, 1], approval, "WIDEN 2 TABLES")) is .Err(.Transaction)
+    // A later narrowing must explicitly approve all selected targets.
+    backend_policy(3, 2, "owner")?
+    backend_policy(2, 3, "public")?
+    let reduced = review_access_group(3, 2, [3, 1], 11)?
+    assert reduced.wider == 0 && reduced.confirmation == "APPLY 2 TABLES"
+    group_model_submit([1, 3], reduced.approval, reduced.confirmation)?
+    assert backend_table(2, 1)?.policy == "owner" && backend_table(2, 3)?.policy == "closed"
+    backend_policy(2, 3, "public")?
+    backend_policy(2, 3, "closed")?
+    assert (try group_model_submit([1, 3], reduced.approval, reduced.confirmation)) is .Err(.Transaction)
+}
+
+priv fn group_model_contract(port: u16, previous: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.r#test.Asserts }
+    fails { sql.Error } {
+    provide { hc_client.Open(port) } {
+        prepare()?
+        if !previous.is_empty() {
+            group_model_retry(previous)?
+            group_model_limit()?
+            return ""
+        }
+        test_access_prepare()?
+        let second = backend_create_table(2, "trails", "text", "public")?
+        let _ = backend_create_table(3, "trails", "text", "closed")?
+        let _ = backend_insert(2, backend_table(2, second)?, 7, "Grove", "North gate")?
+        let _ = backend_register(2, "Guide", "http://localhost:4711")?
+        let untouched = backend_create_table(2, "empty", "text", "closed")?
+        let _ = backend_create_table(3, "empty", "text", "closed")?
+        group_model_selection(second, untouched)?
+        let plan = review_access_group(3, 2, [second, 1], LOCAL_OWNER)?
+        assert plan.confirmation == "WIDEN 2 TABLES" && plan.changed == 2 && plan.wider == 1
+        assert plan.rows == 2 && plan.user_rows == 1 && plan.clients == 1
+        assert plan.reviews.len() == 2 && plan.reviews[0].diff.table.id == 1 && plan.reviews[1].diff.table.id == second
+        assert plan.reviews[0].approval == review_access(3, 2, 1, LOCAL_OWNER)?.approval
+        assert plan.approval == review_access_group(3, 2, [1, second], LOCAL_OWNER)?.approval
+        group_model_conflicts(second, untouched, plan)?
+        group_model_apply(second, untouched)?
+    }
+}
+
+test "access groups check the full selection, roll back atomically and replay once across a restart" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("access-group.hcx")?
+        let previous = ""
+        for _ in 0..2 {
+            let ready = std.sync.Channel.new<u16>(1)
+            defer ready.release()
+            let stop = std.sync.Atomic.new<bool>(false)
+            scope {
+                let owner = fork {
+                    let served: Option<()> = try hc_server.serve_managed(path, ready, stop)
+                    served is .Some(_)
+                }
+                let result: Result<str, sql.Error> = match ready.recv_timeout(5_000_000_000) {
+                    .Ok(port) => try group_model_contract(port, previous),
+                    .Err(_) => .Err(sql.Error.Timeout),
+                }
+                stop.store(true, .SeqCst)
+                assert std.tasks.Task.join_ok(move owner)
+                previous = result?
+            }
+        }
+        assert previous.is_empty()
+    }
+}

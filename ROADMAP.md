@@ -6,7 +6,7 @@ Build one relational engine from scratch in Blood. The first public prototype mu
 
 **[0.0.1 experimental preview](https://github.com/VampiricHQ/hemocortex/releases/tag/v0.0.1) is available.** [Try the two builds](releases/0.0.1/QUICKSTART.md) and read the [support limits](spec/support.md). The first 49 cards cover the original release and adoption plan. See [verified work](#verified-work) for the subset with evidence. The [single-client comparison](bench/preview/README.md) is exploratory. The application study has no scores yet.
 
-**[Vampiric Studio](studio/README.md)** now runs locally through the development `vamp db studio` command. It includes a table editor, a read-only SQL console and a local data API. Track the remaining local and hosted work in [H01–H06](roadmap/09-studio.md).
+**[Hemocortex Studio](studio/README.md)** is the [MIT-licensed](LICENSE) database GUI. Use `vamp db studio` for raw tables, CSV, read-only SQL and a local data API. Use [`vamp db studio --backend`](studio/backend/README.md) for typed tables, [multi-row worksheets](studio/backend/README.md#combine-edits-and-inserts), policy previews, app sessions, private files, API inspection, [schema file transfer](studio/backend/README.md#transfer-a-schema-file) and schema staging on a dedicated journal. The [Studio roadmap](roadmap/09-studio.md) separates verified local workflows from proposed work.
 
 ## What to prove first
 

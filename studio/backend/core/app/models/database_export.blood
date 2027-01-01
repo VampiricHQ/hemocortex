@@ -1,0 +1,108 @@
+namespace studio
+
+// A local attachment is buffered before headers are sent. Check each encoded
+// row or file, so an oversized export never sends a partial document.
+priv const BACKEND_EXPORT_LIMIT: u64 = 4_194_304
+
+priv fn backend_export_limit() -> http.Response {
+    http.Response.text(413, "The project export exceeds the local 4 MiB limit. Download individual collections in Studio.")
+}
+
+priv fn export_collection(mut out: std.json.Writer, project: i64, table: BackendTable)
+    -> bool needs { sql.Db } fails { sql.Error } {
+    let id = table.id
+    let specs = field_specs(project, id)?
+    out.begin_object()
+    out.field("id", id)
+    out.field("name", table.name)
+    out.field("kind", table.kind)
+    out.field("policy", table.policy)
+    out.key("columns")
+    out.begin_array()
+    for spec in specs {
+        out.begin_object()
+        out.field("id", spec.id)
+        out.field("name", spec.name)
+        out.field("kind", spec.kind)
+        out.field("exposed", spec.exposed == 1)
+        out.end_object()
+    }
+    out.end_array()
+    out.key("rows")
+    out.begin_array()
+    // Studio caps each collection at 100 records. Never silently truncate if
+    // that limit changes independently of the dashboard's row reader.
+    let rows = backend_rows(project, id)?
+    if rows.len().to_i64() != sql"SELECT count(*) FROM api_rows
+        WHERE project=$project AND collection=$id".scalar<i64>()? { fail .Constraint }
+    let cells = field_cells(project, id)?
+    for row in rows {
+        out.begin_object()
+        out.field("id", row.id)
+        out.field("owner", row.owner)
+        out.field("version", row.version)
+        out.field("title", row.title)
+        if table.kind == "text" { out.field("body", row.body) }
+        else { out.field("body", std.json.decode<std.json.Value>(row.body) ?? fail sql.Error.Decode) }
+        out.field("fields", field_object(specs, cells, row.id)?)
+        out.end_object()
+        if out.len() > BACKEND_EXPORT_LIMIT { return false }
+    }
+    out.end_array()
+    out.end_object()
+    true
+}
+
+// Both hosts call this projection with an owned project in the current transaction.
+priv fn write_database(mut out: std.json.Writer, project: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    out.key("app_user_ids")
+    out.begin_array()
+    for user in sql"SELECT id FROM api_users WHERE project=$project ORDER BY id".query_as<BackendId>()? {
+        out.i64(user.id)
+    }
+    out.end_array()
+    out.key("tables")
+    out.begin_array()
+    for table in backend_tables(project)? {
+        if !export_collection(mut out, project, table)? { return false }
+    }
+    out.end_array()
+    true
+}
+
+priv fn write_database_files(mut out: std.json.Writer, project: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    out.key("files")
+    out.begin_array()
+    // A full set of Base64 files can exceed a single adapter result.
+    for file in backend_files(project)? {
+        let content = sql"SELECT content FROM api_files WHERE project=$project AND id=${file.id}".scalar<str>()?
+        out.begin_object()
+        out.field("id", file.id)
+        out.field("name", file.name)
+        out.field("owner", file.owner)
+        out.field("size", file.size)
+        out.field("content_base64", content)
+        out.end_object()
+        if out.len() > BACKEND_EXPORT_LIMIT { return false }
+    }
+    out.end_array()
+    true
+}
+
+// The router's read transaction covers the current owner and every projection.
+// Keep this allowlist separate from database backup and signed-in API views.
+priv fn database_export(project: i64, actor: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let backend = owned_project(project, "backend", actor)?
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field("format", "hemocortex-database")
+    out.field("version", 1i64)
+    out.field("project", project)
+    out.field("name", backend.name)
+    if !write_database(mut out, project)? { return backend_export_limit() }
+    if !write_database_files(mut out, project)? { return backend_export_limit() }
+    out.end_object()
+    if out.len() > BACKEND_EXPORT_LIMIT { return backend_export_limit() }
+    let response = http.Response { status: 200, content_type: "application/json", headers: "", body: .Text(out.finish()) }
+    response.with_header("Content-Disposition", "attachment; filename=hemocortex-database-$project-v1.json")
+}

@@ -1,0 +1,177 @@
+namespace hc_studio
+
+priv fn access_input(page: str, key: str) -> str fails { sql.Error } {
+    let start = page.split_once("name=\"$key\" value=\"") ?? fail sql.Error.Decode
+    start.after.split("\"")[0].clone()
+}
+
+priv fn access_browser(session: BackendLaunch)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.r#test.Asserts }
+    fails { sql.Error } {
+    backend_prepare(session.port)?
+    let host = "Host: ${session.host}"
+    let form = "$host\r\nOrigin: http://${session.host}\r\nContent-Type: application/x-www-form-urlencoded"
+    let client = "$host\r\nOrigin: http://localhost:4711\r\nX-Client-Id: 1"
+    provide { BackendTokens, BackendClock, vamp_web.Sessions.Memory(backend_policy()), BackendBrowser(session) } {
+        let login = http.call(.Post, "/auth", form, "key=${session.key}")
+        let cookie = (login.header("Set-Cookie") ?? fail sql.Error.Decode).split(";")[0].clone()
+        let owner = "$form\r\nCookie: $cookie"
+        let root = "/backends/2"
+        let stage = "/backends/3"
+        let api = "/api/v1/2"
+        let token = access_input(product_text(http.call(.Get, "$root/schema", owner)), "token")?
+        let proof = "token=$token"
+        product_post("$root/clients", owner, "$proof&name=Observer&origin=http%3A%2F%2Flocalhost%3A4711")
+        product_post("$root/tables/new", owner, "$proof&name=weather&kind=number&policy=closed")
+        product_post("$root/columns/1", owner, "$proof&name=clear&kind=boolean")
+        product_post("$root/columns/1", owner, "$proof&name=internal&kind=text")
+        product_post("$root/rows/1", owner, "$proof&id=0&version=0&title=Hill&body=21&field_1_0=true&field_2_0=Private")
+        product_post("$root/tables/new", owner, "$proof&name=other&kind=text&policy=public")
+        let request = access_input(product_text(http.call(.Get, "$root/schema", owner)), "request")?
+        product_post("$root/staging", owner, "$proof&request=$request")
+        product_post("$stage/policy/3", owner, "$proof&previous=closed&policy=public")
+        product_post("$stage/exposure/3", owner, "$proof&id=3&policy=public&access=api")
+        product_post("$stage/rows/3", owner, "$proof&id=0&version=0&title=Test&body=10&field_3_1=true&field_4_0=")
+        let comparison = product_text(http.call(.Get, "$root/schema?source=3", owner))
+        let path = "$root/schema/1"
+        let review = "$path?source=3"
+        assert comparison.contains(review) && comparison.contains("$root/schema/2?source=3")
+        assert !product_text(http.call(.Get, "$stage/schema?source=2", owner)).contains("Review access")
+        assert http.call(.Get, "$stage/schema/3?source=2", owner).status == 404
+        assert http.call(.Get, "$root/schema/3?source=3", owner).status == 404
+        assert http.call(.Get, review, client).status == 403
+        assert http.call(.Get, review, host).status == 303
+        let page = product_text(http.call(.Get, review, owner))
+        assert page.contains("WIDEN weather") && page.contains("Public reads") && page.contains("Studio only")
+        assert page.contains("Connected apps and websites") && page.contains("readers without an account")
+        assert page.contains("clear") && page.contains("internal") && !page.contains("Hill")
+        let approval = access_input(page, "approval")?
+        let fields = "$proof&source=3&approval=$approval"
+        let apply = "$fields&confirm=WIDEN+weather"
+        product_post(path, form, apply, 403)
+        product_post(path, owner, "$fields&confirm=APPLY+weather", 422)
+        product_post("$root/schema/2", owner, apply, 409)
+        assert http.call(.Get, "$api/tables/weather", client).status == 404
+        product_post(path, owner, apply)
+        let changes = "$api/changes/weather"
+        let cursor = product_text(http.call(.Get, changes, client))
+        product_post(path, owner, apply)
+        assert product_text(http.call(.Get, changes, client)) == cursor
+        let result = product_text(http.call(.Get, "$api/tables/weather", client))
+        assert result.contains("Hill") && result.contains("\"clear\":true") && result.contains("\"version\":1")
+        assert !result.contains("Private") && !result.contains("Test")
+        assert http.call(.Get, "$api/tables/other", client).status == 200
+        let done = product_text(http.call(.Get, review, owner))
+        assert done.contains("Access matches") && !done.contains("name=\"approval\"")
+        product_post("$stage/exposure/3", owner, "$proof&id=3&policy=public&access=studio")
+        let restrict = access_input(product_text(http.call(.Get, review, owner)), "approval")?
+        let narrow = "$proof&source=3&approval=$restrict&confirm=APPLY+weather"
+        product_post(path, owner, narrow)
+        assert !product_text(http.call(.Get, "$api/tables/weather", client)).contains("clear")
+        let old = (cursor.split_once("id: ") ?? fail sql.Error.Decode).after.split("\n")[0].clone()
+        let feed = product_text(http.call(.Get, changes, "$client\r\nLast-Event-ID: $old"))
+        assert feed.contains("event: resync") && !feed.contains(old)
+        product_post(path, owner, apply, 409)
+        product_post("$stage/policy/3", owner, "$proof&previous=public&policy=owner")
+        let lock = access_input(product_text(http.call(.Get, review, owner)), "approval")?
+        product_post(path, owner, "$proof&source=3&approval=$lock&confirm=APPLY+weather")
+        assert http.call(.Get, changes, client).status == 404
+        assert http.call(.Get, "$api/tables/weather", client).status == 404
+        assert http.call(.Get, "$api/tables/other", client).status == 200
+    }
+}
+
+priv fn access_group_browser(session: BackendLaunch)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.r#test.Asserts }
+    fails { sql.Error } {
+    backend_prepare(session.port)?
+    let host = "Host: ${session.host}"
+    let form = "$host\r\nOrigin: http://${session.host}\r\nContent-Type: application/x-www-form-urlencoded"
+    let client = "$host\r\nOrigin: http://localhost:4711\r\nX-Client-Id: 1"
+    provide { BackendTokens, BackendClock, vamp_web.Sessions.Memory(backend_policy()), BackendBrowser(session) } {
+        let login = http.call(.Post, "/auth", form, "key=${session.key}")
+        let cookie = (login.header("Set-Cookie") ?? fail sql.Error.Decode).split(";")[0].clone()
+        let owner = "$form\r\nCookie: $cookie"
+        let root = "/backends/2"
+        let api = "/api/v1/2/tables"
+        let token = access_input(product_text(http.call(.Get, "$root/schema", owner)), "token")?
+        let proof = "token=$token"
+        product_post("$root/clients", owner, "$proof&name=Observer&origin=http%3A%2F%2Flocalhost%3A4711")
+        product_post("$root/tables/new", owner, "$proof&name=paths&kind=text&policy=closed")
+        product_post("$root/tables/new", owner, "$proof&name=parks&kind=text&policy=public")
+        let request = access_input(product_text(http.call(.Get, "$root/schema", owner)), "request")?
+        product_post("$root/staging", owner, "$proof&request=$request")
+        product_post("/backends/3/policy/3", owner, "$proof&previous=closed&policy=public")
+        let path = "$root/schema/batch"
+        let selection = "$proof&source=3&table_2=1&table_1=1"
+        let page = http.call(.Post, path, owner, selection)
+        assert page.status == 200
+        let review = product_text(page)
+        assert review.contains("WIDEN 2 TABLES") && review.contains("parks") && review.contains("paths")
+        assert review.contains("take effect together in Garden")
+        let approval = access_input(review, "approval")?
+        assert http.call(.Get, "$path?source=3", owner).status == 404
+        product_post(path, form, selection, 403)
+        product_post(path, owner, "source=3&table_1=1&table_2=1", 403)
+        let missing = http.call(.Post, path, owner, "$proof&source=3&table_1=1")
+        assert missing.status == 422 && product_text(missing).contains("Select at least two tables")
+        product_post("$path?source=3", owner, selection, 422)
+        product_post(path, owner, "$selection&table_1=1", 422)
+        product_post(path, owner, "$selection&table_01=1", 422)
+        product_post(path, owner, "$selection&table_3=0", 422)
+        product_post(path, owner, "$selection&source=3", 422)
+        product_post(path, owner, "$selection&policy=public", 422)
+        product_post(path, owner, "$selection&confirm=WIDEN+2+TABLES", 422)
+        product_post("/backends/3/schema/batch", owner, "$proof&source=2&table_3=1&table_4=1", 404)
+        let retry = http.call(.Post, path, owner, "$selection&approval=$approval&confirm=APPLY+2+TABLES")
+        assert retry.status == 422 && product_text(retry).contains("confirmation did not match")
+        assert access_input(product_text(retry), "approval")? == approval
+        product_post("$root/rows/2", owner, "$proof&id=0&version=0&title=Oak&body=Visitor")
+        let stale = http.call(.Post, path, owner, "$selection&approval=$approval&confirm=WIDEN+2+TABLES")
+        assert stale.status == 409 && product_text(stale).contains("Compare staging changes again")
+        assert !product_text(stale).contains("name=\"approval\"")
+        assert http.call(.Get, "$api/paths", client).status == 404
+        assert product_text(http.call(.Get, "$api/parks", client)).contains("Visitor")
+        let fresh = product_text(http.call(.Post, path, owner, selection))
+        assert !fresh.contains("Visitor")
+        let stamp = access_input(fresh, "approval")?
+        let apply = "$proof&table_1=1&table_2=1&source=3&approval=$stamp&confirm=WIDEN+2+TABLES"
+        let done = http.call(.Post, path, owner, apply)
+        assert done.status == 303 && (done.header("Location") ?? "") == "$root/schema?source=3"
+        product_post(path, owner, apply)
+        assert http.call(.Get, "$api/paths", client).status == 200
+        assert http.call(.Get, "$api/parks", client).status == 404
+        let obsolete = http.call(.Post, path, owner, selection)
+        assert obsolete.status == 409 && product_text(obsolete).contains("Compare staging changes again")
+        assert !product_text(obsolete).contains("name=\"approval\"")
+        product_post(path, owner, "$selection&approval=$approval&confirm=WIDEN+2+TABLES", 409)
+    }
+}
+
+test "an owner reviews individual and grouped access changes and retries only the approved selection" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        for group in [false, true] {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let path = dir.join("access.hcx")?
+            let ports = std.sync.Channel.new<u16>(1)
+            defer ports.release()
+            let stop = std.sync.Atomic.new<bool>(false)
+            scope {
+                let owner = fork { run_owner(path, ports, stop) }
+                let result: Result<(), sql.Error> = match ports.recv_timeout(5_000_000_000) {
+                    .Ok(port) => {
+                        let session = BackendLaunch { host: "127.0.0.1:43183", key: std.text.repeat("a", 64),
+                            project: "Garden", cookie: "hc_studio_43183", port, pid: std.sys.Process.pid() }
+                        if group { try access_group_browser(session) } else { try access_browser(session) }
+                    },
+                    .Err(_) => .Err(sql.Error.Timeout),
+                }
+                stop.store(true, .SeqCst)
+                assert std.tasks.Task.join_ok(move owner).is_empty()
+                result?
+            }
+        }
+    }
+}

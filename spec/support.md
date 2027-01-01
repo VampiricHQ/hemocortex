@@ -18,7 +18,9 @@ The [development candidate review](../releases/candidates/bc7a0a4/decision.md) c
 
 The [offline maintenance guide](../docs/operations.md) describes work added after 0.0.1. Build the tool from a checkout containing that guide. The 0.0.1 downloads remain unchanged.
 
-The [Vampiric Studio development build](../studio/README.md) is optional. It opens one local journal or attaches to a loopback server with `SHOW COLUMNS`. Use disposable data. The HTTP owner session and application data key expire when Studio stops. Both can read and modify all tables. The native database port still accepts any local client. Neither listener is suitable for remote access.
+The optional [Hemocortex Studio development build](../studio/README.md) opens one local journal or attaches to a loopback server with `SHOW COLUMNS`. In the raw editor, the browser owner and application data key can read and modify tables. Both expire when Studio stops. The native database port accepts local clients without authentication. Keep both listeners private.
+
+[`vamp db studio --backend`](../studio/backend/README.md) initializes a dedicated database. Its owner sign-in is separate from the app API’s user sessions and table policies. Older mixed journals and unrelated catalogs are refused. [Start with a separate file](../studio/backend/README.md#keep-an-older-journal-safe) and preserve the original journal and its entire sibling directory. The private JSON export covers selected project data. Use offline maintenance for recovery.
 
 The default provider keeps the catalog in memory and replays the full [logical journal](format.md) on open. A growing history increases startup cost. Keep the closed `.hcx` file and the entire sibling `.hcx.head` directory together. On version 1 the sibling is a file. Do not edit, remove or mix these pieces. Never copy an open journal. This preview has no qualified online backup or restore procedure.
 

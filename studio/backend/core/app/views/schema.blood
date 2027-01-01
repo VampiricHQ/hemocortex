@@ -1,0 +1,649 @@
+namespace studio
+
+priv fn schema_preview(source: Project, target: Project, plan: SchemaPlan, token: str) -> html.Html {
+    let changes = !plan.additions.is_empty()
+    let issues = !plan.conflicts.is_empty()
+    let title = if issues { "Resolve conflicts" } else if changes { "Review additions" } else { "No additions needed" }
+    let items: Vec<html.Html> = []
+    for conflict in plan.conflicts { items.push(html"<li class=\"cms-conflict\">$conflict</li>") }
+    for change in plan.additions { items.push(html"<li>$change</li>") }
+    let jump = if plan.picks.len() >= 6 {
+        html"<a href=\"#schema-pick\">View options by table ↓</a>"
+    } else { html.Html.empty() }
+    let apply = if issues {
+        html"<p>Tables with type conflicts cannot be selected. Review compatible changes separately or choose fewer additions to stay within the limits.</p>"
+    } else if changes {
+        html"""
+          <form action="/backends/${target.id}/schema" method="post" class="cms-actions">
+            ${cms_token(token)}
+            <input type="hidden" name="source" value="${source.id}">
+            <input type="hidden" name="fingerprint" value="${plan.fingerprint}">
+            <button class="primary">Apply additions to ${target.name}</button>
+            <a href="/backends/${target.id}/schema">Cancel</a>
+          </form>
+        """
+    } else { html"<p>This backend already includes the source tables and fields. Access policies are separate.</p>" }
+    html"""
+      <section class="cms-card cms-stack">
+        <div class="cms-actions schema-pick-heading">
+          <div><small>${source.name} → ${target.name}</small><h2>$title</h2></div>
+          $jump
+        </div>
+        <ul class="cms-changes">${html.Html.concat(items)}</ul>
+        $apply
+      </section>
+      ${schema_pick_form(source, target, plan, token)}
+      ${schema_access_list(source.id, target.id, plan.access, token)}
+    """
+}
+
+priv fn schema_pick_choice(pick: SchemaPick, selected: bool) -> html.Html {
+    let checked = html.Attrs.new().flag("checked", selected)
+    let name = if pick.field.is_empty() { "Create table" } else { pick.field.clone() }
+    let kind = cms_field_type(pick.kind)
+    let detail = if pick.field.is_empty() { "$kind body · Studio only" } else { "$kind · Hidden" }
+    html"""
+      <label class="schema-pick-choice">
+        <input type="checkbox" name="${pick.key}" value="1" $checked>
+        <span><strong>$name</strong>$detail</span>
+      </label>
+    """
+}
+
+priv fn schema_pick_fields(source: i64, basis: str, token: str) -> html.Html {
+    html"""
+      ${cms_token(token)}
+      <input type="hidden" name="source" value="$source">
+      <input type="hidden" name="basis" value="$basis">
+    """
+}
+
+priv fn schema_pick_form(source: Project, target: Project, plan: SchemaPlan, token: str, keys: Vec<str> = []) -> html.Html {
+    if plan.picks.is_empty() { return html.Html.empty() }
+    let groups: Vec<html.Html> = []
+    let available = false
+    let i = 0u64
+    while i < plan.picks.len() {
+        let first = plan.picks[i]
+        let choices: Vec<html.Html> = []
+        while i < plan.picks.len() && plan.picks[i].table == first.table {
+            if !first.blocked { choices.push(schema_pick_choice(plan.picks[i], keys.contains(plan.picks[i].key))) }
+            i += 1
+        }
+        if first.blocked {
+            groups.push(html"""
+              <div class="schema-pick-blocked">
+                <strong>${first.table}</strong><p>Type conflict · You cannot select additions to this table.</p>
+              </div>
+            """)
+            continue
+        }
+        available = true
+        let state = if first.fresh { "New table" } else { "Existing table" }
+        groups.push(html"""
+          <fieldset>
+            <legend>${first.table}<span>$state</span></legend>
+            <div class="schema-pick-options">${html.Html.concat(choices)}</div>
+          </fieldset>
+        """)
+    }
+    let tables = html.Html.concat(groups)
+    if !available {
+        return html"""
+          <section class="cms-card cms-stack" id="schema-pick"><h2>Blocked tables</h2>$tables</section>
+        """
+    }
+    let heading = if keys.is_empty() { "Choose individual additions" } else { "Edit selection" }
+    let hint = if keys.is_empty() { "Check the changes before applying them to ${target.name}." }
+        else { "Review again to update the changes shown above." }
+    html"""
+      <section class="cms-card cms-stack" id="schema-pick">
+        <div><h2>$heading</h2>
+          <p>Choosing a field also creates its table if needed. Only the fields you select are added.</p>
+        </div>
+        <form class="schema-pick" method="post" action="/backends/${target.id}/schema/additions">
+          ${schema_pick_fields(source.id, plan.basis, token)}
+          $tables
+          <div class="cms-actions">
+            <button class="primary">Review selection</button>
+            <p>$hint</p>
+          </div>
+        </form>
+      </section>
+    """
+}
+
+priv fn schema_pick_restart(source: i64, target: i64, issue: str) -> html.Html {
+    html"""
+      <section class="cms-card cms-stack schema-pick-restart">
+        <h1>Review schema additions</h1>
+        <p role="alert">$issue No additions were applied.</p>
+        <a href="/backends/$target/schema?source=$source">Compare schemas again</a>
+      </section>
+    """
+}
+
+priv fn schema_pick_preview(source: Project, target: Project, plan: SchemaPlan, selection: SchemaSelection,
+    token: str) -> html.Html {
+    let back = "/backends/${target.id}/schema?source=${source.id}"
+    let actions: Vec<html.Html> = []
+    let required: Vec<html.Html> = []
+    let checks: Vec<html.Html> = []
+    for change in selection.additions { actions.push(html"<li>$change</li>") }
+    for table in selection.required { required.push(html"<code>$table</code>") }
+    for conflict in selection.conflicts { checks.push(html"<li>$conflict</li>") }
+    let automatic = if required.is_empty() { html.Html.empty() } else {
+        html"""
+          <div class="schema-pick-required">
+            <p>Included automatically for selected fields</p>${html.Html.concat(required)}
+          </div>
+        """
+    }
+    let controls = if !checks.is_empty() {
+        html"""
+          <div class="schema-pick-conflicts" role="alert">
+            <strong>Choose fewer additions</strong>
+            <ul>${html.Html.concat(checks)}</ul>
+            <p>No changes were applied. Update the selection below and review it again.</p>
+          </div>
+        """
+    } else {
+        let keys: Vec<html.Html> = []
+        for key in selection.keys { keys.push(html"<input type=\"hidden\" name=\"$key\" value=\"1\">") }
+        html"""
+          <form class="schema-pick-apply" method="post" action="/backends/${target.id}/schema/additions">
+            ${schema_pick_fields(source.id, plan.basis, token)}
+            ${html.Html.concat(keys)}
+            <input type="hidden" name="approval" value="${selection.approval}">
+            <p>Additions are permanent. New tables start in Studio only and new fields stay hidden from the API.
+              Existing records and permissions stay unchanged.</p>
+            <div class="cms-actions">
+              <button class="primary">Apply selected additions</button>
+              <a href="#schema-pick">Edit selection</a>
+            </div>
+          </form>
+        """
+    }
+    html"""
+      <div class="cms-stack schema-pick-review">
+        <header>
+          <small>${source.name} → ${target.name}</small>
+          <h1>Review selected additions</h1>
+        </header>
+        <section class="cms-card cms-stack">
+          <h2>Changes to ${target.name} · ${selection.additions.len()}</h2>
+          $automatic
+          <ul class="cms-changes">${html.Html.concat(actions)}</ul>
+          $controls
+          <a href="$back">Cancel and return to comparison</a>
+        </section>
+        ${schema_pick_form(source, target, plan, token, selection.keys)}
+      </div>
+    """
+}
+
+priv fn schema_policy(policy: str) -> str {
+    if policy == "public" { return "Public reads" }
+    if policy == "owner" { return "Private by owner" }
+    "Studio only"
+}
+
+priv fn schema_access_list(source: i64, target: i64, changes: [SchemaAccess], token: str) -> html.Html {
+    if changes.is_empty() { return html.Html.empty() }
+    let eligible = 0u64
+    for diff in changes {
+        if diff.changed && !diff.blocked { eligible += 1 }
+    }
+    let rows: Vec<html.Html> = []
+    for diff in changes {
+        let name = if eligible >= 2 && diff.changed && !diff.blocked {
+            html"""
+              <label class="access-group-choice">
+                <input type="checkbox" name="table_${diff.table.id}" value="1">${diff.table.name}
+              </label>
+            """
+        } else { html"<span>${diff.table.name}</span>" }
+        let action = if diff.blocked {
+            html"<span>Match the body and optional columns first</span>"
+        } else if !diff.changed { html"<span>Access matches</span>" }
+        else {
+            let path = "/backends/$target/schema/${diff.table.id}?source=$source"
+            html"<a href=\"$path\">Review access →</a>"
+        }
+        let summary = if diff.blocked { html"<span>Different structure</span>" } else if diff.wider {
+            html"<span class=\"access-group-wide\">Wider access</span>"
+        } else if diff.changed { html"<span>Reduced access</span>" } else { html"<span>Unchanged</span>" }
+        rows.push(html"""
+          <tr>
+            <td>$name</td>
+            <td data-label="Original">${schema_policy(diff.table.policy)}</td>
+            <td data-label="Staging">${schema_policy(diff.proposed)}</td>
+            <td>$summary</td><td>$action</td>
+          </tr>
+        """)
+    }
+    let comparison = html"""
+      <div class="cms-grid access-group-comparison"><table>
+        <thead><tr><th>Table</th><th>Original</th><th>Staging</th><th>Impact</th><th>Action</th></tr></thead>
+        <tbody>${html.Html.concat(rows)}</tbody>
+      </table></div>
+    """
+    let controls = if eligible >= 2 {
+        html"""
+          <form class="access-group-picker" method="post" action="/backends/$target/schema/batch">
+            ${cms_token(token)}
+            <input type="hidden" name="source" value="$source">
+            <p>Select 2 to 32 tables to review together, or use Review access for one table.</p>
+            $comparison
+            <button class="primary">Review selected tables</button>
+          </form>
+        """
+    } else { comparison.clone() }
+    html"""
+      <section class="cms-card cms-stack">
+        <div><h2>Compare API access</h2><p>Applying schema additions leaves access unchanged.</p></div>
+        $controls
+      </section>
+    """
+}
+
+priv fn schema_visibility(policy: str, exposed: i64) -> str {
+    if exposed == 0 { return "Hidden" }
+    if policy == "closed" { return "Enabled when table opens" }
+    if policy == "owner" { return "Row owner" }
+    "All clients"
+}
+
+priv fn schema_access_matrix(diff: SchemaAccess) -> html.Html {
+    let table = diff.table
+    let rows: Vec<html.Html> = []
+    for item in diff.fields {
+        rows.push(html"""
+          <tr><td>${item.field.name} · ${item.field.kind}</td>
+            <td>${schema_visibility(table.policy, item.field.exposed)}</td>
+            <td>${schema_visibility(diff.proposed, item.proposed)}</td></tr>
+        """)
+    }
+    html"""
+      <div class="cms-grid access-group-matrix"><table>
+        <thead><tr><th>Access</th><th>Original now</th><th>After applying staging</th></tr></thead>
+        <tbody>
+          <tr><td>Table policy</td><td>${schema_policy(table.policy)}</td><td>${schema_policy(diff.proposed)}</td></tr>
+          <tr><td>Title · text, body · ${table.kind}</td>
+            <td>${schema_visibility(table.policy, 1)}</td><td>${schema_visibility(diff.proposed, 1)}</td></tr>
+          ${html.Html.concat(rows)}
+        </tbody>
+      </table></div>
+    """
+}
+
+priv fn schema_access_audience(policy: str) -> str {
+    if policy == "public" {
+        "All registered clients can read existing and future rows without signing in. Connected apps and websites can publish these fields to anyone, including readers without an account. Signed-in users can manage their own rows."
+    } else if policy == "owner" {
+        "Signed-in users can create rows and manage only their own. Studio-owned rows stay private."
+    } else {
+        "Clients cannot read or write these rows. Enabled columns will become available if the table is reopened."
+    }
+}
+
+priv fn access_preview(source: Project, target: Project, review: AccessReview, token: str) -> html.Html {
+    let diff = review.diff
+    let table = diff.table
+    let back = "/backends/${target.id}/schema?source=${source.id}"
+    let impact = schema_access_audience(diff.proposed)
+    let controls = if !diff.changed {
+        html"<strong>Access matches. No changes are pending.</strong>"
+    } else {
+        let notice = if diff.wider {
+            html"<strong class=\"cms-conflict\">Wider access. Check the audience and every enabled field before applying.</strong>"
+        } else { html"<strong>Reduced access can interrupt existing clients.</strong>" }
+        html"""
+          $notice
+          <p>$impact</p>
+          ${host_access_notice(review)}
+          <p>Existing change cursors will reset. Records, other tables and staging stay unchanged.</p>
+          <form class="cms-stack" method="post" action="/backends/${target.id}/schema/${table.id}">
+            ${cms_token(token)}
+            <input type="hidden" name="source" value="${source.id}">
+            <input type="hidden" name="approval" value="${review.approval}">
+            <label>Type <code>${review.confirmation}</code> to confirm
+              <input type="text" name="confirm" autocomplete="off" required>
+            </label>
+            <div class="cms-actions">
+              <button class="primary">Apply access to ${table.name}</button>
+              <a href="$back">Cancel</a>
+            </div>
+          </form>
+        """
+    }
+    html"""
+      <a href="$back">← Compare staging changes</a>
+      <section class="cms-card cms-stack">
+        <div><small>${source.name} · #${source.id} → ${target.name} · #${target.id}</small>
+          <h1>Review access · ${table.name}</h1></div>
+        <p>Original rows · ${review.rows} &nbsp; Owned by app users · ${review.user_rows} &nbsp; Registered clients · ${review.clients}</p>
+        ${schema_access_matrix(diff)}
+        $controls
+      </section>
+    """
+}
+
+priv fn access_group_table(review: AccessReview) -> html.Html {
+    let diff = review.diff
+    let notice = if diff.changed { host_access_notice(review) } else { html.Html.empty() }
+    let badge = if !diff.changed { html"<span class=\"cms-state\">Access matches</span>" }
+        else if diff.wider { html"<span class=\"cms-state access-group-wide\">Wider access</span>" }
+        else { html"<span class=\"cms-state\">Reduced access</span>" }
+    html"""
+      <section class="cms-card access-group-table">
+        <div class="access-group-title">
+          <h2>${diff.table.name}</h2>$badge
+        </div>
+        <p>Original rows · ${review.rows} &nbsp; Owned by app users · ${review.user_rows}</p>
+        ${schema_access_matrix(diff)}
+        <p>${schema_access_audience(diff.proposed)}</p>
+        $notice
+      </section>
+    """
+}
+
+priv fn access_group_restart(source: i64, target: i64, issue: str) -> html.Html {
+    html"""
+      <section class="cms-card cms-stack">
+        <h1>Review API access</h1>
+        <p class="access-group-warning" role="alert">$issue No access changes were applied.</p>
+        <a href="/backends/$target/schema?source=$source">Compare staging changes again</a>
+      </section>
+    """
+}
+
+priv fn access_group_preview(source: Project, target: Project, review: AccessGroup, token: str, correction: bool = false) -> html.Html {
+    let back = "/backends/${target.id}/schema?source=${source.id}"
+    let tables: Vec<html.Html> = []
+    let selected: Vec<html.Html> = []
+    let count = review.reviews.len()
+    for item in review.reviews {
+        tables.push(access_group_table(item))
+        selected.push(html"""
+          <input type="hidden" name="table_${item.diff.table.id}" value="1">
+        """)
+    }
+    let warning = if review.wider > 0 {
+        html"""
+          <p class="access-group-warning"><strong>Wider access on ${review.wider} of $count tables.</strong>
+            Check who can read each column before confirming. Reduced access can also interrupt existing clients.</p>
+        """
+    } else {
+        html"<p class=\"access-group-warning\">Reduced access can interrupt existing clients. Check which fields they still need.</p>"
+    }
+    let issue = if correction {
+        html"""
+          <p class="access-group-warning" role="alert">The confirmation did not match.
+            Enter <code>${review.confirmation}</code> exactly to apply these changes.</p>
+        """
+    } else { html.Html.empty() }
+    let controls = if count < 2 || review.changed != count.to_i64() {
+        html"""
+          <p class="access-group-warning" role="alert">The selection has changed. No access changes were applied.
+            <a href="$back">Compare staging changes again</a></p>
+        """
+    } else {
+        html"""
+          <form class="access-group-apply" method="post" action="/backends/${target.id}/schema/batch">
+            ${cms_token(token)}
+            <input type="hidden" name="source" value="${source.id}">
+            ${html.Html.concat(selected)}
+            <input type="hidden" name="approval" value="${review.approval}">
+            <p>All selected changes take effect together in ${target.name}. Existing change cursors reset.
+              Records, other tables and staging stay unchanged.</p>
+            <label><span>Type <code>${review.confirmation}</code> to confirm</span>
+              <input name="confirm" type="text" required autocomplete="off" spellcheck="false">
+            </label>
+            <div class="cms-actions">
+              <button class="primary">Apply access to $count tables</button>
+              <a href="$back">Cancel</a>
+            </div>
+          </form>
+        """
+    }
+    html"""
+      <div class="access-group-review cms-stack">
+        <a href="$back">← Compare staging changes</a>
+        <div>
+          <small>${source.name} · #${source.id} → ${target.name} · #${target.id}</small>
+          <h1>Review API access</h1>
+        </div>
+        $issue
+        <dl class="access-group-totals">
+          <div><dt>Selected tables</dt><dd>$count</dd></div>
+          <div><dt>Original rows</dt><dd>${review.rows}</dd></div>
+          <div><dt>Owned by app users</dt><dd>${review.user_rows}</dd></div>
+          <div><dt>Registered clients</dt><dd>${review.clients}</dd></div>
+        </dl>
+        $warning
+        ${html.Html.concat(tables)}
+        $controls
+      </div>
+    """
+}
+
+priv fn schema_structure(id: i64, tables: [BackendTable]) -> html.Html needs { sql.Db } fails { sql.Error } {
+    let sections: Vec<html.Html> = []
+    for table in tables {
+        let policy = schema_policy(table.policy)
+        let shown = if table.policy == "closed" { "Studio only" } else { "API" }
+        let fields: Vec<html.Html> = []
+        for column in field_specs(id, table.id)? {
+            let access = if column.exposed == 0 { "Hidden" } else if table.policy == "closed" { "Studio only" } else { "API" }
+            fields.push(html"""
+              <tr><td>${column.name}</td><td>${column.kind}</td><td>$access</td></tr>
+            """)
+        }
+        sections.push(html"""
+          <article class="cms-grid">
+            <div class="cms-tools">
+              <h2><a href="/backends/$id/tables/${table.id}">${table.name} ↗</a></h2>
+              <span class="cms-state">$policy</span>
+            </div>
+            <table>
+              <thead><tr><th>Field</th><th>Type</th><th>Access</th></tr></thead>
+              <tbody>
+                <tr><td>title</td><td>text</td><td>$shown</td></tr>
+                <tr><td>body</td><td>${table.kind}</td><td>$shown</td></tr>
+                ${html.Html.concat(fields)}
+              </tbody>
+            </table>
+          </article>
+        """)
+    }
+    if sections.is_empty() {
+        return html"<p>No tables yet. Create a table or compare this project to another backend.</p>"
+    }
+    html"<div class=\"cms-schema\">${html.Html.concat(sections)}</div>"
+}
+
+priv fn staging_panel(project: Project, token: str) -> html.Html needs { sql.Db } fails { sql.Error } {
+    let id = project.id
+    if staging_link(id, project.actor)? is .Some(pair) {
+        let staging = pair.staging
+        let source = pair.source
+        let original = owned_project(source, "backend", project.actor)?
+        let copy = owned_project(staging, "backend", project.actor)?
+        let in_stage = id == staging
+        let heading = if in_stage { "Staging for ${original.name}" } else { "Staging backend" }
+        let switcher = if in_stage {
+            html"<a class=\"button\" href=\"/backends/$source/schema\">Open original</a>"
+        } else {
+            html"<a class=\"button\" href=\"/backends/$staging/schema\">Open staging</a>"
+        }
+        html"""
+          <section class="cms-card cms-stack">
+            <div><small>${copy.name} · #$staging → ${original.name} · #$source</small><h2>$heading</h2></div>
+            <p>Compare schema additions and API access with ${original.name}. Each backend keeps its own records.</p>
+            <div class="cms-actions">
+              $switcher
+              <a class="button" href="/backends/$source/schema?source=$staging">Review staging changes</a>
+            </div>
+          </section>
+        """
+    } else {
+        let request = staging_request(project_schema(id, project.actor)?)?
+        html"""
+          <section class="cms-card cms-stack">
+            <h2>Test changes in staging</h2>
+            <p>Create a separate backend with this table structure. Tables start in Studio only and fields stay hidden. No records, files, users, clients or permissions are copied.</p>
+            <form class="cms-actions" action="/backends/$id/staging" method="post">
+              ${cms_token(token)}
+              <input type="hidden" name="request" value="$request">
+              <button>Create staging backend</button>
+            </form>
+          </section>
+        """
+    }
+}
+
+priv fn schema_file_panel(project: Project, token: str) -> html.Html {
+    if project.role != "owner" { return html.Html.empty() }
+    let id = project.id
+    html"""
+      <section class="cms-card cms-stack" id="schema-file">
+        <div class="cms-actions schema-pick-heading">
+          <h2>Transfer a schema file</h2>
+          <a class="button" href="/backends/$id/export/schema">Download schema</a>
+        </div>
+        <p>Use this JSON snapshot to copy table and field names and types between backends.
+          It excludes records, access policies and private files. A download stays fixed when the source changes.</p>
+        <form class="schema-file-upload cms-stack" method="post" action="/backends/$id/schema/import" enctype="multipart/form-data">
+          ${cms_token(token)}
+          <label>Schema file · JSON up to 40 KiB
+            <input type="file" name="schema" accept=".json,application/json" required>
+            <span>Choose a file from Download schema. Keep private data exports separate.</span>
+          </label>
+          <div class="cms-actions">
+            <button>Review file</button>
+            <p>Check additions to ${project.name} before applying them.</p>
+          </div>
+        </form>
+      </section>
+    """
+}
+
+priv fn schema_file_issue(project: Project, issue: str) -> html.Html {
+    html"""
+      <section class="cms-card cms-stack schema-pick-restart schema-file-issue">
+        <div><small>Destination · ${project.name} · #${project.id}</small><h1>Review schema file</h1></div>
+        <p role="alert">$issue No additions were applied.</p>
+        <a href="/backends/${project.id}/schema#schema-file">Choose a file again</a>
+      </section>
+    """
+}
+
+priv struct SchemaFileConfirmation { batch: str, basis: str, approval: str }
+
+priv fn schema_file_review(project: Project, plan: SchemaPlan, form: SchemaFileConfirmation,
+                           token: str, issue: str = "") -> html.Html {
+    if project.role != "owner" { return html.Html.empty() }
+    let id = project.id
+    let blocked = !plan.conflicts.is_empty()
+    let additions: Vec<html.Html> = []
+    for change in plan.additions { additions.push(html"<li>$change</li>") }
+    let changes = if additions.is_empty() {
+        if blocked { html.Html.empty() } else {
+            html"<p>This backend already includes all tables and fields in the file.</p>"
+        }
+    } else {
+        html"""
+          <div>
+            <h2>Proposed additions · ${additions.len()}</h2>
+            <ul class="cms-changes">${html.Html.concat(additions)}</ul>
+          </div>
+        """
+    }
+    let conflicts = if blocked {
+        let items: Vec<html.Html> = []
+        for conflict in plan.conflicts { items.push(html"<li>$conflict</li>") }
+        html"""
+          <div class="schema-pick-conflicts" role="alert">
+            <strong>Resolve these conflicts before importing</strong>
+            <ul>${html.Html.concat(items)}</ul>
+            <p>No additions were applied. Review a compatible file to continue.</p>
+          </div>
+        """
+    } else { html.Html.empty() }
+    let warning = if issue.is_empty() { html.Html.empty() }
+        else { html"<p class=\"schema-pick-conflicts\" role=\"alert\">$issue</p>" }
+    let can_apply = !blocked && !additions.is_empty()
+    let confirm = if can_apply {
+        html"""
+          <form class="schema-file-apply cms-stack" method="post" action="/backends/$id/schema/import">
+            ${cms_token(token)}
+            <input type="hidden" name="batch" value="${form.batch}">
+            <input type="hidden" name="basis" value="${form.basis}">
+            <input type="hidden" name="approval" value="${form.approval}">
+            <label class="access-group-choice">
+              <input type="checkbox" name="confirm" value="apply" required>
+              I understand these additions to ${project.name} are permanent.
+            </label>
+            <div class="cms-actions">
+              <button class="primary">Apply additions</button>
+              <a href="/backends/$id/schema">Cancel</a>
+            </div>
+          </form>
+        """
+    } else { html.Html.empty() }
+    let title = if blocked { "Schema conflicts" } else if can_apply { "Review schema file" } else { "No additions needed" }
+    html"""
+      <section class="cms-card cms-stack schema-pick-review schema-file-review">
+        <header><small>Destination · ${project.name} · #$id</small><h1>$title</h1></header>
+        <p>This file reflects the source at download time. Download a fresh copy to include later changes.</p>
+        $conflicts
+        $changes
+        <p>New tables start in Studio only. New fields stay hidden from the API. Review access separately.
+          Existing records and policies stay unchanged.</p>
+        $warning
+        $confirm
+        <a href="/backends/$id/schema#schema-file">Choose another file</a>
+      </section>
+    """
+}
+
+priv fn schema_console(project: Project, tables: [BackendTable], source: i64, token: str)
+    -> html.Html needs { sql.Db } fails { sql.Error } {
+    let id = project.id
+    let review = if source > 0 {
+        let staging = owned_project(source, "backend", project.actor)?
+        schema_preview(staging, project, schema_plan(source, id, project.actor)?, token)
+    } else { html.Html.empty() }
+    let choices: Vec<(str, str)> = []
+    for backend in workspace_projects(project.actor)? {
+        if backend.id == id || backend.kind != "backend" || backend.role != "owner" { continue }
+        choices.push(("${backend.id}", "${backend.name} · #${backend.id}"))
+    }
+    let picker = if choices.is_empty() { html.Html.empty() } else {
+        html"""
+          <section class="cms-card cms-stack">
+            <h2>Add tables and fields to ${project.name}</h2>
+            <p>Compare another backend you own. New tables start in Studio only and new columns stay hidden from the API. Records, users and permissions stay in their original projects. Additions are permanent.</p>
+            <form class="vc-row" action="/backends/$id/schema" method="get">
+              <label>Copy structure from${vamp_web.select_input("source", choices, "$source")}</label>
+              <button>Compare schemas</button>
+            </form>
+          </section>
+        """
+    }
+    html"""
+      <header class="cms-head">
+        <div><small>Database · Project $id</small><h1>Schema</h1></div>
+        <a class="button primary" href="/backends/$id/tables/new">+ New table</a>
+      </header>
+      <div class="cms-stack">
+        $review
+        ${staging_panel(project, token)?}
+        $picker
+        ${schema_file_panel(project, token)}
+      </div>
+      <h3>Current tables · ${tables.len()} of 32</h3>
+      ${schema_structure(id, tables)?}
+    """
+}

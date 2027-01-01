@@ -1,0 +1,161 @@
+namespace studio
+
+// An old table form can compare edits after a row changes, but never after
+// a change of owner, access policy, column definitions or field exposure.
+priv fn row_batch_target(target: ImportTarget) needs { sql.Db } fails { sql.Error } {
+    let active = import_target(target.project, target.table.id, target.actor)?
+    if std.json.encode(active) != std.json.encode(target) { fail .Transaction }
+}
+
+priv fn row_batch_record(target: ImportTarget, pick: RowBatchPick) -> BackendRow needs { sql.Db } fails { sql.Error } {
+    let row = cms_edit_row(target.project, target.table.id, pick.id)?
+    if pick.version > row.version || cms_guard(target, row, pick.version) != pick.guard { fail .Transaction }
+    row
+}
+
+priv fn row_batch_deletes(edit: RowBatchEdit) -> i64 {
+    if edit.operation == "delete" { return edit.picks.len().to_i64() }
+    if edit.operation != "mixed" { return 0 }
+    let count = 0i64
+    for action in edit.actions {
+        if action.operation == "delete" { count += 1 }
+    }
+    count
+}
+
+// Both passes use the same position in the guarded selection. Project
+// just the values for this row, keeping the original edit for its receipt.
+priv fn row_batch_step(edit: RowBatchEdit, index: u64) -> RowBatchEdit {
+    if edit.operation == "mixed" {
+        let action = edit.actions[index]
+        return RowBatchEdit { operation: action.operation.clone(), column: action.column.clone(),
+            value: action.value.clone(), picks: [] }
+    }
+    RowBatchEdit { operation: edit.operation.clone(), column: edit.column.clone(), value: edit.value.clone(), picks: [] }
+}
+
+priv fn row_batch_column(target: ImportTarget, edit: RowBatchEdit) -> FieldSpec fails { sql.Error } {
+    let title = edit.column == "title"
+    if edit.operation == "delete" {
+        if edit.column != "row" || !edit.value.is_empty() { fail .Usage }
+        return FieldSpec { id: 0, name: "Row", kind: "body", exposed: 0 }
+    }
+    if edit.operation == "set" {
+        if edit.value.trim().is_empty() || edit.value.contains("\0") { fail .Usage }
+    } else if edit.operation != "clear" || !edit.value.is_empty() { fail .Usage }
+    if title || edit.column == "body" {
+        if edit.operation != "set" { fail .Usage }
+        if title {
+            if edit.value.contains("\n") || edit.value.contains("\r") { fail .Usage }
+            backend_validate("text", edit.value, "")?
+            return FieldSpec { id: 0, name: "Title", kind: "text", exposed: 1 }
+        }
+        backend_validate(target.table.kind, "body", edit.value)?
+        return FieldSpec { id: 0, name: "Body", kind: target.table.kind.clone(), exposed: 1 }
+    }
+    for field in target.columns {
+        if edit.column != "field_${field.id}" { continue }
+        let spec = FieldSpec { id: field.id, name: field.name.clone(), kind: field.kind.clone(), exposed: field.exposed }
+        if edit.operation == "set" { let _ = field_content(spec, field_typed(spec, edit.value)?)? }
+        return spec
+    }
+    fail .Usage
+}
+
+priv fn row_batch_review(target: ImportTarget, edit: RowBatchEdit) -> RowBatchReview needs { sql.Db } fails { sql.Error } {
+    row_batch_target(target)?
+    if edit.picks.is_empty() || edit.picks.len() > 10 { fail .Usage }
+    let mixed = edit.operation == "mixed"
+    if mixed {
+        if !edit.column.is_empty() || !edit.value.is_empty() || edit.actions.len() != edit.picks.len() { fail .Usage }
+    } else if !edit.actions.is_empty() { fail .Usage }
+    let ids: Vec<i64> = []
+    let plan = RowBatchReview { edit: edit.clone(), entries: [], label: "", fingerprint: "", changed: 0, stale: false }
+    if mixed { plan.label = "Mixed edits" }
+    // Resolve every guard before returning a single before-value. A genuine
+    // version conflict gets fresh guards, ready for a separate approval.
+    for i in 0..edit.picks.len() {
+        let pick = edit.picks[i]
+        if pick.id < 1 || pick.version < 1 || ids.contains(pick.id) { fail .Usage }
+        ids.push(pick.id)
+        let row = row_batch_record(target, pick)?
+        let stale = row.version != pick.version
+        if stale {
+            plan.stale = true
+            plan.edit.picks[i] = RowBatchPick { id: row.id, version: row.version, guard: cms_guard(target, row, row.version) }
+        }
+        plan.entries.push(.{ row, before: .None, after: .None, changed: false, stale })
+    }
+    let snapshots: Vec<str> = []
+    for i in 0..plan.entries.len() {
+        let step = row_batch_step(edit, i)
+        let spec = row_batch_column(target, step)?
+        if mixed || i == 0 {
+            let unowned = mixed && target.table.policy == "owner" && plan.entries[i].row.owner == 0
+            let access = if spec.exposed == 0 || target.table.policy == "closed" || unowned { "Studio only" } else { "In API" }
+            let label = if step.operation == "delete" { "Row · body" } else { "${spec.name} · ${cms_field_type(spec.kind)} · $access" }
+            if mixed { plan.entries[i].label = label } else { plan.label = label }
+        }
+        let row = plan.entries[i].row
+        let before: Option<str> = if spec.id > 0 {
+            sql"SELECT content FROM api_cells WHERE project=${target.project} AND collection=${target.table.id}
+                AND row_id=${row.id} AND field_id=${spec.id}".scalar_opt<str>()?
+        } else if step.column == "title" { .Some(row.title.clone()) } else { .Some(row.body.clone()) }
+        let after: Option<str> = if step.operation == "set" { .Some(step.value.clone()) } else { .None }
+        snapshots.push(backend_digest("${std.json.encode(row)}/${std.json.encode(before)}"))
+        if before != after {
+            plan.entries[i].changed = true
+            plan.changed += 1
+        }
+        plan.entries[i].before = before
+        plan.entries[i].after = after
+    }
+    let scope = "${std.json.encode(target)}/${std.json.encode(plan.edit)}"
+    plan.fingerprint = backend_digest("row-batch/v1/$scope/${std.json.encode(snapshots)}")
+    plan
+}
+
+// A confirmed delete no longer has rows to inspect. Match the original
+// approval and the entire submitted edit, including order and row guards.
+priv fn row_batch_event(target: ImportTarget, edit: RowBatchEdit, approval: str) -> str {
+    let scope = "${std.json.encode(target)}/${std.json.encode(edit)}"
+    let receipt = backend_digest("row-batch-receipt/v1/$scope/$approval")
+    "Batch ${edit.operation} in ${target.table.name} · $receipt"
+}
+
+priv fn row_batch_replayed(target: ImportTarget, edit: RowBatchEdit, approval: str) -> bool needs { sql.Db } fails { sql.Error } {
+    row_batch_target(target)?
+    if approval.len() != 64 { return false }
+    let event = row_batch_event(target, edit, approval)
+    sql"SELECT count(*) FROM activity WHERE project_id=${target.project} AND actor=${target.actor}
+        AND action=$event".scalar<i64>()? > 0
+}
+
+// The caller holds one immediate transaction across review, all versioned
+// changes, cell updates, notifications and the single receipt.
+priv fn row_batch_write(target: ImportTarget, edit: RowBatchEdit, approval: str) needs { sql.Db } fails { sql.Error } {
+    if row_batch_replayed(target, edit, approval)? { return }
+    let plan = row_batch_review(target, edit)?
+    if plan.stale || plan.fingerprint != approval { fail .Transaction }
+    if plan.changed == 0 { return }
+    let project = target.project
+    let table = target.table.id
+    let scope = sql"WHERE project=$project AND collection=$table"
+    for i in 0..plan.entries.len() {
+        let entry = plan.entries[i]
+        if !entry.changed { continue }
+        let step = row_batch_step(edit, i)
+        let spec = row_batch_column(target, step)?
+        let row = entry.row
+        let title = if step.column == "title" { step.value } else { row.title }
+        let body = if step.column == "body" { step.value } else { row.body }
+        backend_change(scope, row.id, row.version, target.table.kind, title, body, step.operation == "delete")?
+        if spec.id > 0 {
+            let data = std.json.object()
+            if step.operation == "clear" { data.push(spec.name, .Null) }
+            else { data.push(spec.name, field_typed(spec, step.value)?) }
+            field_write(project, table, row.id, data.finish())?
+        }
+    }
+    audit(project, row_batch_event(target, edit, approval), plan.changed, target.actor)?
+}

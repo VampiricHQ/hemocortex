@@ -1,16 +1,28 @@
-# Vampiric Studio for Hemocortex and managed projects
+# Hemocortex Studio
 
 [Roadmap](../ROADMAP.md) · [Local development reference](https://supabase.com/docs/guides/local-development) · [Platform reference](https://supabase.com/docs/guides/platform)
 
-Aim for Supabase workflow parity across local and hosted projects. Start with editable records. Hemocortex owns database behavior and the client contracts. Vamp CLI owns the proposed commands and local orchestration. Studio provides a shared browser interface. Vampiric Cloud operates hosted services. Track each workflow separately for local and hosted releases, including missing engine features and reproducible checks. These tasks leave R01 and R04 unchanged.
+[Hemocortex Studio](../studio/README.md) is the [MIT-licensed](../LICENSE) database GUI. It runs locally with Blood and Vampiric Web. Hemocortex owns storage and client contracts. Vamp CLI launches the standalone executable and selects the project database. The goal is to make database workflows familiar to developers who use Supabase, while keeping local installations independent of any hosted service.
 
 ## Local development preview
 
 Vampiric Web prebuilds the local interface. The [MCP tools](../studio/MCP.md) can edit the same records as the browser. Studio stores PNG, JPEG, WebP and still AVIF images in the development database and uses foreign keys for attachments. The static blog starter exports published records and referenced covers and galleries together. Local tools trust the machine owner. Hosted identity, object storage and tenant isolation remain separate work.
 
-The [Studio guide](../studio/README.md) describes the first working slice of H01 and H02. Vamp CLI 0.0.3 runs `vamp db studio` in the foreground. Ctrl+C closes its own project, and attaching to a running server leaves that server under its existing owner. The editor uses the live schema, compares original values inside each write transaction and commits one table's queued changes together. The browser also supports a local table creator, read-only SQL and a session-scoped HTTP data API.
+| Current command | Available locally | Limits |
+| --- | --- | --- |
+| `vamp db studio` | Edit SQL tables, review queued changes, inspect relationships, import and export CSV, run read-only SQL, store small images and connect an app over HTTP. | The raw API uses a broad developer key. Creating a table applies SQL directly. Versioned migrations remain an app concern. |
+| [`vamp db studio --backend`](../studio/backend/README.md) | Create typed tables and optional columns, check permissions, register clients, manage app users, inspect private files, try public API reads, record requests and export private data. | A dedicated journal starts at project 2. The local owner approves fictional app logins. App policies apply through the project API. |
+| [`vamp db studio --mcp`](../studio/MCP.md) | Connect a trusted local client to the raw database tools over standard input and output. | A client can change data directly. MCP runs separately from backend mode. |
 
-Separate background start and stop commands, confirmed reset, row version identifiers, migration promotion, per-user authorization and managed deployment remain open. The local table creator previews SQL and executes it directly. It does not write a migration. These checks leave the hosted milestones open.
+The [local checks](../studio/README.md#checks) exercise both browser modes and restart behavior. Backend staging copies the schema without records within the same journal. Owners can [choose individual additions](../studio/backend/README.md#choose-individual-additions), review required parent tables and retry after reopening the journal. The new definitions start private. Owners can review policies and field visibility for [one table](../studio/backend/README.md#review-one-tables-api-access) or [2 to 32 tables together](../studio/backend/README.md#review-access-across-tables). A single transaction applies the selected changes to the original backend. Bounded change responses, versioned file metadata and expired-session cleanup are also available locally.
+
+Backend owners can [download private files and review a batch deletion](../studio/backend/README.md#manage-private-files-in-studio). Each operation checks the displayed version. App users can protect their own deletes with `If-Match`. The [owner workflow](../studio/backend/local/file_review_tests.blood) and [API tests](../studio/backend/local/conditional_delete_tests.blood) use disposable local journals. Remote buckets and resumable uploads remain planned.
+
+Keep Studio and the native database on trusted loopback. Startup refuses to migrate an unrelated or older mixed backend journal. [Keep the original intact and use a separate database](../studio/backend/README.md#keep-an-older-journal-safe).
+
+## Remaining work
+
+H01–H06 describe target workflows. A working local subset does not establish hosted support. Separate background start and stop commands, confirmed reset, generated SQL migrations, continuous subscriptions, remote authorization, tenant isolation and managed recovery remain proposals. These tasks leave R01 and R04 unchanged.
 
 ## H01 Run a local project and open Studio
 
@@ -18,15 +30,19 @@ Separate background start and stop commands, confirmed reset, row version identi
 
 **Files** In Hemocortex, `spec/support.md`, server and client tests. In Vamp CLI, `db.blood`, `db_tests.blood` and the local setup guide.
 
-1. Have `vamp db start` launch the standalone server on loopback with a persistent file per project. Report the `hc://` address, health, ports and logs. Support concurrent projects and offline use without a Cloud login.
+1. Have the proposed `vamp db start` launch the standalone server on loopback with a persistent file per project. Report the `hc://` address, health, ports and logs. Support concurrent projects and offline use without an account.
 2. Open `vamp db studio` against the app’s running server. Keep the file under one owner. Restrict browser access to the local session and show the project, environment and role on every screen.
-3. Stop only that project’s processes with `vamp db stop`. Preserve data. Offer a separate confirmed reset that replays migrations and seeds.
+3. Stop only that project’s processes with the proposed `vamp db stop`. Preserve data. Offer a separate confirmed reset that replays migrations and seeds.
 
 **Verify** Start two disposable projects, seed Nightwire, browse its stories in Studio and restart it. Check that the same rows return and the other project stays online and unchanged.
 
 **Stop** Keep the preview listener on trusted loopback. Never expose it as a hosted endpoint.
 
 ## H02 Edit records and review batches in Studio
+
+**Available in backend mode.** [Batch edit](../studio/backend/README.md#edit-selected-rows-together) reviews one shared action or a different action on each of up to ten rows. Owners can combine typed updates, optional field clears and confirmed deletions in one transaction. Version conflicts reopen the review. [Native tests](../studio/backend/local/row_batch_model_tests.blood) exercise rollback and restart. The [browser check](../studio/backend_browser_tests.blood) covers competing edits, revision and mixed deletion counts.
+
+The [worksheet](../studio/backend/README.md#combine-edits-and-inserts) saves multi-field edits, copies and inserts together across up to five rows. Owners can keep individual current fields after a competing write and review the combined draft again. [Model checks](../studio/backend/local/row_sheet_model_tests.blood) cover rollback, ownership, line endings and retry after restart. [Form checks](../studio/backend/local/row_sheet_http_tests.blood) exercise invalid cells, stale revisions and schema changes. Related-record pickers, foreign-key failure in a mixed worksheet and hosted verification remain open.
 
 **Requires** H01 Q06
 
@@ -42,13 +58,17 @@ Separate background start and stop commands, confirmed reset, row version identi
 
 ## H03 Design schemas and promote migrations
 
+**Implemented locally.** The single-table and batch access reviews accept [optional host dependencies](../studio/backend/README.md#host-dependencies-during-review). A changed dependency invalidates a pending approval. The standalone editor uses the database alone. [Tests](../studio/backend/local/access_impact_tests.blood) cover selection order, missing fingerprints, repeated tables and references to unrelated tables.
+
+**Implemented locally.** Owners can [transfer a schema file](../studio/backend/README.md#transfer-a-schema-file) between independent backend journals. The review matches names and types, rejects incompatible definitions and only adds private definitions. The [transfer test](../studio/backend/local/schema_transfer_tests.blood) covers an interrupted transaction and an exact retry after restart. The [browser journey](../studio/backend_browser_tests.blood) uploads a file, checks the review at phone width, applies it and verifies that a second review is empty. A live 40 KiB file created all 32 tables and 384 fields. Re-export matched the original definitions. Linked projects, versioned migrations and relationship editing remain open.
+
 **Requires** H02
 
 **Files** In Hemocortex, `spec/sql.md`, catalog and query plan tests. In Studio and Vamp CLI, schema editor, SQL editor and migration tests.
 
 1. Diagram relationships. Manage tables, columns, keys, constraints, indexes, views, functions and triggers as engine support lands. Preview SQL and save versioned migrations.
 2. Offer SQL completion, history, saved queries, results export, plans and performance and security recommendations. Gate writes by role and support testing row policies as a selected user.
-3. Link a project, pull its schema, detect drift, generate diffs and preview pending migrations. Track applied versions. Rehearse promotion against a second local server before connecting Cloud.
+3. Link a project, pull its schema, detect drift, generate diffs and preview pending migrations. Track applied versions. Rehearse promotion against a second local server before connecting a remote project.
 
 **Verify** Add a relationship in Studio, replay the migration on an empty database and compare catalogs. Check that a divergent target is flagged and local test rows never enter the migration.
 
@@ -72,7 +92,7 @@ Separate background start and stop commands, confirmed reset, row version identi
 
 **Requires** H04
 
-**Files** In Hemocortex, search and extension specifications. In Vamp CLI and Cloud, service configuration and shared integration tests.
+**Files** In Hemocortex, search and extension specifications. In the CLI and companion services, configuration and integration tests.
 
 1. Start configured services together locally. Manage buckets, files, policies, signed URLs, resumable uploads and image transformations.
 2. Develop, test and deploy server-side functions. Manage secrets, webhooks, schedules, queues, retries and execution logs.
@@ -86,7 +106,7 @@ Separate background start and stop commands, confirmed reset, row version identi
 
 **Requires** H04 R02
 
-**Files** In Hemocortex, `docs/operations.md` and recovery tests. In Cloud and Vamp CLI, provisioning, deployment and restore suites.
+**Files** In Hemocortex, `docs/operations.md` and recovery tests. In the management service and CLI, provisioning, deployment and restore suites.
 
 1. Provision regional projects through the dashboard, CLI and management API. Configure compute, pooling, replicas, scaling, network rules, TLS and custom domains. Support upgrades, maintenance, pause and resume.
 2. Create isolated [pull request previews](https://supabase.com/docs/guides/deployment/branching) with separate credentials and seeds. Run migrations and tests in CI, promote reviewed changes through staging to production and remove temporary environments.

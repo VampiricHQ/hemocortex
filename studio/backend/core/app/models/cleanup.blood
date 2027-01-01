@@ -1,0 +1,117 @@
+namespace studio
+
+@derive(sql.Row)
+priv struct CleanupSchedule {
+    generation: i64 = 0
+    interval_secs: i64 = 0
+    next_at: i64 = 0
+    last_at: i64 = 0
+    last_source: str = ""
+    last_sessions: i64 = 0
+    last_requests: i64 = 0
+    runs: i64 = 0
+    total_sessions: i64 = 0
+    total_requests: i64 = 0
+}
+
+priv fn forget_cleanup(project: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM api_cleanup WHERE project=$project".exec()?
+}
+
+priv fn cleanup_schedule(project: Project) -> CleanupSchedule needs { sql.Db } fails { sql.Error } {
+    let id = owned_project(project.id, "backend", project.actor)?.id
+    sql"SELECT generation,interval_secs,next_at,last_at,last_source,last_sessions,last_requests,
+        runs,total_sessions,total_requests FROM api_cleanup WHERE project=$id AND owner_id=${project.actor}"
+        .query_opt<CleanupSchedule>()? ?? CleanupSchedule {}
+}
+
+@derive(sql.Row)
+priv struct ExpiredSession { digest: str }
+
+// Hemocortex needs a value list here. Bound the two selections independently
+// and keep the expiry and project filters on the deletes as well.
+priv fn cleanup_expired(project: i64, now: i64) -> (i64, i64) needs { sql.Db } fails { sql.Error } {
+    let scope = sql"WHERE project=$project AND expires <= $now"
+    let digests: Vec<str> = []
+    for row in sql"SELECT digest FROM api_sessions $scope ORDER BY expires,digest LIMIT 128".query_as<ExpiredSession>()? {
+        digests.push(row.digest.clone())
+    }
+    let ids: Vec<i64> = []
+    for row in sql"SELECT id FROM api_requests $scope ORDER BY expires,id LIMIT 32".query_as<BackendId>()? {
+        ids.push(row.id)
+    }
+    let sessions = if digests.is_empty() { 0i64 } else {
+        let selected = sql.in_list(sql.ident("digest"), digests)
+        sql"DELETE FROM api_sessions $scope AND $selected".exec()?
+    }
+    let requests = if ids.is_empty() { 0i64 } else {
+        let selected = sql.in_list(sql.ident("id"), ids)
+        sql"DELETE FROM api_requests $scope AND $selected".exec()?
+    }
+    (sessions, requests)
+}
+
+// The caller holds the writer for authorization, both deletes and the summary.
+// Missed intervals coalesce. An early manual pass keeps the upcoming deadline.
+priv fn cleanup_run(project: Project, schedule: CleanupSchedule, now: i64, manual: bool)
+    needs { sql.Db } fails { sql.Error } {
+    let id = project.id
+    let source = if manual { "manual" } else { "scheduled" }
+    let generation = if manual { schedule.generation + 1 } else { schedule.generation }
+    let next = if schedule.interval_secs == 0 { 0i64 }
+        else if schedule.next_at > now { schedule.next_at }
+        else { now + schedule.interval_secs }
+    let (sessions, requests) = cleanup_expired(id, now)?
+    if sql"UPDATE api_cleanup SET generation=$generation,next_at=$next,last_at=$now,last_source=$source,
+        last_sessions=$sessions,last_requests=$requests,runs=runs+1,
+        total_sessions=total_sessions+$sessions,total_requests=total_requests+$requests
+        WHERE project=$id AND owner_id=${project.actor} AND generation=${schedule.generation}
+        AND next_at=${schedule.next_at}".exec()? != 1 { fail .Transaction }
+    // Keep periodic activity in a single summary row per project.
+    if manual { audit(id, "Ran expired app access cleanup", generation, project.actor)? }
+}
+
+priv const CLEANUP_LAST_SECOND: i64 = 9_223_372_036
+
+priv fn cleanup_change(project: Project, expected: i64, target: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    let schedule = cleanup_schedule(project)?
+    if schedule.generation != expected { fail .Transaction }
+    if now < 0 || now > CLEANUP_LAST_SECOND - 86_400 { fail .Usage }
+    let interval = match target {
+        "run" => -1i64, "0" => 0i64, "300" => 300i64, "3600" => 3600i64, "86400" => 86400i64,
+        _ => fail .Usage,
+    }
+    if schedule.interval_secs == interval { return }
+    let id = project.id
+    if expected == 0 {
+        let _ = sql"INSERT INTO api_cleanup(project,owner_id,generation) VALUES ($id,${project.actor},0)".exec()?
+    }
+    if target == "run" { return cleanup_run(project, schedule, now, true)? }
+    let next = if interval == 0 { 0i64 } else { now + interval }
+    if sql"UPDATE api_cleanup SET interval_secs=$interval,next_at=$next,generation=generation+1
+        WHERE project=$id AND owner_id=${project.actor} AND generation=$expected".exec()? != 1 { fail .Transaction }
+    let action = if interval == 0 { "Disabled expired app access cleanup" }
+        else { "Scheduled expired app access cleanup every ${interval / 60} minutes" }
+    audit(id, action, expected + 1, project.actor)?
+}
+
+// Select one active backend. Even a stale schedule cannot authorize cleanup
+// on behalf of an earlier owner or block the next eligible project.
+priv fn due_cleanup(now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if now < 0 || now > CLEANUP_LAST_SECOND - 86_400 { fail .Usage }
+    let due = sql"SELECT c.project FROM api_cleanup c JOIN projects p ON p.id=c.project AND p.owner_id=c.owner_id
+        WHERE p.kind='backend' AND p.archived=0 AND c.interval_secs IN (300,3600,86400)
+        AND c.next_at>0 AND c.next_at <= $now ORDER BY c.next_at,c.project LIMIT 1".scalar_opt<i64>()?
+    let id = due ?? return false
+    let project = public_project(id, "backend")?
+    let schedule = cleanup_schedule(project)?
+    if schedule.interval_secs == 0 || schedule.next_at > now { return false }
+    cleanup_run(project, schedule, now, false)?
+    true
+}
+
+priv fn cleanup_post(req: http.Request, project: Project, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let input = form_fields(req, ["generation", "target"])?
+    cleanup_change(project, cms_zero_or_id(input[0])?, input[1], now)?
+    go("/backends/${project.id}/functions#schedules")
+}
