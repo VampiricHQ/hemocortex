@@ -4,7 +4,7 @@ The [page journal](../engine/wal.blood) is an experimental storage API for [S02]
 
 ## Try the recovery example
 
-Use Blood 0.0.24 and a new directory name. Each invocation opens a fresh handle and exits.
+Use Blood 0.0.30 and a new directory name. Each invocation opens a fresh handle and exits.
 
 ```sh
 mkdir -p tmp

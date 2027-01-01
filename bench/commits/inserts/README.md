@@ -19,7 +19,7 @@ With an old reader, median time inside commit excluding the two syncs fell from 
 
 ## Check the results offline
 
-Run from the Hemocortex workspace root with Blood 0.0.24. The [reader](../replay_report.blood) checks the pinned manifest, all sample hashes, alternating pair order, positive sync times and time accounting before calculating percentiles.
+Run from the Hemocortex workspace root with Blood 0.0.30. The [reader](../replay_report.blood) checks the pinned manifest, all sample hashes, alternating pair order, positive sync times and time accounting before calculating percentiles.
 
 ```sh
 set -eu

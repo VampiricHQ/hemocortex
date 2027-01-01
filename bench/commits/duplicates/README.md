@@ -29,7 +29,7 @@ The [regression tests](../../../engine/writer_replay_tests.blood) include multip
 
 ## Replay the numbers
 
-From the current Hemocortex checkout, use Blood 0.0.24. The verifier checks file hashes, paired order, sample counts and sync accounting.
+From the current Hemocortex checkout, use Blood 0.0.30. The verifier checks file hashes, paired order, sample counts and sync accounting.
 
 ```sh
 set -eu

@@ -32,7 +32,7 @@ The [raw observations](raw/) cover 32 pairs per run. Each pair starts two fresh 
 
 ## Reproduce
 
-Use Blood 0.0.24, Linux x86-64, Git history containing the measured revision, tar and taskset. From the repository root, use a fresh directory on the volume under study.
+Use Blood 0.0.30, Linux x86-64, Git history containing the measured revision, tar and taskset. From the repository root, use a fresh directory on the volume under study.
 
 ```sh
 set -eu

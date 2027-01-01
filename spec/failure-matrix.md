@@ -4,7 +4,7 @@ The [S04](../roadmap/02-storage.md#s04-sweep-crash-points-and-repeat-recovery) c
 
 ## Reproduce
 
-Run from the repository root with Blood 0.0.24 on Linux x86-64. Use an existing filesystem with space for disposable files. The native run recorded below used Btrfs. Setting `TMPDIR` chooses the filesystem used by the child’s store.
+Run from the repository root with Blood 0.0.30 on Linux x86-64. Use an existing filesystem with space for disposable files. The native run recorded below used Btrfs. Setting `TMPDIR` chooses the filesystem used by the child’s store.
 
 ```sh
 mkdir -p tmp/s04-disk

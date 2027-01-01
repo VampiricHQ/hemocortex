@@ -55,7 +55,7 @@ The listener admits 32 peers. Overflow receives a best-effort `Busy` reply and d
 
 ## Verification
 
-Run with Blood 0.0.24 from the workspace root.
+Run with Blood 0.0.30 from the workspace root.
 
 ```sh
 blood test --engine native -k N01

@@ -27,7 +27,7 @@ The [Blood 0.0.24 pressure tool](../tools/pressure/) pins the engine and client 
 
 ## Repeat the bounded runs
 
-Use Linux x86-64 with a native Blood 0.0.24 toolchain, Git, Docker, cgroup v2 and the Ubuntu image below already present. Start in the Hemocortex checkout. The offline tests use ordinary temporary fixtures and never fill a filesystem. For the live tests use the verified `hc_server` from the [release quickstart](../releases/0.0.1/QUICKSTART.md). Set `HC_SERVER` to its absolute path.
+Use Linux x86-64 with a native Blood 0.0.30 toolchain, Git, Docker, cgroup v2 and the Ubuntu image below already present. Start in the Hemocortex checkout. The offline tests use ordinary temporary fixtures and never fill a filesystem. For the live tests use the verified `hc_server` from the [release quickstart](../releases/0.0.1/QUICKSTART.md). Set `HC_SERVER` to its absolute path.
 
 ```sh
 set -eu -o pipefail

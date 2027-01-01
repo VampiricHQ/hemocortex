@@ -46,7 +46,7 @@ Hemocortex led the server read medians. For a single commit PostgreSQL was 1.44�
 
 [All 81 input files](durable/) · [Checksums](durable/inputs.sha256) · [p50, p95 and round ranges](durable/summary.csv) · [Blood calculations](report/main.blood) · [Graph generator](report/direct.blood)
 
-From this directory, use Blood 0.0.24 without installing any comparison database.
+From this directory, use Blood 0.0.30 without installing any comparison database.
 
 ```sh
 mkdir -p tmp
@@ -87,7 +87,7 @@ Use fresh disposable services and unique credentials. Keep servers on loopback a
 
 | Configuration | Connection, storage and commit checks |
 | --- | --- |
-| Hemocortex embedded and server | Same [journal engine](../../spec/format.md), in process or over loopback TCP on the host. Build hc_server.main at each revision. Use separate file names for the two builds. |
+| Hemocortex embedded and server | Same [journal engine](../../spec/format.md), in process or over loopback TCP on the host. Build `hc_server_cli.main` in this checkout, or `hc_server.main` on revisions that still expose that entry. Use separate file names for the two builds. |
 | [SQLite 3.54.1](sqlite.blood) | In process through the system C API. INTEGER PRIMARY KEY, three reusable prepared statements, WAL and FULL synchronous, checkpoint after seeding. |
 | [PostgreSQL 18.6](main.blood) | Docker loopback port, TLS disabled, one pooled connection, no checkout probe. BIGINT PRIMARY KEY. Checks fsync, synchronous_commit and full_page_writes. |
 | [MySQL 8.4.13](mysql.blood) | One native connection via a dedicated Unix socket, Docker networking disabled, skip_networking=1. InnoDB, binary logging, sync_binlog=1, innodb_flush_log_at_trx_commit=1 and autocommit enabled. |

@@ -10,7 +10,7 @@ Start with one outcome a second process can check. A reciprocal like and its mat
 
 **Files** In `hemocortex`, the current `lib.blood` and `package.blood`, proposed `workspace.blood`, `engine/`, `server/`, `client/`, `protocol/`, `test/`, `package.lock` and `README.md`.
 
-1. Record the local baseline and inspect the generated greeting test. Pin Blood 0.0.24. Confirm the package layout that a tagged consumer can actually import before moving the generated library into a workspace member. Keep the public library name `hemocortex`.
+1. Record the local baseline and inspect the generated greeting test. Pin Blood 0.0.30. Confirm the package layout that a tagged consumer can actually import before moving the generated library into a workspace member. Keep the public library name `hemocortex`.
 2. Replace the greeting with an embedded library version check and a server executable that reports the same version. Prove a consumer can link the library without network access. Keep the wire types independent of the engine. The client should not link the storage engine.
 3. Add a Blood test package with a temporary data directory per case. Give filesystem, process and network capabilities only to the packages that use them. Generate the lock with Blood. Record commands for a clean native build and a test run on Linux x86-64.
 

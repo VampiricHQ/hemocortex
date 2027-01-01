@@ -26,7 +26,7 @@ Neither variant changed engine code. Both performed three writes per frame, a st
 
 ## Reproduce
 
-From the repository root with Blood 0.0.24, the indicated Git history, tar and taskset, use a fresh directory on the target volume. The copy of the measurement code replaces only the benchmark entry point in the archive.
+From the repository root with Blood 0.0.30, the indicated Git history, tar and taskset, use a fresh directory on the target volume. The copy of the measurement code replaces only the benchmark entry point in the archive.
 
 ```sh
 set -eu

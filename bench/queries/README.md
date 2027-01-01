@@ -1,6 +1,6 @@
 # Q05 query work counters
 
-Run the two [fixture](../../engine/index_parity_tests.blood) and [plan](../../engine/plans_tests.blood) suites from the workspace root with Blood 0.0.24.
+Run the two [fixture](../../engine/index_parity_tests.blood) and [plan](../../engine/plans_tests.blood) suites from the workspace root with Blood 0.0.30.
 
 ```sh
 BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --release -k Q05 --show-output

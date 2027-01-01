@@ -1,6 +1,6 @@
 # Hemocortex schema v1
 
-`hc_schema` is a standalone Blood 0.0.24 package with no dependencies or capabilities. It owns the file format used by the Studio schema download and import. The same validator runs on local and Cloud Studio. Destination comparison, permissions and storage belong to the backend.
+`hc_schema` is a standalone Blood 0.0.30 package with no dependencies or capabilities. It owns the file format used by the Studio schema download and import. The same validator runs on local and Cloud Studio. Destination comparison, permissions and storage belong to the backend.
 
 Include `schema` as a workspace member and add `Dep { name: "hc_schema", caps: [] }` to the consuming package. For an offline checkout copy `package.blood` and `document.blood` together from the same revision. Record the source revision or file digests in the consuming project.
 

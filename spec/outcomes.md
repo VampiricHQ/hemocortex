@@ -26,7 +26,7 @@ These rules extend the [Vampiric database contract](https://github.com/VampiricH
 
 ## Verify
 
-From the Hemocortex workspace root with Blood 0.0.24, run the following.
+From the Hemocortex workspace root with Blood 0.0.30, run the following.
 
 ```sh
 blood check --frozen

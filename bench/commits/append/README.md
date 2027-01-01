@@ -43,7 +43,7 @@ The [six additional quick controls](apps/) used [Nightwire 9a01304](https://gith
 
 ## Reproduce
 
-Use Blood 0.0.24 and a new path on local storage. The run used a shared Linux x86-64 development machine, AMD Ryzen AI 9 HX 370, Btrfs and CPU 8. It did not simulate a power outage or compare competing databases. These are local embedded engine measurements. They do not establish application capacity or a hardware-independent speedup.
+Use Blood 0.0.30 and a new path on local storage. The run used a shared Linux x86-64 development machine, AMD Ryzen AI 9 HX 370, Btrfs and CPU 8. It did not simulate a power outage or compare competing databases. These are local embedded engine measurements. They do not establish application capacity or a hardware-independent speedup.
 
 From the checkout root, choose a free CPU and a fresh file for every invocation.
 

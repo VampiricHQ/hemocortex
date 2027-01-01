@@ -7,7 +7,7 @@ The two files are a single closed journal and its 32-byte marker. They contain o
 | `likes-v1.bin` | `a228fa1d2f3fc06170c4526d746d9370a1591130c6dfc737e4aca3763d1f8fa7` |
 | `likes-v1-head.bin` | `6b5c53ece78597f2643e67b918affa24f5dc102704ce1fb62b72f40f3bde89ed` |
 
-From a full checkout with this history and Blood 0.0.24, recreate the files in a new temporary directory.
+From a full checkout with this history and Blood 0.0.30, recreate the files in a new temporary directory.
 
 ```sh
 set -eu
