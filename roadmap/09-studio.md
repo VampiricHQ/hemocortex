@@ -20,9 +20,24 @@ Backend owners can [download private files and review a batch deletion](../studi
 
 Keep Studio and the native database on trusted loopback. Startup refuses to migrate an unrelated or older mixed backend journal. [Keep the original intact and use a separate database](../studio/backend/README.md#keep-an-older-journal-safe).
 
+## Application integration milestones
+
+| Slice | Acceptance check | Status |
+| --- | --- | --- |
+| H02–H04 · [Client preview](../docs/app-clients.md) | Install both local packages, read private notes in Next.js and Rails, then check retries, row conflicts, change cursors and conditional storage. | Local preview. Owner-approved fictional sign-in only. |
+| H02 · Schema workflow | Validate the downloaded schema with Vamp CLI, generate types, review in a second journal, retry and check the destination policy. | Development CLI and reviewed file transfer. |
+| H03 · [Schema pull and drift](../studio/backend/README.md#deploy-a-schema-from-vamp-cli) | Use `vamp db schema pull` to export definitions and `--check PATH` to detect drift without exposing names in CI. | Development builds. Compares ordered names and types. Excludes access policies, exposure and rows. |
+| H03 · [Local CLI deployment](../studio/backend/README.md#deploy-a-schema-from-vamp-cli) | Reveal a separate launch key, review additions to project 2, apply once and reject stale or wrong-project approvals. | Verified with the development CLI and standalone Studio. Restart invalidates the local key. |
+| H04 · [Change subscriptions](../studio/backend/README.md#follow-table-changes) | Consume complete changes in both clients, resume from a cursor and stop after sign-out. | Verified with batch reads and continuous events in standalone Studio and Cloud on loopback. |
+| H04 · [Live queries](../docs/app-clients.md#keep-a-filtered-page-up-to-date) | Maintain a filtered page after edits, refill it after deletes and clear it on revocation. | Both 0.2.0 client previews and a Next.js App Router streaming example. One query per notification. |
+| H04 · [App sessions](../docs/app-clients.md#use-the-030-browser-session-helpers) | Start a request, approve it in Studio, exchange and refresh, recover from a separate browser and sign out. | The 0.3.0 Next.js and Rails previews passed on both loopback hosts. Owner-approved fictional addresses only. |
+| H04 · Hosted identity | Sign in on a verified origin, rotate and revoke sessions, reject cross-project requests and stop subscriptions after access changes. | Production identity and hosted verification remain open. |
+| H05–H06 · Schema deployment | Use a project-scoped key, review the diff, apply once and reject stale or revoked approvals. | Verified on a local Cloud process with `vamp db schema push`. |
+| H06 · Managed deployment | Provision a hosted branch, promote a reviewed schema over HTTPS, then restore and verify the prior state. | Proposed. Requires tenant isolation and recovery evidence. |
+
 ## Remaining work
 
-H01–H06 describe target workflows. A working local subset does not establish hosted support. Separate background start and stop commands, confirmed reset, generated SQL migrations, continuous subscriptions, remote authorization, tenant isolation and managed recovery remain proposals. These tasks leave R01 and R04 unchanged.
+H01–H06 describe target workflows. A working local subset does not establish hosted support. Confirmed reset, generated SQL migrations, broadcast, presence, remote authorization, tenant isolation and managed recovery remain open. These tasks leave R01 and R04 unchanged.
 
 ## H01 Run a local project and open Studio
 

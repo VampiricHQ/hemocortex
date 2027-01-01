@@ -10,7 +10,7 @@
 
 **[Hemocortex Studio](studio/README.md)** is an open-source database GUI under the [MIT license](LICENSE). [Install Vamp CLI](https://vampiric.dev/cli/#install) and run `vamp db studio` to inspect a local database, edit rows, import CSV and run read-only SQL. Your app can share the running server. The standalone server also runs independently of Studio.
 
-With [Vamp CLI 0.0.18](https://github.com/VampiricHQ/cli/releases/tag/v0.0.18) and its bundled Studio, [`vamp db studio --backend`](studio/backend/README.md) opens a dedicated local database for typed tables, access policies, app users, private files and an HTTP API. Try a public read in the API explorer or compare an empty staging schema before applying additions. Both modes run on loopback without an account.
+With [Vamp CLI 0.0.19](https://github.com/VampiricHQ/cli/releases/tag/v0.0.19) and its bundled Studio, [`vamp db studio --backend`](studio/backend/README.md) opens a dedicated local database for typed tables, access policies, app users, private files and an HTTP API. Try a public read in the API explorer or compare an empty staging schema before applying additions. Both modes run on loopback without an account.
 
 **[Duplicate votes on Nightwire](spec/performance.md).** When two requests submit the same vote, a reader can keep its snapshot across the unchanged commit. The redirected page loaded 6.59× and 5.92× faster on average in two server comparisons. The complete paired vote improved by factors of 1.70 and 1.60. Overall p95 moved in opposite directions. [Inspect the graph and all four runs](https://github.com/VampiricHQ/vampiric.dev/tree/f27d111a185531dda482ceb07afed42a8067c328/benchmarks/database/results/duplicates-v1/).
 

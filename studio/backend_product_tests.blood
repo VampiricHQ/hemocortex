@@ -39,7 +39,7 @@ priv fn product_app_access(app: str, owner: str, proof: str) needs { http.App, s
 priv fn backend_product(session: BackendLaunch, first: bool)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.r#test.Asserts }
     fails { sql.Error } {
-    backend_prepare(session.port)?
+    backend_prepare(session.port, session.pid)?
     let host = "Host: ${session.host}"
     let form = "$host\r\nOrigin: http://${session.host}\r\nContent-Type: application/x-www-form-urlencoded"
     let app = "$host\r\nOrigin: http://localhost:4711\r\nX-Client-Id: 1"
@@ -96,12 +96,24 @@ priv fn backend_product(session: BackendLaunch, first: bool)
         }
         let clients = product_text(http.call(.Get, "$root/clients", owner))
         assert clients.contains("GET /api/v1/2/tables/weather") && clients.contains("/backends/2/explore/1")
+        assert clients.contains("@vampiric/hemocortex") && clients.contains("Hemocortex::Client.new")
+        assert clients.contains("http://${session.host}/api/v1/2") && !clients.contains(session.key)
         assert !clients.contains("articles")
         let result = product_text(http.call(.Get, "/api/v1/2/tables/weather", app))
         assert result.contains("\"body\":21") && result.contains("Hill") && result.contains("\"clear\":true")
         assert !result.contains("Restricted") && !result.contains("internal")
         let schema = product_text(http.call(.Get, "/api/v1/2/openapi.json", host))
         assert schema.contains("/tables/weather") && schema.contains("\"clear\":")
+        assert schema.contains("/stream/weather")
+        let examples = product_text(http.call(.Get, "/backends/2/clients", owner))
+        assert examples.contains("HEMOCORTEX_URL=http://${session.host}/api/v1/2")
+        assert examples.contains("HEMOCORTEX_CLIENT_ID=1\nHEMOCORTEX_APP_ORIGIN=http://localhost:4711")
+        assert examples.contains("Hemocortex::Sessions") && examples.contains("examples/session-route.ts")
+        assert !examples.contains(session.key) && !examples.contains(session.schema_key)
+        assert examples.contains("Follow table changes") && examples.contains("/stream/weather")
+        assert http.call(.Options, "/api/v1/2/stream/weather", app).status == 204
+        assert http.call(.Get, "/api/v1/2/stream/weather", host).status == 404
+        assert http.call(.Get, "/api/v1/2/stream/weather", app).status == 200
         assert !schema.contains("\"internal\":") && !schema.contains("/articles")
         assert http.call(.Get, "/api/v1/2/changes/weather", app).status == 200
         let explorer = product_text(http.call(.Get, "$root/explore/1?table=weather&send=1", owner))
@@ -119,6 +131,7 @@ priv fn backend_product(session: BackendLaunch, first: bool)
         assert http.call(.Get, "/api/v1/3/tables/weather", "$host\r\nX-Client-Id: 1").status == 404
         assert http.call(.Get, "/api/v1/2/tables/weather", "$host\r\nCookie: $cookie").status == 404
         assert http.call(.Post, "/api/v1/query", owner, "{}").status == 404
+        product_schema_push(session, host, owner, prefix, first)?
     }
 }
 
@@ -136,6 +149,7 @@ test "Hemocortex Studio persists typed rows and private staging through restart,
                 let owner = fork { run_owner(path, ports, stop) }
                 let result: Result<(), sql.Error> = match ports.recv_timeout(5_000_000_000) {
                     .Ok(port) => try backend_product(.{ host: "127.0.0.1:43183", key: std.text.repeat("b", 64),
+                        schema_key: std.text.repeat(if first { "c" } else { "d" }, 64),
                         project: "Garden", cookie: "hc_studio_43183", port, pid: std.sys.Process.pid() }, first),
                     .Err(_) => .Err(sql.Error.Timeout),
                 }

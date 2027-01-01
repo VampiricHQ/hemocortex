@@ -2,9 +2,37 @@
 
 [Hemocortex Studio](../README.md) is an open-source [MIT-licensed](../../LICENSE) database GUI. Backend mode adds a project API, app users, file storage and access policies to a dedicated Hemocortex database. The [raw table editor](../README.md#choose-a-database) works directly with your application's existing tables and SQL. Both run locally in the same `hc_studio` executable.
 
+## Deploy a schema from Vamp CLI
+
+Use matching development builds of Studio and Vamp CLI. Start `vamp db studio --backend --port 45217` in the app. Sign in using the terminal key. In the primary local project, choose **Deploy schema → Reveal schema key**. Supply that separate key to the CLI as `VAMP_SCHEMA_KEY` through a secret manager or private environment. Keep it out of app configuration and Git.
+
+To save a starting point, choose a **new** private file. Redirecting to an existing file truncates it even if the request fails.
+
+```sh
+vamp db schema pull --origin http://127.0.0.1:45217 --project 2 > hemocortex.json
+vamp db schema pull --origin http://127.0.0.1:45217 --project 2 --check hemocortex.json --json
+```
+
+The check fails with `VAMP_SCHEMA_DRIFT` when a table, field, type or definition order changes. The file includes hidden names and excludes policies, exposure and rows. On Cloud use a separate **Create schema reader** key for pull. Switch back to the destination deployment key before push.
+
+For a new app you can also start from this minimal file.
+
+```json
+{"format":"hemocortex-schema","version":1,"tables":[{"name":"notes","kind":"text","columns":[]}]}
+```
+
+```sh
+vamp db schema check
+vamp db schema push --origin http://127.0.0.1:45217 --project 2 --json
+```
+
+Check the destination and every addition. Repeat the push with `--apply CODE` using the returned approval. A retry with the same bytes and approval returns `replayed` while the destination schema remains unchanged. Review again after a file, schema or process change.
+
+The key applies only to local project 2 for this run. Restarting Studio invalidates it. The key cannot deploy to staging or Cloud. Each Cloud backend issues its own key in Settings. New tables start closed and optional columns hidden. Review access separately before connecting an app. Existing tables and rows stay in place.
+
 ## Start a local database
 
-[Install Vamp CLI 0.0.18 with Studio](../README.md#hemocortex-studio). In a disposable project, run
+[Install Vamp CLI 0.0.19 with Studio](../README.md#hemocortex-studio). In a disposable project, run
 
 ```sh
 vamp db studio --backend
@@ -118,6 +146,16 @@ For private access, send `{"email":"mira@garden.test"}` as JSON to `POST /api/v1
 - Read `GET /api/v1/2/changes/weather` for a bounded batch of change events. Reconnect with the last event ID in `Last-Event-ID`. A `resync` event means the client should fetch a fresh snapshot.
 - Use **Files** to [inspect, download and remove private uploads](#manage-private-files-in-studio). **Functions** can record file metadata on upload or replacement and clean up expired app sessions and requests. Scheduled cleanup runs only while Studio is open.
 - **Request log** records up to 64 operations over five minutes. It shows the client ID, operation, status and duration. Request bodies, credentials and query strings stay out of the log.
+
+### Follow table changes
+
+The standalone development build serves continuous server-sent events when started with `vamp db studio --backend`. Register a client and open **API clients → Follow table changes**. Expand a table to copy its stream URL and see JavaScript and Ruby examples. Closed tables are omitted. Check the project OpenAPI document for the table’s `/stream/` path before opting in on older builds.
+
+For the example above, use `GET /api/v1/2/stream/weather` with the usual `X-Client-Id` and optional app session. Private tables require a session. Use a streaming fetch client that can set headers. Keep credentials out of URLs. The [development SDKs](../../docs/app-clients.md#follow-changes) accept `stream: true` on both `live` and `watch`.
+
+The server checks the app registration, origin, session and current table policy on each read. An initial `resync` requests a fresh snapshot. A subsequent `upsert` or `delete` carries a row ID and version. Save each event ID after processing, and reconnect with `Last-Event-ID`. Clear the view and stop on `revoked`. A transport error is distinct from revocation.
+
+Standalone Studio checks for changes about once a second, sends idle comments and ends each connection after five minutes. The SDKs reconnect. Four streams per registered client and eight across the listener leave room for other requests. At capacity, Studio returns HTTP 503 with `Retry-After`. The SDKs switch to batch reads. This is a loopback development service.
 
 ### Filter table rows by a column
 

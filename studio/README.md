@@ -2,19 +2,21 @@
 
 Hemocortex Studio is an open-source [MIT-licensed](../LICENSE) database GUI built with Blood and Vampiric Web. It runs on loopback. Use a trusted machine and disposable data.
 
+For launcher integrations, the development build supports `hc_studio --version --json` without a database. Check report version `v`, component, supported modes and the independent launch, wire, API and schema versions. Add `--require-launch 1` to a normal invocation to reject incompatible launch arguments before opening the database. Existing callers can omit the flag. Do not infer launch support from the engine version alone.
+
 | To work with | Start with | Default target |
 | --- | --- | --- |
-| An application's SQL tables, relationships, CSV and local developer API | `vamp db studio` | The example's development database or `tmp/development.hcx` |
+| An application's SQL tables, relationships, CSV and local developer API | `vamp db studio` | The example's development database or `storage/databases/development.hcx` for new projects |
 | A dedicated database with typed tables, [worksheets](backend/README.md#combine-edits-and-inserts), app users, policies, storage and a project API | [`vamp db studio --backend`](backend/README.md) | `tmp/backend.hcx` |
 | A local [MCP client](MCP.md) using raw database tools | `vamp db studio --mcp` | The development target over standard input and output |
 
-Install [Vamp CLI 0.0.18 for Linux x64](https://github.com/VampiricHQ/cli/releases/tag/v0.0.18) or [build from source](#build-from-source) for both browser modes. You can run the local tools without an account, a separate frontend server or a preinstalled database service.
+Install [Vamp CLI 0.0.19 for Linux x64](https://github.com/VampiricHQ/cli/releases/tag/v0.0.19) or [build from source](#build-from-source) for both browser modes. You can run the local tools without an account, a separate frontend server or a preinstalled database service.
 
 ## Choose a database
 
 | Command | Behavior |
 | --- | --- |
-| `vamp db studio` | Use the generated example's development target or create or reopen `tmp/development.hcx` in the project. |
+| `vamp db studio` | Use the generated example's development target or open `storage/databases/development.hcx`. Vamp keeps using an existing `tmp/development.hcx` if it is the only one. When both exist, choose with `--database`. |
 | `vamp db studio --database tmp/stories.hcx` | Take exclusive ownership of a closed file. Keep its sibling `.hcx.head` with it. |
 | `vamp db studio --database hc://127.0.0.1:4949` | Attach to a running [Hemocortex server](../server/README.md) that supports [`SHOW COLUMNS`](../spec/sql.md#inspecting-the-live-schema). Substitute its actual port. |
 | `vamp db studio --port 54321 --no-open` | Set the HTTP port and print the private link for manual opening. |
@@ -141,7 +143,7 @@ The standalone `hc_server` executable runs without the CLI, Studio or any HTTP l
 
 This optional build produces the raw editor's interface. Backend mode renders its pages inside the running server.
 
-From the Hemocortex root, with Vamp CLI 0.0.18 on PATH, run
+From the Hemocortex root, with Vamp CLI 0.0.19 on PATH, run
 
 ```sh
 cd studio

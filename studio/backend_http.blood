@@ -10,9 +10,9 @@ priv fn backend_public(pattern: str) -> bool {
 
 priv fn backend_open(session: BackendLaunch, req: http.Request, token: str, authorized: bool)
     -> http.Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { sql.Error } {
-    if hc_client.identity(session.port)?.pid != session.pid { fail .Connection }
-    provide { hc_client.Open(session.port) } {
-        studio.handle(req, session.host, token, session.project, authorized)
+    provide { hc_client.OpenVerified(session.port, session.pid) } {
+        if req.route_id == 10003 || req.route_id == 10005 { return studio.deploy_local(req, session.schema_key, session.project) }
+        studio.handle(req, session.host, token, session.project, authorized, .Continuous)
     }
 }
 
@@ -20,6 +20,9 @@ priv fn backend_request(session: BackendLaunch, req: http.Request) -> http.Respo
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, vamp_web.Sessions } {
     if req.header("Host") != .Some(session.host.clone()) { return http.Response.status(403) }
     if http.unmatched_response(req) is .Some(response) { return response }
+    if req.route_id == 10003 || req.route_id == 10005 {
+        return backend_open(session, req, "", false) ?? http.Response.status(503)
+    }
     let token = ""
     if !backend_public(req.pattern) {
         let origin = req.header("Origin")
@@ -30,6 +33,7 @@ priv fn backend_request(session: BackendLaunch, req: http.Request) -> http.Respo
         if backend_visit(session.cookie, req.header("Cookie") ?? "") is .Some(visit) {
             token = visit.form_token.clone()
         }
+        if req.route_id == 10002 || req.route_id == 10004 { return backend_schema_key(session, req, token) }
     }
     backend_open(session, req, token, !token.is_empty()) ?? http.Response.status(503)
 }
@@ -39,7 +43,11 @@ priv layer BackendBrowser(session: BackendLaunch): http.App
     fn routes(mut router: http.RouterBuilder) fails { http.RouteConflict } {
         router.add(.Get, "/auth", 10000, .{})?
         router.add(.Post, "/auth", 10001, .{ max_body: .Some(256) })?
-        studio.routes(mut router)?
+        router.add(.Get, "/local/schema", 10002, .{})?
+        router.add(.Post, "/local/schema", 10004, .{ max_body: .Some(256) })?
+        router.add(.Post, "/deploy/schema/{id}", 10003, .{ max_body: .Some(40_960) })?
+        router.add(.Get, "/deploy/schema/{id}", 10005, .{})?
+        studio.routes(mut router, .Continuous)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -52,14 +60,13 @@ priv layer BackendBrowser(session: BackendLaunch): http.App
     }
 }
 
-priv fn backend_prepare(port: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
-    provide { hc_client.Open(port) } { studio.prepare()? }
+priv fn backend_prepare(port: u16, pid: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    provide { hc_client.OpenVerified(port, pid) } { studio.prepare()? }
 }
 
 priv fn backend_tick(port: u16, pid: u32)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
-    if hc_client.identity(port)?.pid != pid { fail .Connection }
-    provide { hc_client.Open(port) } { studio.tick()? }
+    provide { hc_client.OpenVerified(port, pid) } { studio.tick()? }
 }
 
 // A separate scoped task keeps database cleanup off the HTTP reactor. Wait
@@ -69,6 +76,7 @@ priv fn backend_cleanup(handle: http.ServerHandle, port: u16, pid: u32)
     let warned = false
     while !handle.wait_timeout(1_000_000_000) && !handle.is_stopping() {
         if !handle.is_ready() { continue }
+        handle.wake()
         let failed = (try backend_tick(port, pid)) is .Err(_)
         if failed && !warned { std.sys.Stdio.eprintln("Hemocortex Studio could not check database cleanup. Retrying locally.") }
         warned = failed
@@ -79,8 +87,9 @@ priv fn serve_backend(config: Options, port: u16, signals: std.sys.SignalWatcher
     needs { std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock,
             std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
     let owner = hc_client.identity(port) ?? return report("Cannot reach the Hemocortex server on port $port.")
-    backend_prepare(port) ?? return report("Cannot prepare this database. Choose an empty database or an existing Hemocortex Studio database.")
+    backend_prepare(port, owner.pid) ?? return report("Cannot prepare this database. Choose an empty database or an existing Hemocortex Studio database.")
     let key = std.enc.hex_str(std.sys.Random.bytes(32) ?? return report("Cannot create Studio key."))
+    let schema_key = std.enc.hex_str(std.sys.Random.bytes(32) ?? return report("Cannot create schema key."))
     // Browsers send Origin: null on form POSTs under no-referrer. Keep
     // same-origin form submissions verifiable without forwarding a referrer
     // to another origin. The launch key is never part of the URL.
@@ -94,9 +103,9 @@ priv fn serve_backend(config: Options, port: u16, signals: std.sys.SignalWatcher
     let host = "127.0.0.1:${handle.port()}"
     let url = backend_url(host)
     let notice = "Hemocortex  hc://127.0.0.1:$port\nStudio      $url\nStudio key  $key\nKeep the key private. Press Ctrl+C to stop.\n"
-    let session = BackendLaunch { host, key, port, pid: owner.pid, project: config.project.clone(), cookie: "hc_studio_${handle.port()}" }
+    let session = BackendLaunch { host, key, schema_key, port, pid: owner.pid, project: config.project.clone(), cookie: "hc_studio_${handle.port()}" }
     provide { BackendTokens, BackendClock, vamp_web.Sessions.Memory(backend_policy()), BackendBrowser(session),
-              http.Exchange.FromApp, vamp_server.Guarded(profile),
+              http.Exchange.FromApp, LocalStreams(session, handle), vamp_server.Guarded(profile),
               http.Ticker.None, http.SseHub.None, http.PipeLane.None, http.WorkerLane.None,
               StudioReady(notice, url, config.launch) } {
         scope {

@@ -1,0 +1,54 @@
+namespace hc_studio
+
+priv fn product_schema_push(session: BackendLaunch, host: str, owner: str, proof: str, first: bool)
+    needs { http.App, std.r#test.Asserts } fails { sql.Error } {
+    let key = session.schema_key
+    let page = "/local/schema"
+    assert http.call(.Get, page, host).status == 403
+    assert http.call(.Post, page, owner, "token=wrong").status == 403
+    let screen = product_text(http.call(.Get, page, owner))
+    assert screen.contains("vamp db schema push") && !screen.contains(key)
+    let reveal = http.call(.Post, page, owner, proof)
+    assert reveal.status == 200 && reveal.headers.contains("no-store")
+    assert product_text(reveal).contains(key) && !product_text(reveal).contains(session.key)
+    let path = "/deploy/schema/2"
+    let base = "$host\r\nContent-Type: application/json"
+    let headers = "$base\r\nAuthorization: Bearer $key"
+    assert http.call(.Get, path, host).status == 403
+    assert http.call(.Get, "/deploy/schema/3", headers).status == 403
+    assert http.call(.Get, path, "$headers\r\nX-Schema-Approval: invalid").status == 422
+    let raw = r#"{"format":"hemocortex-schema","version":1,"tables":[{"name":"trails","kind":"text","columns":[{"name":"distance","kind":"number"}]}]}"#
+    product_post(path, "$base\r\nAuthorization: Bearer ${session.key}", raw, 403)
+    product_post("/deploy/schema/3", headers, raw, 403)
+    product_post("$path?project=3", headers, raw, 403)
+    for extra in ["Origin: http://${session.host}", "Cookie: id=test", "Authorization: Bearer $key"] {
+        product_post(path, "$headers\r\n$extra", raw, 403)
+        assert http.call(.Get, path, "$headers\r\n$extra").status == 403
+    }
+    product_post(path, "$headers\r\nContent-Type: application/json", raw, 422)
+    product_post(path, headers, "{}", 422)
+    let review = http.call(.Post, path, headers, raw)
+    assert review.status == 200 && !product_text(review).contains(key)
+    if first {
+        assert product_value(review, "state")? == "review"
+        let code = product_value(review, "approval")?
+        let apply = "$headers\r\nX-Schema-Approval: $code"
+        product_post(path, "$apply\r\nX-Schema-Approval: $code", raw, 422)
+        product_post(path, apply, "$raw ", 409)
+        let stale = product_value(http.call(.Post, path, headers, raw.replace("trails", "routes")), "approval")?
+        for expected in ["applied", "replayed"] {
+            assert product_value(http.call(.Post, path, apply, raw), "state")? == expected
+        }
+        product_post(path, "$headers\r\nX-Schema-Approval: $stale", raw.replace("trails", "routes"), 409)
+    } else {
+        product_post(path, "$base\r\nAuthorization: Bearer ${std.text.repeat("c", 64)}", raw, 403)
+    }
+    assert product_value(http.call(.Post, path, headers, raw), "state")? == "current"
+    assert product_value(http.call(.Post, path, headers, raw.replace("text", "boolean")), "state")? == "conflict"
+    assert product_text(http.call(.Get, "/backends/2/export/schema", owner)).contains("distance")
+    let download = http.call(.Get, path, headers)
+    assert download.status == 200 && download.header("X-Schema-Project") == .Some("2")
+    assert download.headers.contains("no-store") && !product_text(download).contains(key)
+    assert product_text(download) == product_text(http.call(.Get, "/backends/2/export/schema", owner))
+    assert !product_text(http.call(.Get, "/api/v1/2/openapi.json", host)).contains("trails")
+}
