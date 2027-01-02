@@ -71,26 +71,68 @@ priv fn h01_build(exe: str, target: str, slot: str) -> () needs { std.sys.Proces
     assert r.status == .Code(0)
 }
 
+priv fn h01_kind_name(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "NotFound",
+        .Denied => "Denied",
+        .Exists => "Exists",
+        .NotDir => "NotDir",
+        .IsDir => "IsDir",
+        .Invalid => "Invalid",
+        .Other { code } => "Other(${code})",
+        .NotEmpty => "NotEmpty",
+        .TimedOut => "TimedOut",
+        .BrokenPipe => "BrokenPipe",
+        .UnexpectedEof => "UnexpectedEof",
+        .WouldBlock => "WouldBlock",
+        .NotPermitted => "NotPermitted",
+    }
+}
+
+priv fn h01_child_diag(mut child: std.sys.IoChild) -> str {
+    let st_part = match (try child.try_wait()) {
+        .Ok(.Some(.Code(code))) => "exited_code_${code}",
+        .Ok(.Some(.Signal(sig))) => "killed_signal_${sig}",
+        .Ok(.Some(.Unknown)) => "exited_unknown",
+        .Ok(.None) => "still_running",
+        .Err(_) => "wait_unavailable",
+    }
+    let b = std.bytes.Bytes.new()
+    let _ = try child.read_stderr_within(mut b, 50_000_000)
+    let s = b.to_str() ?? "<non-utf8>"
+    let tail = if s.len() > 2048 { s[s.len() - 2048 .. s.len()].clone() } else { s }
+    "${st_part} stderr_tail=[${tail}]"
+}
+
+priv fn h01_bytes_tail(b: std.bytes.Bytes) -> str {
+    let s = b.to_str() ?? "<non-utf8>"
+    if s.len() > 2048 { s[s.len() - 2048 .. s.len()].clone() } else { s }
+}
+
 priv fn h01_read_line_within(mut child: std.sys.IoChild, needle: str, timeout_ns: u64) -> str
     needs { std.sys.Clock } fails { std.sys.IoError } {
     let data = std.bytes.Bytes.new()
     let deadline = std.sys.Clock.now() + timeout_ns
-    while std.sys.Clock.now() < deadline {
-        let now = std.sys.Clock.now()
-        if now >= deadline { break }
-        let n = child.read_stdout_within(mut data, deadline - now)?
-        if n == 0 { break }
-        if data.len() > 16_384 { fail std.sys.io(.Invalid, "oversized server notice") }
-        let text = data.to_str() ?? ""
-        if text.contains(needle) {
-            for line in text.split("\n") {
-                if line.trim().starts_with(needle) || (needle.starts_with("Studio") && line.trim().starts_with("Studio")) {
-                    return line.trim().clone()
+    try {
+        while std.sys.Clock.now() < deadline {
+            let now = std.sys.Clock.now()
+            if now >= deadline { break }
+            let n = child.read_stdout_within(mut data, deadline - now)?
+            if n == 0 { break }
+            if data.len() > 16_384 { fail std.sys.io(.Invalid, "oversized server notice") }
+            let text = data.to_str() ?? ""
+            if text.contains(needle) {
+                for line in text.split("\n") {
+                    if line.trim().starts_with(needle) || (needle.starts_with("Studio") && line.trim().starts_with("Studio")) {
+                        return line.trim().clone()
+                    }
                 }
             }
         }
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, "h01_read_line('${needle}') IoError kind=${h01_kind_name(kind)} path=${path} ${h01_child_diag(mut child)}"),
     }
-    fail std.sys.io(.Invalid, "expected server line not received")
+    fail std.sys.io(.Invalid, "expected server line '${needle}' not received (EOF or deadline): ${h01_child_diag(mut child)} stdout_tail=[${h01_bytes_tail(data)}]")
 }
 
 priv fn h01_spawn_hc(exe: str, path: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
@@ -123,27 +165,31 @@ priv fn h01_studio_link(mut child: std.sys.IoChild) -> H01StudioLink needs { std
     // StudioReady emits three lines in one notice; first line is Hemocortex hc://, second Studio URL.
     let buf = std.bytes.Bytes.new()
     let deadline = std.sys.Clock.now() + 20_000_000_000
-    while std.sys.Clock.now() < deadline {
-        let now = std.sys.Clock.now()
-        if now >= deadline { break }
-        let n = child.read_stdout_within(mut buf, deadline - now)?
-        if n == 0 { break }
-        if buf.len() > 16_384 { fail std.sys.io(.Invalid, "oversized Studio notice") }
-        let text = buf.to_str() ?? continue
-        if text.contains("\n") {
-            for line in text.split("\n") {
-                let trimmed = line.trim()
-                if trimmed.starts_with("Studio      http://127.0.0.1:") {
-                    let rest = trimmed.strip_prefix("Studio      http://127.0.0.1:") ?? ""
-                    let pair = rest.split_once("/#") ?? fail std.sys.io(.Invalid, "Studio URL shape")
-                    let port = std.num.parse_u16(pair.before) ?? 0
-                    assert port != 0 && pair.after.len() == 64
-                    return H01StudioLink { port: port, key: pair.after.clone() }
+    try {
+        while std.sys.Clock.now() < deadline {
+            let now = std.sys.Clock.now()
+            if now >= deadline { break }
+            let n = child.read_stdout_within(mut buf, deadline - now)?
+            if n == 0 { break }
+            if buf.len() > 16_384 { fail std.sys.io(.Invalid, "oversized Studio notice") }
+            let text = buf.to_str() ?? continue
+            if text.contains("\n") {
+                for line in text.split("\n") {
+                    let trimmed = line.trim()
+                    if trimmed.starts_with("Studio      http://127.0.0.1:") {
+                        let rest = trimmed.strip_prefix("Studio      http://127.0.0.1:") ?? ""
+                        let pair = rest.split_once("/#") ?? fail std.sys.io(.Invalid, "Studio URL shape")
+                        let port = std.num.parse_u16(pair.before) ?? 0
+                        assert port != 0 && pair.after.len() == 64
+                        return H01StudioLink { port: port, key: pair.after.clone() }
+                    }
                 }
             }
         }
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, "h01_studio_link IoError kind=${h01_kind_name(kind)} path=${path} ${h01_child_diag(mut child)}"),
     }
-    fail std.sys.io(.Invalid, "Studio link not received")
+    fail std.sys.io(.Invalid, "Studio link not received (EOF or deadline): ${h01_child_diag(mut child)}")
 }
 
 priv fn h01_stop_child(mut child: std.sys.IoChild) -> u8 needs { std.sys.Process } {
@@ -380,19 +426,66 @@ priv fn h01wd(method: str, url: str, body: str = "{}") -> std.json.Value
     value
 }
 
-priv fn h01wd_ready(mut child: std.sys.IoChild, marker: str) -> str
-    needs { std.sys.Clock } fails { std.sys.IoError } {
+// Returns (0, line) on startup marker, (1, detail) on early EOF exit (retryable external
+// driver bind failure), (2, detail) on timeout or read error (never retried).
+priv fn h01wd_read_line(mut child: std.sys.IoChild, marker: str, deadline: u64) -> (u64, str)
+    needs { std.sys.Clock } {
     let output = std.bytes.Bytes.new()
-    let deadline = std.sys.Clock.now() + 10_000_000_000
-    while output.len() < 4096 {
-        let now = std.sys.Clock.now()
-        if now >= deadline || child.read_stdout_within(mut output, deadline - now)? == 0 { break }
-        let text = output.to_str() ?? continue
-        let match_line = text.split_once(marker) ?? continue
-        let line = match_line.after.split_once("\n") ?? continue
-        return line.before.trim().clone()
+    try {
+        while output.len() < 4096 {
+            let now = std.sys.Clock.now()
+            if now >= deadline { break }
+            let n = child.read_stdout_within(mut output, deadline - now)?
+            if n == 0 { return (1u64, "EOF before startup line") }
+            let text = output.to_str() ?? continue
+            let match_line = text.split_once(marker) ?? continue
+            let line = match_line.after.split_once("\n") ?? continue
+            return (0u64, line.before.trim().clone())
+        }
+        (2u64, "startup budget exhausted without marker")
+    } catch {
+        std.sys.IoError { kind, path } => (2u64, "read_stdout IoError kind=${h01_kind_name(kind)} path=${path}"),
     }
-    fail std.sys.io(.Invalid, "Missing WebDriver startup line")
+}
+
+// Starts ChromeDriver within one shared startup budget. Only early process exit before the
+// startup line (e.g. ChromeDriver's dual-stack bind() EADDRINUSE race on --port=0) is retried;
+// timeouts and read errors fail immediately within the same deadline.
+priv fn h01wd_start_driver(path_bin: str, env_vec: [str], budget_ns: u64, max_attempts: u64)
+    -> (std.sys.IoChild, str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + budget_ns
+    let marker = "started successfully on port "
+    let mut_notes = ""
+    for attempt in 1u64..(max_attempts + 1u64) {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            fail std.sys.io(.TimedOut, "chromedriver startup budget exhausted after ${attempt - 1u64} attempts: ${mut_notes}")
+        }
+        let cmd = std.sys.command(path_bin)
+        cmd.args = ["--port=0"]
+        cmd.env = .Some(env_vec.to_vec())
+        cmd.timeout_ns = 0
+        let driver = std.sys.spawn_io(cmd, .{
+            stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+        })?
+        let (code, payload) = h01wd_read_line(mut driver, marker, deadline)
+        match code {
+            0u64 => return (driver, payload),
+            _ => {
+                let diag = h01_child_diag(mut driver)
+                driver.abort()
+                mut_notes = "${mut_notes}att${attempt}: ${payload} ${diag} | "
+                if code != 1u64 {
+                    fail std.sys.io(.TimedOut, "chromedriver startup failed without early-exit retry: ${payload} ${diag}")
+                }
+                if attempt >= max_attempts {
+                    fail std.sys.io(.Invalid, "chromedriver exited early on all ${attempt} attempts: ${mut_notes}")
+                }
+                std.sys.Clock.sleep(std.time.millis(25))
+            },
+        }
+    }
+    fail std.sys.io(.Invalid, "chromedriver startup attempts exhausted: ${mut_notes}")
 }
 
 priv fn h01wd_wait(session: str, selector: str, text: str) -> () needs { http.Client, std.sys.Clock } fails { http.ClientError, std.sys.IoError } {
@@ -422,90 +515,90 @@ test "H01 browser renders project environment and role on every Studio screen wh
         if std.sys.Env.var("HC_STUDIO_BROWSER") != .Some("1") {
             std.r#test.skip("Set HC_STUDIO_BROWSER=1 with chromium and chromedriver on PATH")
         }
-        let dir = std.r#test.TempDir.new()?
-        defer dir.close_quiet()
-        let server_exe = dir.join("hc_server")?
-        let studio_exe = dir.join("hc_studio")?
-        h01_build(server_exe, "hc_server_cli.main", "h01-browser-server")?
-        h01_build(studio_exe, "hc_studio.main", "h01-browser-studio")?
-
-        let path = dir.join("nightwire-browser.hcx")?
-        let server = h01_spawn_hc(server_exe, path)?
-        defer server.abort()
-        let db_port = h01_hc_port(mut server)?
-        h01_exec_all(db_port, [
-            "CREATE TABLE stories (id INTEGER PRIMARY KEY, title TEXT NOT NULL)",
-            "INSERT INTO stories(id, title) VALUES (7, 'A field guide to the bats above our rooftops')",
-        ])?
-
-        // Studio attaches to running hc:// server with explicit project and environment.
-        let studio = h01_spawn_studio(studio_exe, db_port, "NightwireBrowser", "local-preview")?
-        defer studio.abort()
-        let link = h01_studio_link(mut studio)?
-        let studio_url = "http://127.0.0.1:${link.port}/#${link.key}"
-
-        let browser = std.sys.which("chromium", .BinaryOnly) ?? fail std.sys.io(.Invalid, "Chromium missing")
-        let path_bin = std.sys.which("chromedriver", .BinaryOnly) ?? fail std.sys.io(.Invalid, "ChromeDriver missing")
-        let cmd = std.sys.command(path_bin)
-        cmd.args = ["--port=0"]
-        // Chromium's ProcessSingleton binds $TMPDIR/org.chromium.Chromium.XXXXXX/SingletonSocket;
-        // Linux sun_path is 108 bytes including NUL, and deep worker TempDir paths exceed it
-        // intermittently (observed 109-byte FATAL exits). Use a short private TMPDIR + profile.
-        let browser_tmp = std.r#test.TempDir.new_in("/var/tmp", "hcbr")?
-        defer browser_tmp.close_quiet()
-        let chrome_profile_arg = std.json.encode("--user-data-dir=${browser_tmp.join("profile")?}")
-        cmd.env = .Some(["HOME=${dir.path()}", "TMPDIR=${browser_tmp.path()}", "TMP=${browser_tmp.path()}", "TEMP=${browser_tmp.path()}", "PATH=/usr/local/bin:/usr/bin:/bin"])
-        let driver = std.sys.spawn_io(cmd, .{
-            stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
-        })?
-        defer driver.abort()
-        let line = h01wd_ready(mut driver, "started successfully on port ")?
-        let wd_port = std.num.parse_u16(line.strip_suffix(".") ?? line.clone()) ?? fail std.sys.io(.Invalid, "Driver port")
-        let url = "http://127.0.0.1:$wd_port/session"
-        let options = """
-            {"capabilities":{"alwaysMatch":{"browserName":"chrome","goog:chromeOptions":{
-              "binary":${std.json.encode(browser)},
-              "args":["--headless","--disable-background-networking","--disable-dev-shm-usage","--window-size=1440,960",${chrome_profile_arg}]
-            }}}}
-            """
         try {
-            let reply = h01wd("POST", url, options)?
-            let key = reply.get("sessionId") ?? fail std.sys.io(.Invalid, "WebDriver session")
-            let session = "$url/${key.as_str() ?? fail std.sys.io(.Invalid, "WebDriver session ID")}"
-            defer { let _: Option<std.json.Value> = try h01wd("DELETE", session) }
-            let _ = h01wd("POST", "$session/url", "{\"url\":${std.json.encode(studio_url)}}")?
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let server_exe = dir.join("hc_server")?
+            let studio_exe = dir.join("hc_studio")?
+            h01_build(server_exe, "hc_server_cli.main", "h01-browser-server")?
+            h01_build(studio_exe, "hc_studio.main", "h01-browser-studio")?
 
-            // Table editor screen: header badges and Nightwire story cell visible.
-            h01wd_wait(session, "#project", "NightwireBrowser")?
-            h01wd_wait(session, "#environment", "local-preview")?
-            h01wd_wait(session, "#role", "Owner")?
-            h01wd_click(session, "#tables button")?
-            h01wd_wait(session, "#grid tbody td", "A field guide to the bats above our rooftops")?
-            h01wd_wait(session, "#project", "NightwireBrowser")?
-            h01wd_wait(session, "#environment", "local-preview")?
-            h01wd_wait(session, "#role", "Owner")?
+            let path = dir.join("nightwire-browser.hcx")?
+            let server = h01_spawn_hc(server_exe, path)?
+            defer server.abort()
+            let db_port = h01_hc_port(mut server)?
+            h01_exec_all(db_port, [
+                "CREATE TABLE stories (id INTEGER PRIMARY KEY, title TEXT NOT NULL)",
+                "INSERT INTO stories(id, title) VALUES (7, 'A field guide to the bats above our rooftops')",
+            ])?
 
-            // SQL editor, Data API and Assets screens all keep showing project, environment, role.
-            h01wd_click(session, "#sql")?
-            h01wd_wait(session, "#environment", "local-preview")?
-            h01wd_wait(session, "#role", "Owner")?
-            h01wd_wait(session, "#project", "NightwireBrowser")?
-            h01wd_click(session, "#api")?
-            h01wd_wait(session, "#environment", "local-preview")?
-            h01wd_wait(session, "#role", "Owner")?
-            h01wd_click(session, "#assets")?
-            h01wd_wait(session, "#project", "NightwireBrowser")?
-            h01wd_wait(session, "#environment", "local-preview")?
-            h01wd_wait(session, "#role", "Owner")?
+            // Studio attaches to running hc:// server with explicit project and environment.
+            let studio = h01_spawn_studio(studio_exe, db_port, "NightwireBrowser", "local-preview")?
+            defer studio.abort()
+            let link = h01_studio_link(mut studio)?
+            let studio_url = "http://127.0.0.1:${link.port}/#${link.key}"
 
-            // Close Studio: attached database server must keep running and serving data.
-            assert h01_stop_child(mut studio) == 0u8
-            assert hc_client.identity(db_port)?.pid.to_u64() == server.pid().to_u64()
-            assert h01_count(db_port)? == 1
-            assert h01_stop_child(mut server) == 0u8
+            let browser = std.sys.which("chromium", .BinaryOnly) ?? fail std.sys.io(.Invalid, "Chromium missing")
+            let path_bin = std.sys.which("chromedriver", .BinaryOnly) ?? fail std.sys.io(.Invalid, "ChromeDriver missing")
+            // Chromium's ProcessSingleton binds $TMPDIR/org.chromium.Chromium.XXXXXX/SingletonSocket;
+            // Linux sun_path is 108 bytes including NUL, and deep worker TempDir paths exceed it
+            // intermittently (observed 109-byte FATAL exits). Use a short private TMPDIR + profile.
+            let browser_tmp = std.r#test.TempDir.new_in("/var/tmp", "hcbr")?
+            defer browser_tmp.close_quiet()
+            let chrome_profile_arg = std.json.encode("--user-data-dir=${browser_tmp.join("profile")?}")
+            let driver_env = ["HOME=${dir.path()}", "TMPDIR=${browser_tmp.path()}", "TMP=${browser_tmp.path()}", "TEMP=${browser_tmp.path()}", "PATH=/usr/local/bin:/usr/bin:/bin"]
+            let (driver, line) = h01wd_start_driver(path_bin, driver_env, 10_000_000_000, 16)?
+            defer driver.abort()
+            let wd_port = std.num.parse_u16(line.strip_suffix(".") ?? line.clone()) ?? fail std.sys.io(.Invalid, "Driver port")
+            let url = "http://127.0.0.1:$wd_port/session"
+            let options = """
+                {"capabilities":{"alwaysMatch":{"browserName":"chrome","goog:chromeOptions":{
+                  "binary":${std.json.encode(browser)},
+                  "args":["--headless","--disable-background-networking","--disable-dev-shm-usage","--window-size=1440,960",${chrome_profile_arg}]
+                }}}}
+                """
+            try {
+                let reply = h01wd("POST", url, options)?
+                let key = reply.get("sessionId") ?? fail std.sys.io(.Invalid, "WebDriver session")
+                let session = "$url/${key.as_str() ?? fail std.sys.io(.Invalid, "WebDriver session ID")}"
+                defer { let _: Option<std.json.Value> = try h01wd("DELETE", session) }
+                let _ = h01wd("POST", "$session/url", "{\"url\":${std.json.encode(studio_url)}}")?
+
+                // Table editor screen: header badges and Nightwire story cell visible.
+                h01wd_wait(session, "#project", "NightwireBrowser")?
+                h01wd_wait(session, "#environment", "local-preview")?
+                h01wd_wait(session, "#role", "Owner")?
+                h01wd_click(session, "#tables button")?
+                h01wd_wait(session, "#grid tbody td", "A field guide to the bats above our rooftops")?
+                h01wd_wait(session, "#project", "NightwireBrowser")?
+                h01wd_wait(session, "#environment", "local-preview")?
+                h01wd_wait(session, "#role", "Owner")?
+
+                // SQL editor, Data API and Assets screens all keep showing project, environment, role.
+                h01wd_click(session, "#sql")?
+                h01wd_wait(session, "#environment", "local-preview")?
+                h01wd_wait(session, "#role", "Owner")?
+                h01wd_wait(session, "#project", "NightwireBrowser")?
+                h01wd_click(session, "#api")?
+                h01wd_wait(session, "#environment", "local-preview")?
+                h01wd_wait(session, "#role", "Owner")?
+                h01wd_click(session, "#assets")?
+                h01wd_wait(session, "#project", "NightwireBrowser")?
+                h01wd_wait(session, "#environment", "local-preview")?
+                h01wd_wait(session, "#role", "Owner")?
+
+                // Close Studio: attached database server must keep running and serving data.
+                assert h01_stop_child(mut studio) == 0u8
+                assert hc_client.identity(db_port)?.pid.to_u64() == server.pid().to_u64()
+                assert h01_count(db_port)? == 1
+                assert h01_stop_child(mut server) == 0u8
+            } catch {
+                std.sys.IoError { kind, path } => std.r#test.fail_msg("H01 browser test failed kind=${h01_kind_name(kind)} at $path driver=[${h01_child_diag(mut driver)}]"),
+                _ => std.r#test.fail_msg("H01 browser WebDriver transport failed"),
+            }
         } catch {
-            std.sys.IoError { path, .. } => std.r#test.fail_msg("H01 browser test failed at $path"),
-            _ => std.r#test.fail_msg("H01 browser WebDriver transport failed"),
+            std.sys.IoError { kind, path } => std.r#test.fail_msg("H01 browser pre-driver/startup IoError kind=${h01_kind_name(kind)} detail=${path}"),
+            _ => ?,
         }
     }
 }
