@@ -1,0 +1,237 @@
+namespace hc_pgwire
+
+// N11 live socket COPY driver qualification: psql/libpq, Ruby pg (libpq 19) and psycopg (binary).
+
+priv fn pcdrv_cmd_ok(label: str, cmd: std.sys.Command) needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let o = std.sys.Process.run_status(cmd)?
+    if o.status != .Code(0) {
+        std.r#test.fail_msg("${label} failed status=${o.status}\nstdout=${o.stdout}\nstderr=${o.stderr}")
+    }
+}
+
+priv fn pcdrv_psql_stdin(port: u16, args: [str], stdin_text: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("psql")
+    let base = Vec.new<str>()
+    base.push("-X")
+    base.push("-w")
+    base.push("-v")
+    base.push("ON_ERROR_STOP=1")
+    base.push("-h")
+    base.push("127.0.0.1")
+    base.push("-p")
+    base.push("${port}")
+    base.push("-U")
+    base.push("alice")
+    base.push("-d")
+    base.push("appdb")
+    for a in args { base.push(a.clone()) }
+    cmd.args = base
+    cmd.timeout_ns = 60_000_000_000
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let w = try child.write_all(pg_bytes_of(stdin_text).view_of())
+    let _ = w
+    child.close()?
+}
+
+priv fn pcdrv_build(work: str, slot: str) -> str needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let out = "${work}/hc_pgwire"
+    let cmd = std.sys.command("blood")
+    cmd.args = ["build", "hc_pgwire_cli.main", "--release", "--frozen", "--slot", slot.clone(), "-o", out.clone()]
+    cmd.timeout_ns = 300_000_000_000
+    pcdrv_cmd_ok("build hc_pgwire", cmd)?
+    out
+}
+
+priv fn pcdrv_spawn(args: [str]) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(args[0])
+    let rest = Vec.new<str>()
+    for i in 1u64..args.len() { rest.push(args[i].clone()) }
+    cmd.args = rest
+    cmd.timeout_ns = 0
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+priv fn pcdrv_ready(mut child: std.sys.IoChild) -> u16 needs { std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 20_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let n = child.read_stdout_within(mut data, deadline - now)?
+        if n == 0 { std.r#test.fail_msg("hc_pgwire closed stdout before READY") }
+        if data.len() > 512 || data.byte(data.len() - 1u64) == 10 { break }
+    }
+    let line = data.to_str() ?? ""
+    let parts = std.text.split(line.trim(), " ")
+    if parts.len() != 4 || parts[0] != "READY" { std.r#test.fail_msg("bad READY line [${line}]") }
+    let ep = std.text.split(parts[1], ":")
+    if ep.len() != 2 { std.r#test.fail_msg("bad endpoint in [${line}]") }
+    std.num.parse_u16(ep[1]) ?? 0
+}
+
+priv fn pcdrv_stop(label: str, mut child: std.sys.IoChild) needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let _ = try std.sys.Process.kill(child.pid().to_u64(), std.os.SIGTERM)
+    let w = child.wait_within(15_000_000_000)?
+    if w != .Some(.Code(0)) {
+        std.r#test.fail_msg("${label} SIGTERM expected exit 0, got ${w}")
+    }
+}
+
+priv fn pcdrv_fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p1 = "fixtures/${name}"
+    if std.sys.Fs.exists(p1)? { return p1 }
+    "pgwire/fixtures/${name}"
+}
+
+priv fn pcdrv_run_psycopg(work: str, port: u16) -> str needs { std.sys.Process, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let finder = r#"import glob, os, sys
+home = os.path.expanduser("~")
+p1 = sorted(glob.glob(os.path.join(home, ".cache/uv/archive-v0/*/psycopg/__init__.py")))
+p2 = sorted(glob.glob(os.path.join(home, ".cache/uv/archive-v0/*/psycopg_binary/__init__.py")))
+p3 = sorted(glob.glob(os.path.join(home, ".cache/uv/archive-v0/*/typing_extensions.py")))
+bins = sorted(glob.glob(os.path.join(home, ".local/share/uv/python/cpython-3.12*/bin/python3.12")))
+if not (p1 and p2 and p3 and bins):
+    sys.exit(3)
+print(bins[-1])
+print(":".join([os.path.dirname(os.path.dirname(p1[-1])), os.path.dirname(os.path.dirname(p2[-1])), os.path.dirname(p3[-1])]))
+"#
+    let fp = "${work}/find_psy.py"
+    std.sys.Fs.write(fp, pg_bytes_of(finder).view_of().to_vec())?
+    let fcmd = std.sys.command("python3")
+    fcmd.args = [fp.clone()]
+    fcmd.timeout_ns = 30_000_000_000
+    let fout = std.sys.Process.run_status(fcmd)?
+    if fout.status != .Code(0) { return "" }
+    let lines = std.text.split(fout.stdout.trim(), "\n")
+    if lines.len() < 2 { return "" }
+    let run = std.sys.command(lines[0].trim().clone())
+    run.args = [pcdrv_fixture("psycopg_copy.py")?, "${port}"]
+    run.timeout_ns = 90_000_000_000
+    run.env = .Some(["PYTHONPATH=${lines[1].trim()}", "PATH=/usr/bin:/bin", "LC_ALL=C"])
+    let out = std.sys.Process.run_status(run)?
+    if out.status != .Code(0) || !out.stdout.contains("PSYCOPG_COPY_OK") {
+        std.r#test.fail_msg("psycopg COPY failed status=${out.status}\nstdout=${out.stdout}\nstderr=${out.stderr}")
+    }
+    "ok"
+}
+
+@timeout(ms: 400_000)
+test "pgwire N11 psql and Ruby pg live COPY journeys on journal and page stores" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let p1 = std.sys.command("psql")
+        p1.args = ["--version"]
+        p1.timeout_ns = 10_000_000_000
+        let pok = match try std.sys.Process.run_status(p1) { .Ok(o) => o.status == .Code(0), .Err(_) => false }
+        let rcmd = std.sys.command("ruby")
+        rcmd.args = ["-rpg", "-e", "exit(0)"]
+        rcmd.timeout_ns = 15_000_000_000
+        let rok = match try std.sys.Process.run_status(rcmd) { .Ok(o) => o.status == .Code(0), .Err(_) => false }
+        if !pok || !rok {
+            std.r#test.skip("psql or ruby pg gem not installed")
+            return
+        }
+
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let work = dir.join("work")?
+        std.sys.Fs.make_dir_all(work)?
+        let exe = pcdrv_build(work, "pgwire-n11-drv")?
+
+        // Journal store: psql COPY, \copy and Ruby pg COPY.
+        let dbj = "${work}/j.hcx"
+        let srvj = pcdrv_spawn([exe.clone(), dbj.clone(), "0"])?
+        defer srvj.abort()
+        let portj = pcdrv_ready(mut srvj)?
+        let r1 = pcdrv_psql_stdin(portj, ["-c", "CREATE TABLE ps_t (id INTEGER PRIMARY KEY, label TEXT, qty INTEGER)"], "")?
+        assert r1.status == .Code(0) && r1.stderr.is_empty()
+
+        let r2 = pcdrv_psql_stdin(portj, ["-c", "COPY ps_t FROM STDIN"], "1\talpha\t10\n2\tbeta\t20\n")?
+        assert r2.status == .Code(0) && r2.stderr.is_empty()
+        assert r2.stdout.contains("COPY 2")
+
+        let r3 = pcdrv_psql_stdin(portj, ["-c", "\\copy ps_t FROM STDIN WITH (FORMAT csv, HEADER true)"], "id,label,qty\n3,\"gamma, x\",30\n")?
+        assert r3.status == .Code(0) && r3.stderr.is_empty()
+
+        let r4 = pcdrv_psql_stdin(portj, ["-A", "-t", "-c", "\\copy ps_t TO STDOUT"], "")?
+        assert r4.status == .Code(0) && r4.stderr.is_empty()
+        assert r4.stdout == "1\talpha\t10\n2\tbeta\t20\n3\tgamma, x\t30\n"
+        let r5 = pcdrv_psql_stdin(portj, ["-c", "COPY ps_t (id, label) TO STDOUT WITH (FORMAT csv)"], "")?
+        assert r5.status == .Code(0) && r5.stderr.is_empty()
+        assert r5.stdout == "1,alpha\n2,beta\n3,\"gamma, x\"\n"
+
+        let rbcmd = std.sys.command("ruby")
+        rbcmd.args = ["-rpg", pcdrv_fixture("ruby_pg_copy.rb")?, "${portj}"]
+        rbcmd.timeout_ns = 90_000_000_000
+        pcdrv_cmd_ok("ruby pg COPY", rbcmd)?
+
+        pcdrv_stop("journal server", mut srvj)?
+
+        // Reopen journal in a fresh process to verify COPY-committed data survived restart durably.
+        let srvj2 = pcdrv_spawn([exe.clone(), dbj.clone(), "0"])?
+        defer srvj2.abort()
+        let portj2 = pcdrv_ready(mut srvj2)?
+        let r6 = pcdrv_psql_stdin(portj2, ["-A", "-t", "-c", "SELECT COUNT(*) FROM ps_t"], "")?
+        assert r6.status == .Code(0) && r6.stdout.trim() == "3"
+        pcdrv_stop("journal server reopen", mut srvj2)?
+
+        // Page-backed store: psql COPY + reopen with --pages and identity check.
+        let pages = "${work}/pages_n11"
+        let srvp = pcdrv_spawn([exe.clone(), "--create-pages", pages.clone(), "77", "0"])?
+        defer srvp.abort()
+        let portp = pcdrv_ready(mut srvp)?
+        let rp1 = pcdrv_psql_stdin(portp, ["-c", "CREATE TABLE pg_cp (id INTEGER PRIMARY KEY, body TEXT)"], "")?
+        assert rp1.status == .Code(0) && rp1.stderr.is_empty()
+        let rp2 = pcdrv_psql_stdin(portp, ["-c", "COPY pg_cp FROM STDIN"], "1\tp1\n2\tp2\n3\tp3\n")?
+        assert rp2.status == .Code(0) && rp2.stdout.contains("COPY 3")
+        let rp3 = pcdrv_psql_stdin(portp, ["-A", "-t", "-c", "\\copy pg_cp TO STDOUT"], "")?
+        assert rp3.status == .Code(0) && rp3.stdout == "1\tp1\n2\tp2\n3\tp3\n"
+        pcdrv_stop("page server", mut srvp)?
+
+        let srvp2 = pcdrv_spawn([exe.clone(), "--pages", pages.clone(), "77", "0"])?
+        defer srvp2.abort()
+        let portp2 = pcdrv_ready(mut srvp2)?
+        let rp4 = pcdrv_psql_stdin(portp2, ["-A", "-t", "-c", "SELECT body FROM pg_cp ORDER BY id"], "")?
+        assert rp4.status == .Code(0) && rp4.stdout == "p1\np2\np3\n"
+        pcdrv_stop("page server reopen", mut srvp2)?
+    }
+}
+
+@timeout(ms: 400_000)
+test "pgwire N11 psycopg live COPY journeys on journal and page stores" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let work = dir.join("work_psy")?
+        std.sys.Fs.make_dir_all(work)?
+        let exe = pcdrv_build(work, "pgwire-n11-psy")?
+
+        let db1 = "${work}/psy_j.hcx"
+        let s1 = pcdrv_spawn([exe.clone(), db1.clone(), "0"])?
+        defer s1.abort()
+        let p1 = pcdrv_ready(mut s1)?
+        let r1 = pcdrv_run_psycopg(work, p1)?
+        if r1.is_empty() {
+            pcdrv_stop("psycopg journal server", mut s1)?
+            std.r#test.skip("psycopg binary and Python 3.12 not present in local uv cache")
+            return
+        }
+        pcdrv_stop("psycopg journal server", mut s1)?
+
+        // Page store with psycopg COPY too.
+        let pages = "${work}/psy_pages"
+        let s2 = pcdrv_spawn([exe.clone(), "--create-pages", pages.clone(), "91", "0"])?
+        defer s2.abort()
+        let p2 = pcdrv_ready(mut s2)?
+        let r2 = pcdrv_run_psycopg(work, p2)?
+        assert r2 == "ok"
+        pcdrv_stop("psycopg page server", mut s2)?
+
+        // Reopen page store and verify COPY-persisted rows on page storage.
+        let s3 = pcdrv_spawn([exe.clone(), "--pages", pages.clone(), "91", "0"])?
+        defer s3.abort()
+        let p3 = pcdrv_ready(mut s3)?
+        let chk = pcdrv_psql_stdin(p3, ["-A", "-t", "-c", "SELECT COUNT(*) FROM py_copy"], "")?
+        assert chk.status == .Code(0) && chk.stdout.trim() == "6"
+        pcdrv_stop("psycopg page reopen", mut s3)?
+    }
+}

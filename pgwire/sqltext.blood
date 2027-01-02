@@ -306,7 +306,45 @@ pub enum PgControl {
     ShowGuc(str),
     DiscardAll,
     Deallocate(Option<str>),
+    Copy(PgCopySpec),
     Sql,
+}
+
+@derive(Copy, Eq)
+pub enum PgCopyFormat { Text, Csv }
+
+pub struct PgCopySpec {
+    pub is_from: bool,
+    pub is_query: bool,
+    pub table: str,
+    pub columns: Vec<str>,
+    pub has_col_list: bool,
+    pub query_sql: str,
+    pub format: PgCopyFormat,
+    pub delimiter: str,
+    pub null_str: str,
+    pub quote_byte: u8,
+    pub escape_byte: u8,
+    pub header: u8,
+}
+
+fn pg_clone_copy_spec(s: PgCopySpec) -> PgCopySpec {
+    let cols = Vec.new<str>()
+    for c in s.columns { cols.push(c.clone()) }
+    PgCopySpec {
+        is_from: s.is_from,
+        is_query: s.is_query,
+        table: s.table.clone(),
+        columns: cols,
+        has_col_list: s.has_col_list,
+        query_sql: s.query_sql.clone(),
+        format: s.format,
+        delimiter: s.delimiter.clone(),
+        null_str: s.null_str.clone(),
+        quote_byte: s.quote_byte,
+        escape_byte: s.escape_byte,
+        header: s.header,
+    }
 }
 
 priv fn pc_tx_mode_tail(mut c: PgCursor) -> (bool, bool) fails { PgError } {
@@ -368,14 +406,275 @@ priv fn pc_value_token(mut c: PgCursor) -> str fails { PgError } {
     t.text.clone()
 }
 
+priv fn pc_take_sym(mut c: PgCursor, sym: str) -> bool {
+    if !pc_at_end(c) && c.tokens[c.pos].kind == .Sym && c.tokens[c.pos].text == sym {
+        c.pos += 1
+        return true
+    }
+    false
+}
+
+priv fn pc_expect_sym(mut c: PgCursor, sym: str) fails { PgError } {
+    if !pc_take_sym(mut c, sym) {
+        let at = if pc_at_end(c) { (c.tokens.last() ?? fail pg_syntax(0)).at + 1 } else { c.tokens[c.pos].at }
+        fail pg_syntax(at)
+    }
+}
+
+priv fn pc_opt_assign_tail(mut c: PgCursor) {
+    if !pc_take_sym(mut c, "=") { let _ = pc_take_word(mut c, "to") }
+}
+
+priv fn pc_copy_bool_header(mut c: PgCursor) -> u8 fails { PgError } {
+    if pc_at_end(c) { return 1u8 }
+    let t = c.tokens[c.pos]
+    if t.kind != .Word && t.kind != .Num { return 1u8 }
+    let v = std.text.ascii_lower_str(t.text)
+    if v == "true" || v == "t" || v == "on" || v == "yes" || v == "1" {
+        c.pos += 1
+        return 1u8
+    }
+    if v == "false" || v == "f" || v == "off" || v == "no" || v == "0" {
+        c.pos += 1
+        return 0u8
+    }
+    if v == "match" {
+        c.pos += 1
+        return 2u8
+    }
+    if t.kind == .Word && (v == "delimiter" || v == "null" || v == "quote" || v == "escape" ||
+                           v == "format" || v == "header" || v == "csv") {
+        return 1u8
+    }
+    fail pg_error("22023", "invalid boolean value for COPY HEADER option")
+}
+
+priv fn pc_one_byte_option(v: str, what: str) fails { PgError } {
+    if v.len() != 1 || v.byte(0) == 0 {
+        fail pg_unsupported(what)
+    }
+}
+
+struct PgCopyOptAcc {
+    fmt: PgCopyFormat,
+    delim: str,
+    has_delim: bool,
+    nul: str,
+    has_nul: bool,
+    quote: u8,
+    has_quote: bool,
+    esc: u8,
+    has_esc: bool,
+    header: u8,
+}
+
+priv fn pc_copy_option(mut c: PgCursor, allow_legacy_csv: bool, in_parens: bool, mut acc: PgCopyOptAcc) fails { PgError } {
+    if pc_at_end(c) { fail pg_syntax(0) }
+    let t = c.tokens[c.pos]
+    if t.kind != .Word { fail pg_syntax(t.at) }
+    let name = t.text.clone()
+    c.pos += 1
+    match name {
+        "format" => {
+            if !in_parens { fail pg_syntax(t.at) }
+            pc_opt_assign_tail(mut c)
+            let v = std.text.ascii_lower_str(pc_value_token(mut c)?)
+            if v == "text" { acc.fmt = .Text }
+            else if v == "csv" { acc.fmt = .Csv }
+            else if v == "binary" { fail pg_unsupported("COPY binary format is not supported") }
+            else { fail pg_error("22023", "invalid COPY FORMAT option value") }
+        },
+        "binary" => fail pg_unsupported("COPY binary format is not supported"),
+        "csv" => {
+            if !allow_legacy_csv { fail pg_unsupported("use FORMAT csv inside COPY WITH (...) options") }
+            acc.fmt = .Csv
+        },
+        "header" => acc.header = pc_copy_bool_header(mut c)?,
+        "delimiter" => {
+            pc_opt_assign_tail(mut c)
+            acc.delim = pc_value_token(mut c)?
+            acc.has_delim = true
+        },
+        "null" => {
+            pc_opt_assign_tail(mut c)
+            acc.nul = pc_value_token(mut c)?
+            acc.has_nul = true
+        },
+        "quote" => {
+            let qv = pc_value_token(mut c)?
+            pc_one_byte_option(qv, "COPY QUOTE must be a single non-NUL byte")?
+            acc.quote = qv.byte(0)
+            acc.has_quote = true
+        },
+        "escape" => {
+            let ev = pc_value_token(mut c)?
+            pc_one_byte_option(ev, "COPY ESCAPE must be a single non-NUL byte")?
+            acc.esc = ev.byte(0)
+            acc.has_esc = true
+        },
+        "force_not_null" | "force_quote" | "encoding" | "freeze" | "log_verbosity" => {
+            fail pg_unsupported("this COPY option is outside the supported subset")
+        },
+        _ => {
+            fail pg_syntax(t.at)
+        },
+    }
+}
+
+priv fn pc_copy_spec(mut c: PgCursor, source: str) -> PgCopySpec fails { PgError } {
+    let is_from = false
+    let is_query = false
+    let table = ""
+    let query_sql = ""
+    let columns = Vec.new<str>()
+    let has_col_list = false
+
+    if pc_take_sym(mut c, "(") {
+        is_query = true
+        let open_at = if c.pos == 0 { 0u64 } else { c.tokens[c.pos - 1].at }
+        let start_pos = c.pos
+        let depth = 1i64
+        let close_at = 0u64
+        while c.pos < c.tokens.len() {
+            let tk = c.tokens[c.pos]
+            if tk.kind == .Sym {
+                if tk.text == "(" { depth += 1 }
+                else if tk.text == ")" {
+                    depth -= 1
+                    if depth == 0 {
+                        close_at = tk.at
+                        c.pos += 1
+                        break
+                    }
+                } else if tk.text == ";" && depth == 1 {
+                    fail pg_syntax(tk.at)
+                }
+            }
+            c.pos += 1
+        }
+        if depth != 0 { fail pg_syntax(if source.len() > 0 { source.len() } else { open_at }) }
+        if close_at <= open_at + 1 || close_at - 1 >= source.len() || open_at + 1 >= source.len() {
+            fail pg_syntax(open_at)
+        }
+        if start_pos >= c.pos { fail pg_syntax(open_at) }
+        query_sql = source[open_at + 1 .. close_at].clone()
+        if query_sql.trim().is_empty() { fail pg_syntax(open_at) }
+        pc_expect_word(mut c, "to")?
+        pc_expect_word(mut c, "stdout")?
+    } else {
+        table = pc_ident(mut c)?
+        if pc_take_sym(mut c, "(") {
+            has_col_list = true
+            if pc_take_sym(mut c, ")") {
+                fail pg_syntax(c.tokens[c.pos - 1].at)
+            } else {
+                columns.push(pc_ident(mut c)?)
+                while pc_take_sym(mut c, ",") {
+                    columns.push(pc_ident(mut c)?)
+                }
+                pc_expect_sym(mut c, ")")?
+            }
+        }
+        if pc_take_word(mut c, "from") {
+            is_from = true
+            if pc_take_word(mut c, "program") { fail pg_unsupported("COPY PROGRAM is not supported") }
+            if !pc_take_word(mut c, "stdin") {
+                fail pg_unsupported("COPY FROM only supports STDIN (never server files)")
+            }
+        } else if pc_take_word(mut c, "to") {
+            is_from = false
+            if pc_take_word(mut c, "program") { fail pg_unsupported("COPY PROGRAM is not supported") }
+            if !pc_take_word(mut c, "stdout") {
+                fail pg_unsupported("COPY TO only supports STDOUT (never server files)")
+            }
+        } else {
+            let at = if pc_at_end(c) { c.tokens[c.tokens.len() - 1].at } else { c.tokens[c.pos].at }
+            fail pg_syntax(at)
+        }
+        if pc_at_end(c) {
+            return PgCopySpec {
+                is_from: is_from, is_query: false, table: table, columns: columns,
+                has_col_list: has_col_list, query_sql: "", format: .Text,
+                delimiter: "\t", null_str: "\\N", quote_byte: 34, escape_byte: 34, header: 0,
+            }
+        }
+    }
+
+    let acc = PgCopyOptAcc {
+        fmt: .Text, delim: "", has_delim: false, nul: "", has_nul: false,
+        quote: 34, has_quote: false, esc: 34, has_esc: false, header: 0,
+    }
+
+    if pc_take_word(mut c, "with") {
+        if pc_take_sym(mut c, "(") {
+            if pc_take_sym(mut c, ")") { fail pg_syntax(c.tokens[c.pos - 1].at) }
+            loop {
+                pc_copy_option(mut c, false, true, mut acc)?
+                if pc_take_sym(mut c, ")") { break }
+                pc_expect_sym(mut c, ",")?
+            }
+        } else {
+            if pc_at_end(c) { fail pg_syntax(c.tokens[c.pos - 1].at) }
+            loop {
+                pc_copy_option(mut c, true, false, mut acc)?
+                if pc_at_end(c) { break }
+            }
+        }
+    } else if pc_take_sym(mut c, "(") {
+        if pc_take_sym(mut c, ")") { fail pg_syntax(c.tokens[c.pos - 1].at) }
+        loop {
+            pc_copy_option(mut c, false, true, mut acc)?
+            if pc_take_sym(mut c, ")") { break }
+            pc_expect_sym(mut c, ",")?
+        }
+        pc_expect_end(c)?
+    } else {
+        loop {
+            if pc_at_end(c) { break }
+            if pc_peek_word(c, "format") { fail pg_syntax(c.tokens[c.pos].at) }
+            pc_copy_option(mut c, true, false, mut acc)?
+        }
+    }
+
+    let rd = if acc.has_delim { acc.delim.clone() } else if acc.fmt == .Csv { "," } else { "\t" }
+    let rn = if acc.has_nul { acc.nul.clone() } else if acc.fmt == .Csv { "" } else { "\\N" }
+    let rq = if acc.has_quote { acc.quote } else { 34u8 }
+    let re = if acc.has_esc { acc.esc } else { rq }
+    pc_one_byte_option(rd, "COPY DELIMITER must be a single non-NUL byte")?
+    let db = rd.byte(0)
+    if db == 10 || db == 13 { fail pg_error("22023", "COPY DELIMITER cannot be a newline character") }
+    if acc.fmt == .Csv && db == rq { fail pg_error("22023", "COPY delimiter and quote must be different") }
+    if rn.contains(rd) { fail pg_error("22023", "COPY NULL string cannot contain the DELIMITER") }
+
+    PgCopySpec {
+        is_from: is_from,
+        is_query: is_query,
+        table: table,
+        columns: columns,
+        has_col_list: has_col_list,
+        query_sql: query_sql,
+        format: acc.fmt,
+        delimiter: rd,
+        null_str: rn,
+        quote_byte: rq,
+        escape_byte: re,
+        header: acc.header,
+    }
+}
+
+
 /// Parse transaction and session-control statements strictly, or return
 /// `.Sql` for ordinary data statements executed by Hemocortex.
-fn pg_parse_control(tokens: [PgTok]) -> PgControl fails { PgError } {
+fn pg_parse_control(tokens: [PgTok], source: str = "") -> PgControl fails { PgError } {
     if tokens.is_empty() { return .Sql }
     let first = tokens[0]
     if first.kind != .Word { return .Sql }
     let c = PgCursor { tokens: tokens }
     match first.text {
+        "copy" => {
+            c.pos = 1
+            return .Copy(pc_copy_spec(mut c, source)?)
+        },
         "begin" => {
             c.pos = 1
             return .Begin(pc_begin_options(mut c)?)

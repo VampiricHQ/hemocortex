@@ -70,6 +70,7 @@ fn pg_clone_control(c: PgControl) -> PgControl {
             .Some(s) => .Deallocate(.Some(s.clone())),
             .None => .Deallocate(.None),
         },
+        .Copy(sp) => .Copy(pg_clone_copy_spec(sp)),
         .Sql => .Sql,
     }
 }
@@ -95,6 +96,7 @@ priv fn pg_ctl_tag(c: PgControl) -> str {
         .TxCharacteristics { .. } => "SET",
         .ShowGuc(_) => "SHOW",
         .Deallocate(_) => "DEALLOCATE",
+        .Copy(_) => "COPY",
         .Sql => "",
     }
 }
@@ -132,6 +134,18 @@ pub linear struct PgSession {
     next_save_seq: u64 = 1,
     stmts: Vec<PgPrepared> = [],
     portals: Vec<PgPortal> = [],
+    copy_in: bool = false,
+    copy_simple: bool = false,
+    copy_spec: Option<PgCopySpec> = .None,
+    copy_col_names: Vec<str> = [],
+    copy_col_oids: Vec<u32> = [],
+    copy_col_nullable: Vec<bool> = [],
+    copy_insert_base: str = "",
+    copy_buf: Vec<u8> = [],
+    copy_portal_name: str = "",
+    simple_tail: Vec<str> = [],
+    simple_idx: u64 = 0,
+    simple_implicit: bool = false,
 }
 
 fn PgSession.open(user: str, database: str, application_name: str, pid: u32, secret: u32) -> PgSession {
@@ -593,7 +607,7 @@ priv fn pg_on_parse(mut s: PgSession, body: [u8]) -> std.bytes.Bytes fails { PgE
     } else {
         scan.tokens[scan.pieces[0].start_tok..scan.pieces[0].end_tok]
     }
-    let control = pg_parse_control(piece_tokens)?
+    let control = pg_parse_control(piece_tokens, msg.sql)?
     let is_sql = control is .Sql || (control is .ShowGuc)
     // PostgreSQL permits transaction-exit/recovery statements (ROLLBACK, COMMIT
     // which rolls back, ROLLBACK TO SAVEPOINT) via extended Parse in a failed tx.
@@ -1345,8 +1359,659 @@ priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs 
             let dtag = if target_is_all { "DEALLOCATE ALL" } else { "DEALLOCATE" }
             return PgControlResult { frames: frames, tag: dtag }
         },
+        .Copy(_) => fail pg_error("XX000", "COPY control dispatched through session COPY runner"),
         .Sql => fail pg_error("XX000", "internal control dispatch mismatch"),
     }
+}
+
+// PostgreSQL COPY bounds (explicit adapter limits; never weaken durability).
+const PG_MAX_COPY_BYTES: u64 = 33_554_432
+const PG_MAX_COPY_ROWS: u64 = 500_000
+const PG_MAX_COPY_COLS: u64 = 1024
+const PG_COPY_CHUNK_BYTES: u64 = 65_536
+
+priv fn pg_copy_slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn pg_copy_quote_ident_b(mut out: std.bytes.Bytes, name: str) {
+    out.push_byte(34)
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == 34 { out.push_byte(34) }
+        out.push_byte(b)
+    }
+    out.push_byte(34)
+}
+
+priv fn pg_copy_response(tag: u8, ncols: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0u8)
+    b.push_u16_be(ncols.to_u16())
+    for _ in 0u64..ncols { b.push_u16_be(0u16) }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(tag)
+    out.push_u32_be((b.len() + 4).to_u32())
+    out.push_bytes(b.view_of())
+    out
+}
+
+priv fn pg_copy_append_data_frame(mut out: std.bytes.Bytes, chunk: [u8]) {
+    out.push_byte('d')
+    out.push_u32_be((chunk.len() + 4).to_u32())
+    out.push_bytes(chunk)
+}
+
+priv fn pg_copy_text_escape(mut out: std.bytes.Bytes, raw: [u8], delim: u8) {
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == 92 { out.push_byte(92); out.push_byte(92) }
+        else if b == 8 { out.push_byte(92); out.push_byte(98) }
+        else if b == 12 { out.push_byte(92); out.push_byte(102) }
+        else if b == 10 { out.push_byte(92); out.push_byte(110) }
+        else if b == 13 { out.push_byte(92); out.push_byte(114) }
+        else if b == 9 { out.push_byte(92); out.push_byte(116) }
+        else if b == 11 { out.push_byte(92); out.push_byte(118) }
+        else if b == delim { out.push_byte(92); out.push_byte(b) }
+        else { out.push_byte(b) }
+    }
+}
+
+priv fn pg_copy_csv_needs_quote(raw: [u8], spec: PgCopySpec) -> bool {
+    let nr: [u8] = spec.null_str
+    if pg_copy_slice_eq(raw, nr) { return true }
+    let delim = spec.delimiter.byte(0)
+    let q = spec.quote_byte
+    let esc = spec.escape_byte
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == delim || b == q || b == 10 || b == 13 { return true }
+        if esc != q && b == esc { return true }
+    }
+    false
+}
+
+priv fn pg_copy_csv_field(mut out: std.bytes.Bytes, raw: [u8], spec: PgCopySpec) {
+    if !pg_copy_csv_needs_quote(raw, spec) {
+        out.push_bytes(raw)
+        return
+    }
+    let q = spec.quote_byte
+    let esc = spec.escape_byte
+    out.push_byte(q)
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == q {
+            if esc == q { out.push_byte(q); out.push_byte(q) }
+            else { out.push_byte(esc); out.push_byte(q) }
+        } else if esc != q && b == esc {
+            out.push_byte(esc)
+            out.push_byte(esc)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(q)
+}
+
+priv fn pg_copy_emit_field(mut out: std.bytes.Bytes, v: sql.Val, spec: PgCopySpec) fails { PgError } {
+    if v is .Null {
+        out.push_str(spec.null_str)
+        return
+    }
+    let tb = pg_val_text(v)?
+    if spec.format == .Csv { pg_copy_csv_field(mut out, tb.view_of(), spec) }
+    else { pg_copy_text_escape(mut out, tb.view_of(), spec.delimiter.byte(0)) }
+}
+
+priv fn pg_copy_table_catalog(mut s: PgSession, table: str)
+    -> (Vec<str>, Vec<u32>, Vec<bool>) needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let res = pg_run_sql(mut s, pg_scope(s), .Query, "SHOW COLUMNS", [])?
+    let names = Vec.new<str>()
+    let oids = Vec.new<u32>()
+    let nullable = Vec.new<bool>()
+    match res {
+        .Rows { rows } => {
+            for r in rows.items {
+                if r.vals.len() < 4 { continue }
+                let tn = match r.vals[0] { .Text(t) => t, _ => "" }
+                if tn != table { continue }
+                let cn = match r.vals[1] { .Text(c) => c, _ => "" }
+                let dt = match r.vals[2] { .Text(d) => d, _ => "text" }
+                let nb = match r.vals[3] { .Bool(b) => b, _ => true }
+                names.push(cn.clone())
+                oids.push(pg_col_type_oid(dt))
+                nullable.push(nb)
+            }
+        },
+        .Exec { .. } => fail pg_error("XX000", "SHOW COLUMNS returned non-row output"),
+    }
+    if names.is_empty() { fail pg_error("42P01", "COPY target relation does not exist") }
+    (names, oids, nullable)
+}
+
+priv fn pg_copy_resolve_table_cols(mut s: PgSession, table: str, columns: [str], has_list: bool)
+    -> (Vec<str>, Vec<u32>, Vec<bool>) needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let (tn, to, tnb) = pg_copy_table_catalog(mut s, table)?
+    let out_n = Vec.new<str>()
+    let out_o = Vec.new<u32>()
+    let out_nb = Vec.new<bool>()
+    if has_list {
+        if columns.len() == 0 { fail pg_syntax(0) }
+        if columns.len() > PG_MAX_COPY_COLS { fail pg_error("54000", "COPY column count exceeds limit") }
+        for i in 0u64..columns.len() {
+            for j in (i + 1)..columns.len() {
+                if columns[i] == columns[j] { fail pg_error("42701", "column specified more than once in COPY") }
+            }
+            let found = for k in 0u64..tn.len() {
+                if tn[k] == columns[i] { break k }
+            } else { tn.len() }
+            if found == tn.len() { fail pg_error("42703", "COPY target column does not exist") }
+            out_n.push(tn[found].clone())
+            out_o.push(to[found])
+            out_nb.push(tnb[found])
+        }
+    } else {
+        for k in 0u64..tn.len() {
+            out_n.push(tn[k].clone())
+            out_o.push(to[k])
+            out_nb.push(tnb[k])
+        }
+    }
+    (out_n, out_o, out_nb)
+}
+
+priv fn pg_copy_prepare_in(mut s: PgSession, spec: PgCopySpec)
+    -> () needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    pg_ensure_writable(s, true, .Exec)?
+    let (cn, co, cnb) = pg_copy_resolve_table_cols(mut s, spec.table, spec.columns.view_of(), spec.has_col_list)?
+    s.copy_col_names = cn
+    s.copy_col_oids = co
+    s.copy_col_nullable = cnb
+    let ib = std.bytes.Bytes.new()
+    ib.push_str("INSERT INTO ")
+    pg_copy_quote_ident_b(mut ib, spec.table)
+    ib.push_str(" (")
+    for i in 0u64..s.copy_col_names.len() {
+        if i > 0 { ib.push_byte(44) }
+        pg_copy_quote_ident_b(mut ib, s.copy_col_names[i])
+    }
+    ib.push_str(") VALUES ")
+    let ins_base = ib.to_str() ?? fail pg_error("XX000", "COPY insert prefix encoding failed")
+    s.copy_insert_base = ins_base
+}
+
+priv fn pg_copy_run_to(mut s: PgSession, spec: PgCopySpec)
+    -> (std.bytes.Bytes, str) needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    pg_ensure_writable(s, true, .Query)?
+    let col_names = Vec.new<str>()
+    let sql_text = ""
+    if spec.is_query {
+        let inner_toks = pg_lex_sql(spec.query_sql)?
+        let meta = pg_stmt_meta(inner_toks.view_of())?
+        if meta.class != .Query || inner_toks.is_empty() { fail pg_unsupported("COPY source must be a SELECT query") }
+        let first_w = inner_toks[0].text.clone()
+        if first_w != "select" && first_w != "with" { fail pg_unsupported("COPY source must be a SELECT query") }
+        if meta.param_count != 0 { fail pg_unsupported("COPY statements do not accept $$n parameters") }
+        sql_text = spec.query_sql.clone()
+    } else {
+        let (cn, _, _) = pg_copy_resolve_table_cols(mut s, spec.table, spec.columns.view_of(), spec.has_col_list)?
+        for c in cn { col_names.push(c.clone()) }
+        let sb = std.bytes.Bytes.new()
+        sb.push_str("SELECT ")
+        for i in 0u64..col_names.len() {
+            if i > 0 { sb.push_byte(44) }
+            pg_copy_quote_ident_b(mut sb, col_names[i])
+        }
+        sb.push_str(" FROM ")
+        pg_copy_quote_ident_b(mut sb, spec.table)
+        sql_text = sb.to_str() ?? fail pg_error("XX000", "COPY SELECT encoding failed")
+    }
+    let res = pg_run_sql(mut s, pg_scope(s), .Query, sql_text, [])?
+    let rows = pg_rows_from(res)?
+    if spec.is_query {
+        col_names = rows.columns.clone()
+    }
+    let ncols = col_names.len()
+    let total = rows.items.len()
+    let out = pg_copy_response('H', ncols)
+    let chunk = std.bytes.Bytes.new()
+    let is_csv = spec.format == .Csv
+    if spec.header != 0 {
+        for i in 0u64..ncols {
+            if i > 0 { chunk.push_str(spec.delimiter) }
+            pg_copy_emit_field(mut chunk, .Text(col_names[i].clone()), spec)?
+        }
+        chunk.push_byte(10)
+    }
+    for r in rows.items {
+        if r.vals.len() != ncols { fail pg_error("XX000", "COPY row width mismatch") }
+        for i in 0u64..ncols {
+            if i > 0 { chunk.push_str(spec.delimiter) }
+            pg_copy_emit_field(mut chunk, r.vals[i], spec)?
+        }
+        chunk.push_byte(10)
+        if chunk.len() >= PG_COPY_CHUNK_BYTES {
+            pg_copy_append_data_frame(mut out, chunk.view_of())
+            chunk = std.bytes.Bytes.new()
+        }
+    }
+    if chunk.len() > 0 { pg_copy_append_data_frame(mut out, chunk.view_of()) }
+    out.push_bytes(pg_empty_frame('c').view_of())
+    let tag = "COPY ${total}"
+    pg_append_command_complete(mut out, tag)?
+    let _ = is_csv
+    (out, tag)
+}
+
+priv struct PgCsvField {
+    bytes: Vec<u8>,
+    is_null: bool,
+}
+
+priv fn pg_copy_csv_record(data: [u8], mut pos: u64, spec: PgCopySpec) -> Vec<PgCsvField> fails { PgError } {
+    let fields = Vec.new<PgCsvField>()
+    let delim = spec.delimiter.byte(0)
+    let q = spec.quote_byte
+    let esc = spec.escape_byte
+    let nr: [u8] = spec.null_str
+    loop {
+        let fb = Vec.new<u8>()
+        let is_null = false
+        if pos < data.len() && data[pos] == q {
+            pos += 1
+            let closed = false
+            while pos < data.len() {
+                let b = data[pos]
+                if b == esc {
+                    if esc == q {
+                        if pos + 1 < data.len() && data[pos + 1] == q {
+                            fb.push(q)
+                            pos += 2
+                            continue
+                        }
+                    } else {
+                        if pos + 1 < data.len() && (data[pos + 1] == q || data[pos + 1] == esc) {
+                            fb.push(data[pos + 1])
+                            pos += 2
+                            continue
+                        }
+                        fb.push(b)
+                        pos += 1
+                        continue
+                    }
+                }
+                if b == q {
+                    pos += 1
+                    closed = true
+                    break
+                }
+                fb.push(b)
+                pos += 1
+            }
+            if !closed { fail pg_error("22P04", "unterminated CSV quoted field") }
+            if pos < data.len() && data[pos] != delim && data[pos] != 10 && data[pos] != 13 {
+                fail pg_error("22P04", "unexpected characters after closing CSV quote")
+            }
+            is_null = false
+        } else {
+            while pos < data.len() {
+                let b = data[pos]
+                if b == delim || b == 10 || b == 13 { break }
+                if b == q { fail pg_error("22P04", "unexpected quote character inside unquoted CSV field") }
+                fb.push(b)
+                pos += 1
+            }
+            is_null = pg_copy_slice_eq(fb.view_of(), nr)
+        }
+        fields.push(PgCsvField { bytes: fb, is_null: is_null })
+        if pos < data.len() && data[pos] == delim {
+            pos += 1
+        } else {
+            if pos < data.len() && data[pos] == 13 {
+                if pos + 1 < data.len() && data[pos + 1] == 10 { pos += 2 } else { pos += 1 }
+            } else if pos < data.len() && data[pos] == 10 {
+                pos += 1
+            }
+            break
+        }
+    }
+    fields
+}
+
+priv fn pg_copy_text_unescape(raw: [u8]) -> Vec<u8> fails { PgError } {
+    let out = Vec.new<u8>()
+    let j = 0u64
+    while j < raw.len() {
+        let c = raw[j]
+        if c != 92 {
+            out.push(c)
+            j += 1
+            continue
+        }
+        if j + 1 >= raw.len() { fail pg_error("22P04", "unterminated backslash escape in COPY text field") }
+        let n = raw[j + 1]
+        j += 2
+        if n == 98 { out.push(8u8) }
+        else if n == 102 { out.push(12u8) }
+        else if n == 110 { out.push(10u8) }
+        else if n == 114 { out.push(13u8) }
+        else if n == 116 { out.push(9u8) }
+        else if n == 118 { out.push(11u8) }
+        else if n == 120 {
+            let v = 0u8
+            let digits = 0u64
+            if j >= raw.len() { out.push(120u8); continue }
+            match std.enc.hex_nibble(raw[j]) {
+                .Some(d1) => {
+                    v = d1
+                    digits = 1u64
+                    j += 1
+                    if j < raw.len() {
+                        if j >= raw.len() { out.push(120u8); continue }
+            match std.enc.hex_nibble(raw[j]) {
+                            .Some(d2) => { v = (v << 4) | d2; j += 1 },
+                            .None => {},
+                        }
+                    }
+                },
+                .None => {},
+            }
+            if digits == 0 { out.push(120u8) }
+            else {
+                if v == 0 { fail pg_error("22021", "COPY field contains NUL byte") }
+                out.push(v)
+            }
+        } else if n >= 48u8 && n <= 55u8 {
+            let ov2 = n.to_u64() - 48u64
+            let oj = j
+            let cnt = 1u64
+            loop {
+                if cnt >= 3u64 { break }
+                if oj < raw.len() && raw[oj] >= 48u8 && raw[oj] <= 55u8 {
+                    ov2 = ov2 * 8u64 + (raw[oj].to_u64() - 48u64)
+                    oj += 1
+                    cnt += 1u64
+                } else { break }
+            }
+            out.push((ov2 % 256u64).to_u8())
+            j = oj
+        } else {
+            out.push(n)
+        }
+    }
+    out
+}
+
+priv fn pg_copy_run_insert_batch(mut s: PgSession, batch: [sql.Val], batch_rows: u64)
+    -> () needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    if batch_rows == 0 { return }
+    let ncols = s.copy_col_oids.len()
+    let sql_str = s.copy_insert_base.clone()
+    for r in 0u64..batch_rows {
+        if r > 0 { sql_str.push(", ") }
+        sql_str.push("(")
+        for c in 0u64..ncols {
+            if c > 0 { sql_str.push(", ") }
+            let pno = r * ncols + c + 1u64
+            sql_str.push("$$")
+            sql_str.push("${pno}")
+        }
+        sql_str.push(")")
+    }
+    let _ = pg_run_sql(mut s, pg_scope(s), .Exec, sql_str, batch)?
+}
+
+priv fn pg_copy_run_in_batches(mut s: PgSession, spec: PgCopySpec)
+    -> u64 needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    // Cancel received while streaming COPY data fails before applying rows.
+    if pg_seq_load(s.cancel) != s.cancel_applied {
+        fail pg_error("57014", "canceling statement due to user request")
+    }
+    let ncols = s.copy_col_oids.len()
+    if ncols == 0 { fail pg_error("XX000", "COPY has no target columns") }
+    let data = s.copy_buf.view_of()
+    let nr: [u8] = spec.null_str
+    let per = 1024u64 / ncols
+    let max_batch_rows = if per > 128u64 { 128u64 } else { per }
+    let batch = Vec.new<sql.Val>()
+    let batch_rows = 0u64
+    let total = 0u64
+    let row_idx = 0u64
+
+    if spec.format == .Csv {
+        let pos = 0u64
+        while pos < data.len() {
+            if row_idx >= PG_MAX_COPY_ROWS { fail pg_error("54000", "COPY row count exceeds adapter limit") }
+            let fields = pg_copy_csv_record(data, mut pos, spec)?
+            row_idx += 1u64
+            if row_idx == 1u64 && spec.header != 0 {
+                if spec.header == 1 { continue }
+                if fields.len() != ncols { fail pg_error("22P04", "COPY header column count mismatch") }
+                for i in 0u64..ncols {
+                    let want = pg_bytes_of(s.copy_col_names[i])
+                    if fields[i].is_null || !pg_copy_slice_eq(fields[i].bytes.view_of(), want.view_of()) {
+                        fail pg_error("22P04", "COPY header column name mismatch")
+                    }
+                }
+                continue
+            }
+            let row_vals = Vec.new<sql.Val>()
+            for i in 0u64..ncols {
+                if i >= fields.len() { fail pg_error("22P04", "missing data for column") }
+                if fields[i].is_null {
+                    if !s.copy_col_nullable[i] { fail pg_error("23502", "null value in column violates not-null constraint") }
+                    row_vals.push(.Null)
+                } else {
+                    row_vals.push(pg_decode_param(s.copy_col_oids[i], 0, .Some(fields[i].bytes.clone()))?)
+                }
+            }
+            if fields.len() > ncols { fail pg_error("22P04", "extra data after last expected column") }
+            for i in 0u64..row_vals.len() { batch.push(row_vals[i].clone()) }
+            batch_rows += 1u64
+            if batch_rows >= max_batch_rows {
+                pg_copy_run_insert_batch(mut s, batch.view_of(), batch_rows)?
+                total += batch_rows
+                batch.truncate(0)
+                batch_rows = 0u64
+            }
+        }
+    } else {
+        let pos = 0u64
+        let nl_style = 0u8
+        let line_no = 0u64
+        while pos < data.len() {
+            if row_idx >= PG_MAX_COPY_ROWS { fail pg_error("54000", "COPY row count exceeds adapter limit") }
+            let line_start = pos
+            let term_len = 0u64
+            let style = 0u8
+            while pos < data.len() {
+                let b = data[pos]
+                if b == 10 {
+                    style = 1u8
+                    term_len = 1u64
+                    break
+                } else if b == 13 {
+                    if pos + 1 < data.len() && data[pos + 1] == 10 {
+                        style = 2u8
+                        term_len = 2u64
+                        break
+                    }
+                    fail pg_error("22P04", "literal carriage return in COPY text data")
+                }
+                pos += 1
+            }
+            let line_end = pos
+            pos += term_len
+            if style != 0 {
+                if nl_style == 0 { nl_style = style }
+                else if nl_style != style { fail pg_error("22P04", "COPY text data mixes LF and CRLF line endings") }
+            }
+            line_no += 1u64
+            // End-of-copy marker `\.` alone on its line stops COPY input (PostgreSQL 18 behavior).
+            if line_end - line_start >= 2u64 && data[line_start] == 92u8 && data[line_start + 1] == 46u8 {
+                if line_end - line_start == 2u64 { break }
+                fail pg_error("22P04", "end-of-copy marker is not alone on its line")
+            }
+            let delim = spec.delimiter.byte(0)
+            let ranges = Vec.new<(u64, u64)>()
+            let st = line_start
+            let k = line_start
+            while k < line_end {
+                let cb = data[k]
+                if cb == 92u8 {
+                    if k + 1u64 < line_end { k += 2u64 } else { k += 1u64 }
+                } else if cb == delim {
+                    ranges.push((st, k))
+                    st = k + 1u64
+                    k += 1u64
+                } else {
+                    k += 1u64
+                }
+            }
+            ranges.push((st, line_end))
+            if line_no == 1u64 && spec.header != 0 {
+                if spec.header == 1 { continue }
+                if ranges.len() != ncols { fail pg_error("22P04", "COPY header column count mismatch") }
+                for i in 0u64..ncols {
+                    let ub = pg_copy_text_unescape(data[ranges[i].0..ranges[i].1])?
+                    let want = pg_bytes_of(s.copy_col_names[i])
+                    if !pg_copy_slice_eq(ub.view_of(), want.view_of()) { fail pg_error("22P04", "COPY header column name mismatch") }
+                }
+                continue
+            }
+            row_idx += 1u64
+            let row_vals = Vec.new<sql.Val>()
+            for i in 0u64..ncols {
+                if i >= ranges.len() { fail pg_error("22P04", "missing data for column") }
+                let raw = data[ranges[i].0..ranges[i].1]
+                if pg_copy_slice_eq(raw, nr) {
+                    if !s.copy_col_nullable[i] { fail pg_error("23502", "null value in column violates not-null constraint") }
+                    row_vals.push(.Null)
+                } else {
+                    let ub = pg_copy_text_unescape(raw)?
+                    row_vals.push(pg_decode_param(s.copy_col_oids[i], 0, .Some(ub))?)
+                }
+            }
+            if ranges.len() > ncols { fail pg_error("22P04", "extra data after last expected column") }
+            for i in 0u64..row_vals.len() { batch.push(row_vals[i].clone()) }
+            batch_rows += 1u64
+            if batch_rows >= max_batch_rows {
+                pg_copy_run_insert_batch(mut s, batch.view_of(), batch_rows)?
+                total += batch_rows
+                batch.truncate(0)
+                batch_rows = 0u64
+            }
+        }
+    }
+    if batch_rows > 0 {
+        pg_copy_run_insert_batch(mut s, batch.view_of(), batch_rows)?
+        total += batch_rows
+    }
+    total
+}
+
+priv fn pg_copy_clear_state(mut s: PgSession) {
+    s.copy_in = false
+    s.copy_simple = false
+    s.copy_spec = .None
+    s.copy_buf = Vec.new<u8>()
+    s.copy_portal_name = ""
+    s.copy_insert_base = ""
+}
+
+priv fn pg_copy_fail_simple(mut s: PgSession, e: PgError, move initial_out: std.bytes.Bytes, is_simple: bool) -> PgSessionOut needs { sql.Db } fails { PgError } {
+    pg_copy_clear_state(mut s)
+    let out = initial_out
+    if is_simple {
+        s.simple_tail.truncate(0)
+        s.simple_idx = 0
+        let code = pg_simple_fail_code(mut s, e, mut out)
+        if code == 2u8 { return PgSessionOut { bytes: out, close: true } }
+        if s.implicit_tx && !s.explicit_tx {
+            let committed = try pg_settle_implicit(mut s)
+            match committed {
+                .Ok(b) => out.push_bytes(b.view_of()),
+                .Err(se) => {
+                    pg_append_error(mut out, se)?
+                    if se.close { return PgSessionOut { bytes: out, close: true } }
+                },
+            }
+        }
+        pg_append_ready(mut out, pg_tx_byte(s))
+        return PgSessionOut { bytes: out, close: false }
+    }
+    pg_extended_error(mut s, e)?
+}
+
+priv fn pg_copy_finish_done(mut s: PgSession) -> PgSessionOut needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    if s.copy_spec is .None {
+        pg_copy_clear_state(mut s)
+        return PgSessionOut { bytes: std.bytes.Bytes.new() }
+    }
+    let spec = pg_clone_copy_spec(match s.copy_spec { .Some(sp) => sp, .None => fail pg_error("XX000", "missing COPY spec") })
+    let is_simple = s.copy_simple
+    let portal_name = s.copy_portal_name.clone()
+    let r = try pg_copy_run_in_batches(mut s, spec)
+    match r {
+        .Ok(n) => {
+            pg_copy_clear_state(mut s)
+            let tag = "COPY ${n}"
+            let out = std.bytes.Bytes.new()
+            pg_append_command_complete(mut out, tag)?
+            if is_simple {
+                return pg_continue_simple_script(mut s, move out)?
+            }
+            if !portal_name.is_empty() {
+                if pg_find_portal(s, portal_name) is .Some(pi) { s.portals[pi].tag = tag.clone() }
+            }
+            PgSessionOut { bytes: out }
+        },
+        .Err(e) => { let eb = std.bytes.Bytes.new(); pg_copy_fail_simple(mut s, e, move eb, is_simple)? }
+    }
+}
+
+priv fn pg_copy_data_append(mut s: PgSession, body: [u8]) -> PgSessionOut needs { sql.Db } fails { PgError } {
+    if s.copy_buf.len() + body.len() > PG_MAX_COPY_BYTES {
+        let is_simple = s.copy_simple
+        let eb = std.bytes.Bytes.new()
+        return pg_copy_fail_simple(mut s, pg_error("54000", "COPY input exceeds adapter byte limit"), move eb, is_simple)?
+    }
+    for b in body { s.copy_buf.push(b) }
+    PgSessionOut { bytes: std.bytes.Bytes.new() }
+}
+
+priv fn pg_copy_client_fail(mut s: PgSession, body: [u8]) -> PgSessionOut needs { sql.Db } fails { PgError } {
+    // Validate trailing NUL like protocol cstring, never echo client-supplied failure text.
+    let _ = pg_decode_cstr_only(body, "CopyFail")?
+    let is_simple = s.copy_simple
+    let eb = std.bytes.Bytes.new()
+    return pg_copy_fail_simple(mut s, pg_error("57014", "COPY from stdin failed"), move eb, is_simple)?
+}
+
+priv fn pg_execute_copy_portal(mut s: PgSession, pi: u64, spec: PgCopySpec, portal_name: str)
+    -> std.bytes.Bytes needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    if s.portals[pi].done {
+        return pg_command_complete(if s.portals[pi].tag.is_empty() { "COPY" } else { s.portals[pi].tag })?
+    }
+    if spec.is_from {
+        pg_copy_prepare_in(mut s, spec)?
+        pg_ensure_implicit(mut s)?
+        s.copy_in = true
+        s.copy_simple = false
+        s.copy_spec = .Some(pg_clone_copy_spec(spec))
+        s.copy_buf = Vec.new<u8>()
+        s.copy_portal_name = portal_name.clone()
+        s.portals[pi].done = true
+        s.portals[pi].tag = "COPY"
+        return pg_copy_response('G', s.copy_col_names.len())
+    }
+    let (bytes, tag) = pg_copy_run_to(mut s, spec)?
+    s.portals[pi].done = true
+    s.portals[pi].tag = tag
+    bytes
 }
 
 priv fn pg_simple_statement_inner(mut s: PgSession, tokens: [PgTok], text: str, implicit_block: bool) -> std.bytes.Bytes
@@ -1397,6 +2062,42 @@ priv fn pg_simple_statement_inner(mut s: PgSession, tokens: [PgTok], text: str, 
     out
 }
 
+priv fn pg_simple_fail_code(mut s: PgSession, e: PgError, mut out: std.bytes.Bytes)
+    -> u8 needs { sql.Db } {
+    let rb_failed = false
+    let gb_bytes = std.bytes.Bytes.new()
+    if s.implicit_tx && !s.explicit_tx {
+        if s.session.active() is .Some(id) {
+            match try s.session.rollback(id) {
+                .Ok(_) => {},
+                .Err(_) => { rb_failed = true },
+            }
+        }
+        match try pg_rollback_gucs(mut s) {
+            .Ok(b) => { gb_bytes.push_bytes(b.view_of()) },
+            .Err(_) => { rb_failed = true },
+        }
+        s.implicit_tx = false
+        s.implicit_failed = false
+    } else if s.explicit_tx && e.code != "40003" {
+        if !s.failed {
+            s.failed = true
+            match try pg_rollback_gucs(mut s) {
+                .Ok(b) => { gb_bytes.push_bytes(b.view_of()) },
+                .Err(_) => { rb_failed = true },
+            }
+        } else {
+            s.failed = true
+        }
+    }
+    match try pg_append_error(mut out, e) {
+        .Ok(_) => {},
+        .Err(_) => return 2u8,
+    }
+    out.push_bytes(gb_bytes.view_of())
+    if e.close || rb_failed { 2u8 } else { 0u8 }
+}
+
 priv fn pg_simple_statement(mut s: PgSession, tokens: [PgTok], text: str, implicit_block: bool, mut out: std.bytes.Bytes)
     -> u8 needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
     let r = try pg_simple_statement_inner(mut s, tokens, text, implicit_block)
@@ -1405,41 +2106,118 @@ priv fn pg_simple_statement(mut s: PgSession, tokens: [PgTok], text: str, implic
             out.push_bytes(bytes.view_of())
             1u8
         },
-        .Err(e) => {
-            let rb_failed = false
-            let gb_bytes = std.bytes.Bytes.new()
-            if s.implicit_tx && !s.explicit_tx {
-                if s.session.active() is .Some(id) {
-                    match try s.session.rollback(id) {
-                        .Ok(_) => {},
-                        .Err(_) => { rb_failed = true },
-                    }
-                }
-                match try pg_rollback_gucs(mut s) {
-                    .Ok(b) => { gb_bytes.push_bytes(b.view_of()) },
-                    .Err(_) => { rb_failed = true },
-                }
-                s.implicit_tx = false
-                s.implicit_failed = false
-            } else if s.explicit_tx && e.code != "40003" {
-                if !s.failed {
-                    s.failed = true
-                    match try pg_rollback_gucs(mut s) {
-                        .Ok(b) => { gb_bytes.push_bytes(b.view_of()) },
-                        .Err(_) => { rb_failed = true },
-                    }
-                } else {
-                    s.failed = true
-                }
-            }
-            match try pg_append_error(mut out, e) {
-                .Ok(_) => {},
-                .Err(_) => return 2u8,
-            }
-            out.push_bytes(gb_bytes.view_of())
-            if e.close || rb_failed { 2u8 } else { 0u8 }
-        },
+        .Err(e) => pg_simple_fail_code(mut s, e, mut out),
     }
+}
+
+priv fn pg_continue_simple_script(mut s: PgSession, move initial_out: std.bytes.Bytes)
+    -> PgSessionOut needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let out = initial_out
+    while s.simple_idx < s.simple_tail.len() {
+        let piece_text = s.simple_tail[s.simple_idx].clone()
+        s.simple_idx += 1u64
+        let tokens = pg_lex_sql(piece_text)?
+        let toks = tokens.view_of()
+        let control = match try pg_parse_control(toks, piece_text) {
+            .Ok(c) => c,
+            .Err(pe) => {
+                let code = pg_simple_fail_code(mut s, pe, mut out)
+                if code == 2u8 {
+                    s.simple_tail.truncate(0)
+                    s.simple_idx = 0u64
+                    return PgSessionOut { bytes: out, close: true }
+                }
+                break
+            },
+        }
+        match control {
+            .Copy(sp) => {
+                if pg_count_param_values(toks) > 0 {
+                    let pe = pg_error("42P18", "simple Query cannot bind parameters; use extended Parse and Bind")
+                    let code = pg_simple_fail_code(mut s, pe, mut out)
+                    if code == 2u8 {
+                        s.simple_tail.truncate(0)
+                        s.simple_idx = 0u64
+                        return PgSessionOut { bytes: out, close: true }
+                    }
+                    break
+                }
+                if sp.is_from {
+                    let prep = try pg_copy_prepare_in(mut s, sp)
+                    match prep {
+                        .Err(pe) => {
+                            let code = pg_simple_fail_code(mut s, pe, mut out)
+                            if code == 2u8 {
+                                s.simple_tail.truncate(0)
+                                s.simple_idx = 0u64
+                                return PgSessionOut { bytes: out, close: true }
+                            }
+                            break
+                        },
+                        .Ok(_) => {
+                            let ens = try pg_ensure_implicit(mut s)
+                            match ens {
+                                .Err(pe) => {
+                                    let code = pg_simple_fail_code(mut s, pe, mut out)
+                                    if code == 2u8 {
+                                        s.simple_tail.truncate(0)
+                                        s.simple_idx = 0u64
+                                        return PgSessionOut { bytes: out, close: true }
+                                    }
+                                    break
+                                },
+                                .Ok(_) => {
+                                    s.copy_in = true
+                                    s.copy_simple = true
+                                    s.copy_spec = .Some(sp)
+                                    s.copy_buf = Vec.new<u8>()
+                                    s.copy_portal_name = ""
+                                    out.push_bytes(pg_copy_response('G', s.copy_col_names.len()).view_of())
+                                    return PgSessionOut { bytes: out }
+                                },
+                            }
+                        },
+                    }
+                }
+                let r2 = try pg_copy_run_to(mut s, sp)
+                match r2 {
+                    .Ok(pair) => { out.push_bytes(pair.0.view_of()) },
+                    .Err(pe) => {
+                        let code = pg_simple_fail_code(mut s, pe, mut out)
+                        if code == 2u8 {
+                            s.simple_tail.truncate(0)
+                            s.simple_idx = 0u64
+                            return PgSessionOut { bytes: out, close: true }
+                        }
+                        break
+                    },
+                }
+            },
+            _ => {
+                let code = pg_simple_statement(mut s, toks, piece_text, s.simple_implicit, mut out)
+                if code == 2u8 {
+                    s.simple_tail.truncate(0)
+                    s.simple_idx = 0u64
+                    return PgSessionOut { bytes: out, close: true }
+                }
+                if code == 0u8 { break }
+            },
+        }
+    }
+    s.simple_tail.truncate(0)
+    s.simple_idx = 0u64
+    if s.implicit_tx && !s.explicit_tx {
+        let committed = try pg_settle_implicit(mut s)
+        match committed {
+            .Ok(b) => { out.push_bytes(b.view_of()) },
+            .Err(e) => {
+                pg_append_error(mut out, e)?
+                if e.close { return PgSessionOut { bytes: out, close: true } }
+            },
+        }
+    }
+    pg_append_ready(mut out, pg_tx_byte(s))
+    PgSessionOut { bytes: out }
 }
 
 fn pg_simple_query(mut s: PgSession, body: [u8]) -> PgSessionOut needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
@@ -1465,24 +2243,13 @@ fn pg_simple_query(mut s: PgSession, body: [u8]) -> PgSessionOut needs { sql.Db,
         return PgSessionOut { bytes: out }
     }
     let implicit_block = parsed.pieces.len() > 1
+    s.simple_tail = Vec.new<str>()
     for piece in parsed.pieces {
-        let toks: [PgTok] = parsed.tokens[piece.start_tok..piece.end_tok]
-        let code = pg_simple_statement(mut s, toks, piece.text, implicit_block, mut out)
-        if code == 2u8 { return PgSessionOut { bytes: out, close: true } }
-        if code == 0u8 { break }
+        s.simple_tail.push(piece.text.clone())
     }
-    if s.implicit_tx && !s.explicit_tx {
-        let committed = try pg_settle_implicit(mut s)
-        match committed {
-            .Ok(b) => { out.push_bytes(b.view_of()) },
-            .Err(e) => {
-                pg_append_error(mut out, e)?
-                if e.close { return PgSessionOut { bytes: out, close: true } }
-            },
-        }
-    }
-    pg_append_ready(mut out, pg_tx_byte(s))
-    PgSessionOut { bytes: out }
+    s.simple_idx = 0u64
+    s.simple_implicit = implicit_block
+    pg_continue_simple_script(mut s, move out)?
 }
 
 priv fn pg_on_execute(mut s: PgSession, body: [u8]) -> std.bytes.Bytes
@@ -1494,6 +2261,14 @@ priv fn pg_on_execute(mut s: PgSession, body: [u8]) -> std.bytes.Bytes
     }
     if s.portals[pi].stmt_sql.is_empty() && s.portals[pi].is_sql {
         return pg_empty_frame('I') // EmptyQueryResponse
+    }
+    let portal_copy: Option<PgCopySpec> = match s.portals[pi].control {
+        .Copy(sp) => .Some(pg_clone_copy_spec(sp)),
+        _ => .None,
+    }
+    match portal_copy {
+        .Some(sp) => return pg_execute_copy_portal(mut s, pi, sp, msg.portal)?,
+        .None => {},
     }
     if !s.portals[pi].is_sql {
         if s.portals[pi].done {
@@ -1662,6 +2437,29 @@ pub fn PgSession.handle(mut s: PgSession, tag: u8, body: [u8]) -> PgSessionOut
         }
         if tag == 'H' { return PgSessionOut { bytes: std.bytes.Bytes.new() } }
         // Ignore extended and simple messages until Sync, as PostgreSQL does.
+        return PgSessionOut { bytes: std.bytes.Bytes.new() }
+    }
+    if s.copy_in {
+        if tag == 'd' { return pg_copy_data_append(mut s, body)? }
+        if tag == 'c' {
+            if body.len() != 0 {
+                s.copy_in = false
+                return PgSessionOut { bytes: pg_error_frame(pg_protocol("invalid CopyDone message format"))?, close: true }
+            }
+            return pg_copy_finish_done(mut s)?
+        }
+        if tag == 'f' { return pg_copy_client_fail(mut s, body)? }
+        if tag == 'H' || tag == 'S' {
+            // PostgreSQL ignores Flush and Sync while COPY FROM STDIN is in progress.
+            return PgSessionOut { bytes: std.bytes.Bytes.new() }
+        }
+        // PostgreSQL aborts the connection (FATAL 08P01) on non-copy messages during COPY IN.
+        s.copy_in = false
+        let fpe = pg_protocol("unexpected message type during COPY FROM STDIN")
+        return PgSessionOut { bytes: pg_error_frame(fpe)?, close: true }
+    }
+    if tag == 'd' || tag == 'c' || tag == 'f' {
+        // PostgreSQL 18 ignores CopyData, CopyDone and CopyFail when no COPY FROM is active.
         return PgSessionOut { bytes: std.bytes.Bytes.new() }
     }
     if tag == 'Q' {
