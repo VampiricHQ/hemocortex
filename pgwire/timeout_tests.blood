@@ -1,0 +1,259 @@
+namespace hc_pgwire
+
+// N13 statement_timeout GUC, transactional GUC stack, startup GUC keys and options contract.
+
+priv fn pgct_tags(b: std.bytes.Bytes) -> Vec<u8> { pgt_tag_seq(pgt_parse_backend(b)) }
+
+priv fn n13t_q(mut s: PgSession, sql: str) -> Vec<PgtMsg> needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    pgt_s_call(mut s, 'Q', pgt_body_vec(pgt_query(sql), 5))
+}
+
+priv fn n13t_show(mut s: PgSession, guc: str) -> str needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    let m = n13t_q(mut s, "SHOW ${guc}")
+    let r = pgt_rows_strings(m)
+    assert r.len() == 1u64
+    match r[0][0] { .Some(v) => v.clone(), .None => "" }
+}
+
+priv fn n13t_first_err_msg(msgs: [PgtMsg]) -> str {
+    for m in msgs { if m.tag == 'E' { return m.text.clone() } }
+    ""
+}
+
+fn n13t_session_contract(mut s: PgSession) needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    assert pgt_error_count(n13t_q(mut s, "CREATE TABLE probe_w (id INTEGER PRIMARY KEY)")) == 0
+
+    // SET emits no ParameterStatus (GUC_REPORT off in PG 18).
+    let r0 = n13t_q(mut s, "SET statement_timeout = 500")
+    assert pgt_error_count(r0) == 0 && pgt_cc_tags(r0) == ["SET"]
+    assert pgt_tag_seq(r0) == ['C', 'Z']
+    assert n13t_show(mut s, "statement_timeout") == "500ms"
+
+    let cases: Vec<(str, str)> = [
+        ("SET statement_timeout = 0", "0"),
+        ("SET statement_timeout = 1000", "1s"),
+        ("SET statement_timeout = 1500", "1500ms"),
+        ("SET statement_timeout = 60000", "1min"),
+        ("SET statement_timeout = 90000", "90s"),
+        ("SET statement_timeout = '1s'", "1s"),
+        ("SET statement_timeout = '2min'", "2min"),
+        ("SET statement_timeout = '0.5s'", "500ms"),
+        ("SET statement_timeout = '250ms'", "250ms"),
+        ("SET statement_timeout = 15", "15ms"),
+    ]
+    for c in cases {
+        assert pgt_error_count(n13t_q(mut s, c.0)) == 0
+        assert n13t_show(mut s, "statement_timeout") == c.1
+    }
+
+    // Invalid values 22023 leave current value (15ms) unchanged.
+    for bad in ["SET statement_timeout = -1", "SET statement_timeout = 2147483648", "SET statement_timeout = 'abc'", "SET statement_timeout = '2min 30s'"] {
+        assert pgt_first_error_code(n13t_q(mut s, bad)) == "22023"
+        assert n13t_show(mut s, "statement_timeout") == "15ms"
+    }
+
+    // Transactional plain SET rollback/commit and SET LOCAL order permutations.
+    assert pgt_error_count(n13t_q(mut s, "BEGIN")) == 0
+    assert pgt_error_count(n13t_q(mut s, "SET statement_timeout = 250")) == 0
+    assert n13t_show(mut s, "statement_timeout") == "250ms"
+    assert pgt_cc_tags(n13t_q(mut s, "ROLLBACK")) == ["ROLLBACK"]
+    assert n13t_show(mut s, "statement_timeout") == "15ms"
+
+    assert pgt_error_count(n13t_q(mut s, "BEGIN")) == 0
+    assert pgt_error_count(n13t_q(mut s, "SET statement_timeout = 300")) == 0
+    assert pgt_cc_tags(n13t_q(mut s, "COMMIT")) == ["COMMIT"]
+    assert n13t_show(mut s, "statement_timeout") == "300ms"
+
+    assert pgt_error_count(n13t_q(mut s, "BEGIN")) == 0
+    assert pgt_error_count(n13t_q(mut s, "SET statement_timeout = 400")) == 0
+    assert pgt_error_count(n13t_q(mut s, "SET LOCAL statement_timeout = 500")) == 0
+    assert n13t_show(mut s, "statement_timeout") == "500ms"
+    assert pgt_cc_tags(n13t_q(mut s, "COMMIT")) == ["COMMIT"]
+    assert n13t_show(mut s, "statement_timeout") == "400ms"
+
+    assert pgt_error_count(n13t_q(mut s, "BEGIN")) == 0
+    assert pgt_error_count(n13t_q(mut s, "SET LOCAL statement_timeout = 600")) == 0
+    assert pgt_error_count(n13t_q(mut s, "SET statement_timeout = 700")) == 0
+    assert pgt_cc_tags(n13t_q(mut s, "COMMIT")) == ["COMMIT"]
+    assert n13t_show(mut s, "statement_timeout") == "700ms"
+
+    // Savepoint GUC snapshots restore statement_timeout on ROLLBACK TO.
+    assert pgt_error_count(n13t_q(mut s, "BEGIN")) == 0
+    assert pgt_error_count(n13t_q(mut s, "SET statement_timeout = 110")) == 0
+    assert pgt_error_count(n13t_q(mut s, "SAVEPOINT s1")) == 0
+    assert pgt_error_count(n13t_q(mut s, "SET statement_timeout = 220")) == 0
+    assert n13t_show(mut s, "statement_timeout") == "220ms"
+    assert pgt_error_count(n13t_q(mut s, "ROLLBACK TO SAVEPOINT s1")) == 0
+    assert n13t_show(mut s, "statement_timeout") == "110ms"
+    assert pgt_cc_tags(n13t_q(mut s, "COMMIT")) == ["COMMIT"]
+    assert n13t_show(mut s, "statement_timeout") == "110ms"
+
+    // Deterministic failed-tx error-time GUC reversion and 25P02 on SHOW/SET.
+    assert pgt_error_count(n13t_q(mut s, "CREATE TABLE st_n13_dup (id INTEGER PRIMARY KEY)")) == 0
+    assert pgt_error_count(n13t_q(mut s, "INSERT INTO st_n13_dup VALUES (1)")) == 0
+    assert pgt_error_count(n13t_q(mut s, "SET statement_timeout = 0")) == 0
+    assert pgt_error_count(n13t_q(mut s, "BEGIN")) == 0
+    assert pgt_error_count(n13t_q(mut s, "SET statement_timeout = 777")) == 0
+    assert pgt_first_error_code(n13t_q(mut s, "INSERT INTO st_n13_dup VALUES (1)")) == "23505"
+    assert pgt_first_error_code(n13t_q(mut s, "SHOW statement_timeout")) == "25P02"
+    assert pgt_first_error_code(n13t_q(mut s, "SET statement_timeout = 50")) == "25P02"
+    assert pgt_cc_tags(n13t_q(mut s, "ROLLBACK")) == ["ROLLBACK"]
+    assert n13t_show(mut s, "statement_timeout") == "0"
+
+    // RESET / RESET ALL / DISCARD ALL reset statement_timeout to 0.
+    assert pgt_error_count(n13t_q(mut s, "SET statement_timeout = 600")) == 0
+    assert pgt_cc_tags(n13t_q(mut s, "RESET statement_timeout")) == ["RESET"]
+    assert n13t_show(mut s, "statement_timeout") == "0"
+    assert pgt_error_count(n13t_q(mut s, "SET statement_timeout = 600")) == 0
+    assert pgt_cc_tags(n13t_q(mut s, "RESET ALL")) == ["RESET"]
+    assert n13t_show(mut s, "statement_timeout") == "0"
+    assert pgt_error_count(n13t_q(mut s, "SET statement_timeout = 600")) == 0
+    assert pgt_cc_tags(n13t_q(mut s, "DISCARD ALL")) == ["DISCARD ALL"]
+    assert n13t_show(mut s, "statement_timeout") == "0"
+
+    // SET LOCAL outside explicit block: 25P01 warning no-op, value unchanged.
+    let sl_out = n13t_q(mut s, "SET LOCAL statement_timeout = 55")
+    assert pgt_cc_tags(sl_out) == ["SET"] && n13t_show(mut s, "statement_timeout") == "0"
+    let notice_ok = false
+    for m in sl_out { if m.tag == 'N' && m.code == "25P01" { notice_ok = true } }
+    assert notice_ok
+
+    // Live read timeout enforcement on slow 1600-row cross join (runs on default and native engines).
+    assert pgt_error_count(n13t_q(mut s, "CREATE TABLE st_n13_big (id BIGINT PRIMARY KEY, v TEXT)")) == 0
+    for i in 1u64..601 {
+        assert pgt_error_count(n13t_q(mut s, "INSERT INTO st_n13_big VALUES (${i}, 'abcdefghij')")) == 0
+    }
+    assert pgt_rows_strings(n13t_q(mut s, "SELECT COUNT(*) FROM st_n13_big")) == [[.Some("600")]]
+
+    // Outside explicit tx: statement_timeout=60ms cancels slow query with exact PG message and leaves session idle/usable.
+    assert pgt_error_count(n13t_q(mut s, "SET statement_timeout = 20")) == 0
+    let t1 = n13t_q(mut s, "SELECT COUNT(*) FROM st_n13_big a JOIN st_n13_big b ON length(a.v) > 1000000")
+    assert pgt_first_error_code(t1) == "57014"
+    assert n13t_first_err_msg(t1) == "canceling statement due to statement timeout"
+    assert pgt_z_seq(t1) == ['I'] && pgt_error_count(t1) == 1u64
+    assert n13t_show(mut s, "statement_timeout") == "20ms"
+    assert pgt_rows_strings(n13t_q(mut s, "SELECT 1")) == [[.Some("1")]]
+
+    // Inside explicit tx: statement_timeout aborts tx ('E'), 25P02 follows, ROLLBACK restores pre-tx GUC 0.
+    assert pgt_error_count(n13t_q(mut s, "SET statement_timeout = 0")) == 0
+    assert pgt_error_count(n13t_q(mut s, "BEGIN")) == 0
+    assert pgt_error_count(n13t_q(mut s, "SET statement_timeout = 20")) == 0
+    let t2 = n13t_q(mut s, "SELECT COUNT(*) FROM st_n13_big a JOIN st_n13_big b ON length(a.v) > 1000000")
+    assert pgt_first_error_code(t2) == "57014" && pgt_z_seq(t2) == ['E']
+    assert n13t_first_err_msg(t2) == "canceling statement due to statement timeout"
+    assert pgt_first_error_code(n13t_q(mut s, "SELECT 1")) == "25P02"
+    assert pgt_cc_tags(n13t_q(mut s, "ROLLBACK")) == ["ROLLBACK"]
+    assert n13t_show(mut s, "statement_timeout") == "0"
+
+    // Writes are never interrupted by statement_timeout (durability / atomic commit policy).
+    assert pgt_error_count(n13t_q(mut s, "SET statement_timeout = 50")) == 0
+    assert pgt_cc_tags(n13t_q(mut s, "INSERT INTO st_n13_big VALUES (5000, 'write_ok')")) == ["INSERT 0 1"]
+    assert pgt_rows_strings(n13t_q(mut s, "SELECT v FROM st_n13_big WHERE id = 5000")) == [[.Some("write_ok")]]
+    assert pgt_error_count(n13t_q(mut s, "SET statement_timeout = 0")) == 0
+
+    // Extended SET inside implicit pipeline tx rolls back with failed pipeline at Sync.
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("n13_set_p", "SET statement_timeout = 450", [])))) == ['1']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_bt_body("n13_set_bp", "n13_set_p", []))) == ['2']
+    assert pgt_cc_tags(pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("n13_set_bp", 0)))) == ["SET"]
+    // Extended duplicate insert error in same pipeline:
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("n13_dup_p", "INSERT INTO st_n13_dup VALUES (1)", [])))) == ['1']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_bt_body("n13_dup_bp", "n13_dup_p", []))) == ['2']
+    assert pgt_first_error_code(pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("n13_dup_bp", 0)))) == "23505"
+    assert pgt_z_seq(pgt_s_sync(mut s)) == ['I']
+    assert n13t_show(mut s, "statement_timeout") == "0"
+}
+
+priv fn n13t_ps_val(bytes: std.bytes.Bytes, key: str) -> str {
+    for m in pgt_parse_backend(bytes) {
+        if m.tag == 'S' && m.text == key { return m.val.clone() }
+    }
+    ""
+}
+
+fn n13t_startup_contract(mut base: PgSession) needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    assert pgt_error_count(n13t_q(mut base, "CREATE TABLE ro_chk (id INTEGER PRIMARY KEY)")) == 0
+
+    let pairs2: [(str, str)] = [("user", "alice"), ("options", "-c statement_timeout=1234 -c idle_in_transaction_session_timeout=250 --application_name=opt_app -c default_transaction_read_only=on")]
+    let body2 = pgt_body_slice(pgt_startup_keys(pairs2), 4)
+    let st2 = pg_decode_startup(body2)?
+    let s2 = PgSession.open(st2.user, st2.database, st2.application_name, 9702, 9703)
+    defer PgSession.dispose(move s2)
+    let a2 = try s2.apply_startup_gucs(st2)
+    assert a2 is .Ok(_)
+    let sb2 = s2.startup()?
+    assert n13t_ps_val(sb2, "default_transaction_read_only") == "on"
+    assert n13t_ps_val(sb2, "application_name") == "opt_app"
+    assert n13t_show(mut s2, "statement_timeout") == "1234ms"
+    assert n13t_show(mut s2, "idle_in_transaction_session_timeout") == "250ms"
+    assert n13t_show(mut s2, "application_name") == "opt_app"
+    assert n13t_show(mut s2, "default_transaction_read_only") == "on"
+    assert pgt_cc_tags(n13t_q(mut s2, "BEGIN")) == ["BEGIN"]
+    assert pgt_first_error_code(n13t_q(mut s2, "INSERT INTO ro_chk VALUES (5)")) == "25006"
+    assert pgt_cc_tags(n13t_q(mut s2, "ROLLBACK")) == ["ROLLBACK"]
+
+    // Packet order: options applied first then later direct startup key overrides earlier value.
+    let pairs3: [(str, str)] = [("user", "alice"), ("options", "-c statement_timeout=100"), ("statement_timeout", "250")]
+    let st3 = pg_decode_startup(pgt_body_slice(pgt_startup_keys(pairs3), 4))?
+    let s3 = PgSession.open(st3.user, st3.database, st3.application_name, 9704, 9705)
+    defer PgSession.dispose(move s3)
+    assert (try s3.apply_startup_gucs(st3)) is .Ok(_)
+    assert n13t_show(mut s3, "statement_timeout") == "250ms"
+
+    // -c statement_timeout 500 fails FATAL 42601 and missing `=` etc. match PG SQLSTATEs.
+    let bad_cases: Vec<([(str, str)], str)> = [
+        ([("user", "alice"), ("statement_timeout", "-5")], "22023"),
+        ([("user", "alice"), ("default_transaction_read_only", "maybe")], "22023"),
+        ([("user", "alice"), ("options", "-c unknown_guc_xyz=1")], "42704"),
+        ([("user", "alice"), ("options", "-c statement_timeout 500")], "42601"),
+        ([("user", "alice"), ("options", "--statement_timeout 500")], "42601"),
+        ([("user", "alice"), ("options", "junk")], "42601"),
+        ([("user", "alice"), ("options", "-c lock_timeout=100")], "0A000"),
+        ([("user", "alice"), ("options", "-c search_path=public")], "0A000"),
+        ([("user", "alice"), ("options", "-c statement_timeout='1s'")], "22023"),
+        ([("user", "alice"), ("options", "-c statement_timeout=")], "22023"),
+    ]
+    for bc in bad_cases {
+        let pairs = bc.0.clone()
+        let sb = pgt_body_slice(pgt_startup_keys(pairs), 4)
+        match try pg_decode_startup(sb) {
+            .Err(e) => {
+                assert e.code == bc.1 && e.severity == "FATAL" && e.close
+            },
+            .Ok(st) => {
+                let s = PgSession.open(st.user, st.database, st.application_name, 9750, 9751)
+                defer PgSession.dispose(move s)
+                match try s.apply_startup_gucs(st) {
+                    .Err(e) => {
+                        assert e.code == bc.1
+                        assert e.severity == "FATAL" && e.close
+                    },
+                    .Ok(_) => { assert false },
+                }
+            },
+        }
+    }
+}
+
+@timeout(ms: 180_000)
+test "pgwire N13 statement_timeout session and startup GUC contract on both stores" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let jp = dir.join("n13j.hcx")?
+        provide { hemocortex.Open(jp) } {
+            let s = PgSession.open("alice", "appdb", "n13", 9710, 921)
+            defer PgSession.dispose(move s)
+            n13t_session_contract(mut s)
+            n13t_startup_contract(mut s)?
+        }
+        let pp = dir.join("n13pages")?
+        provide { hemocortex.Paged(pp, 77, true) } {
+            let s = PgSession.open("alice", "appdb", "n13", 9711, 922)
+            defer PgSession.dispose(move s)
+            n13t_session_contract(mut s)
+            n13t_startup_contract(mut s)?
+        }
+    }
+}
+
+

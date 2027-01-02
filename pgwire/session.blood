@@ -10,6 +10,7 @@ struct PgGucState {
     application_name: str,
     default_read_only: bool,
     idle_timeout_ms: u64,
+    stmt_timeout_ms: u64,
 }
 
 struct PgSavepoint {
@@ -24,6 +25,7 @@ struct PgSavepoint {
 const PG_LOCAL_APP: u8 = 1u8
 const PG_LOCAL_RO: u8 = 2u8
 const PG_LOCAL_TO: u8 = 4u8
+const PG_LOCAL_STMT: u8 = 8u8
 
 struct PgPrepared {
     name: str,
@@ -127,8 +129,9 @@ pub linear struct PgSession {
     tx_read_only: bool = false,
     default_read_only: bool = false,
     tx_idle_timeout_ms: u64 = 0,
-    guc_tx_base: PgGucState = PgGucState { application_name: "", default_read_only: false, idle_timeout_ms: 0 },
-    guc_tx_commit: PgGucState = PgGucState { application_name: "", default_read_only: false, idle_timeout_ms: 0 },
+    stmt_timeout_ms: u64 = 0,
+    guc_tx_base: PgGucState = PgGucState { application_name: "", default_read_only: false, idle_timeout_ms: 0, stmt_timeout_ms: 0 },
+    guc_tx_commit: PgGucState = PgGucState { application_name: "", default_read_only: false, idle_timeout_ms: 0, stmt_timeout_ms: 0 },
     guc_local_mask: u8 = 0,
     skip_until_sync: bool = false,
     cancel_applied: u64 = 0,
@@ -258,7 +261,7 @@ priv fn pg_flag_store(flag: view std.sync.Shared<std.sync.Atomic<bool>>, value: 
 priv fn pg_atomic_store(a: std.sync.Atomic<bool>, value: bool) { a.store(value, .SeqCst) }
 
 priv fn pg_cancel_watcher(tok: std.tasks.CancelToken, move done: std.sync.Shared<std.sync.Atomic<bool>>,
-    move cancel: std.sync.Shared<std.sync.Atomic<u64>>, start_seq: u64) -> u64 needs { std.sys.Clock, std.tasks.Tasks } {
+    move cancel: std.sync.Shared<std.sync.Atomic<u64>>, start_seq: u64, deadline_ns: u64) -> u64 needs { std.sys.Clock, std.tasks.Tasks } {
     loop {
         if pg_flag_load(done) { done.release_atomic(); cancel.release_atomic(); return 0u64 }
         if pg_seq_load(cancel) != start_seq {
@@ -266,6 +269,12 @@ priv fn pg_cancel_watcher(tok: std.tasks.CancelToken, move done: std.sync.Shared
             done.release_atomic()
             cancel.release_atomic()
             return 1u64
+        }
+        if deadline_ns != 0u64 && std.sys.Clock.now() >= deadline_ns {
+            tok.cancel()
+            done.release_atomic()
+            cancel.release_atomic()
+            return 2u64
         }
         std.sys.Clock.sleep(std.time.millis(1))
     }
@@ -292,20 +301,32 @@ priv fn pg_run_sql(mut s: PgSession, tx: sql.TxScope, kind: sql.BatchKind, text:
         s.cancel_applied = enter_seq
         fail pg_error("57014", "canceling statement due to user request")
     }
+    // statement_timeout (PostgreSQL ms GUC, 0 disables) applies to read queries with cooperative
+    // engine scope cancellation and never interrupts writes or commits mid-operation (durability).
+    let apply_stmt_timeout = kind == .Query && s.stmt_timeout_ms > 0u64 && text != "SHOW COLUMNS"
+    let deadline_ns = if apply_stmt_timeout { std.sys.Clock.now() + s.stmt_timeout_ms * 1_000_000u64 } else { 0u64 }
     let done = std.sync.Shared.new_atomic(false)
     let cancel_w = s.cancel_share()
     let outcome: Result<sql.BatchOut, PgError> = scope {
         let tok = std.tasks.scope_token()
-        let w = fork { pg_cancel_watcher(tok, done.share(), cancel_w.share(), enter_seq) }
+        let w = fork { pg_cancel_watcher(tok, done.share(), cancel_w.share(), enter_seq, deadline_ns) }
         let out = try s.session.run(tx, kind, text, params)
         pg_flag_store(done, true)
         s.cancel.with(|a| pg_cancel_leave_exec_place(a))
         let was_cancelled = std.tasks.Task.join_ok(move w)
         match out {
-            .Ok(v) => .Ok(v),
+            .Ok(v) => {
+                if was_cancelled == 2u64 {
+                    .Err(pg_error("57014", "canceling statement due to statement timeout"))
+                } else {
+                    .Ok(v)
+                }
+            },
             .Err(e) => {
-                if e is .Timeout && was_cancelled == 1 {
+                if e is .Timeout && was_cancelled == 1u64 {
                     .Err(pg_error("57014", "canceling statement due to user request"))
+                } else if e is .Timeout && was_cancelled == 2u64 {
+                    .Err(pg_error("57014", "canceling statement due to statement timeout"))
                 } else {
                     .Err(pg_from_sql(e, false))
                 }
@@ -332,6 +353,7 @@ priv fn pg_startup_bytes(s: PgSession) -> std.bytes.Bytes fails { PgError } {
     out.push_bytes(pg_parameter_status("server_encoding", "UTF8")?.view_of())
     out.push_bytes(pg_parameter_status("client_encoding", "UTF8")?.view_of())
     out.push_bytes(pg_parameter_status("application_name", s.application_name)?.view_of())
+    out.push_bytes(pg_parameter_status("default_transaction_read_only", if s.default_read_only { "on" } else { "off" })?.view_of())
     out.push_bytes(pg_parameter_status("DateStyle", "ISO")?.view_of())
     out.push_bytes(pg_parameter_status("TimeZone", "UTC")?.view_of())
     out.push_bytes(pg_parameter_status("integer_datetimes", "on")?.view_of())
@@ -391,6 +413,7 @@ priv fn pg_guc_snapshot(s: PgSession) -> PgGucState {
         application_name: s.application_name.clone(),
         default_read_only: s.default_read_only,
         idle_timeout_ms: s.tx_idle_timeout_ms,
+        stmt_timeout_ms: s.stmt_timeout_ms,
     }
 }
 
@@ -400,15 +423,17 @@ priv fn pg_note_tx_gucs(mut s: PgSession, move entry: PgGucState) -> () {
         application_name: s.guc_tx_base.application_name.clone(),
         default_read_only: s.guc_tx_base.default_read_only,
         idle_timeout_ms: s.guc_tx_base.idle_timeout_ms,
+        stmt_timeout_ms: s.guc_tx_base.stmt_timeout_ms,
     }
     s.guc_local_mask = 0u8
 }
 
-priv fn pg_restore_all_gucs(mut s: PgSession, move app: str, ro: bool, timeout_ms: u64) -> std.bytes.Bytes fails { PgError } {
+priv fn pg_restore_all_gucs(mut s: PgSession, move app: str, ro: bool, timeout_ms: u64, stmt_ms: u64) -> std.bytes.Bytes fails { PgError } {
     let app_changed = s.application_name != app
     s.application_name = app
     s.default_read_only = ro
     s.tx_idle_timeout_ms = timeout_ms
+    s.stmt_timeout_ms = stmt_ms
     s.guc_local_mask = 0u8
     if app_changed { return pg_parameter_status("application_name", s.application_name)? }
     std.bytes.Bytes.new()
@@ -418,7 +443,8 @@ priv fn pg_rollback_gucs(mut s: PgSession) -> std.bytes.Bytes fails { PgError } 
     let app = s.guc_tx_base.application_name.clone()
     let ro = s.guc_tx_base.default_read_only
     let tms = s.guc_tx_base.idle_timeout_ms
-    pg_restore_all_gucs(mut s, move app, ro, tms)?
+    let stms = s.guc_tx_base.stmt_timeout_ms
+    pg_restore_all_gucs(mut s, move app, ro, tms, stms)?
 }
 
 priv fn pg_commit_gucs(mut s: PgSession) -> std.bytes.Bytes fails { PgError } {
@@ -432,6 +458,9 @@ priv fn pg_commit_gucs(mut s: PgSession) -> std.bytes.Bytes fails { PgError } {
     if (s.guc_local_mask & PG_LOCAL_TO) != 0u8 {
         s.tx_idle_timeout_ms = s.guc_tx_commit.idle_timeout_ms
     }
+    if (s.guc_local_mask & PG_LOCAL_STMT) != 0u8 {
+        s.stmt_timeout_ms = s.guc_tx_commit.stmt_timeout_ms
+    }
     s.guc_local_mask = 0u8
     if app_changed { return pg_parameter_status("application_name", s.application_name)? }
     std.bytes.Bytes.new()
@@ -440,13 +469,16 @@ priv fn pg_commit_gucs(mut s: PgSession) -> std.bytes.Bytes fails { PgError } {
 priv fn pg_note_plain_guc_commit_target(mut s: PgSession, bit: u8) -> () {
     if bit == PG_LOCAL_APP {
         s.guc_tx_commit.application_name = s.application_name.clone()
-        s.guc_local_mask = s.guc_local_mask & (7u8 - PG_LOCAL_APP)
+        s.guc_local_mask = s.guc_local_mask & (15u8 - PG_LOCAL_APP)
     } else if bit == PG_LOCAL_RO {
         s.guc_tx_commit.default_read_only = s.default_read_only
-        s.guc_local_mask = s.guc_local_mask & (7u8 - PG_LOCAL_RO)
+        s.guc_local_mask = s.guc_local_mask & (15u8 - PG_LOCAL_RO)
     } else if bit == PG_LOCAL_TO {
         s.guc_tx_commit.idle_timeout_ms = s.tx_idle_timeout_ms
-        s.guc_local_mask = s.guc_local_mask & (7u8 - PG_LOCAL_TO)
+        s.guc_local_mask = s.guc_local_mask & (15u8 - PG_LOCAL_TO)
+    } else if bit == PG_LOCAL_STMT {
+        s.guc_tx_commit.stmt_timeout_ms = s.stmt_timeout_ms
+        s.guc_local_mask = s.guc_local_mask & (15u8 - PG_LOCAL_STMT)
     }
 }
 
@@ -1076,24 +1108,57 @@ priv fn pg_parse_guc_bool(v: str) -> Option<bool> {
 priv fn pg_parse_idle_ms(v: str) -> Option<u64> {
     let bs: [u8] = v
     let n = bs.len()
-    if n == 0 { return .None }
-    let lower_1 = bs[n - 1]
+    if n == 0 || n > 40 { return .None }
+    // Unit suffix: default ms, `ms`, `s`, `min` (case-insensitive).
     let mult = 1u64
-    let digits_end = n
-    if lower_1 == 's' || lower_1 == 'S' {
-        mult = 1000
-        if n >= 2 && (bs[n - 2] == 'm' || bs[n - 2] == 'M') { mult = 1; digits_end = n - 2 }
-        else { digits_end = n - 1 }
+    let num_end = n
+    if n >= 3 && (bs[n - 3] == 'm' || bs[n - 3] == 'M') && (bs[n - 2] == 'i' || bs[n - 2] == 'I') && (bs[n - 1] == 'n' || bs[n - 1] == 'N') {
+        mult = 60_000u64
+        num_end = n - 3u64
+    } else if n >= 2 && (bs[n - 2] == 'm' || bs[n - 2] == 'M') && (bs[n - 1] == 's' || bs[n - 1] == 'S') {
+        mult = 1u64
+        num_end = n - 2u64
+    } else if bs[n - 1] == 's' || bs[n - 1] == 'S' {
+        mult = 1000u64
+        num_end = n - 1u64
     }
-    if digits_end == 0 { return .None }
-    let acc = 0u64
-    for i in 0u64..digits_end {
+    if num_end == 0 { return .None }
+    let dot_pos = -1i64
+    for i in 0u64..num_end {
+        if bs[i] == 46u8 {
+            if dot_pos >= 0 { return .None }
+            dot_pos = i.to_i64()
+        }
+    }
+    let int_end = if dot_pos >= 0 { dot_pos.to_u64() } else { num_end }
+    if int_end == 0 { return .None }
+    if dot_pos >= 0 && (int_end + 1u64) >= num_end { return .None }
+    let int_acc = 0u64
+    for i in 0u64..int_end {
         let b = bs[i]
         if b < 48u8 || b > 57u8 { return .None }
-        acc = acc * 10u64 + (b - 48u8).to_u64()
-        if acc > 10_000_000_000u64 { return .None }
+        int_acc = int_acc * 10u64 + (b - 48u8).to_u64()
+        if int_acc > 2_147_483_647u64 { return .None }
     }
-    let ms = acc * mult
+    // Exact ms via rational fraction with round-half-up to nearest ms (den <= 10^6).
+    let den = 1u64
+    let fnum = 0u64
+    if dot_pos >= 0 {
+        let fs = int_end + 1u64
+        let flen = num_end - fs
+        if flen > 6u64 { return .None }
+        for i in fs..num_end {
+            let b = bs[i]
+            if b < 48u8 || b > 57u8 { return .None }
+            fnum = fnum * 10u64 + (b - 48u8).to_u64()
+            den = den * 10u64
+        }
+    }
+    let base_ms = int_acc * mult
+    if base_ms > 2_147_483_647u64 { return .None }
+    let extra_num = fnum * mult + den / 2u64
+    let frac_ms = extra_num / den
+    let ms = base_ms + frac_ms
     if ms > 2_147_483_647u64 { return .None }
     .Some(ms)
 }
@@ -1105,6 +1170,98 @@ priv fn pg_format_idle_ms(ms: u64) -> str {
     "${ms}ms"
 }
 
+priv fn pg_apply_one_startup_guc(mut s: PgSession, key: str, value: str, from_options: bool) fails { PgError } {
+    let k = std.text.ascii_lower_str(key)
+    if k == "statement_timeout" {
+        let ms = match pg_parse_idle_ms(value) { .Some(v) => v, .None => fail pg_fatal("22023", "invalid value for parameter statement_timeout") }
+        s.stmt_timeout_ms = ms
+    } else if k == "idle_in_transaction_session_timeout" {
+        let ms = match pg_parse_idle_ms(value) { .Some(v) => v, .None => fail pg_fatal("22023", "invalid value for parameter idle_in_transaction_session_timeout") }
+        s.tx_idle_timeout_ms = ms
+    } else if k == "default_transaction_read_only" {
+        let b = match pg_parse_guc_bool(value) { .Some(v) => v, .None => fail pg_fatal("22023", "invalid boolean value for parameter default_transaction_read_only") }
+        s.default_read_only = b
+    } else if k == "application_name" {
+        if value.len() > 128 { fail pg_fatal("22023", "application_name must be at most 128 bytes") }
+        let bs: [u8] = value
+        if std.bytes.find_byte(bs, 0, bs.len(), 0) < bs.len() { fail pg_fatal("22023", "invalid application_name value") }
+        s.application_name = value.clone()
+    } else if k == "client_encoding" {
+        if value != "UTF8" && value != "UTF-8" { fail pg_fatal("0A000", "only UTF8 client_encoding is supported") }
+    } else if from_options {
+        // Unknown GUC in `options` fails FATAL 42704 like PostgreSQL; specific known-but-unimplemented
+        // PG GUCs (lock_timeout, search_path, extra_float_digits) report 0A000 as documented boundary.
+        if k == "lock_timeout" || k == "search_path" || k == "extra_float_digits" {
+            fail pg_fatal("0A000", "startup option GUC is outside the supported pgwire GUC subset")
+        }
+        fail pg_fatal("42704", "unrecognized configuration parameter in startup options")
+    } else {
+        fail pg_fatal("0A000", "startup parameter is not supported by Hemocortex pgwire")
+    }
+}
+
+priv fn pg_apply_options_tokens(mut s: PgSession, opts: str) fails { PgError } {
+    if opts.is_empty() { return }
+    if opts.len() > 2048 { fail pg_fatal("22023", "startup options exceed 2048 byte limit") }
+    // Split on ASCII whitespace into bounded tokens.
+    let tokens = Vec.new<str>()
+    let start = 0u64
+    let in_tok = false
+    let i = 0u64
+    while i <= opts.len() {
+        let is_sep = i == opts.len() || opts.byte(i) == 32u8 || (opts.byte(i) >= 9u8 && opts.byte(i) <= 13u8)
+        if is_sep {
+            if in_tok {
+                if tokens.len() >= 64 { fail pg_fatal("22023", "too many tokens in startup options") }
+                tokens.push(opts[start..i].clone())
+                in_tok = false
+            }
+        } else if !in_tok {
+            start = i
+            in_tok = true
+        }
+        i += 1u64
+    }
+    let idx = 0u64
+    while idx < tokens.len() {
+        let tok = tokens[idx].clone()
+        let k = ""
+        let v = ""
+        if tok == "-c" {
+            if idx + 1u64 >= tokens.len() { fail pg_fatal("42601", "incomplete -c option in startup options") }
+            let spec = tokens[idx + 1u64].clone()
+            let bs: [u8] = spec
+            let eq = std.bytes.find_byte(bs, 0, bs.len(), 61)
+            if eq == 0 || eq >= bs.len() { fail pg_fatal("42601", "expected name=value after -c in startup options") }
+            k = spec[0..eq].clone()
+            v = spec[eq + 1u64 .. spec.len()].clone()
+            idx += 2u64
+        } else if tok.starts_with("--") {
+            let body = tok[2..tok.len()].clone()
+            let bs: [u8] = body
+            let eq = std.bytes.find_byte(bs, 0, bs.len(), 61)
+            if eq == 0 || eq >= bs.len() { fail pg_fatal("42601", "expected --name=value in startup options") }
+            k = body[0..eq].clone()
+            v = body[eq + 1u64 .. body.len()].clone()
+            idx += 1u64
+        } else {
+            fail pg_fatal("42601", "unexpected token in startup options")
+        }
+        pg_apply_one_startup_guc(mut s, k, v, true)?
+    }
+}
+
+fn PgSession.apply_startup_gucs(mut s: PgSession, st: PgStartup) -> () fails { PgError } {
+    for kv in st.pairs {
+        if kv.0 == "statement_timeout" || kv.0 == "idle_in_transaction_session_timeout" ||
+           kv.0 == "default_transaction_read_only" {
+            pg_apply_one_startup_guc(mut s, kv.0, kv.1, false)?
+        } else if kv.0 == "options" {
+            pg_apply_options_tokens(mut s, kv.1)?
+        }
+    }
+}
+
 priv fn pg_show_guc_value(s: PgSession, name: str) -> str {
     match name {
         "default_transaction_read_only" => if s.default_read_only { "on" } else { "off" },
@@ -1113,6 +1270,7 @@ priv fn pg_show_guc_value(s: PgSession, name: str) -> str {
             if ro { "on" } else { "off" }
         },
         "idle_in_transaction_session_timeout" => pg_format_idle_ms(s.tx_idle_timeout_ms),
+        "statement_timeout" => pg_format_idle_ms(s.stmt_timeout_ms),
         "client_encoding" => "UTF8",
         "standard_conforming_strings" => "on",
         "application_name" => s.application_name.clone(),
@@ -1245,13 +1403,15 @@ priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs 
             let g_app = s.savepoints[idx].guc_active.application_name.clone()
             let g_ro = s.savepoints[idx].guc_active.default_read_only
             let g_to = s.savepoints[idx].guc_active.idle_timeout_ms
+            let g_stmt = s.savepoints[idx].guc_active.stmt_timeout_ms
             let c_app = s.savepoints[idx].guc_commit.application_name.clone()
             let c_ro = s.savepoints[idx].guc_commit.default_read_only
             let c_to = s.savepoints[idx].guc_commit.idle_timeout_ms
+            let c_stmt = s.savepoints[idx].guc_commit.stmt_timeout_ms
             let g_mask = s.savepoints[idx].guc_local_mask
             s.savepoints.truncate(idx + 1)
-            let gb = pg_restore_all_gucs(mut s, move g_app, g_ro, g_to)?
-            s.guc_tx_commit = PgGucState { application_name: c_app, default_read_only: c_ro, idle_timeout_ms: c_to }
+            let gb = pg_restore_all_gucs(mut s, move g_app, g_ro, g_to, g_stmt)?
+            s.guc_tx_commit = PgGucState { application_name: c_app, default_read_only: c_ro, idle_timeout_ms: c_to, stmt_timeout_ms: c_stmt }
             s.guc_local_mask = g_mask
             frames.push_bytes(gb.view_of())
             s.failed = false
@@ -1308,6 +1468,9 @@ priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs 
             } else if name == "idle_in_transaction_session_timeout" {
                 let ms = match pg_parse_idle_ms(value) { .Some(v) => v, .None => fail pg_error("22023", "invalid value for parameter \"idle_in_transaction_session_timeout\"") }
                 s.tx_idle_timeout_ms = ms
+            } else if name == "statement_timeout" {
+                let ms = match pg_parse_idle_ms(value) { .Some(v) => v, .None => fail pg_error("22023", "invalid value for parameter \"statement_timeout\"") }
+                s.stmt_timeout_ms = ms
             } else if name == "application_name" {
                 if value.len() > 128 { fail pg_error("22023", "application_name must be at most 128 bytes") }
                 let bs: [u8] = value
@@ -1323,6 +1486,8 @@ priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs 
                 if local { s.guc_local_mask = s.guc_local_mask | PG_LOCAL_RO } else { pg_note_plain_guc_commit_target(mut s, PG_LOCAL_RO) }
             } else if name == "idle_in_transaction_session_timeout" {
                 if local { s.guc_local_mask = s.guc_local_mask | PG_LOCAL_TO } else { pg_note_plain_guc_commit_target(mut s, PG_LOCAL_TO) }
+            } else if name == "statement_timeout" {
+                if local { s.guc_local_mask = s.guc_local_mask | PG_LOCAL_STMT } else { pg_note_plain_guc_commit_target(mut s, PG_LOCAL_STMT) }
             }
             return PgControlResult { frames: frames, tag: "SET" }
         },
@@ -1334,9 +1499,11 @@ priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs 
                 }
                 s.default_read_only = false
                 s.tx_idle_timeout_ms = 0
+                s.stmt_timeout_ms = 0
                 if s.session.active() is .Some(_) || s.explicit_tx || s.implicit_tx {
                     s.guc_tx_commit.default_read_only = false
                     s.guc_tx_commit.idle_timeout_ms = 0u64
+                    s.guc_tx_commit.stmt_timeout_ms = 0u64
                     s.guc_tx_commit.application_name = s.application_name.clone()
                 }
                 s.guc_local_mask = 0u8
@@ -1344,7 +1511,8 @@ priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs 
             }
             if name != "application_name" && name != "client_encoding" && name != "time_zone" &&
                name != "datestyle" && name != "standard_conforming_strings" &&
-               name != "default_transaction_read_only" && name != "idle_in_transaction_session_timeout" {
+               name != "default_transaction_read_only" && name != "idle_in_transaction_session_timeout" &&
+               name != "statement_timeout" {
                 fail pg_error("42704", "configuration parameter is not supported by pgwire")
             }
             if name == "application_name" && s.application_name != "" {
@@ -1353,6 +1521,7 @@ priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs 
             }
             if name == "default_transaction_read_only" { s.default_read_only = false; pg_note_plain_guc_commit_target(mut s, PG_LOCAL_RO) }
             if name == "idle_in_transaction_session_timeout" { s.tx_idle_timeout_ms = 0; pg_note_plain_guc_commit_target(mut s, PG_LOCAL_TO) }
+            if name == "statement_timeout" { s.stmt_timeout_ms = 0; pg_note_plain_guc_commit_target(mut s, PG_LOCAL_STMT) }
             if name == "application_name" { pg_note_plain_guc_commit_target(mut s, PG_LOCAL_APP) }
             return PgControlResult { frames: frames, tag: "RESET" }
         },
@@ -1383,6 +1552,7 @@ priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs 
             s.portals.truncate(0)
             s.default_read_only = false
             s.tx_idle_timeout_ms = 0
+            s.stmt_timeout_ms = 0
             if s.application_name != "" {
                 s.application_name = ""
                 frames.push_bytes(pg_parameter_status("application_name", "")?.view_of())
