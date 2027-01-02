@@ -1,0 +1,511 @@
+namespace hc_pgwire
+
+// N11 COPY FROM STDIN / COPY TO STDOUT contract tests.
+
+priv fn pgct_frame_body_bytes(tag: u8, body: std.bytes.Bytes) -> Vec<u8> {
+    let f = pgt_frame(tag, body)
+    f.view_of()[5..f.len()].to_vec()
+}
+
+priv fn pgct_q(mut s: PgSession, sql: str) -> Vec<PgtMsg> needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    pgt_s_call(mut s, 'Q', pgt_body_vec(pgt_query(sql), 5))
+}
+
+priv fn pgct_d(s: str) -> Vec<u8> {
+    let b = pg_bytes_of(s)
+    pgct_frame_body_bytes('d', b)
+}
+
+priv fn pgct_row(fields: [str]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..fields.len() {
+        if i > 0 { b.push_byte(9u8) }
+        b.push_str(fields[i])
+    }
+    b.push_byte(10u8)
+    b
+}
+
+priv fn pgct_d_bytes(b: std.bytes.Bytes) -> Vec<u8> {
+    pgct_frame_body_bytes('d', b)
+}
+
+priv fn pgct_f(msg: str) -> Vec<u8> {
+    let b = pg_bytes_of(msg)
+    b.push_byte(0u8)
+    pgct_frame_body_bytes('f', b)
+}
+
+priv fn pgct_frames(mut s: PgSession, tag: u8, body: Vec<u8>) -> std.bytes.Bytes needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    match try s.handle(tag, body.view_of()) {
+        .Ok(out) => out.bytes,
+        .Err(_) => std.bytes.Bytes.new(),
+    }
+}
+
+struct PgctCopyTrace {
+    seq: Vec<u8>,
+    data: std.bytes.Bytes,
+    g_cols: u64 = 0,
+    h_cols: u64 = 0,
+    h_fmt: u8 = 255,
+    copy_done: u64 = 0,
+    bad_c_body: bool = false,
+    cc: Vec<str> = [],
+    z: Vec<u8> = [],
+    ecode: str = "",
+    emsg: str = "",
+    en: u64 = 0,
+    text: str = "",
+}
+
+priv fn pgct_trace(b: std.bytes.Bytes) -> PgctCopyTrace {
+    let raw = b.view_of()
+    let seq = Vec.new<u8>()
+    let data = std.bytes.Bytes.new()
+    let cc = Vec.new<str>()
+    let z = Vec.new<u8>()
+    let pos = 0u64
+    let g_cols = 0u64
+    let h_cols = 0u64
+    let h_fmt = 255u8
+    let copy_done = 0u64
+    let bad_c_body = false
+    let ecode = ""
+    let emsg = ""
+    let en = 0u64
+    while pos < raw.len() {
+        let tag = raw[pos]
+        let len = std.bytes.load_u32_be(raw, pos + 1u64).to_u64()
+        let body = raw[pos + 5u64 .. pos + 1u64 + len]
+        seq.push(tag)
+        if tag == 'G' {
+            g_cols = std.bytes.load_u16_be(body, 1).to_u64()
+        } else if tag == 'H' {
+            h_fmt = body[0]
+            h_cols = std.bytes.load_u16_be(body, 1).to_u64()
+        } else if tag == 'd' {
+            data.push_bytes(body)
+        } else if tag == 'c' {
+            copy_done += 1u64
+            if body.len() != 0 { bad_c_body = true }
+        } else if tag == 'C' {
+            let (s, _) = pgt_read_cstr(body, 0)
+            cc.push(s)
+        } else if tag == 'Z' {
+            z.push(body[0])
+        } else if tag == 'E' {
+            en += 1u64
+            let bpos = 0u64
+            while bpos < body.len() {
+                let kind = body[bpos]
+                if kind == 0 { break }
+                let (v, next) = pgt_read_cstr(body, bpos + 1u64)
+                bpos = next
+                if kind == 'C' && ecode.is_empty() { ecode = v.clone() }
+                if kind == 'M' && emsg.is_empty() { emsg = v.clone() }
+            }
+        }
+        pos += 1u64 + len
+    }
+    PgctCopyTrace {
+        seq: seq, data: data, g_cols: g_cols, h_cols: h_cols, h_fmt: h_fmt,
+        copy_done: copy_done, bad_c_body: bad_c_body, cc: cc, z: z,
+        ecode: ecode, emsg: emsg, en: en, text: (b.to_str() ?? "").clone(),
+    }
+}
+
+priv fn pgct_data_str(tr: PgctCopyTrace) -> str {
+    tr.data.to_str() ?? "<non-utf8>"
+}
+
+priv fn pgct_exec_ok(mut s: PgSession, sql: str) needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    assert pgt_error_count(pgct_q(mut s, sql)) == 0
+}
+
+fn pgct_copy_contract(mut s: PgSession) needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    pgct_exec_ok(mut s, "CREATE TABLE cp_src (id INTEGER PRIMARY KEY, s TEXT, n INTEGER, b BOOLEAN, f REAL, by BYTEA, note TEXT NOT NULL DEFAULT 'dflt')")
+    pgct_exec_ok(mut s, "CREATE TABLE cp_child (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES cp_src(id))")
+    pgct_exec_ok(mut s, "INSERT INTO cp_src VALUES (1, 'plain', 10, true, 1.5, NULL, 'n1'), (2, '', NULL, false, -2.25, NULL, 'n2')")
+
+    // 1. COPY TO text exact bytes and frame layout.
+    let t1 = pgct_trace(pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src TO STDOUT"), 5)))
+    assert t1.seq == ['H', 'd', 'c', 'C', 'Z']
+    assert t1.h_fmt == 0u8 && t1.h_cols == 7u64
+    assert t1.copy_done == 1u64 && !t1.bad_c_body
+    assert t1.cc == ["COPY 2"] && t1.z == ['I'] && t1.en == 0u64
+    assert pgct_data_str(t1) == "1\tplain\t10\tt\t1.5\t\\N\tn1\n2\t\t\\N\tf\t-2.25\t\\N\tn2\n"
+
+    // 2. COPY TO CSV default: NULL unquoted empty, empty string quoted "".
+    let c1 = pgct_trace(pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src (id, s, n) TO STDOUT WITH (FORMAT csv)"), 5)))
+    assert c1.seq == ['H', 'd', 'c', 'C', 'Z'] && c1.h_cols == 3u64
+    assert pgct_data_str(c1) == "1,plain,10\n2,\"\",\n"
+
+    // 3. CSV HEADER + custom delimiter and QUOTE; legacy CSV HEADER DELIMITER.
+    let c2 = pgct_trace(pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src (id, s, note) TO STDOUT WITH (FORMAT csv, HEADER true, DELIMITER '|', QUOTE '''')"), 5)))
+    assert pgct_data_str(c2) == "id|s|note\n1|plain|n1\n2|''|n2\n"
+    let legacy = pgct_trace(pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src (id, s) TO STDOUT CSV HEADER DELIMITER '|'"), 5)))
+    assert pgct_data_str(legacy) == "id|s\n1|plain\n2|\"\"\n"
+
+    // 4. COPY (SELECT ...) TO STDOUT ordered & filtered, CSV HEADER labels.
+    let q1 = pgct_trace(pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY (SELECT id, s FROM cp_src WHERE id >= 1 ORDER BY id DESC) TO STDOUT WITH (FORMAT csv, HEADER true)"), 5)))
+    assert q1.cc == ["COPY 2"] && pgct_data_str(q1) == "id,s\n2,\"\"\n1,plain\n"
+    let qbad = pgct_trace(pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY (INSERT INTO cp_src VALUES (99, 'x') RETURNING id) TO STDOUT"), 5)))
+    assert qbad.ecode == "0A000" && qbad.z == ['I'] && !qbad.seq.contains('H')
+
+    // 5. COPY FROM text round-trip: escapes, hex, octal, backslash-N literal vs NULL, omitted defaults.
+    assert pgt_error_count(pgct_q(mut s, "DELETE FROM cp_src")) == 0
+    let g5 = pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src (id, s, n, b, f, by) FROM STDIN"), 5))
+    assert pgct_trace(g5).seq == ['G'] && pgct_trace(g5).g_cols == 6u64
+    let rest1 = pgct_row(["10", "a\\tb\\n\\x41\\101", "\\N", "t", "1.25", "\\\\x0102"])
+    let r1b = rest1.view_of()
+    // First chunk sends row prefix in two parts to exercise mid-field chunking.
+    let c_first = std.bytes.Bytes.new()
+    c_first.push_bytes(r1b[0..4])
+    let c_second = std.bytes.Bytes.new()
+    c_second.push_bytes(r1b[4..r1b.len()])
+    assert pgct_frames(mut s, 'd', pgct_d_bytes(c_first)).len() == 0u64
+    assert pgct_frames(mut s, 'd', pgct_d_bytes(c_second)).len() == 0u64
+    assert pgct_frames(mut s, 'd', pgct_d_bytes(pgct_row(["11", "\\\\N", "5", "1", "0.5", "\\N"]))).len() == 0u64
+    // Flush and Sync mid-COPY are ignored.
+    assert pgct_frames(mut s, 'H', []).len() == 0u64
+    assert pgct_frames(mut s, 'S', []).len() == 0u64
+    let done5 = pgct_trace(pgct_frames(mut s, 'c', []))
+    assert done5.cc == ["COPY 2"] && done5.z == ['I'] && done5.en == 0u64
+    assert pgt_rows_strings(pgct_q(mut s, "SELECT id, s, n IS NULL, b, f, by FROM cp_src WHERE id = 10")) == [
+        [.Some("10"), .Some("a\tb\nAA"), .Some("t"), .Some("t"), .Some("1.25"), .Some("\\x0102")],
+    ]
+    assert pgt_rows_strings(pgct_q(mut s, "SELECT s, note FROM cp_src WHERE id = 11")) == [
+        [.Some("\\N"), .Some("dflt")],
+    ]
+
+    // Bytea round-trip TO text re-escapes backslash.
+    let bt_out = pgct_trace(pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src (id, by) TO STDOUT WHERE"), 5)))
+    assert bt_out.ecode == "42601"
+    let bt_ok = pgct_trace(pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY (SELECT id, by FROM cp_src WHERE id = 10) TO STDOUT"), 5)))
+    assert pgct_data_str(bt_ok) == "10\t\\\\x0102\n"
+
+    // 7. COPY FROM CSV: quoted empty vs NULL, quoted newlines, doubled quotes, custom NULL and ESCAPE.
+    assert pgt_error_count(pgct_q(mut s, "DELETE FROM cp_src")) == 0
+    let _ = pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src (id, s, note) FROM STDIN WITH (FORMAT csv)"), 5))
+    let _ = pgct_frames(mut s, 'd', pgct_d("30,\"a,b\"\"q\nz\nrest\",def\n31,\"\",\"\"\n32,plain,\\N\n"))
+    let dc = pgct_trace(pgct_frames(mut s, 'c', []))
+    assert dc.cc == ["COPY 3"] && dc.z == ['I']
+    assert pgt_rows_strings(pgct_q(mut s, "SELECT id, s, note FROM cp_src ORDER BY id")) == [
+        [.Some("30"), .Some("a,b\"q\nz\nrest"), .Some("def")],
+        [.Some("31"), .Some(""), .Some("")],
+        [.Some("32"), .Some("plain"), .Some("\\N")],
+    ]
+    assert pgt_error_count(pgct_q(mut s, "DELETE FROM cp_src")) == 0
+    let _ = pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src (id, s) FROM STDIN WITH (FORMAT csv, NULL 'NULL')"), 5))
+    let _ = pgct_frames(mut s, 'd', pgct_d("40,NULL\n41,\"NULL\"\n"))
+    let _ = pgct_frames(mut s, 'c', [])
+    assert pgt_rows_strings(pgct_q(mut s, "SELECT id, s IS NULL, s FROM cp_src ORDER BY id")) == [
+        [.Some("40"), .Some("t"), .None],
+        [.Some("41"), .Some("f"), .Some("NULL")],
+    ]
+    assert pgt_error_count(pgct_q(mut s, "DELETE FROM cp_src")) == 0
+    let _ = pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src (id, s) FROM STDIN WITH (FORMAT csv, ESCAPE '\\')"), 5))
+    let _ = pgct_frames(mut s, 'd', pgct_d("50,\"a\\\"b\"\n"))
+    assert pgct_trace(pgct_frames(mut s, 'c', [])).cc == ["COPY 1"]
+    assert pgt_rows_strings(pgct_q(mut s, "SELECT s FROM cp_src WHERE id = 50")) == [[.Some("a\"b")]]
+
+    // Backslash-escaped custom delimiter must NOT split fields (\| inside field vs \ then delimiter).
+    let _ = pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src (id, s) FROM STDIN WITH (DELIMITER '|', NULL 'NIL')"), 5))
+    let _ = pgct_frames(mut s, 'd', pgct_d("80|a\\|b\n81|NIL\n82|\\\\\\|\n"))
+    assert pgct_trace(pgct_frames(mut s, 'c', [])).cc == ["COPY 3"]
+    assert pgt_rows_strings(pgct_q(mut s, "SELECT id, s IS NULL, s FROM cp_src WHERE id >= 80 ORDER BY id")) == [
+        [.Some("80"), .Some("f"), .Some("a|b")],
+        [.Some("81"), .Some("t"), .None],
+        [.Some("82"), .Some("f"), .Some("\\|")],
+    ]
+    // Per-field decode order matches PG: invalid int in field 1 fails 22P02 before missing field 2 check.
+    let _ = pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src (id, s, n) FROM STDIN"), 5))
+    let _ = pgct_frames(mut s, 'd', pgct_d("BADLINE\n"))
+    assert pgct_trace(pgct_frames(mut s, 'c', [])).ecode == "22P02"
+
+    // 8. Header skip and HEADER MATCH validation.
+    assert pgt_error_count(pgct_q(mut s, "DELETE FROM cp_src")) == 0
+    let _ = pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src (id, s) FROM STDIN WITH (FORMAT csv, HEADER true)"), 5))
+    let _ = pgct_frames(mut s, 'd', pgct_d("col1,col2\n60,after_header\n"))
+    assert pgct_trace(pgct_frames(mut s, 'c', [])).cc == ["COPY 1"]
+    let hm_ok = pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src (s, id) FROM STDIN (FORMAT csv, HEADER MATCH)"), 5))
+    assert pgct_trace(hm_ok).seq == ['G']
+    let _ = pgct_frames(mut s, 'd', pgct_d("s,id\nhi,61\n"))
+    assert pgct_trace(pgct_frames(mut s, 'c', [])).cc == ["COPY 1"]
+    assert pgt_rows_strings(pgct_q(mut s, "SELECT s, id FROM cp_src WHERE id = 61")) == [[.Some("hi"), .Some("61")]]
+    let hm_bad_start = pgct_trace(pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src (id, s) FROM STDIN WITH (FORMAT csv, HEADER MATCH)"), 5)))
+    assert hm_bad_start.seq == ['G']
+    let _ = pgct_frames(mut s, 'd', pgct_d("s,id\n"))
+    let hm_bad = pgct_trace(pgct_frames(mut s, 'c', []))
+    assert hm_bad.ecode == "22P04" && hm_bad.z == ['I']
+    assert pgt_rows_strings(pgct_q(mut s, "SELECT id FROM cp_src ORDER BY id")) == [[.Some("60")], [.Some("61")]]
+
+    // 9. `\.` end-of-data marker stops input and ignores trailing rows; CRLF and last-line-no-newline.
+    assert pgt_error_count(pgct_q(mut s, "DELETE FROM cp_src")) == 0
+    let _ = pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src (id, s) FROM STDIN"), 5))
+    let _ = pgct_frames(mut s, 'd', pgct_d("70\tbefore\n\\.\n71\tafter_dot\n"))
+    assert pgct_trace(pgct_frames(mut s, 'c', [])).cc == ["COPY 1"]
+    assert pgt_rows_strings(pgct_q(mut s, "SELECT id FROM cp_src ORDER BY id")) == [[.Some("70")]]
+    let _ = pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src (id, s) FROM STDIN"), 5))
+    let _ = pgct_frames(mut s, 'd', pgct_d("72\tx\r\n73\ty"))
+    assert pgct_trace(pgct_frames(mut s, 'c', [])).cc == ["COPY 2"]
+    let _ = pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src (id, s) FROM STDIN"), 5))
+    let _ = pgct_frames(mut s, 'd', pgct_d("74\tliteral\\\\.\n"))
+    assert pgct_trace(pgct_frames(mut s, 'c', [])).cc == ["COPY 1"]
+    assert pgt_rows_strings(pgct_q(mut s, "SELECT s FROM cp_src WHERE id = 74")) == [[.Some("literal\\.")]]
+
+    // 10. Multi-statement simple Q with COPY: no intermediate ReadyForQuery while paused.
+    assert pgt_error_count(pgct_q(mut s, "DELETE FROM cp_src")) == 0
+    let ms1 = pgct_trace(pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("INSERT INTO cp_src (id, s) VALUES (80, 'before_copy'); COPY cp_src (id, s) FROM STDIN; SELECT id FROM cp_src ORDER BY id"), 5)))
+    assert ms1.z.len() == 0u64
+    assert ms1.seq[ms1.seq.len() - 1u64] == 'G'
+    assert ms1.cc == ["INSERT 0 1"]
+    let _ = pgct_frames(mut s, 'd', pgct_d_bytes(pgct_row(["81", "after_copy"])))
+    let ms2 = pgct_trace(pgct_frames(mut s, 'c', []))
+    assert ms2.cc == ["COPY 1", "SELECT 2"] && ms2.z == ['I'] && ms2.en == 0u64
+    assert ms2.seq.contains('T') && ms2.seq.contains('D')
+    assert ms2.seq[ms2.seq.len() - 1u64] == 'Z'
+    assert pgt_rows_strings(pgct_q(mut s, "SELECT id FROM cp_src ORDER BY id")) == [[.Some("80")], [.Some("81")]]
+
+    // Two COPY FROM in one multi-statement Q: atomic commit at script end.
+    assert pgt_error_count(pgct_q(mut s, "DELETE FROM cp_src")) == 0
+    let m2a = pgct_trace(pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src (id, s) FROM STDIN; COPY cp_src (id, s) FROM STDIN"), 5)))
+    assert m2a.seq == ['G'] && m2a.z.len() == 0u64
+    let _ = pgct_frames(mut s, 'd', pgct_d_bytes(pgct_row(["90", "a"])))
+    let m2b = pgct_trace(pgct_frames(mut s, 'c', []))
+    assert m2b.cc == ["COPY 1"] && m2b.seq[m2b.seq.len() - 1u64] == 'G' && m2b.z.len() == 0u64
+    let _ = pgct_frames(mut s, 'd', pgct_d_bytes(pgct_row(["91", "b"])))
+    let m2c = pgct_trace(pgct_frames(mut s, 'c', []))
+    assert m2c.cc == ["COPY 1"] && m2c.z == ['I']
+    assert pgt_rows_strings(pgct_q(mut s, "SELECT id FROM cp_src ORDER BY id")) == [[.Some("90")], [.Some("91")]]
+
+    // Multi-statement Q where later statement fails: first COPY rolled back with implicit block.
+    let m3 = pgct_trace(pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src (id, s) FROM STDIN; INSERT INTO cp_src (id, s) VALUES (90, 'dup')"), 5)))
+    assert m3.seq == ['G']
+    let _ = pgct_frames(mut s, 'd', pgct_d_bytes(pgct_row(["92", "will_roll_back"])))
+    let m3done = pgct_trace(pgct_frames(mut s, 'c', []))
+    assert m3done.ecode == "23505" && m3done.z == ['I'] && m3done.en == 1u64
+    assert pgt_rows_strings(pgct_q(mut s, "SELECT id FROM cp_src ORDER BY id")) == [[.Some("90")], [.Some("91")]]
+
+    // 11. Error SQLSTATEs, redaction of canaries, zero partial rows on failed COPY.
+    assert pgt_error_count(pgct_q(mut s, "DELETE FROM cp_src")) == 0
+    let e_cases: Vec<(str, str, str, str)> = [
+        ("fewer", "COPY cp_src (id, s, n) FROM STDIN", "100\tonlytwo\n", "22P04"),
+        ("more", "COPY cp_src (id, s, n) FROM STDIN", "100\ta\t2\textra\n", "22P04"),
+        ("badint", "COPY cp_src (id, s) FROM STDIN", "CANARY_BAD_INT_99\tfoo\n", "22P02"),
+        ("overflow", "COPY cp_src (id, s) FROM STDIN", "99999999999999999999999\tfoo\n", "22003"),
+        ("nullnn", "COPY cp_src (id, note) FROM STDIN", "100\t\\N\n", "23502"),
+        ("mixednl", "COPY cp_src (id, s) FROM STDIN", "100\ta\n101\tb\r\n", "22P04"),
+        ("barecr", "COPY cp_src (id, s) FROM STDIN", "100\ta\rb\n", "22P04"),
+        ("dotspace", "COPY cp_src (id, s) FROM STDIN", "100\tok\n\\. \n", "22P04"),
+        ("trailbs", "COPY cp_src (id, s) FROM STDIN", "100\tabc\\\n", "22P04"),
+        ("csvunterm", "COPY cp_src (id, s) FROM STDIN WITH (FORMAT csv)", "100,\"abc\n", "22P04"),
+        ("csvquote", "COPY cp_src (id, s) FROM STDIN WITH (FORMAT csv)", "100,ab\"cd\n", "22P04"),
+        ("duprow", "COPY cp_src (id, s) FROM STDIN", "100\tfirst\n100\tCANARY_DUP_KEY\n", "23505"),
+    ]
+    for ec in e_cases {
+        let g = pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query(ec.1), 5))
+        assert pgct_trace(g).seq == ['G']
+        let bytes = ec.2
+        let half = bytes.len() / 2u64
+        let b1 = std.bytes.Bytes.new()
+        b1.push_bytes(bytes[0..half])
+        let b2 = std.bytes.Bytes.new()
+        b2.push_bytes(bytes[half..bytes.len()])
+        assert pgct_frames(mut s, 'd', pgct_d_bytes(b1)).len() == 0u64
+        assert pgct_frames(mut s, 'd', pgct_d_bytes(b2)).len() == 0u64
+        let tr = pgct_trace(pgct_frames(mut s, 'c', []))
+        assert tr.en == 1u64 && tr.ecode == ec.3 && tr.z == ['I'] && tr.cc.is_empty()
+        assert !tr.text.contains("CANARY_BAD_INT_99") && !tr.text.contains("CANARY_DUP_KEY")
+        assert pgt_rows_strings(pgct_q(mut s, "SELECT id FROM cp_src ORDER BY id")).is_empty()
+    }
+    // FK violation on separate child table.
+    let _ = pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_child (id, pid) FROM STDIN"), 5))
+    let _ = pgct_frames(mut s, 'd', pgct_d("1\t99999\n"))
+    assert pgct_trace(pgct_frames(mut s, 'c', [])).ecode == "23503"
+
+    // Explicit transaction failure semantics after COPY error and CopyFail.
+    let _ = pgct_q(mut s, "BEGIN")
+    let _ = pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src (id, s) FROM STDIN"), 5))
+    let _ = pgct_frames(mut s, 'd', pgct_d("1\tgood\nBAD\n"))
+    let etr = pgct_trace(pgct_frames(mut s, 'c', []))
+    assert etr.ecode == "22P02" && etr.z == ['E']
+    assert pgct_trace(pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("SELECT 1"), 5))).ecode == "25P02"
+    assert pgt_cc_tags(pgct_q(mut s, "ROLLBACK")) == ["ROLLBACK"]
+
+    // CopyFail: immediate 57014, static message, canary redacted, zero partial rows, session healthy.
+    let _ = pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src (id, s) FROM STDIN"), 5))
+    let _ = pgct_frames(mut s, 'd', pgct_d("101\tpartial_row\n"))
+    let cf = pgct_trace(pgct_frames(mut s, 'f', pgct_f("CANARY_COPY_FAIL_REASON_XYZ")))
+    assert cf.ecode == "57014" && cf.z == ['I'] && cf.en == 1u64
+    assert cf.emsg == "COPY from stdin failed" && !cf.text.contains("CANARY_COPY_FAIL_REASON_XYZ")
+    assert pgt_rows_strings(pgct_q(mut s, "SELECT id FROM cp_src")).is_empty()
+
+    let _ = pgct_q(mut s, "BEGIN")
+    let _ = pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src (id, s) FROM STDIN"), 5))
+    let cfe = pgct_trace(pgct_frames(mut s, 'f', pgct_f("stop")))
+    assert cfe.ecode == "57014" && cfe.z == ['E']
+    assert pgt_cc_tags(pgct_q(mut s, "ROLLBACK")) == ["ROLLBACK"]
+
+    // 12. Preflight errors before G/H with PG 18 SQLSTATEs.
+    assert pgct_trace(pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY no_such_table_xyz FROM STDIN"), 5))).ecode == "42P01"
+    let mcol = pgct_trace(pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src (id, no_col_xyz) FROM STDIN"), 5)))
+    assert mcol.ecode == "42703" && mcol.seq == ['E', 'Z']
+    let mcol2 = pgct_trace(pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src (id, no_col_xyz) TO STDOUT"), 5)))
+    assert mcol2.ecode == "42703" && mcol2.seq == ['E', 'Z']
+    let dcol = pgct_trace(pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src (id, id) TO STDOUT"), 5)))
+    assert dcol.ecode == "42701" && dcol.seq == ['E', 'Z']
+    let dcol2 = pgct_trace(pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src (id, id) FROM STDIN"), 5)))
+    assert dcol2.ecode == "42701" && dcol2.seq == ['E', 'Z']
+
+    // Read-only transactions and failed transactions.
+    let _ = pgct_q(mut s, "BEGIN READ ONLY")
+    let ro_from = pgct_trace(pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src FROM STDIN"), 5)))
+    assert ro_from.ecode == "25006" && ro_from.z == ['E'] && ro_from.seq == ['E', 'Z']
+    let _ = pgct_q(mut s, "ROLLBACK")
+    let _ = pgct_q(mut s, "BEGIN READ ONLY")
+    let ro_to = pgct_trace(pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src (id, s) TO STDOUT"), 5)))
+    assert ro_to.cc == ["COPY 0"] && ro_to.z == ['T'] && ro_to.en == 0u64
+    let _ = pgct_q(mut s, "ROLLBACK")
+
+    let _ = pgct_q(mut s, "BEGIN")
+    let _ = pgct_q(mut s, "SELECT no_such_col_canary")
+    assert pgt_first_error_code(pgct_q(mut s, "COPY cp_src TO STDOUT")) == "25P02"
+    assert pgt_first_error_code(pgct_q(mut s, "COPY cp_src FROM STDIN")) == "25P02"
+    let _ = pgct_q(mut s, "ROLLBACK")
+
+    let opt_errs: Vec<(str, str)> = [
+        ("COPY cp_src FROM STDIN (FORMAT binary)", "0A000"),
+        ("COPY cp_src TO STDOUT (FORMAT binary)", "0A000"),
+        ("COPY cp_src FROM '/tmp/x'", "0A000"),
+        ("COPY cp_src TO '/tmp/x'", "0A000"),
+        ("COPY cp_src FROM PROGRAM 'cat'", "0A000"),
+        ("COPY cp_src TO PROGRAM 'cat'", "0A000"),
+        ("COPY cp_src TO STDOUT WITH (DELIMITER 'ab')", "0A000"),
+        ("COPY cp_src TO STDOUT WITH (FORMAT csv, DELIMITER '\"')", "22023"),
+        ("COPY cp_src TO STDOUT WITH (FORCE_NOT_NULL (s))", "0A000"),
+        ("COPY cp_src TO STDOUT (ENCODING 'UTF8')", "0A000"),
+        ("COPY cp_src TO STDOUT (FORMAT binary)", "0A000"),
+    ]
+    for oe in opt_errs {
+        let r = pgct_trace(pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query(oe.0), 5)))
+        assert r.ecode == oe.1
+        assert r.z == ['I']
+    }
+
+    // Stray CopyData/CopyDone/CopyFail outside COPY IN are ignored (PG 18 behavior).
+    assert pgct_frames(mut s, 'd', pgct_d("stray")).len() == 0u64
+    assert pgct_frames(mut s, 'c', []).len() == 0u64
+    assert pgct_frames(mut s, 'f', pgct_f("stray")).len() == 0u64
+    assert pgt_rows_strings(pgct_q(mut s, "SELECT 42")) == [[.Some("42")]]
+
+    // 13. Extended protocol COPY: Parse/Describe/Bind/Describe/Execute, CopyData/Done, Sync.
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("cp_s1", "COPY cp_src (id, s) FROM STDIN", [])))) == ['1']
+    let ds1 = pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('S', "cp_s1")))
+    assert pgt_tag_seq(ds1) == ['t', 'n'] && ds1[0].oids.len() == 0u64
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_bt_body("cp_p1", "cp_s1", []))) == ['2']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('P', "cp_p1")))) == ['n']
+    let exec1 = pgct_trace(pgct_frames(mut s, 'E', pgt_frame_body(pgt_execute("cp_p1", 5))))
+    assert exec1.seq == ['G'] && exec1.g_cols == 2u64
+    let _ = pgct_frames(mut s, 'd', pgct_d_bytes(pgct_row(["200", "ext_row"])))
+    let cd_ext = pgct_trace(pgct_frames(mut s, 'c', []))
+    assert cd_ext.cc == ["COPY 1"] && cd_ext.z.len() == 0u64
+    let sy = pgct_trace(pgct_frames(mut s, 'S', []))
+    assert sy.z == ['I']
+    assert pgt_rows_strings(pgct_q(mut s, "SELECT s FROM cp_src WHERE id = 200")) == [[.Some("ext_row")]]
+
+    // Extended COPY TO ignores max_rows like PostgreSQL and completes at Sync.
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("cp_s2", "COPY cp_src (id, s) TO STDOUT", [])))) == ['1']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_bt_body("cp_p2", "cp_s2", []))) == ['2']
+    let exec2 = pgct_trace(pgct_frames(mut s, 'E', pgt_frame_body(pgt_execute("cp_p2", 1))))
+    assert exec2.seq[0] == 'H' && exec2.cc == ["COPY 1"] && exec2.z.len() == 0u64 && exec2.data.len() > 0u64
+    assert pgct_trace(pgct_frames(mut s, 'S', [])).z == ['I']
+
+    // Extended implicit pipeline: COPY FROM followed by failing statement rolls back COPY at Sync.
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("cp_s3", "COPY cp_src (id, s) FROM STDIN", [])))) == ['1']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_bt_body("cp_p3", "cp_s3", []))) == ['2']
+    assert pgct_trace(pgct_frames(mut s, 'E', pgt_frame_body(pgt_execute("cp_p3", 0)))).seq == ['G']
+    let _ = pgct_frames(mut s, 'd', pgct_d_bytes(pgct_row(["201", "pipeline_rb"])))
+    assert pgct_trace(pgct_frames(mut s, 'c', [])).cc == ["COPY 1"]
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("bad_s", "INSERT INTO cp_src (id, s) VALUES (200, 'dup')", [])))) == ['1']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_bt_body("bad_p", "bad_s", []))) == ['2']
+    let bad_exec = pgct_trace(pgct_frames(mut s, 'E', pgt_frame_body(pgt_execute("bad_p", 0))))
+    assert bad_exec.ecode == "23505"
+    assert pgct_trace(pgct_frames(mut s, 'S', [])).z == ['I']
+    assert pgt_rows_strings(pgct_q(mut s, "SELECT id FROM cp_src WHERE id = 201")).is_empty()
+
+    // Extended COPY FROM bad row: E then skip until Sync, pipeline drained safely.
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("cp_s4", "COPY cp_src (id, s) FROM STDIN", [])))) == ['1']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_bt_body("cp_p4", "cp_s4", []))) == ['2']
+    assert pgct_trace(pgct_frames(mut s, 'E', pgt_frame_body(pgt_execute("cp_p4", 0)))).seq == ['G']
+    let _ = pgct_frames(mut s, 'd', pgct_d("202\tok\nNOT_INT\tx\n"))
+    let ext_err = pgct_trace(pgct_frames(mut s, 'c', []))
+    assert ext_err.ecode == "22P02" && ext_err.z.len() == 0u64
+    assert pgct_frames(mut s, 'd', pgct_d("garbage after error")).len() == 0u64
+    assert pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("skipped_s", "SELECT 1", []))).is_empty()
+    assert pgct_trace(pgct_frames(mut s, 'S', [])).z == ['I']
+    assert pgt_rows_strings(pgct_q(mut s, "SELECT id FROM cp_src WHERE id = 202")).is_empty()
+
+    // Non-copy message mid-COPY IN is FATAL 08P01 and closes connection.
+    let _ = pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY cp_src (id, s) FROM STDIN"), 5))
+    let raw_out = match try s.handle('Q', pgt_body_vec(pgt_query("SELECT 1"), 5).view_of()) { .Ok(o) => o, .Err(_) => PgSessionOut { bytes: std.bytes.Bytes.new(), close: true } }
+    assert raw_out.close
+    assert pgct_trace(raw_out.bytes).ecode == "08P01"
+}
+
+fn pgct_copy_limit_contract(mut s: PgSession) needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    assert pgt_error_count(pgct_q(mut s, "CREATE TABLE lim_cp (id INTEGER PRIMARY KEY, s TEXT)")) == 0
+    let g = pgct_frames(mut s, 'Q', pgt_body_vec(pgt_query("COPY lim_cp FROM STDIN"), 5))
+    assert pgct_trace(g).seq == ['G']
+    let big = std.bytes.Bytes.with_capacity(33_554_432)
+    let i = 0u64
+    while i < 33_554_432u64 {
+        big.push_byte(97u8)
+        i += 1u64
+    }
+    assert big.len() == 33_554_432u64
+    assert pgct_frames(mut s, 'd', pgct_d_bytes(big)).len() == 0u64
+    let over = pgct_trace(pgct_frames(mut s, 'd', pgct_d("b")))
+    assert over.ecode == "54000" && over.z == ['I']
+    assert pgt_rows_strings(pgct_q(mut s, "SELECT COUNT(*) FROM lim_cp")) == [[.Some("0")]]
+}
+
+@timeout(ms: 180_000)
+test "pgwire N11 COPY grammar and in-session contract on both stores" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        match pg_parse_control(pg_lex_sql("COPY t (b, a) FROM STDIN WITH (FORMAT csv, HEADER true, DELIMITER '|', NULL 'NULL')")?.view_of(), "COPY t (b, a) FROM STDIN WITH (FORMAT csv, HEADER true, DELIMITER '|', NULL 'NULL')")? {
+            .Copy(sp) => {
+                assert sp.is_from && !sp.is_query && sp.table == "t" && sp.has_col_list
+                assert sp.columns == ["b", "a"] && sp.format == .Csv && sp.header == 1u8
+                assert sp.delimiter == "|" && sp.null_str == "NULL" && sp.quote_byte == 34u8
+            },
+            _ => { std.r#test.fail_msg("expected COPY spec"); return },
+        }
+        let qsql = "COPY (SELECT id FROM t WHERE id > 1) TO STDOUT"
+        let cs = pg_parse_control(pg_lex_sql(qsql)?.view_of(), qsql)?
+        match cs {
+            .Copy(sp) => { assert sp.is_query && !sp.is_from && sp.query_sql == "SELECT id FROM t WHERE id > 1" && sp.format == .Text },
+            _ => { std.r#test.fail_msg("expected query COPY spec"); return },
+        }
+        let bsql = "COPY t FROM STDIN FORMAT csv"
+        let bare_fmt_err = try pg_parse_control(pg_lex_sql(bsql)?.view_of(), bsql)
+        assert bare_fmt_err is .Err(_)
+
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let jp = dir.join("n11j.hcx")?
+        provide { hemocortex.Open(jp) } {
+            let s = PgSession.open("alice", "appdb", "n11", 9501, 901)
+            defer PgSession.dispose(move s)
+            pgct_copy_contract(mut s)
+        }
+        let pp = dir.join("n11pages")?
+        provide { hemocortex.Paged(pp, 55, true) } {
+            let s = PgSession.open("alice", "appdb", "n11", 9502, 902)
+            defer PgSession.dispose(move s)
+            pgct_copy_contract(mut s)
+            pgct_copy_limit_contract(mut s)
+        }
+    }
+}
