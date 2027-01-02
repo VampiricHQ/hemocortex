@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add session transaction GUC and `SET`/`SHOW` support to `hc_pgwire` (card N08): `default_transaction_read_only` and `idle_in_transaction_session_timeout` `SET`/`RESET`/`RESET ALL` (with PostgreSQL `22023` errors on invalid values and unit formatting in `SHOW`), `SET TRANSACTION` / `SET SESSION CHARACTERISTICS AS TRANSACTION` matching PostgreSQL 18 semantics, and bounded `SHOW` for six session GUCs in simple and extended protocol. Savepoints are now allowed in read-only transactions as PostgreSQL 18 does (writes still fail `25006`, and `ROLLBACK TO SAVEPOINT` recovers).
+- Implement `idle_in_transaction_session_timeout` enforcement on the database-owner task: idle open explicit transactions exceeding the configured timeout are rolled back on the database-owner task and closed by their socket worker with PostgreSQL's exact `FATAL` `25P03` `"terminating connection due to idle-in-transaction timeout"` message (`0` disables).
+- Add differential verification against disposable PostgreSQL 18 (`libpq_n08_diff.c`): **87 strict cases and live timeout firing with 0 failures**, plus 1 asserted isolation-level divergence (`0A000` for `READ COMMITTED`). `pgwire` 29/29 on both engines with 0 skips; workspace suites 377/378 on both engines.
+
 ## 0.0.4 · January 2, 2027 · Experimental
 
 [Download the preview](https://github.com/VampiricHQ/hemocortex/releases/tag/v0.0.4) · [Reproduce it](releases/0.0.4/) · [Tested support and limits](spec/support.md)

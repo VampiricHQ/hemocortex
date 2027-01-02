@@ -721,3 +721,131 @@ test "pgwire extended Execute of control portals never traps and matches status"
         }
     }
 }
+
+priv fn pgt_n08_q_rows(mut s: PgSession, sql: str) -> str needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    let msgs = pgt_s_q(mut s, sql)
+    assert pgt_error_count(msgs) == 0
+    let rows = pgt_rows_strings(msgs)
+    if rows.is_empty() || rows[0].is_empty() { return "<no-row>" }
+    match rows[0][0] { .Some(v) => v.clone(), .None => "<null>" }
+}
+
+priv fn pgt_n08_session_contract(mut s: PgSession) needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    assert pgt_error_count(pgt_s_q(mut s, "CREATE TABLE n08_t (id INTEGER PRIMARY KEY, v TEXT)")) == 0
+
+    // Default idle-in-transaction timeout is 0 and default_transaction_read_only is off.
+    assert pgt_n08_q_rows(mut s, "SHOW idle_in_transaction_session_timeout") == "0"
+    assert pgt_n08_q_rows(mut s, "SHOW default_transaction_read_only") == "off"
+    assert pgt_n08_q_rows(mut s, "SHOW transaction_read_only") == "off"
+
+    // Unit formatting and string/suffix inputs.
+    assert pgt_error_count(pgt_s_q(mut s, "SET idle_in_transaction_session_timeout = 250")) == 0
+    assert pgt_n08_q_rows(mut s, "SHOW idle_in_transaction_session_timeout") == "250ms"
+    assert pgt_error_count(pgt_s_q(mut s, "SET idle_in_transaction_session_timeout = '1s'")) == 0
+    assert pgt_n08_q_rows(mut s, "SHOW idle_in_transaction_session_timeout") == "1s"
+    assert pgt_error_count(pgt_s_q(mut s, "SET idle_in_transaction_session_timeout = 60000")) == 0
+    assert pgt_n08_q_rows(mut s, "SHOW idle_in_transaction_session_timeout") == "1min"
+    assert pgt_error_count(pgt_s_q(mut s, "SET idle_in_transaction_session_timeout = 0")) == 0
+
+    // Invalid GUC values fail 22023 and session stays usable.
+    assert pgt_first_error_code(pgt_s_q(mut s, "SET idle_in_transaction_session_timeout = -5")) == "22023"
+    assert pgt_first_error_code(pgt_s_q(mut s, "SET idle_in_transaction_session_timeout = 'abc'")) == "22023"
+    assert pgt_first_error_code(pgt_s_q(mut s, "SET idle_in_transaction_session_timeout = 2147483648")) == "22023"
+    assert pgt_first_error_code(pgt_s_q(mut s, "SET default_transaction_read_only = 'maybe'")) == "22023"
+    assert pgt_first_error_code(pgt_s_q(mut s, "SET unknown_guc_param = 1")) == "42704"
+
+    // default_transaction_read_only affects subsequent bare BEGIN, overridden by READ WRITE.
+    assert pgt_error_count(pgt_s_q(mut s, "SET default_transaction_read_only = on")) == 0
+    assert pgt_z_seq(pgt_s_q(mut s, "BEGIN")) == ['T']
+    assert pgt_first_error_code(pgt_s_q(mut s, "INSERT INTO n08_t VALUES (1, 'no')")) == "25006"
+    let cc_rb = pgt_s_q(mut s, "COMMIT")
+    assert pgt_cc_tags(cc_rb) == ["ROLLBACK"] && pgt_z_seq(cc_rb) == ['I']
+    assert pgt_z_seq(pgt_s_q(mut s, "BEGIN READ WRITE")) == ['T']
+    assert pgt_error_count(pgt_s_q(mut s, "INSERT INTO n08_t VALUES (2, 'rw_override')")) == 0
+    assert pgt_z_seq(pgt_s_q(mut s, "ROLLBACK")) == ['I']
+    assert pgt_z_seq(pgt_s_q(mut s, "ROLLBACK")) == ['I'] // idle rollback
+
+    // SET TRANSACTION outside block: warning notice 25P01 + tag SET, no effect on next tx.
+    assert pgt_error_count(pgt_s_q(mut s, "SET default_transaction_read_only = off")) == 0
+    let out_set_tx = pgt_s_q(mut s, "SET TRANSACTION READ ONLY")
+    let mut_nc = 0u64
+    for m in out_set_tx { if m.tag == 'N' { mut_nc += 1; assert m.code == "25P01"; assert m.text == "SET TRANSACTION can only be used in transaction blocks" } }
+    assert mut_nc == 1
+    assert pgt_cc_tags(out_set_tx) == ["SET"]
+    assert pgt_z_seq(pgt_s_q(mut s, "BEGIN")) == ['T']
+    assert pgt_error_count(pgt_s_q(mut s, "INSERT INTO n08_t VALUES (3, 'not_affected')")) == 0
+    assert pgt_z_seq(pgt_s_q(mut s, "COMMIT")) == ['I']
+
+    // Dynamic SET TRANSACTION READ ONLY -> READ WRITE inside one transaction (via savepoint recovery).
+    assert pgt_z_seq(pgt_s_q(mut s, "BEGIN")) == ['T']
+    assert pgt_error_count(pgt_s_q(mut s, "SAVEPOINT sp_dyn")) == 0
+    assert pgt_error_count(pgt_s_q(mut s, "SET TRANSACTION READ ONLY")) == 0
+    assert pgt_n08_q_rows(mut s, "SHOW transaction_read_only") == "on"
+    assert pgt_first_error_code(pgt_s_q(mut s, "INSERT INTO n08_t VALUES (5, 'blocked')")) == "25006"
+    assert pgt_z_seq(pgt_s_q(mut s, "ROLLBACK TO SAVEPOINT sp_dyn")) == ['T']
+    assert pgt_error_count(pgt_s_q(mut s, "SET TRANSACTION READ WRITE")) == 0
+    assert pgt_error_count(pgt_s_q(mut s, "INSERT INTO n08_t VALUES (4, 'in_rw')")) == 0
+    assert pgt_cc_tags(pgt_s_q(mut s, "COMMIT")) == ["COMMIT"]
+
+    assert pgt_z_seq(pgt_s_q(mut s, "BEGIN READ ONLY")) == ['T']
+    assert pgt_error_count(pgt_s_q(mut s, "SAVEPOINT ro_sp")) == 0
+    assert pgt_first_error_code(pgt_s_q(mut s, "INSERT INTO n08_t VALUES (77, 'ro_blocked')")) == "25006"
+    assert pgt_z_seq(pgt_s_q(mut s, "ROLLBACK TO SAVEPOINT ro_sp")) == ['T']
+    assert pgt_n08_q_rows(mut s, "SHOW transaction_read_only") == "on"
+    assert pgt_cc_tags(pgt_s_q(mut s, "COMMIT")) == ["COMMIT"]
+
+    assert pgt_z_seq(pgt_s_q(mut s, "BEGIN READ ONLY")) == ['T']
+    assert pgt_n08_q_rows(mut s, "SHOW transaction_read_only") == "on"
+    assert pgt_error_count(pgt_s_q(mut s, "SET TRANSACTION READ WRITE")) == 0
+    assert pgt_n08_q_rows(mut s, "SHOW transaction_read_only") == "off"
+    assert pgt_error_count(pgt_s_q(mut s, "INSERT INTO n08_t VALUES (6, 'switched_rw')")) == 0
+    assert pgt_cc_tags(pgt_s_q(mut s, "COMMIT")) == ["COMMIT"]
+
+    // SET SESSION CHARACTERISTICS affects next transaction; extended SHOW works.
+    assert pgt_error_count(pgt_s_q(mut s, "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")) == 0
+    assert pgt_z_seq(pgt_s_q(mut s, "BEGIN")) == ['T']
+    assert pgt_first_error_code(pgt_s_q(mut s, "INSERT INTO n08_t VALUES (7, 'blocked2')")) == "25006"
+    assert pgt_z_seq(pgt_s_q(mut s, "ROLLBACK")) == ['I']
+    assert pgt_error_count(pgt_s_q(mut s, "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE READ WRITE")) == 0
+
+    // Extended SHOW via Parse/Bind/Describe('P')/Execute/Sync.
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("sh1", "SHOW idle_in_transaction_session_timeout", [])))) == ['1']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_bt_body("shp1", "sh1", []))) == ['2']
+    let dsh = pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('P', "shp1")))
+    assert pgt_tag_seq(dsh) == ['T'] && dsh[0].cols == ["idle_in_transaction_session_timeout"] && dsh[0].oids == [PG_OID_TEXT]
+    let esh = pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("shp1", 0)))
+    assert pgt_tag_seq(esh) == ['D', 'C'] && pgt_cc_tags(esh) == ["SHOW"]
+    assert pgt_rows_strings(esh)[0][0] == .Some("0")
+    assert pgt_z_seq(pgt_s_sync(mut s)) == ['I']
+
+    // RESET ALL resets both new GUCs to defaults.
+    assert pgt_error_count(pgt_s_q(mut s, "SET default_transaction_read_only = on")) == 0
+    assert pgt_error_count(pgt_s_q(mut s, "SET idle_in_transaction_session_timeout = 500")) == 0
+    assert pgt_error_count(pgt_s_q(mut s, "RESET ALL")) == 0
+    assert pgt_n08_q_rows(mut s, "SHOW default_transaction_read_only") == "off"
+    assert pgt_n08_q_rows(mut s, "SHOW idle_in_transaction_session_timeout") == "0"
+
+    // Data committed on this session survived all read-only rejections.
+    let survivors = pgt_s_q(mut s, "SELECT id FROM n08_t ORDER BY id")
+    assert pgt_rows_strings(survivors) == [[.Some("3")], [.Some("4")], [.Some("6")]]
+}
+
+@timeout(ms: 180_000)
+test "pgwire N08 session GUCs and transaction characteristics on both stores" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let jp = dir.join("n08j.hcx")?
+        provide { hemocortex.Open(jp) } {
+            let s = PgSession.open("alice", "appdb", "test", 9301, 831)
+            defer PgSession.dispose(move s)
+            pgt_n08_session_contract(mut s)
+        }
+        let pp = dir.join("n08pages")?
+        provide { hemocortex.Paged(pp, 45, true) } {
+            let s = PgSession.open("alice", "appdb", "test", 9302, 832)
+            defer PgSession.dispose(move s)
+            pgt_n08_session_contract(mut s)
+        }
+    }
+}

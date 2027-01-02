@@ -41,7 +41,7 @@ struct PgPortal {
 
 fn pg_clone_control(c: PgControl) -> PgControl {
     match c {
-        .Begin(m) => .Begin(m),
+        .Begin(b) => .Begin(PgBeginSpec { read_only: b.read_only, explicit_mode: b.explicit_mode }),
         .Commit => .Commit,
         .Rollback => .Rollback,
         .RollbackTo(n) => .RollbackTo(n.clone()),
@@ -50,6 +50,8 @@ fn pg_clone_control(c: PgControl) -> PgControl {
         .SetOption { name, value } => .SetOption { name: name.clone(), value: value.clone() },
         .ResetOption(n) => .ResetOption(n.clone()),
         .DiscardAll => .DiscardAll,
+        .TxCharacteristics { read_only, set_read_mode, session_scope } => .TxCharacteristics { read_only: read_only, set_read_mode: set_read_mode, session_scope: session_scope },
+        .ShowGuc(n) => .ShowGuc(n.clone()),
         .Deallocate(n) => match n {
             .Some(s) => .Deallocate(.Some(s.clone())),
             .None => .Deallocate(.None),
@@ -76,6 +78,8 @@ priv fn pg_ctl_tag(c: PgControl) -> str {
         .SetOption { .. } => "SET",
         .ResetOption(_) => "RESET",
         .DiscardAll => "DISCARD ALL",
+        .TxCharacteristics { .. } => "SET",
+        .ShowGuc(_) => "SHOW",
         .Deallocate(_) => "DEALLOCATE",
         .Sql => "",
     }
@@ -103,6 +107,8 @@ pub linear struct PgSession {
     implicit_failed: bool = false,
     failed: bool = false,
     tx_read_only: bool = false,
+    default_read_only: bool = false,
+    tx_idle_timeout_ms: u64 = 0,
     skip_until_sync: bool = false,
     cancel_applied: u64 = 0,
     savepoints: Vec<PgSavepoint> = [],
@@ -127,6 +133,11 @@ fn PgSession.dispose(move s: PgSession) needs { sql.Db } {
     let PgSession { session, cancel, .. } = move s
     hemocortex.Session.dispose(move session)
     cancel.release_atomic()
+}
+
+/// Millisecond idle-in-transaction timeout (0 = disabled) for an open explicit tx.
+fn PgSession.tx_idle_timeout_ms(s: PgSession) -> u64 {
+    if s.explicit_tx { s.tx_idle_timeout_ms } else { 0u64 }
 }
 
 /// Share the per-session cancel flag with the loopback server's cancel registry.
@@ -490,10 +501,10 @@ priv fn pg_on_parse(mut s: PgSession, body: [u8]) -> std.bytes.Bytes fails { PgE
         scan.tokens[scan.pieces[0].start_tok..scan.pieces[0].end_tok]
     }
     let control = pg_parse_control(piece_tokens)?
-    let is_sql = control is .Sql
+    let is_sql = control is .Sql || (control is .ShowGuc)
     // PostgreSQL permits transaction-exit/recovery statements (ROLLBACK, COMMIT
     // which rolls back, ROLLBACK TO SAVEPOINT) via extended Parse in a failed tx.
-    if s.explicit_tx && s.failed && (is_sql || !pg_control_allows_recovery(control)) {
+    if s.explicit_tx && s.failed && (control is .Sql || !pg_control_allows_recovery(control)) && !(control is .ShowGuc) {
         fail pg_error("25P02", "current transaction is aborted, commands ignored until end of transaction block")
     }
     let meta: PgStmtMeta = if scan.pieces.is_empty() {
@@ -642,7 +653,7 @@ priv fn pg_on_bind(mut s: PgSession, body: [u8]) -> std.bytes.Bytes needs { sql.
         .Some(i) => i,
         .None => fail pg_error("26000", "prepared statement does not exist"),
     }
-    if s.explicit_tx && s.failed && (s.stmts[si].is_sql || !pg_control_allows_recovery(s.stmts[si].control)) {
+    if s.explicit_tx && s.failed && (s.stmts[si].control is .Sql || !pg_control_allows_recovery(s.stmts[si].control)) && !(s.stmts[si].control is .ShowGuc) {
         fail pg_error("25P02", "current transaction is aborted, commands ignored until end of transaction block")
     }
     let param_count = s.stmts[si].meta.param_count
@@ -767,6 +778,16 @@ priv fn pg_on_describe(mut s: PgSession, body: [u8]) -> std.bytes.Bytes
         let is_sql = s.stmts[si].is_sql
         let p_oids = pg_effective_param_oids(mut s, s.stmts[si].sql.clone(), s.stmts[si].oids.view_of(), s.stmts[si].meta.param_count, is_sql)?
         let out = pg_parameter_description(p_oids.view_of())?
+        match s.stmts[si].control {
+            .ShowGuc(gname) => {
+                let formats = Vec.filled<u16>(1, 0u16)
+                let g_oids = Vec.filled<u32>(1, PG_OID_TEXT)
+                let cols = Vec.filled<str>(1, gname.clone())
+                out.push_bytes(pg_row_description_oids(cols.view_of(), g_oids.view_of(), formats.view_of())?.view_of())
+                return out
+            },
+            _ => {},
+        }
         if !is_sql || s.stmts[si].meta.class == .Exec {
             out.push_bytes(pg_empty_frame('n').view_of()) // NoData
             return out
@@ -797,10 +818,15 @@ priv fn pg_on_describe(mut s: PgSession, body: [u8]) -> std.bytes.Bytes
     let params = s.portals[pi].params.clone()
     let rfmts = s.portals[pi].result_formats.clone()
     let (cols, oids) = if class == .Query {
-        let out = pg_run_sql(mut s, pg_scope(s), .Query, sql_text, params)?
-        let rows = match out {
-            .Rows { rows } => rows,
-            _ => fail pg_error("XX000", "query returned non-row output"),
+        let rows = match s.portals[pi].control {
+            .ShowGuc(gname) => pg_show_guc_rows(s, gname),
+            _ => {
+                let out = pg_run_sql(mut s, pg_scope(s), .Query, sql_text, params)?
+                match out {
+                    .Rows { rows } => rows,
+                    _ => fail pg_error("XX000", "query returned non-row output"),
+                }
+            },
         }
         let oids = pg_resolve_result_oids(mut s, rows)
         let cols = rows.columns.clone()
@@ -884,29 +910,92 @@ priv struct PgControlResult {
     tag: str,
 }
 
+priv fn pg_parse_guc_bool(v: str) -> Option<bool> {
+    let lower = std.text.ascii_lower_str(v)
+    if lower == "on" || lower == "true" || lower == "yes" || lower == "1" || lower == "t" { return .Some(true) }
+    if lower == "off" || lower == "false" || lower == "no" || lower == "0" || lower == "f" { return .Some(false) }
+    .None
+}
+
+priv fn pg_parse_idle_ms(v: str) -> Option<u64> {
+    let bs: [u8] = v
+    let n = bs.len()
+    if n == 0 { return .None }
+    let lower_1 = bs[n - 1]
+    let mult = 1u64
+    let digits_end = n
+    if lower_1 == 's' || lower_1 == 'S' {
+        mult = 1000
+        if n >= 2 && (bs[n - 2] == 'm' || bs[n - 2] == 'M') { mult = 1; digits_end = n - 2 }
+        else { digits_end = n - 1 }
+    }
+    if digits_end == 0 { return .None }
+    let acc = 0u64
+    for i in 0u64..digits_end {
+        let b = bs[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > 10_000_000_000u64 { return .None }
+    }
+    let ms = acc * mult
+    if ms > 2_147_483_647u64 { return .None }
+    .Some(ms)
+}
+
+priv fn pg_format_idle_ms(ms: u64) -> str {
+    if ms == 0 { return "0" }
+    if ms % 60_000 == 0 { return "${ms / 60_000}min" }
+    if ms % 1000 == 0 { return "${ms / 1000}s" }
+    "${ms}ms"
+}
+
+priv fn pg_show_guc_value(s: PgSession, name: str) -> str {
+    match name {
+        "default_transaction_read_only" => if s.default_read_only { "on" } else { "off" },
+        "transaction_read_only" => {
+            let ro = if s.explicit_tx { s.tx_read_only } else { s.default_read_only }
+            if ro { "on" } else { "off" }
+        },
+        "idle_in_transaction_session_timeout" => pg_format_idle_ms(s.tx_idle_timeout_ms),
+        "client_encoding" => "UTF8",
+        "standard_conforming_strings" => "on",
+        "application_name" => s.application_name.clone(),
+        _ => "",
+    }
+}
+
+priv fn pg_show_guc_rows(s: PgSession, name: str) -> sql.Rows {
+    let val = pg_show_guc_value(s, name)
+    sql.Rows { columns: [name.clone()], items: [.{ vals: [.Text(val)] }] }
+}
+
 priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs { sql.Db } fails { PgError } {
     if !(c is .Sql) && s.explicit_tx && s.failed && !pg_control_allows_recovery(c) {
         fail pg_error("25P02", "current transaction is aborted, commands ignored until end of transaction block")
     }
     let frames = std.bytes.Bytes.new()
     match c {
-        .Begin(mode) => {
+        .Begin(spec) => {
             if s.explicit_tx {
                 let warn = pg_notice_frame(pg_error("25001", "there is already a transaction in progress"))?
                 return PgControlResult { frames: warn, tag: "BEGIN" }
             }
+            let eff_ro = if spec.explicit_mode { spec.read_only } else { s.default_read_only }
             if s.implicit_tx && s.session.active() is .Some(_) {
                 s.explicit_tx = true
                 s.implicit_tx = false
                 s.implicit_failed = false
                 s.failed = false
-                s.tx_read_only = mode == .ReadOnly
+                s.tx_read_only = eff_ro
                 return PgControlResult { frames: frames, tag: "BEGIN" }
             }
-            let _ = pg_begin_engine(mut s, mode)?
+            // Open engine tx as .Deferred so SET TRANSACTION READ WRITE/READ ONLY can
+            // switch mode dynamically inside the transaction (PostgreSQL 18 behavior);
+            // adapter enforces read-only via 25006 in pg_ensure_writable.
+            let _ = pg_begin_engine(mut s, .Deferred)?
             s.explicit_tx = true
             s.failed = false
-            s.tx_read_only = mode == .ReadOnly
+            s.tx_read_only = eff_ro
             s.savepoints.truncate(0)
             s.next_save_seq = 1
             return PgControlResult { frames: frames, tag: "BEGIN" }
@@ -992,7 +1081,6 @@ priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs 
         },
         .Savepoint(name) => {
             if !s.explicit_tx { fail pg_error("25P01", "SAVEPOINT can only be used in transaction blocks") }
-            if s.tx_read_only { fail pg_unsupported("savepoints are not supported in read-only transactions") }
             if s.savepoints.len() >= 16 { fail pg_error("54000", "too many active savepoints (limit 16)") }
             let id = pg_active_tx(s)?
             let seq = s.next_save_seq
@@ -1029,6 +1117,12 @@ priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs 
                 if lower_v != "utc" && value != "+00:00" { fail pg_unsupported("only UTC time_zone is supported") }
             } else if name == "datestyle" {
                 if value != "ISO" && value != "ISO, MDY" { fail pg_unsupported("only ISO DateStyle is supported") }
+            } else if name == "default_transaction_read_only" {
+                let b = match pg_parse_guc_bool(value) { .Some(v) => v, .None => fail pg_error("22023", "parameter \"default_transaction_read_only\" requires a Boolean value") }
+                s.default_read_only = b
+            } else if name == "idle_in_transaction_session_timeout" {
+                let ms = match pg_parse_idle_ms(value) { .Some(v) => v, .None => fail pg_error("22023", "invalid value for parameter \"idle_in_transaction_session_timeout\"") }
+                s.tx_idle_timeout_ms = ms
             } else if name == "application_name" {
                 if value.len() > 128 { fail pg_error("22023", "application_name must be at most 128 bytes") }
                 let bs: [u8] = value
@@ -1046,17 +1140,40 @@ priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs 
                     s.application_name = ""
                     frames.push_bytes(pg_parameter_status("application_name", "")?.view_of())
                 }
+                s.default_read_only = false
+                s.tx_idle_timeout_ms = 0
                 return PgControlResult { frames: frames, tag: "RESET" }
             }
             if name != "application_name" && name != "client_encoding" && name != "time_zone" &&
-               name != "datestyle" && name != "standard_conforming_strings" {
+               name != "datestyle" && name != "standard_conforming_strings" &&
+               name != "default_transaction_read_only" && name != "idle_in_transaction_session_timeout" {
                 fail pg_error("42704", "configuration parameter is not supported by pgwire")
             }
             if name == "application_name" && s.application_name != "" {
                 s.application_name = ""
                 frames.push_bytes(pg_parameter_status("application_name", "")?.view_of())
             }
+            if name == "default_transaction_read_only" { s.default_read_only = false }
+            if name == "idle_in_transaction_session_timeout" { s.tx_idle_timeout_ms = 0 }
             return PgControlResult { frames: frames, tag: "RESET" }
+        },
+        .TxCharacteristics { read_only, set_read_mode, session_scope } => {
+            if session_scope {
+                if set_read_mode { s.default_read_only = read_only }
+            } else if !s.explicit_tx {
+                frames.push_bytes(pg_notice_frame(pg_error("25P01", "SET TRANSACTION can only be used in transaction blocks"))?.view_of())
+            } else if set_read_mode {
+                s.tx_read_only = read_only
+            }
+            return PgControlResult { frames: frames, tag: "SET" }
+        },
+        .ShowGuc(name) => {
+            let rows = pg_show_guc_rows(s, name)
+            let oids = Vec.filled<u32>(1, PG_OID_TEXT)
+            let formats = Vec.filled<u16>(1, 0u16)
+            frames.push_bytes(pg_row_description_oids(rows.columns.view_of(), oids.view_of(), formats.view_of())?.view_of())
+            pg_append_data_rows(mut frames, rows, 0, 1, oids.view_of(), formats.view_of())?
+            return PgControlResult { frames: frames, tag: "SHOW" }
         },
         .DiscardAll => {
             if s.session.active() is .Some(_) { fail pg_error("2D000", "DISCARD ALL cannot run inside a transaction block") }
@@ -1223,7 +1340,22 @@ priv fn pg_on_execute(mut s: PgSession, body: [u8]) -> std.bytes.Bytes
         pg_append_command_complete(mut out, res.tag)?
         return out
     }
-    pg_ensure_writable(s, true, s.portals[pi].meta.class)?
+    match s.portals[pi].control {
+        .ShowGuc(gname) => {
+            if s.portals[pi].cached is .None {
+                let rows = pg_show_guc_rows(s, gname)
+                if s.portals[pi].oids.is_empty() {
+                    s.portals[pi].oids = Vec.filled<u32>(1, PG_OID_TEXT)
+                    s.portals[pi].formats = pg_result_formats(1, s.portals[pi].result_formats)?
+                    pg_check_result_formats(s.portals[pi].oids.view_of(), s.portals[pi].formats.view_of())?
+                    s.portals[pi].columns = [gname.clone()]
+                }
+                s.portals[pi].cached = .Some(rows)
+            }
+            if s.portals[pi].tag.is_empty() { s.portals[pi].tag = "SHOW" }
+        },
+        _ => pg_ensure_writable(s, true, s.portals[pi].meta.class)?,
+    }
     let class = s.portals[pi].meta.class
     let sql_text = s.portals[pi].stmt_sql.clone()
     let params = s.portals[pi].params.clone()

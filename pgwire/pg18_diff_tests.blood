@@ -194,3 +194,140 @@ test "pgwire N07 differential wire conformance against disposable PostgreSQL 18"
         }
     }
 }
+
+priv fn pg18_n08_psql(n08_port: u16, password: str, sql: str) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let cmd = std.sys.command("psql")
+    cmd.args = ["-X", "-w", "-A", "-t", "-h", "127.0.0.1", "-p", "${n08_port}", "-U", "hc_n08_ref", "-d", "hc_n08_ref", "-v", "ON_ERROR_STOP=1", "-c", sql.clone()]
+    let path_env = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    cmd.env = .Some(["PGPASSWORD=${password}", "PATH=${path_env}", "LC_ALL=C"])
+    cmd.timeout_ns = 20_000_000_000
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn pg18_n08_run_body(work_dir: str, cid: str, password: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(work_dir)?
+    let start = pg18_docker(["start", cid.clone()], password)?
+    if start.status != .Code(0) { return "docker start failed: ${start.stderr}" }
+    let port_out = pg18_docker(["port", cid.clone(), "5432/tcp"], password)?
+    let ep_str = port_out.stdout.trim()
+    let parts = std.text.split(ep_str, ":")
+    if parts.len() != 2 || parts[0] != "127.0.0.1" { return "unexpected docker endpoint [${ep_str}]" }
+    let pg_port = std.num.parse_u16(parts[1]) ?? 0
+    if pg_port == 0 { return "unparseable pg port" }
+
+    let deadline = std.sys.Clock.now() + 30_000_000_000
+    let ready = false
+    while std.sys.Clock.now() < deadline && !ready {
+        match try pg18_n08_psql(pg_port, password, "SELECT 606") {
+            .Ok(o) => { if o.status == .Code(0) && o.stdout.trim() == "606" { ready = true } },
+            .Err(_) => {},
+        }
+        if !ready { std.sys.Clock.sleep(std.time.millis(100)) }
+    }
+    if !ready { return "disposable PostgreSQL 18 not ready within 30 s" }
+    let ver = pg18_n08_psql(pg_port, password, "SELECT current_setting('server_version_num')")?
+    let vnum = std.num.parse_u64(ver.stdout.trim()) ?? 0u64
+    if vnum < 180000 || vnum >= 190000 { return "expected PG 18 server_version_num, got ${ver.stdout}" }
+    for opt in ["fsync", "synchronous_commit", "full_page_writes"] {
+        let s = pg18_n08_psql(pg_port, password, "SELECT current_setting('${opt}')")?
+        if s.stdout.trim() != "on" { return "durability setting ${opt} not on in reference PG" }
+    }
+
+    let exe = "${work_dir}/hc_pgwire"
+    let bcmd = std.sys.command("blood")
+    bcmd.args = ["build", "hc_pgwire_cli.main", "--release", "--frozen", "--slot", "pgwire-n08-rel", "-o", exe.clone()]
+    bcmd.timeout_ns = 300_000_000_000
+    let bout = std.sys.Process.run_status(bcmd)?
+    if bout.status != .Code(0) { return "hc_pgwire release build failed: ${bout.stderr}" }
+
+    let srv_cmd = std.sys.command(exe)
+    let db_path = "${work_dir}/hc_n08.hcx"
+    srv_cmd.args = [db_path, "0"]
+    srv_cmd.timeout_ns = 0
+    let srv = std.sys.spawn_io(srv_cmd, std.sys.SpawnOptions.piped())?
+    defer srv.abort()
+    let hc_port = pg18_read_ready("hc_pgwire-n08", mut srv)?
+
+    let fixture = if std.sys.Fs.exists("fixtures/libpq_n08_diff.c")? { "fixtures/libpq_n08_diff.c" } else { "pgwire/fixtures/libpq_n08_diff.c" }
+    let bin = "${work_dir}/n08_diff"
+    let cc = std.sys.command("cc")
+    cc.args = ["-O2", "-Wall", "-Wextra", "-Werror", "-I/usr/include", "-I/usr/include/postgresql", "-o", bin.clone(), fixture, "-lpq"]
+    cc.timeout_ns = 60_000_000_000
+    let cco = std.sys.Process.run_status(cc)?
+    if cco.status != .Code(0) {
+        let _ = try std.sys.Process.kill(srv.pid().to_u64(), std.os.SIGTERM)
+        return "N08 differential C compile failed: ${cco.stderr}"
+    }
+    let run_cmd = std.sys.command(bin)
+    run_cmd.args = ["${pg_port}", "${hc_port}"]
+    let path_env = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    run_cmd.env = .Some(["PATH=${path_env}", "LC_ALL=C", "HOME=/nonexistent", "HC_PG_DIFF_PW=${password}"])
+    run_cmd.timeout_ns = 120_000_000_000
+    let out = std.sys.Process.run_status(run_cmd)?
+
+    let _ = try std.sys.Process.kill(srv.pid().to_u64(), std.os.SIGTERM)
+    let w = srv.wait_within(10_000_000_000)?
+    if out.status != .Code(0) || !out.stdout.contains("N08_DIFF_OK") {
+        return "N08 differential exited status=${out.status} server_exit=${w}\n--- C stdout ---\n${out.stdout}\n--- C stderr ---\n${out.stderr}"
+    }
+    if w != .Some(.Code(0)) { return "hc_pgwire did not exit 0 after N08 differential SIGTERM: ${w}" }
+    ""
+}
+
+@timeout(ms: 300_000)
+test "pgwire N08 session GUC and idle timeout differential against PostgreSQL 18" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dinfo = pg18_docker(["info", "--format", "{{.ServerVersion}}"], "")?
+        if dinfo.status != .Code(0) {
+            std.r#test.skip("local Docker daemon unavailable for disposable PostgreSQL 18")
+            return
+        }
+        let img = pg18_docker(["image", "inspect", "postgres:18"], "")?
+        if img.status != .Code(0) {
+            std.r#test.skip("postgres:18 image not cached locally (--pull=never policy)")
+            return
+        }
+        let h1 = std.sys.Fs.exists("/usr/include/libpq-fe.h")?
+        let h2 = std.sys.Fs.exists("/usr/include/postgresql/libpq-fe.h")?
+        let cc_cmd = std.sys.command("cc")
+        cc_cmd.args = ["--version"]
+        cc_cmd.timeout_ns = 10_000_000_000
+        let cc_ok = match try std.sys.Process.run_status(cc_cmd) { .Ok(o) => o.status == .Code(0), .Err(_) => false }
+        if !cc_ok || !(h1 || h2) {
+            std.r#test.skip("cc or libpq-fe.h development headers not installed")
+            return
+        }
+
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let password = std.text.to_hex(std.sys.Random.bytes(24)?)
+        let created = pg18_docker(["create", "--pull=never", "--rm", "--publish", "127.0.0.1::5432",
+            "--tmpfs", "/var/lib/postgresql:rw,nosuid,nodev,size=512m",
+            "--label", "hc.owner=pg18-diff-n08",
+            "--env", "POSTGRES_USER=hc_n08_ref", "--env", "POSTGRES_DB=hc_n08_ref",
+            "--env", "POSTGRES_PASSWORD=${password}", "postgres:18"], password)?
+        if created.status != .Code(0) {
+            std.r#test.fail_msg("docker create postgres:18 failed: ${created.stderr}")
+            return
+        }
+        let cid = created.stdout.trim()
+        if cid.len() != 64 {
+            let _ = try pg18_docker(["rm", "-f", cid.clone()], password)
+            std.r#test.fail_msg("unexpected container id length ${cid.len()}")
+            return
+        }
+        let body_err: str = try { pg18_n08_run_body(dir.join("work")?, cid.clone(), password)? } catch {
+            std.sys.IoError { kind, path } => "IoError kind=${kind} path=${path}",
+        }
+        let rm_res = try pg18_docker(["rm", "-f", cid.clone()], password)
+        let rm_ok = match rm_res { .Ok(o) => o.status == .Code(0) || o.stderr.contains("No such container"), .Err(_) => false }
+        let insp_res = try pg18_docker(["container", "inspect", cid.clone()], password)
+        let gone = match insp_res { .Ok(o) => o.status != .Code(0), .Err(_) => true }
+        if !body_err.is_empty() {
+            std.r#test.fail_msg("N08 pgwire vs PostgreSQL 18 differential failed (container removed=${gone}):\n${body_err}")
+        }
+        if !rm_ok || !gone {
+            std.r#test.fail_msg("owned N08 disposable container cleanup failed: rm_ok=${rm_ok} gone=${gone}")
+        }
+    }
+}
