@@ -1,0 +1,151 @@
+namespace hc_maintain
+
+// The live object directory owns the complete set of schedule fingerprints.
+// Never read a filesystem path out of that directory. A cancelled schedule
+// retains its claim since its backups can still depend on the original.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OriginalRegistry {
+    format: u64 = 1
+    database: str
+    media: str
+    roots: Vec<str>
+    @std.Json(omit_empty) retired: Vec<ScheduleStamp> = []
+}
+
+// Keep the enrollment prefix stable for surviving ledgers. Retired roots
+// no longer occupy a live slot, but cannot register again or hide receipts.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ScheduleStamp {
+    root: str
+    digest: str
+}
+
+priv const SCHEDULE_RETIREMENTS: u64 = 256
+
+priv fn retired_schedule(index: OriginalRegistry, root: str) -> Option<ScheduleStamp> {
+    for stamp in index.retired {
+        if stamp.root == root { return .Some(stamp.clone()) }
+    }
+    .None
+}
+
+priv fn registered_count(index: OriginalRegistry) -> u64 { index.roots.len() - index.retired.len() }
+
+priv fn original_index(media: str) -> str { "$media/hc-original-schedules.json" }
+priv fn original_head(media: str) -> str { "$media/hc-original-schedules.head" }
+
+priv fn registry_digest(index: OriginalRegistry) -> str {
+    std.enc.hex_32(std.crypto.sha256("hc-original-schedules-1/${std.json.encode(index)}"))
+}
+
+// Every state remembers the prefix that enrolled it. Reapplying an earlier
+// schedule must not silently re-register it after a missing or changed index.
+priv fn original_claim(index: OriginalRegistry, root_id: str) -> str fails { sql.Error } {
+    if retired_schedule(index,root_id).is_some() { fail .Constraint }
+    let prefix = OriginalRegistry { database: index.database.clone(), media: index.media.clone(), roots: [] }
+    for id in index.roots {
+        prefix.roots.push(id.clone())
+        if id == root_id { return registry_digest(prefix) }
+    }
+    fail .Constraint
+}
+
+priv fn registry_data(media: str, state: Protection) -> OriginalRegistry needs { std.sys.Fs } fails { sql.Error } {
+    let raw = read_control(original_index(media))?
+    let index = std.json.decode<OriginalRegistry>(raw) ?? fail sql.Error.Decode
+    if index.format != (if index.retired.is_empty() { 1u64 } else { 2u64 }) ||
+        raw != "${std.json.encode(index)}\n" || index.retired.len() > SCHEDULE_RETIREMENTS ||
+        index.roots.len() <= index.retired.len() || registered_count(index) > hc_schema.ORIGINAL_SCHEDULE_LIMIT {
+        fail .Decode
+    }
+    if index.database != state.database || index.media != state.originals_id ||
+        fingerprint(media)? != index.media { fail .Constraint }
+    let seen = Vec.new<str>()
+    for id in index.roots {
+        if !hex_id(id,64) || seen.contains(id) { fail .Decode }
+        seen.push(id.clone())
+    }
+    let exited = Vec.new<str>()
+    for entry in index.retired {
+        if !seen.contains(entry.root) || !hex_id(entry.digest,64) || exited.contains(entry.root) { fail .Decode }
+        exited.push(entry.root.clone())
+    }
+    move index
+}
+
+priv fn original_registry(media: str, state: Protection, enrolling: bool) -> OriginalRegistry
+    needs { std.sys.Fs } fails { sql.Error } {
+    if state.originals_id != fingerprint(media)? || !hex_id(state.database,64) || !hex_id(state.root_id,64) ||
+        !state.retirement.is_empty() { fail .Constraint }
+    let file = original_index(media)
+    let head = original_head(media)
+    if !replica_exists(file)? {
+        if !enrolling || !state.originals_pin.is_empty() || replica_exists(head)? { fail .Constraint }
+        return OriginalRegistry { database: state.database.clone(), media: state.originals_id.clone(), roots: [] }
+    }
+    let index = registry_data(media,state)?
+    if retired_schedule(index,state.root_id).is_some() { fail .Constraint }
+    let stamp = if replica_exists(head)? { read_control(head)? } else { "" }
+    if stamp != "${registry_digest(index)}\n" {
+        // An interrupted enrollment can leave the extended index with its
+        // previous head. Only that exact final applicant may finish it.
+        let n = index.roots.len()-1
+        if !enrolling || !state.originals_pin.is_empty() || index.roots[n] != state.root_id { fail .Constraint }
+        let previous = index.clone()
+        previous.roots.truncate(n)
+        if (n == 0 && !stamp.is_empty()) || (n != 0 && stamp != "${registry_digest(previous)}\n") {
+            fail .Constraint
+        }
+    }
+    if !state.originals_pin.is_empty() && state.originals_pin != original_claim(index,state.root_id)? {
+        fail .Constraint
+    }
+    move index
+}
+
+priv fn joining_registry(media: str, state: Protection) -> OriginalRegistry needs { std.sys.Fs } fails { sql.Error } {
+    let index = original_registry(media,state,true)?
+    if !index.roots.contains(state.root_id) {
+        if registered_count(index) == hc_schema.ORIGINAL_SCHEDULE_LIMIT { fail .Usage }
+        index.roots.push(state.root_id.clone())
+    }
+    move index
+}
+
+priv fn review_registration(media: str, state: Protection) -> str needs { std.sys.Fs } fails { sql.Error } {
+    let lock = policy_lock(media,true)?
+    defer std.sys.Fs.close_quiet(move lock)
+    registry_digest(joining_registry(media,state)?)
+}
+
+// Publish the claim before making the schedule runnable. An interrupted
+// state write leaves collection blocked until the same root is reapplied.
+// Both the schedule and the media directory stay locked through publication.
+priv fn activate_registered(root: str, media: str, mut state: Protection, expected: str)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let lock = policy_lock(media)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let index = joining_registry(media,state)?
+    if registry_digest(index) != expected || fingerprint(root)? != state.root_id { fail .Constraint }
+    if state.originals_pin.is_empty() {
+        std.sys.write_text(original_index(media),"${std.json.encode(index)}\n") ?? fail .Connection
+        std.sys.write_text(original_head(media),"$expected\n") ?? fail .Connection
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(media)) ?? fail .Connection
+        state.originals_pin = original_claim(index,state.root_id)?
+    }
+    if registry_digest(original_registry(media,state,false)?) != expected { fail .Constraint }
+    save_protection(root,state)?
+}
+
+// Adopt an active ledger from before registration on its first tick, even
+// between exports. Never treat an unregistered ledger as collection proof.
+priv fn enroll_existing(root: str, mut state: Protection) needs { std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    if !state.originals_pin.is_empty() || state.originals_id.is_empty() { return }
+    let vault = history_vault(root,state.policy.destination)?
+    if fingerprint(vault)? != state.vault_id { fail .Constraint }
+    let media = originals_root(root,vault,state)?
+    let expected = review_registration(media,state)?
+    activate_registered(root,media,mut state,expected)?
+}

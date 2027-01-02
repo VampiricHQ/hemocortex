@@ -1,0 +1,118 @@
+namespace hc_maintain
+
+priv fn follow_fixture(base: str, project_change: bool) needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, sql.Error } {
+    for name in ["archives", "trusted"] { std.sys.Fs.create_dir_mode("$base/$name", 448)? }
+    let owner = provide { WindowClock(1_000_000_000) } {
+        hemocortex.HistoryOwner.start(hemocortex.Store.open("$base/story")?, "$base/archives/1", 4_194_304, 10_000_000_000)?
+    }
+    defer hemocortex.HistoryOwner.close(move owner)
+    provide { WindowClock(10_000_000_000) } {
+        owner.exec_script("CREATE TABLE stories(id INTEGER PRIMARY KEY, title TEXT); INSERT INTO stories VALUES (7,'First')")?
+        let next = owner.rotate("$base/archives/2", 4_194_304, 10_000_000_000)?
+        std.sys.write_text("$base/trusted/1.json", std.json.encode(next.previous))?
+    }
+    provide { WindowClock(30_000_000_000) } {
+        owner.exec_script("UPDATE stories SET title='Second' WHERE id=7")?
+        let next = owner.rotate("$base/archives/3", 4_194_304, 10_000_000_000)?
+        std.sys.write_text("$base/trusted/2.json", std.json.encode(next.previous))?
+    }
+    provide { WindowClock(100_000_000_000) } {
+        if project_change {
+            owner.exec_script("CREATE TABLE hc_studio_backend(id INTEGER PRIMARY KEY);
+                CREATE TABLE projects(id INTEGER PRIMARY KEY); INSERT INTO projects VALUES (9)")?
+        }
+        owner.exec_script("DELETE FROM stories WHERE id=7")?
+        std.sys.write_text("$base/trusted/3.json", std.json.encode(owner.status()))?
+    }
+    std.sys.write_text("$base/policy", FREQUENT.replace("}",",\"retainSeconds\":80,\"followWindows\":4}"))?
+}
+
+priv fn follow_review(base: str, n: u64, now: i64) -> ProtectionPlan
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    let args = ["plan","$base/policy","$base/archives/$n","$base/trusted/$n.json","$base/state"]
+    std.json.decode<ProtectionPlan>(review_protection(args, now)?) ?? fail .Decode
+}
+
+priv fn follow_approve(base: str, n: u64, plan: ProtectionPlan, now: i64)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    let _ = review_protection(["apply","$base/policy","$base/archives/$n","$base/trusted/$n.json",
+        "$base/state",plan.approval.clone()], now)?
+}
+
+test "K02 one scheduled tick catches up three windows, stops at a gap and resumes without counting a second run" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        policy_fixture(base)?
+        follow_fixture(base, false)?
+        provide { PolicyEnv(base) } {
+            assert (try follow_review(base,2,100)) is .Err(.Usage)
+            let plan = follow_review(base,1,100)?
+            assert plan.current_window == .Some(1) && plan.archive_parent_id == fingerprint("$base/archives")?
+            assert plan.status_parent_id == fingerprint("$base/trusted")?
+            assert plan.expiry_scope == "current_window_only"
+            follow_approve(base,1,plan,100)?
+            std.sys.Fs.rename("$base/trusted/2.json","$base/two")?
+            assert (try live_tick(base,100)) is .Err(.Constraint)
+            let first = read_protection(root)?
+            assert first.current_window == .Some(1) && first.copies.len() == 1 && first.missed == 0
+            assert first.next_run == 100 && first.last_result == "HC_BACKUP_STALE"
+            assert timed_sample(root,100_000_000_000)?.recorded_lag == "unmeasured"
+            std.sys.Fs.rename("$base/two","$base/trusted/2.json")?
+            let restored = live_tick(base,100)?
+            assert restored.sequence == 3 && restored.status == "verified"
+            let saved = read_protection(root)?
+            assert saved.copies.len() == 2 && saved.current_window == .Some(3)
+            assert saved.next_run == 160 && saved.missed == 0 && saved.copies[1].id == restored.id
+            assert timed_sample(root,100_000_000_000)?.recorded_lag == "within_goal"
+            assert !std.sys.Fs.exists(history_copy_path("$base/vault",first.copies[0].id))?
+            assert live_tick(base,100)?.status == "not_due"
+            // An equivalent path after a directory swap is not the approved parent.
+            std.sys.Fs.rename("$base/trusted","$base/old")?
+            std.sys.Fs.create_dir_mode("$base/trusted",448)?
+            std.sys.Fs.rename("$base/old/3.json","$base/trusted/3.json")?
+            assert (try live_tick(base,160)) is .Err(.Constraint)
+            assert (try follow_review(base,3,160)) is .Err(.Constraint)
+            assert timed_sample(root,160_000_000_000)?.recorded_lag == "unmeasured"
+            std.sys.Fs.remove_tree("$base/archives")?
+            std.sys.Fs.remove("$base/story")?
+            let at = "20000000000"
+            let raw = protection_command(["timeline",root.clone(),at.clone()],160)?
+            let found = std.json.decode<ProtectionTimeline>(raw)?
+            assert found.id == saved.copies[0].id && found.windows == 2 && found.target_met
+            let _ = sealed_history_command(["recover",root.clone(),found.id.clone(),at.clone(),"$base/recovered"])?
+            provide { hemocortex.Open("$base/recovered/database.hcx") } {
+                assert sql"SELECT title FROM stories WHERE id=7".scalar<str>()? == "First"
+            }
+        }
+    }
+}
+
+test "K02 following never adds a project without approval and rejects a stale handoff plan" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        policy_fixture(base)?
+        follow_fixture(base,true)?
+        provide { PolicyEnv(base) } {
+            follow_approve(base,1,follow_review(base,1,100)?,100)?
+            assert (try live_tick(base,100)) is .Err(.Constraint)
+            let stopped = read_protection("$base/state")?
+            assert stopped.current_window == .Some(2) && stopped.projects.is_empty()
+            assert stopped.copies.len() == 2
+            assert timed_sample("$base/state",100_000_000_000)?.recorded_lag == "unmeasured"
+            let review = follow_review(base,3,101)?
+            assert review.previous_lineage == stopped.lineage && review.projects == [9i64]
+            let _ = protection_command(["cancel","$base/state"],101)?
+            assert (try follow_approve(base,3,review,101)) is .Err(.Constraint)
+            assert live_tick(base,101)?.status == "cancelled"
+            follow_approve(base,3,follow_review(base,3,102)?,102)?
+            assert live_tick(base,102)?.status == "verified"
+            assert read_protection("$base/state")?.projects == [9i64]
+        }
+    }
+}

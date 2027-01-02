@@ -1,0 +1,148 @@
+namespace hc_search
+
+/// A trusted host selects the local provider, model version and width.
+/// The storage namespace cannot collide with ordinary Space.approve names.
+pub struct BlockSpace { provider: str, space: Space, storage: Space }
+
+pub fn BlockSpace.local(provider: str, space: Space) -> BlockSpace fails { sql.Error } {
+    let _ = Space.approve(provider, 1)?
+    let storage = Space { model: "blocks-v1/$provider/${space.model}", dimensions: space.dimensions }
+    BlockSpace { provider: provider.clone(), space: space.clone(), storage }
+}
+
+priv struct Passage {
+    field: Field
+    id: u64
+    start: u64
+    end: u64
+    text: str
+    digest: Vec<u8>
+}
+
+priv struct BlockVector { digest: Vec<u8>, values: Vec<f32> }
+
+priv struct BlockRow {
+    source: Source
+    stamp: Vec<u8>
+    passages: Vec<Passage>
+    previous: i64
+    vectors: Vec<BlockVector>
+    current: bool
+}
+
+priv fn passage(field: Field, id: u64, start: u64, text: str) -> Passage {
+    // Only this source's bundle can supply a reusable hash. The provider
+    // receives just the UTF-8 bytes, independent of field and position.
+    Passage { field, id, start, end: start + text.len(), text: text.clone(), digest: std.crypto.sha256(text).to_vec() }
+}
+
+priv fn split_blocks(title: str, body: str) -> Vec<Passage> fails { sql.Error } {
+    let out = Vec.new<Passage>()
+    if !title.is_empty() { out.push(passage(.Title,1,0,title)) }
+    let first = 0u64
+    let id = 2u64
+    for i in 0u64..body.len()+1 {
+        if i != body.len() && body.byte(i) != '\n' { continue }
+        if i > first {
+            if out.len() == 32 { fail .Usage }
+            out.push(passage(.Body,id,first,body[first..i].clone()))
+        }
+        first = i+1
+        id += 1
+    }
+    out
+}
+
+priv fn vector_at(vectors: [BlockVector], digest: [u8]) -> Option<u64> {
+    for i in 0u64..vectors.len() {
+        if vectors[i].digest == digest { return .Some(i) }
+    }
+    .None
+}
+
+// HSB1 binds reusable vectors to a provider, model, dimension and source.
+// The second stamp additionally binds a complete publication to its text.
+priv fn pack_blocks(space: BlockSpace, row: BlockRow, vectors: [BlockVector]) -> Vec<u8> {
+    let data = std.bytes.Bytes.new()
+    data.push_str("HSB1")
+    data.push_bytes(source_stamp(space.storage,row.source,0,"",""))
+    data.push_bytes(row.stamp)
+    for vector in vectors {
+        data.push_bytes(vector.digest)
+        for value in vector.values { data.push_u32_le(value.to_bits()) }
+    }
+    let sum = std.crypto.sha256(data.view_of())
+    data.push_bytes(sum)
+    data.into_vec()
+}
+
+priv fn unpack_blocks(space: BlockSpace, mut row: BlockRow, data: [u8]) fails { sql.Error } {
+    let width = 32 + 4 * space.space.dimensions
+    let previous = row.source
+    previous.revision = row.previous
+    if data.len() < 100 || data.len() > 100 + width * 32 || (data.len()-100) % width != 0 ||
+        data[0..4] != b"HSB1" || data[4..36] != source_stamp(space.storage,previous,0,"","") ||
+        data[data.len()-32..] != std.crypto.sha256(data[0..data.len()-32]) { fail .Decode }
+    let offset = 68u64
+    while offset < data.len()-32 {
+        let hash = data[offset..offset+32].to_vec()
+        if vector_at(row.vectors,hash).is_some() { fail .Decode }
+        let values = Vec.new<f32>()
+        for i in 0u64..space.space.dimensions {
+            let value = std.f32.from_bits(std.bytes.load_u32_le(data,offset+32+i*4))
+            if !value.is_finite() { fail .Decode }
+            values.push(value)
+        }
+        row.vectors.push(BlockVector { digest: move hash, values: move values })
+        offset += width
+    }
+    row.current = previous == row.source && data[36..68] == row.stamp
+    if row.current {
+        for block in row.passages {
+            if vector_at(row.vectors,block.digest).is_none() { fail .Decode }
+        }
+        for vector in row.vectors {
+            if !row.passages.any(|block: Passage| block.digest == vector.digest) { fail .Decode }
+        }
+    }
+}
+
+// This input must come from a single authorized join. Bound total work as
+// well as the per-story representation, and never rank a truncated set.
+priv fn block_rows(space: BlockSpace, rows: sql.Rows) -> Vec<BlockRow> fails { sql.Error } {
+    if rows.items.len() > 1024 { fail .Usage }
+    let result = Vec.new<BlockRow>()
+    let bytes = 0u64
+    let blocks = 0u64
+    let previous = (0i64,0i64)
+    for row in rows.items {
+        if row.vals.len() != 8 { fail .Decode }
+        let .Int(owner) = row.vals[0] else { fail sql.Error.Decode }
+        let .Int(id) = row.vals[1] else { fail sql.Error.Decode }
+        let .Int(revision) = row.vals[2] else { fail sql.Error.Decode }
+        let .Text(title) = row.vals[3] else { fail sql.Error.Decode }
+        let .Text(body) = row.vals[4] else { fail sql.Error.Decode }
+        let .Int(project) = row.vals[5] else { fail sql.Error.Decode }
+        if owner <= 0 || id <= 0 || revision <= 0 || project <= 0 || previous == (owner,id) { fail .Decode }
+        previous = (owner,id)
+        bytes += title.len() + body.len()
+        if bytes > 1_048_576 || title.len() > 2048 || body.len() > 32_768 { fail .Usage }
+        let source = Source { project, owner, id, revision }
+        let stamp = source_stamp(space.storage,source,1,title,body).to_vec()
+        let passages = split_blocks(title,body)?
+        blocks += passages.len()
+        if blocks > 4096 { fail .Usage }
+        let item = BlockRow { source, stamp, passages, previous: 0, vectors: [], current: false }
+        match (row.vals[6],row.vals[7]) {
+            (.Null,.Null) => {},
+            (.Int(version),.Bytes(data)) => {
+                if version <= 0 { fail .Decode }
+                item.previous = version
+                unpack_blocks(space,mut item,data)?
+            },
+            _ => fail sql.Error.Decode,
+        }
+        result.push(move item)
+    }
+    result
+}

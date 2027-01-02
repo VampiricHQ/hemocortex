@@ -1,0 +1,71 @@
+namespace hc_search
+
+priv layer At(ns: i64): std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns } }
+    ..
+}
+
+priv fn rolled_back(db: hemocortex.HistoryDb, shared: hemocortex.AppSession, next: Query)
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { sql.Error } {
+    provide { hemocortex.Recording(db), At(150) } {
+        let tx = sql.Db.begin(.Immediate)?
+        let _ = sql.Db.run(.In(tx), .Exec,
+            "UPDATE stories SET title='Moon landing' WHERE project=8 AND owner=1 AND id=1", [], 0)?
+        assert search_history(db, shared, next)?.total == 0
+        sql.Db.rollback(tx)?
+    }
+}
+
+test "X02 authorized search observes commits, rollback, withdrawal and deletion, then rechecks a restored branch" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let path = d.join("data")?
+        let history = d.join("history")?
+        let owner = provide { At(100) } {
+            hemocortex.HistoryOwner.start(seed(path)?, history, 1_048_576, 10_000_000_000)?
+        }
+        let db = hemocortex.HistoryDb.attach(move owner)
+        defer hemocortex.HistoryDb.close(move db)
+        let author = db.app_session(reader(1), [grant()])?
+        defer hemocortex.AppSession.close(move author)
+        let shared = db.app_session(reader(2), [grant()])?
+        defer hemocortex.AppSession.close(move shared)
+        let old = Query { text: "moonrise" }
+        let next = Query { text: "moon landing", mode: .Phrase }
+        let start = db.status()
+        assert search_history(db, shared, old)?.total == 1
+        rolled_back(db, shared, next)?
+        assert db.status().receipt == start.receipt
+        let edit = hemocortex.AppChange { operation: .Update, table: "stories", id: 1, expected: 1,
+            fields: [("title",.Text("Moon landing"))] }
+        provide { At(200) } { let _ = db.change_as(author, edit)? }
+        assert search_history(db, shared, old)?.total == 0
+        let page = search_history(db, shared, next)?
+        assert page.total == 1 && page.hits[0].revision == 2
+        let withdraw = hemocortex.AppChange { operation: .Update, table: "stories", id: 1, expected: 2,
+            fields: [("published",.Bool(false))] }
+        provide { At(300) } { let _ = db.change_as(author, withdraw)? }
+        assert search_history(db, shared, next)?.total == 0
+        assert search_history(db, author, next)?.total == 0
+        let remove = hemocortex.AppChange { operation: .Remove, table: "stories", id: 2, expected: 1 }
+        let harbor = Query { text: "harbor" }
+        assert search_history(db, shared, harbor)?.total == 1
+        provide { At(400) } { let _ = db.change_as(author, remove)? }
+        assert search_history(db, shared, harbor)?.total == 0
+        let tip = db.status()
+        assert tip.gap.is_empty() && tip.points == 4
+        let out = d.join("recovered")?
+        let _ = hemocortex.restore_history(history, tip.receipt, 200, out)?
+        let restored = hemocortex.Store.open("$out/database.hcx")?
+        defer hemocortex.Store.close(move restored)
+        assert (try search(restored, shared, next)) is .Err(.Constraint)
+        let fresh = restored.app_session(reader(2), [grant()])?
+        defer hemocortex.AppSession.close(move fresh)
+        assert search(restored, fresh, next)? == page
+        assert search(restored, fresh, harbor)?.total == 1
+        restored.exec_script("DELETE FROM hc_read_shares WHERE project=8 AND owner=1 AND reader=2")?
+        assert search(restored, fresh, next)?.total == 0
+        assert search_history(db, shared, next)?.total == 0
+    }
+}

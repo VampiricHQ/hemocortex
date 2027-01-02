@@ -1,0 +1,131 @@
+namespace hc_maintain
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ScheduleRetirement {
+    status: str = "review"
+    retiring: str
+    successor: str
+    destination: str
+    replacement_destination: str
+    remaining: u64
+    oldest_ns: i64
+    through_ns: i64
+    sequence: u64
+    copies: u64
+    replicated: bool
+    receipts: u64
+    approval: str = ""
+}
+
+// Keep only the retired schedule's collection keys with the live store.
+// The full original receipts and encrypted backups stay with their owner.
+// This file cannot authorize a deletion. Losing it blocks collection.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ScheduleArchive {
+    version: u64 = 1
+    previous: str
+    group: str
+    journal: str
+    ledger: str
+    proof: str
+    collected: Vec<str>
+    report: ScheduleRetirement
+}
+
+priv fn schedule_archive_path(media: str, root_id: str) -> str {
+    "$media/hc-schedule-retired-$root_id.json"
+}
+
+priv fn schedule_digest(archive: ScheduleArchive) -> str {
+    std.enc.hex_32(std.crypto.sha256("hc-schedule-archive-1/${std.json.encode(archive)}"))
+}
+
+// A committed retry can start with either the cancelled ledger or the
+// acknowledgement. No other field may change between those writes.
+priv fn schedule_ledger(state: Protection) -> str {
+    let saved = state.clone()
+    saved.retirement = ""
+    std.enc.hex_32(std.crypto.sha256("hc-schedule-ledger-1/${std.json.encode(saved)}"))
+}
+
+priv fn schedule_approval(archive: ScheduleArchive) -> str {
+    let copy = archive.clone()
+    copy.report.status = "review"
+    copy.report.approval = ""
+    std.enc.hex_32(std.crypto.sha256("hc-retire-schedule-1/${std.json.encode(copy)}"))
+}
+
+priv fn read_schedule_archive(media: str, root_id: str) -> ScheduleArchive
+    needs { std.sys.Fs } fails { sql.Error } {
+    let path = schedule_archive_path(media,root_id)
+    let info = std.sys.Fs.lstat(path) ?? fail sql.Error.Connection
+    if info.kind != .File || info.nlink != 1 || info.mode & 4095 != 384 { fail .Usage }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,262_144) ?? fail sql.Error.Decode
+    let raw = bytes.to_str() ?? fail sql.Error.Decode
+    let saved = std.json.decode<ScheduleArchive>(raw) ?? fail sql.Error.Decode
+    if saved.version != 1 || raw != "${std.json.encode(saved)}\n" ||
+        saved.report.status != "retired" || saved.report.retiring != root_id || !hex_id(saved.ledger,64) ||
+        saved.report.receipts != saved.collected.len() || saved.collected.len() > 4096 ||
+        saved.report.approval != schedule_approval(saved) ||
+        info != (std.sys.Fs.lstat(path) ?? fail sql.Error.Connection) { fail .Decode }
+    move saved
+}
+
+priv fn archived_schedule(media: str, stamp: ScheduleStamp) -> ScheduleArchive
+    needs { std.sys.Fs } fails { sql.Error } {
+    let saved = read_schedule_archive(media,stamp.root)?
+    if schedule_digest(saved) != stamp.digest { fail .Decode }
+    move saved
+}
+
+priv fn check_retired_receipts(media: str, index: OriginalRegistry, key: str)
+    needs { std.sys.Fs } fails { sql.Error } {
+    for stamp in index.retired {
+        let archived = archived_schedule(media,stamp)?
+        if !key.is_empty() && archived.collected.contains(key) { fail .Constraint }
+    }
+}
+
+priv fn schedule_upload(key: str) -> (i64,i64) fails { sql.Error } {
+    let parts = key.split("-")
+    if parts.len() != 2 { fail .Decode }
+    let project = std.num.parse_i64(parts[0]) ?? fail sql.Error.Decode
+    let upload = std.num.parse_i64(parts[1]) ?? fail sql.Error.Decode
+    if project <= 0 || upload <= 0 || "$project-$upload" != key { fail .Decode }
+    (project,upload)
+}
+
+// An incomplete collection must finish with the original membership and
+// receipt home. A superseded solo intent is harmless only if the same
+// owner already holds the completed group receipt for this upload.
+priv fn schedule_receipts(root: str, media: str, binding: str) -> Vec<str>
+    needs { std.sys.Fs } fails { sql.Error } {
+    let listing = std.sys.Fs.list_lossless(root) ?? fail sql.Error.Connection
+    if !listing.invalid.is_empty() { fail .Usage }
+    let completed = Vec.new<str>()
+    let pending = Vec.new<str>()
+    for entry in listing.entries {
+        if !entry.name.starts_with("hc-original-") { continue }
+        let group = entry.name.starts_with("hc-original-group-")
+        let prefix = if group { "hc-original-group-" } else { "hc-original-" }
+        let name = entry.name.strip_prefix(prefix) ?? fail sql.Error.Decode
+        let key = name.strip_suffix(".json") ?? fail sql.Error.Decode
+        let (project,upload) = schedule_upload(key)?
+        let record = collection_receipt("$root/${entry.name}",binding,project,upload)?
+        if group == record.group.is_empty() { fail .Decode }
+        if record.report.status == "review" {
+            if group || pending.len() >= 4096 { fail .Constraint }
+            pending.push(key.clone())
+            continue
+        }
+        let (blob,part) = hc_objects.retirement_paths(media,project,upload)?
+        if replica_exists(blob)? || replica_exists(part)? || completed.contains(key) { fail .Constraint }
+        if completed.len() == 4096 { fail .Usage }
+        completed.push(key.clone())
+    }
+    for key in pending { if !completed.contains(key) { fail .Constraint } }
+    completed.sort()
+    move completed
+}

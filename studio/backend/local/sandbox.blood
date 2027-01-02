@@ -1,0 +1,71 @@
+namespace studio
+
+// Created once for a new, disposable journal. Neither a request parameter nor
+// a saved project setting can switch a running listener into this mode.
+@derive(Copy)
+pub struct Sandbox { approve: bool }
+
+pub fn sandbox_origin(origin: str) -> bool { backend_origin(origin) }
+
+priv fn sandbox_files(schema: str, access: str) -> (hc_schema.Document, hc_schema.AccessDocument)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let definitions = std.sys.Fs.read_regular_bounded_nofollow(schema, hc_schema.MAX_BYTES) ?? fail sql.Error.Usage
+    let rules = std.sys.Fs.read_regular_bounded_nofollow(access, hc_schema.MAX_ACCESS_BYTES) ?? fail sql.Error.Usage
+    let file = hc_schema.parse(definitions.to_str() ?? fail sql.Error.Usage) ?? fail sql.Error.Usage
+    let grants = hc_schema.parse_access(rules.to_str() ?? fail sql.Error.Usage) ?? fail sql.Error.Usage
+    // Unlike a selective Studio review, a fixture must describe the entire
+    // schema. This also checks all non-visible fields and closed tables.
+    let _ = hc_schema.app_projection(file, grants) ?? fail sql.Error.Usage
+    (move file, move grants)
+}
+
+priv fn sandbox_sample() needs { sql.Db } fails { sql.Error } {
+    let notes = backend_create_table(2, "notes", "text", "owner")?
+    let done = field_add(2, notes, "done", "boolean")?
+    field_expose(2, notes, done, true)?
+    let _ = backend_create_table(2, "posts", "text", "public")?
+}
+
+pub fn prepare_sandbox(origin: str, schema: str, access: str, approve: bool) -> Sandbox
+    needs { std.sys.Fs, sql.Db } fails { sql.Error } {
+    if !sandbox_origin(origin) || schema.is_empty() != access.is_empty() { fail .Usage }
+    let fixture: Option<(hc_schema.Document, hc_schema.AccessDocument)> = if schema.is_empty() {
+        .None
+    } else { .Some(sandbox_files(schema, access)?) }
+    sql.tx_with(.Exclusive, |mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            if local_catalog()? is .Some(_) { fail .Usage }
+            prepare()?
+            if fixture is .Some(pair) {
+                let project = owned_project(2, "backend")?
+                let review = schema_diff(schema_file_source(pair.0), project_schema(2, LOCAL_OWNER)?)
+                apply_schema_additions(2, review)?
+                if !pair.1.tables.is_empty() {
+                    let group = access_file_review(project, pair.1)?
+                    if group.changed > 0 { apply_access_file(project, pair.1, group)? }
+                }
+            } else { sandbox_sample()? }
+            let label = if approve { "Sandbox · automatic .test sign-in" } else { "Sandbox" }
+            if backend_register(2, label, origin)? != 1 { fail .Transaction }
+        }
+    })?
+    Sandbox { approve }
+}
+
+// Run the ordinary app request first, including registration, CORS, address
+// checks, quota, ticket generation and logging. Approve only the returned
+// sign-in request in the same transaction. Recovery always requires the owner.
+priv fn sandbox_start(req: http.Request, project: Project, streams: bool)
+    -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> http.Response {
+        provide { sql.InTx(tx.id()) } {
+            let response = backend_dispatch(req, "backend_auth", project, streams)?
+            if response.status == 202 {
+                let body = std.bytes.to_str(response.body.as_bytes()) ?? fail sql.Error.Decode
+                let ticket = std.json.decode<BackendTicket>(body) ?? fail sql.Error.Decode
+                backend_approve(project.id, ticket.id, std.sys.Clock.wall().ns / 1_000_000_000)?
+            }
+            response
+        }
+    })?
+}

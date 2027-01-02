@@ -1,0 +1,252 @@
+namespace hemocortex
+
+// Prepared pages, empty labels, inner/left/self joins, EXISTS and a
+// two-table transaction checked against PostgreSQL 18.6.
+priv const NAMED_AUTHORS: str = "CREATE TABLE authors(id INTEGER PRIMARY KEY,label TEXT,active BOOLEAN);
+    INSERT INTO authors VALUES (10,'Aster',TRUE),(20,'Briar',FALSE),(30,'Cedar',TRUE)"
+priv const NAMED_FEED: str = "WITH visible_posts(story,creator,points) AS (
+        SELECT s.id,s.author,s.score FROM stories s WHERE s.visible=$$1),
+    profiles AS (SELECT id,label FROM authors WHERE active=$$2),
+    ranked AS (
+        SELECT p.story,p.creator,p.points,ROW_NUMBER() OVER (
+            PARTITION BY p.creator ORDER BY p.points DESC NULLS LAST,p.story) AS pos FROM visible_posts p),
+    totals AS (SELECT creator,COUNT(*) AS n FROM visible_posts GROUP BY creator)
+    SELECT r.story,u.label,r.points,t.n FROM ranked r
+    LEFT JOIN profiles u ON u.id=r.creator LEFT JOIN totals t ON t.creator=r.creator
+    WHERE r.pos<=$$3 ORDER BY r.points DESC NULLS LAST,r.story LIMIT $$4 OFFSET $$5"
+priv const NAMED_PAIRS: str = "WITH published AS (SELECT id,author FROM stories WHERE visible=TRUE),
+    active_authors AS (SELECT id FROM authors WHERE active=TRUE),
+    picked AS (SELECT p.id,p.author FROM published p JOIN active_authors a ON p.author=a.id),
+    pairs(a,b) AS (SELECT l.id,r.id FROM picked l JOIN picked r ON l.author=r.author WHERE l.id<r.id)
+    SELECT a,b FROM pairs ORDER BY a,b"
+priv const NAMED_EXISTS: str = "WITH live AS (SELECT id,author FROM stories WHERE visible=TRUE),
+    authors AS (SELECT id FROM authors WHERE active=TRUE)
+    SELECT p.id FROM live p WHERE EXISTS (SELECT 1 FROM authors a WHERE a.id=p.author) ORDER BY p.id"
+
+priv fn named_provider(seed: bool) needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    if seed { sql.exec_script("$CTE_STORIES; $CTE_ROWS; $NAMED_AUTHORS")? }
+    let args: Vec<sql.Val> = [.Bool(true),.Bool(true),.Int(1),.Int(10),.Int(0)]
+    let columns: Vec<str> = ["story","label","points","n"]
+    let old = sql.Db.run(.Auto,.Query,NAMED_FEED,args,0)?
+    assert old == (.Rows { rows: .{ columns: columns.clone(), items: [
+        .{ vals: [.Int(4),.Null,.Int(9),.Int(2)] },.{ vals: [.Int(1),.Text("Aster"),.Int(7),.Int(3)] },
+        .{ vals: [.Int(7),.Null,.Int(3),.Null] }] } })
+    let page = sql.Db.run(.Auto,.Query,NAMED_FEED,[.Bool(true),.Bool(true),.Int(2),.Int(4),.Int(1)],0)?
+    assert page == (.Rows { rows: .{ columns: columns.clone(), items: [
+        .{ vals: [.Int(1),.Text("Aster"),.Int(7),.Int(3)] },.{ vals: [.Int(2),.Text("Aster"),.Int(7),.Int(3)] },
+        .{ vals: [.Int(7),.Null,.Int(3),.Null] },.{ vals: [.Int(5),.Null,.Null,.Int(2)] }] } })
+    for i in [0u64,2u64] {
+        let empty = args.clone()
+        empty[i] = .Null
+        assert sql.Db.run(.Auto,.Query,NAMED_FEED,empty,0)? == (.Rows { rows: .{ columns: columns.clone(), items: [] } })
+    }
+    let missing = args.clone()
+    missing[1] = .Null
+    assert sql.Db.run(.Auto,.Query,NAMED_FEED,missing,0)? == (.Rows { rows: .{ columns: columns.clone(), items: [
+        .{ vals: [.Int(4),.Null,.Int(9),.Int(2)] },.{ vals: [.Int(1),.Null,.Int(7),.Int(3)] },
+        .{ vals: [.Int(7),.Null,.Int(3),.Null] }] } })
+    assert sql.Db.run(.Auto,.Query,NAMED_PAIRS,[],0)? == (.Rows { rows: .{ columns: ["a","b"], items: [
+        .{ vals: [.Int(1),.Int(2)] },.{ vals: [.Int(1),.Int(3)] },.{ vals: [.Int(2),.Int(3)] }] } })
+    assert sql.Db.run(.Auto,.Query,NAMED_EXISTS,[],0)? == (.Rows { rows: .{ columns: ["id"], items: [
+        .{ vals: [.Int(1)] },.{ vals: [.Int(2)] },.{ vals: [.Int(3)] }] } })
+
+    let reader = sql.Db.begin(.ReadOnly)?
+    let writer = sql.Db.begin(.Immediate)?
+    let publish = "UPDATE stories SET visible=TRUE WHERE id=8"
+    let activate = "UPDATE authors SET active=TRUE WHERE id=20"
+    let _ = sql.Db.run(.In(writer),.Exec,publish,[],0)?
+    let _ = sql.Db.run(.In(writer),.Exec,activate,[],0)?
+    let own = sql.Db.run(.In(writer),.Query,NAMED_FEED,args,0)?
+    assert own == (.Rows { rows: .{ columns, items: [
+        .{ vals: [.Int(8),.Text("Aster"),.Int(100),.Int(4)] },.{ vals: [.Int(4),.Text("Briar"),.Int(9),.Int(2)] },
+        .{ vals: [.Int(7),.Null,.Int(3),.Null] }] } })
+    let bad = NAMED_FEED.replace("u.label","u.active")
+    assert (try sql.Db.run(.In(writer),.Query,bad,args,0)) is .Err(.NotFound)
+    assert sql.Db.run(.In(writer),.Query,NAMED_FEED,args,0)? == own
+    assert sql.Db.run(.In(reader),.Query,NAMED_FEED,args,0)? == old
+    sql.Db.rollback(writer)?
+    assert sql.Db.run(.Auto,.Query,NAMED_FEED,args,0)? == old
+    let next = sql.Db.begin(.Immediate)?
+    let _ = sql.Db.run(.In(next),.Exec,publish,[],0)?
+    let _ = sql.Db.run(.In(next),.Exec,activate,[],0)?
+    sql.Db.commit(next)?
+    assert sql.Db.run(.In(reader),.Query,NAMED_FEED,args,0)? == old
+    assert sql.Db.run(.Auto,.Query,NAMED_FEED,args,0)? == own
+    sql.Db.rollback(reader)?
+    sql.exec_script("UPDATE stories SET visible=FALSE WHERE id=8; UPDATE authors SET active=FALSE WHERE id=20")?
+    assert (try sql.Db.run(.Auto,.Query,"SELECT * FROM profiles",[],0)) is .Err(.NotFound)
+}
+
+test "P03 independent CTE joins share transaction visibility, rollback and restoration on both stores" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("feed.hcx")?
+        let pages = dir.join("pages")?
+        for seed in [true,false] {
+            provide { Open(file) } { named_provider(seed)? }
+            provide { Paged(pages,238,seed) } { named_provider(seed)? }
+        }
+        let journal_copy = dir.join("journal-copy")?
+        let image_copy = dir.join("image-copy")?
+        let journal = backup(file,"$file-archive")?
+        assert restore("$file-archive",journal_copy)? == journal
+        let sequence = backup_paged(pages,238,"$pages-archive")?
+        assert restore_paged("$pages-archive",238,image_copy)? == sequence
+        provide { Open("$journal_copy/database.hcx") } { named_provider(false)? }
+        provide { Paged(image_copy,238,false) } { named_provider(false)? }
+    }
+}
+
+test "P03 binding and inspection keep independent sources separate and scan shared projections in order" {
+    let tx = PageCatalog.from_entries([],1,338)?
+    let _ = tx.run(.Exec,CTE_STORIES,[])?
+    let _ = tx.run(.Exec,"CREATE TABLE authors(id INTEGER PRIMARY KEY,label TEXT,active BOOLEAN)",[])?
+    let args: Vec<sql.Val> = [.Bool(true),.Bool(true),.Int(1),.Int(10),.Int(0)]
+    let q = tx.bind(NAMED_FEED,args)?
+    assert q.types == [.Integer,.Text,.Integer,.Integer] && q.columns == ["story","label","points","n"]
+    assert tx.inspect(q)?.rows.items.is_empty()
+    let _ = tx.run(.Exec,CTE_ROWS,[])?
+    let _ = tx.run(.Exec,"INSERT INTO authors VALUES (10,'Aster',TRUE),(20,'Briar',FALSE),(30,'Cedar',TRUE)",[])?
+    let expected = tx.inspect(q,.Reference)?.rows
+    let cross = tx.bind("WITH data(k) AS (SELECT ?), other(v) AS (SELECT NULL)
+        SELECT k,v FROM data CROSS JOIN other",[.Int(1)])?
+    assert cross.types == [.Integer,.Text] && tx.inspect(cross)?.rows.items == [.{ vals: [.Int(1),.Null] }]
+    let one = "WITH x AS (SELECT id,author FROM stories WHERE visible=TRUE)
+        SELECT a.id AS a,b.id AS b FROM x a JOIN x b ON a.author=b.author WHERE a.id<b.id ORDER BY 1,2"
+    for path in [ReadPath.Automatic,.Reference] {
+        let result = tx.inspect(q,path)?
+        assert result.rows == expected && result.rows.items.len() == 3
+        let names: Vec<str> = ["stories","authors","visible_posts","visible_posts","ranked","profiles","totals"]
+        let visits: Vec<u64> = [8,3,7,7,7,14,21]
+        assert result.plan.sources.len() == 7 && result.plan.rows_visited == 67
+        for i in 0u64..names.len() {
+            assert result.plan.sources[i].table == names[i] && result.plan.sources[i].visited == visits[i]
+        }
+        assert tx.read(one,[],path)?.items == [.{ vals: [.Int(1),.Int(2)] },.{ vals: [.Int(1),.Int(3)] },
+            .{ vals: [.Int(2),.Int(3)] },.{ vals: [.Int(4),.Int(5)] }]
+        let quoted = "WITH x(k) AS (SELECT ?), \"X\"(v) AS (SELECT ?)
+            SELECT a.k,b.v FROM x a JOIN \"X\" b ON a.k=b.v WHERE a.k>?"
+        assert tx.read(quoted,[.Int(3),.Int(3),.Int(1)],path)?.items == [.{ vals: [.Int(3),.Int(3)] }]
+    }
+    assert tx.table_count() == 2
+    let _ = tx.run(.Exec,"CREATE TABLE changes(id INTEGER)",[])?
+    assert (try tx.query(q)) is .Err(.Transaction)
+}
+
+test "P03 independent CTEs bind all projections before execution and reject unsupported scope crossings" {
+    let tx = PageCatalog.from_entries([],1,339)?
+    let _ = tx.run(.Exec,CTE_STORIES,[])?
+    let roots = "WITH x AS (SELECT id FROM stories), y AS (SELECT author FROM stories)"
+    let join = "SELECT x.id FROM x JOIN y ON x.id=y.author"
+    assert tx.read("$roots $join JOIN stories s ON s.id=x.id",[])?.items.is_empty()
+    assert tx.read("$roots, z AS (SELECT x.id FROM x JOIN stories s ON x.id=s.id) SELECT * FROM z CROSS JOIN y",
+        [])?.items.is_empty()
+    let bad = "WITH x AS (SELECT 1/0 AS id), y AS (SELECT missing FROM stories) SELECT * FROM x CROSS JOIN y"
+    assert (try tx.read(bad,[])) is .Err(.NotFound)
+    assert (try tx.read("$roots SELECT x.id FROM x JOIN y ON x.id='bad' LIMIT 0",[])) is .Err(.Constraint)
+    let hidden = "WITH stories AS (SELECT id FROM stories), z AS (SELECT author FROM stories) SELECT * FROM z"
+    assert (try tx.read(hidden,[])) is .Err(.NotFound)
+    let invalid = "WITH x AS (SELECT ? AS k), y AS (SELECT $$1 AS v) SELECT * FROM x CROSS JOIN y"
+    assert (try tx.read(invalid,[.Int(1)])) is .Err(.Usage)
+    for text in [
+        "$roots SELECT * FROM x", "$roots SELECT * FROM y",
+        "$roots, z AS (SELECT * FROM x) $join",
+        "$roots, z AS (SELECT id FROM x JOIN stories s ON x.id=s.id) SELECT * FROM z CROSS JOIN y",
+        "$roots $join JOIN stories s ON s.id=x.score", "$roots SELECT * FROM x a JOIN y a ON a.id=a.author",
+        "$roots SELECT x.id FROM x a JOIN y ON a.id=y.author",
+        "$roots, z AS (SELECT * FROM later), later AS (SELECT * FROM x) SELECT * FROM z CROSS JOIN y",
+        "$roots, z AS (SELECT * FROM z) SELECT * FROM x CROSS JOIN y CROSS JOIN z",
+        "$roots, z AS (DELETE FROM stories RETURNING id) SELECT * FROM x CROSS JOIN y CROSS JOIN z",
+        "$roots $join UNION ALL SELECT 1", "$roots $join; DELETE FROM stories"
+    ] { assert (try tx.bind(text,[])) is .Err(_) }
+    assert pg_preflight("$CTE_STORIES; $roots $join").blocked > 0
+    provide { std.sys.Clock.Fixed } {
+        let scope = DiagnosticScope { project: 2,role: 3 }
+        let meter = ReadMeter.open(scope)?
+        let rank = "WITH x AS (SELECT id,ROW_NUMBER() OVER (ORDER BY id) AS pos FROM stories)"
+        for text in ["$rank SELECT a.id FROM x a JOIN x b ON a.id=b.id",
+            "$rank, y AS (SELECT author FROM stories) $join"] {
+            assert tx.read(text,[])?.items.is_empty()
+            let first = tx.db.explain(scope,text,[],ReadLimits {})?
+            let (empty,trace) = meter.measure(scope,tx.db,text,[],ReadLimits {})?
+            assert empty.items.is_empty() && trace.visited == 0 && trace.shape == first.shape
+            assert trace.access.len() == tx.db.inspect(text,[])?.plan.sources.len()
+        }
+    }
+}
+
+test "P03 materialize each CTE once and charge every join scan and intermediate before paging" {
+    let db = empty_catalog()
+    let _ = evaluate(mut db,.Exec,"CREATE TABLE numbers(id INTEGER)",[])?
+    let _ = evaluate(mut db,.Exec,"INSERT INTO numbers VALUES (1),(2)",[])?
+    let two = "WITH a AS (SELECT id FROM numbers), b AS (SELECT id FROM numbers)
+        SELECT x.id FROM a x JOIN b y ON x.id=y.id WHERE x.id=1 LIMIT 1"
+    let one = "WITH a AS (SELECT id FROM numbers)
+        SELECT x.id FROM a x JOIN a y ON x.id=y.id WHERE x.id=1 LIMIT 1"
+    for path in [ReadPath.Automatic,.Reference] {
+        let exact = ReadLimits { rows: 4,row_bytes: 192,workspace_bytes: 644,result_bytes: 194 }
+        let both = db.inspect(two,[],path,exact)?
+        assert both.rows.items == [.{ vals: [.Int(1)] }] && both.plan.rows_visited == 10
+        assert both.plan.materialized_bytes == 644 && both.plan.joined_bytes == 384
+        for smaller in [ReadLimits { rows: 3 },ReadLimits { row_bytes: 191 },
+            ReadLimits { workspace_bytes: 643 },ReadLimits { result_bytes: 193 }] {
+            assert (try db.inspect(two,[],path,smaller)) is .Err(.Usage)
+        }
+        let shared = db.inspect(one,[],path,ReadLimits { rows: 2,workspace_bytes: 384 })?
+        assert shared.rows == both.rows && shared.plan.materialized_bytes == 322 && shared.plan.rows_visited == 8
+        assert (try db.inspect(one,[],path,ReadLimits { workspace_bytes: 383 })) is .Err(.Usage)
+        let product = "WITH a AS (SELECT id FROM numbers) SELECT x.id FROM a x CROSS JOIN a y LIMIT 1"
+        assert (try db.inspect(product,[],path,ReadLimits { rows: 3 })) is .Err(.Usage)
+        let .With(raw) = hc_parse(.Query,two,[],true)? else { fail sql.Error.Internal }
+        assert (try execute_cte(db,bind_cte(db,move raw)?,path,exact,9)) is .Err(.Usage)
+    }
+}
+
+test "P03 indexed join and COUNT shortcuts charge the same shared work as a full reference read" {
+    let visitors = visitor_catalog()?
+    let buckets = bucket_fixture()?
+    let join = "SELECT v.actor FROM visitors v JOIN rooms r ON r.id=v.room_id WHERE v.handle='a'"
+    let count = "SELECT COUNT(*) FROM notes WHERE room=1 AND author IN (0,2)"
+    for path in [ReadPath.Automatic,.Reference] {
+        // Four visitors and two rooms cost 4 + 4 * 2 even on an index hit.
+        let work = HcReadWork { probes: 3_999_988 }
+        let .Select(raw) = hc_parse(.Query,join,[],true)? else { fail sql.Error.Internal }
+        let q = hc_bind_select(visitors,move raw)?
+        let hit = execute_read_work(visitors,move q,path,ReadLimits {},mut work)?
+        assert hit.rows.items == [.{ vals: [.Int(22)] }] && work.probes == 4_000_000
+        work = HcReadWork { group_comparisons: 7_999_600 }
+        let .Select(total) = hc_parse(.Query,count,[],true)? else { fail sql.Error.Internal }
+        let grouped = hc_bind_select(buckets,move total)?
+        let out = execute_read_work(buckets,grouped.clone(),path,ReadLimits {},mut work)?
+        assert out.rows.items == [.{ vals: [.Int(400)] }] && work.group_comparisons == 8_000_000
+        assert (try execute_read_work(buckets,move grouped,path,ReadLimits {},mut work)) is .Err(.Usage)
+    }
+}
+
+test "P03 app grants filter both independent roots before joining and revocation invalidates the next read" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let store = Store.open(dir.join("app")?)?
+        defer Store.close(move store)
+        app_seed(store)?
+        let session = store.app_session(app_user(8,2),grants_for_test())?
+        defer AppSession.close(move session)
+        let text = "WITH notes AS (SELECT id,title FROM notes), tags AS (SELECT id,title FROM tags),
+            visible AS (SELECT n.id,n.title,t.title AS tag FROM notes n LEFT JOIN tags t ON n.id=t.id)
+            SELECT title,tag FROM visible ORDER BY id"
+        let initial = store.query_as(session,text,[])?
+        assert initial.items == [.{ vals: [.Text("Moon"),.Text("Lunar")] },.{ vals: [.Text("Sun"),.Null] }]
+        for bad in [
+            text.replace("id,title FROM notes","id,secret AS title FROM notes WHERE FALSE"),
+            text.replace("id,title FROM tags","id,title FROM tags WHERE owner=1"),
+            text.replace("n.title","n.revision"),text.replace("n.id=t.id","n.id=t.project"),
+            text.replace("FROM tags)","FROM hc_role_members)"),text.replace("ORDER BY id","ORDER BY secret")
+        ] { assert (try store.query_as(session,bad,[])) is .Err(.NotFound) }
+        store.exec_script("DELETE FROM hc_read_shares WHERE project=8 AND owner=1 AND reader=2")?
+        assert store.query_as(session,text,[])?.items == [.{ vals: [.Text("Sun"),.Null] }]
+        store.exec_script("UPDATE hc_role_members SET epoch=2 WHERE project=8 AND principal=2")?
+        assert (try store.query_as(session,text,[])) is .Err(.NotFound)
+    }
+}

@@ -1,0 +1,145 @@
+namespace hemocortex
+
+/// The trusted host supplies current grants for one owner. Never take this
+/// selection from an application client or expand it to other tables.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct IncomingRequest {
+    pub version: i64
+    pub project: i64
+    pub owner: i64
+    pub role: i64
+    pub parent: TableGrant
+    pub row: i64 = 0
+    pub children: Vec<TableGrant>
+    @std.Json(omit_empty) pub key: Option<Vec<GraphKeyPart>> = .None
+}
+
+/// One-based child grant and FK declaration slots. A current revision of
+/// zero means the earlier ID is absent in that scope. A positive revision
+/// says nothing about whether any of the earlier links still exist.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct IncomingMatch {
+    pub child: u64
+    pub row: i64
+    pub revision: i64
+    pub links: Vec<u64>
+    pub current_revision: i64
+    @std.Json(omit_empty) pub entry: Option<u64> = .None
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct IncomingReport {
+    pub version: i64
+    pub project: i64
+    pub row: i64
+    pub revision: i64
+    pub current_revision: i64
+    pub child_tables: u64
+    pub matches: Vec<IncomingMatch>
+    @std.Json(omit_empty) pub entry: Option<u64> = .None
+    @std.Json(omit_empty) pub key_widths: Vec<u64> = []
+}
+
+priv fn incoming_grants(db: Database, r: IncomingRequest, epoch: i64) -> Vec<GraphLayout> fails { sql.Error } {
+    let who = AppPrincipal { project: r.project, principal: r.owner, role: r.role, epoch }
+    let layouts = discovery_grants(db,who,r.version,r.row,r.key,r.parent,r.children)?
+    for i in 1u64..layouts.len() {
+        let linked = false
+        for link in layouts[i].links {
+            if link.parent != r.parent.table { continue }
+            check_link_grant(link,r.parent)?
+            linked = true
+        }
+        if !linked { fail .Usage }
+    }
+    move layouts
+}
+
+priv fn incoming_children(t: HcTable, parent: HcTable, selected: sql.Record,
+    r: IncomingRequest, layout: GraphLayout, child: u64,
+    mut matches: Vec<IncomingMatch>, mut keys: Vec<DiscoveredKey>) fails { sql.Error } {
+    let fields = Vec.new<(u64,Vec<u64>,Vec<u64>)>()
+    for i in 0u64..layout.links.len() {
+        let link = layout.links[i]
+        if link.parent == r.parent.table {
+            fields.push((i+1,hc_slots(t,link.local)?,hc_slots(parent,link.remote)?))
+        }
+    }
+    let (index,lo,hi) = discovery_range(t,r.project,r.owner)?
+    let order = t.orders[index]
+    let project = hc_column(t,"project")?
+    let owner = hc_column(t,"owner")?
+    for i in lo..hi {
+        let row = t.rows[order.rows[i]]
+        if row.vals[project] != .Int(r.project) || row.vals[owner] != .Int(r.owner) { continue }
+        let links = Vec.new<u64>()
+        for field in fields {
+            if hc_same_key(row,field.1,selected,field.2) { links.push(field.0) }
+        }
+        if links.is_empty() { continue }
+        if matches.len() >= 64 { fail .Usage }
+        let (id,entry) = discovery_identity(t,row,mut keys)?
+        matches.push(IncomingMatch { child, row: id, entry,
+            revision: related_integer(t,row,"revision")?, links, current_revision: 0 })
+    }
+}
+
+priv fn incoming_source(db: Catalog, r: IncomingRequest, layouts: [GraphLayout])
+    -> (IncomingReport,Vec<DiscoveredKey>) fails { sql.Error } {
+    if discovery_layout(db,r.parent,r.role,r.version)? != layouts[0] { fail .Constraint }
+    for i in 0u64..r.children.len() {
+        if discovery_layout(db,r.children[i],r.role,r.version)? != layouts[i+1] { fail .Constraint }
+    }
+    let keys = Vec.new<DiscoveredKey>()
+    let parent = db.tables[hc_table(db,r.parent.table)?]
+    let selected = parent.rows[discovery_slot(parent,r.project,r.owner,r.row,r.key)?]
+    let (_,entry) = discovery_identity(parent,selected,mut keys)?
+    let revision = related_integer(parent,selected,"revision")?
+    let matches = Vec.new<IncomingMatch>()
+    for i in 0u64..r.children.len() {
+        let grant = r.children[i]
+        let t = db.tables[hc_table(db,grant.table)?]
+        incoming_children(t,parent,selected,r,layouts[i+1],i+1,mut matches,mut keys)?
+    }
+    (IncomingReport { version: r.version, project: r.project, row: r.row, revision, current_revision: 0,
+        child_tables: r.children.len(), matches, entry, key_widths: discovery_widths(layouts,r.version) },move keys)
+}
+
+priv fn incoming_current(db: Catalog, r: IncomingRequest, earlier: IncomingReport, keys: [DiscoveredKey])
+    -> IncomingReport fails { sql.Error } {
+    let report = earlier.clone()
+    report.current_revision = discovery_revision(db.tables[hc_table(db,r.parent.table)?],r.project,r.owner,r.row,report.entry,keys)?
+    for item in mut report.matches {
+        let grant = r.children[item.child-1]
+        item.current_revision = discovery_revision(db.tables[hc_table(db,grant.table)?],r.project,r.owner,item.row,item.entry,keys)?
+    }
+    move report
+}
+
+/// The operator verifies ancestry and reconciles access on a private
+/// current restore first. Pin that journal exclusively throughout discovery.
+/// Earlier membership and read shares confer no access to this report.
+pub fn incoming_recovery_graph(earlier_path: str, prepared_path: str, request: IncomingRequest, epoch: i64)
+    -> IncomingReport needs { std.sys.Fs } fails { sql.Error } {
+    let (report,_) = incoming_recovery_keys(earlier_path,prepared_path,request,epoch)?
+    move report
+}
+
+/// Keep the returned keys on the trusted host. Never include them in the public report.
+pub fn incoming_recovery_keys(earlier_path: str, prepared_path: str, request: IncomingRequest, epoch: i64)
+    -> (IncomingReport,Vec<DiscoveredKey>) needs { std.sys.Fs } fails { sql.Error } {
+    let current = related_store(prepared_path)?
+    defer Store.close(move current)
+    let layouts = std.sync.Mutex.with<Database, Result<Vec<GraphLayout>,sql.Error>>(current.state,
+        |mut db: Database| -> Result<Vec<GraphLayout>,sql.Error> { try incoming_grants(db,request,epoch) })?
+    let earlier = related_store(earlier_path)?
+    defer Store.close(move earlier)
+    let (report,keys) = std.sync.Mutex.with<Database, Result<(IncomingReport,Vec<DiscoveredKey>),sql.Error>>(earlier.state,
+        |mut db: Database| -> Result<(IncomingReport,Vec<DiscoveredKey>),sql.Error> { try incoming_source(db.visible,request,layouts) })?
+    let checked = std.sync.Mutex.with<Database, Result<IncomingReport,sql.Error>>(current.state,
+        |mut db: Database| -> Result<IncomingReport,sql.Error> { try incoming_current(db.visible,request,report,keys) })?
+    (move checked,move keys)
+}

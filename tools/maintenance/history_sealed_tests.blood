@@ -1,0 +1,94 @@
+namespace hc_maintain
+
+priv layer WindowClock(instant: i64): std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: instant } }
+    ..
+}
+
+priv fn history_fixture(base: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    let owner = provide { WindowClock(100) } {
+        hemocortex.HistoryOwner.start(hemocortex.Store.open("$base/events")?, "$base/archive", 1_048_576, 10_000_000_000)?
+    }
+    defer hemocortex.HistoryOwner.close(move owner)
+    provide { WindowClock(200) } {
+        owner.exec_script("CREATE TABLE stories(id INTEGER PRIMARY KEY, title TEXT);
+            INSERT INTO stories VALUES (3,'Morning')")?
+    }
+    provide { WindowClock(300) } { owner.exec_script("UPDATE stories SET title='Evening' WHERE id=3")? }
+    std.sys.write_text("$base/status.json", "${std.json.encode(owner.status())}\n")?
+}
+
+priv fn save_window(base: str) -> SealedHistory needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    let result = sealed_history_command(["seal", "$base/archive", "$base/status.json", "$base/state", "offsite", "backup-key"])?
+    std.json.decode<SealedHistory>(result) ?? fail sql.Error.Decode
+}
+
+test "K02 restore earlier and latest publications from a relocated sealed window after source loss" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        policy_fixture(base)?
+        history_fixture(base)?
+        let item = provide { PolicyEnv(base) } { save_window(base)? }
+        assert item.checks.contains("sql_reopen") && item.status.points == 3
+        assert std.sys.Fs.list("$base/state")?.len() == 1 && std.sys.Fs.list("$base/vault")?.len() == 1
+        let new = "$base/new-host"
+        std.sys.Fs.create_dir_mode(new, 448)?
+        let state = "$new/state"
+        std.sys.Fs.rename("$base/state", state)?
+        std.sys.Fs.rename("$base/vault", "$new/vault")?
+        std.sys.Fs.rename("$base/key", "$new/key")?
+        std.sys.Fs.remove_tree("$base/archive")?
+        std.sys.Fs.remove("$base/events")?
+        std.sys.Fs.remove("$base/status.json")?
+        provide { PolicyEnv(new) } {
+            let raw = sealed_history_command(["inspect", state.clone(), item.id.clone()])?
+            let list = std.json.decode<HistoryList>(raw)?
+            assert list.choices.len() == 3 && list.choices[1].utc_ns == 200
+            assert list.window.sequence == 2 && list.gap.is_empty()
+            for (when, title) in [("299", "Morning"), ("latest", "Evening")] {
+                let path = "$new/$title"
+                let args = ["recover", state.clone(), item.id.clone(), when.clone(), path.clone()]
+                let _ = sealed_history_command(args)?
+                assert (try sealed_history_command(args)) is .Err(.Usage)
+                provide { hemocortex.Open("$path/database.hcx") } {
+                    assert sql"SELECT title FROM stories WHERE id=3".scalar<str>()? == title
+                }
+            }
+            assert (try sealed_history_command(["recover",state.clone(),item.id.clone(),"301","$new/later"])) is .Err(.Usage)
+            assert !std.sys.Fs.exists("$new/later")? && std.sys.Fs.list(state)?.len() == 1
+        }
+    }
+}
+
+test "K02 sealed window refuses altered bytes, wrong keys and nested targets before exposing a database" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        policy_fixture(base)?
+        history_fixture(base)?
+        provide { PolicyEnv(base) } {
+            let state = "$base/state"
+            let item = save_window(base)?
+            let id = item.id
+            let file = history_copy_path("$base/vault", id)
+            let key = std.sys.Fs.read("$base/key")?
+            assert (try unseal_archive(file, "$base/daily", key, id, false, item.digest)) is .Err(.Decode)
+            assert (try sealed_history_command(["recover",state.clone(),id.clone(),"latest","$state/unsafe"])) is .Err(.Usage)
+            assert (try sealed_history_command(["inspect",state.clone(),"../other"])) is .Err(.Usage)
+            let args = ["recover", state.clone(), id.clone(), "latest", "$base/recovered"]
+            std.sys.Fs.write("$base/key", std.sys.Fs.read("$base/new")?)?
+            assert (try sealed_history_command(args)) is .Err(.Decode)
+            std.sys.Fs.write("$base/key", key)?
+            let bytes = std.sys.Fs.read(file)?
+            bytes[95] = bytes[95] ^ 1
+            std.sys.Fs.write(file, bytes)?
+            assert (try sealed_history_command(args)) is .Err(.Decode)
+            assert !std.sys.Fs.exists("$base/recovered")? && std.sys.Fs.list(state)?.len() == 1
+            std.sys.Fs.remove(history_anchor_path(state, id))?
+            assert (try sealed_history_command(args)) is .Err(.Connection)
+        }
+    }
+}

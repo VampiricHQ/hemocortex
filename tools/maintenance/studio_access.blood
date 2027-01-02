@@ -1,0 +1,107 @@
+namespace hc_maintain
+
+// Standalone Studio through migration 030. These digests come from a fresh
+// studio.prepare() database. Review all three and the recovery integration
+// test when the local schema changes. A self-reported stamp alone is unsafe.
+priv const STUDIO_COLUMNS: str = "990e8db71629d137b3fbdfb03c2a5afb4d94dca3217a9f45441b65d7a7b1a11d"
+priv const STUDIO_LEDGER: str = "df25a5c4ba3ffb21e4b2e26e9d3580953c09935968d087fa75fea8ae5daf7c14"
+priv const STUDIO_REFERENCES: str = "6796450189f58687d35e6b6cdba257e683823f3b3b70558580f71bd4ae1b8bdc"
+
+@derive(sql.Row, std.Json)
+priv struct StudioMigration { version: i64, name: str, checksum: str }
+
+@derive(sql.Row, std.Json)
+priv struct StudioReference {
+    table_name: str
+    key_number: i64
+    position: i64
+    column_name: str
+    reference_table: str
+    reference_column: str
+    delete_cascade: bool
+}
+
+priv fn paused_studio(before: hc_schema.StudioAccess) -> hc_schema.StudioAccess {
+    hc_schema.StudioAccess {
+        projects: before.projects, users: before.users, rows: before.rows, files: before.files, receipts: before.receipts,
+        clients: 0, sessions: 0, requests: 0, file_links: 0, cleanup_schedules: 0, enabled_functions: 0,
+        recording_windows: 0
+    }
+}
+
+priv fn require_studio_catalog() needs { sql.Db } fails { sql.Error } {
+    let columns = sql"SHOW COLUMNS".query_as<DrillColumn>()?
+    if std.enc.hex_32(std.crypto.sha256(std.json.encode(columns))) != STUDIO_COLUMNS { fail .Usage }
+    // SHOW COLUMNS cannot distinguish composite references or delete actions.
+    // Verify every incoming edge before deleting any credential or registration.
+    let refs = sql"SHOW FOREIGN KEYS".query_as<StudioReference>()?
+    if std.enc.hex_32(std.crypto.sha256(std.json.encode(refs))) != STUDIO_REFERENCES { fail .Usage }
+    let ledger = sql"SELECT version,name,checksum FROM schema_migrations ORDER BY version".query_as<StudioMigration>()?
+    if std.enc.hex_32(std.crypto.sha256(std.json.encode(ledger))) != STUDIO_LEDGER ||
+        sql"SELECT COUNT(*) FROM hc_studio_backend".scalar<i64>()? != 1 ||
+        sql"SELECT catalog FROM hc_studio_backend WHERE id=1".scalar<str>()? != STUDIO_COLUMNS { fail .Decode }
+    // Standalone Studio has one machine owner. Staging also belongs to that owner.
+    if sql"SELECT COUNT(*) FROM projects WHERE id=2 AND archived=0".scalar<i64>()? != 1 ||
+        sql"SELECT COUNT(*) FROM projects WHERE id<2 OR owner_id<>11 OR kind<>'backend'".scalar<i64>()? != 0 {
+        fail .Usage
+    }
+}
+
+priv fn studio_access_counts() -> hc_schema.StudioAccess needs { sql.Db } fails { sql.Error } {
+    let files = sql"SELECT COUNT(*) FROM api_files".scalar<i64>()?
+    check_studio_files(files)?
+    hc_schema.StudioAccess {
+        projects: sql"SELECT COUNT(*) FROM projects".scalar<i64>()?,
+        users: sql"SELECT COUNT(*) FROM api_users".scalar<i64>()?,
+        rows: sql"SELECT COUNT(*) FROM api_rows".scalar<i64>()?,
+        files, receipts: sql"SELECT COUNT(*) FROM api_receipts".scalar<i64>()?,
+        clients: sql"SELECT COUNT(*) FROM api_clients".scalar<i64>()?,
+        sessions: sql"SELECT COUNT(*) FROM api_sessions".scalar<i64>()?,
+        requests: sql"SELECT COUNT(*) FROM api_requests".scalar<i64>()?,
+        file_links: sql"SELECT COUNT(*) FROM api_file_links".scalar<i64>()?,
+        cleanup_schedules: sql"SELECT COUNT(*) FROM api_cleanup WHERE interval_secs<>0 OR next_at<>0".scalar<i64>()?,
+        enabled_functions: sql"SELECT COUNT(*) FROM api_function_config WHERE revision<>0".scalar<i64>()?,
+        // Stop even elapsed deadlines so a clock rollback cannot resume recording.
+        recording_windows: sql"SELECT COUNT(*) FROM request_windows WHERE expires<>0".scalar<i64>()?
+    }
+}
+
+priv fn review_studio_access() -> hc_schema.StudioAccess needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> hc_schema.StudioAccess {
+        provide { sql.InTx(tx.id()) } {
+            require_studio_catalog()?
+            studio_access_counts()?
+        }
+    })?
+}
+
+// All projects, including staging. DELETE preserves the client identity
+// counter. Historical request events and receipts do not grant access.
+priv fn pause_studio_access(before: hc_schema.StudioAccess) needs { sql.Db } fails { sql.Error } {
+    if sql"DELETE FROM api_file_links".exec()? != before.file_links ||
+        sql"DELETE FROM api_requests".exec()? != before.requests ||
+        sql"DELETE FROM api_sessions".exec()? != before.sessions ||
+        sql"DELETE FROM api_clients".exec()? != before.clients { fail .Transaction }
+    // Match Studio's disable operations. Invalidate outstanding reviews,
+    // preserve prior results and leave already disabled settings untouched.
+    if sql"UPDATE api_cleanup SET interval_secs=0,next_at=0,generation=generation+1
+        WHERE interval_secs<>0 OR next_at<>0".exec()? != before.cleanup_schedules ||
+        sql"UPDATE request_windows SET expires=0 WHERE expires<>0".exec()? != before.recording_windows ||
+        sql"UPDATE api_function_config SET previous=revision,revision=0,generation=generation+1
+        WHERE revision<>0".exec()? != before.enabled_functions { fail .Transaction }
+}
+
+// The outer recovery plan binds this counts-only comparison to the exact
+// archive. Only call on a private, offline restore of that archive.
+priv fn recover_studio_access(expected: hc_schema.StudioAccess) -> hc_schema.StudioAccess needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> hc_schema.StudioAccess {
+        provide { sql.InTx(tx.id()) } {
+            require_studio_catalog()?
+            let before = studio_access_counts()?
+            if before != expected { fail sql.Error.Transaction }
+            pause_studio_access(before)?
+            if studio_access_counts()? != paused_studio(before) { fail sql.Error.Transaction }
+            before
+        }
+    })?
+}

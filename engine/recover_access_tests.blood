@@ -1,0 +1,267 @@
+namespace hemocortex
+
+priv fn approved_access() -> RecoveryAuthority {
+    RecoveryAuthority { version: 1, epoch: 12, members: [
+        RecoveryMember { project: 8, principal: 2, role: 3 },
+        RecoveryMember { project: 8, principal: 1, role: 4 }
+    ], shares: [RecoveryShare { project: 8, owner: 2, reader: 1 }] }
+}
+
+test "K04 a full replacement on a restored journal invalidates same-file sessions, stale grants and past shares" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let source = dir.join("source")?
+        let archive = dir.join("archive")?
+        let target = dir.join("target")?
+        let path = "$target/database.hcx"
+        {
+            let initial = Store.open(source)?
+            defer Store.close(move initial)
+            app_seed(initial)?
+            initial.exec_script("UPDATE hc_role_members SET epoch=11 WHERE project=9")?
+        }
+        let info = backup(source, archive)?
+        assert restore(archive, target)? == info
+        let grants = grants_for_test()
+        let who = app_user(8, 2)
+        let query = "SELECT title FROM notes ORDER BY id"
+        let old = {
+            let store = Store.open(path)?
+            defer Store.close(move store)
+            let session = store.app_session(who, grants)?
+            errdefer AppSession.close(move session)
+            assert store.query_as(session, query, [])?.items.len() == 2
+            move session
+        }
+        defer AppSession.close(move old)
+        let before = backup_scope(path, 0)?
+        let approved = approved_access()
+        let plan = provide { Open(path) } {
+            let stale = approved.clone()
+            stale.epoch = 11
+            assert (try review_access(stale)) is .Err(.Transaction)
+            let report = review_access(approved)?
+            assert report.current_members == 3 && report.current_shares == 1 && report.current_epoch == 11
+            assert report.members == 2 && report.shares == 1 && report.epoch == 12 && report.version == 1
+            assert report.current_digest.len() == 64 && report.authority_digest.len() == 64
+            let raw = std.json.encode(report)
+            assert !raw.contains("principal") && !raw.contains("owner") && !raw.contains("reader")
+            let reordered = approved.clone()
+            reordered.members = [approved.members[1], approved.members[0]]
+            assert review_access(reordered)? == report
+            move report
+        }
+        assert backup_scope(path, 0)? == before
+        provide { Open(path) } {
+            assert (try verify_recovered_access(approved)) is .Err(.Decode)
+            assert recover_access(approved, plan)? == plan
+            assert (try recover_access(approved, plan)) is .Err(.Transaction)
+        }
+        provide { Open(path) } {
+            verify_recovered_access(approved)?
+            let changed = approved.clone()
+            changed.epoch += 1
+            assert (try verify_recovered_access(changed)) is .Err(.Decode)
+            changed = approved.clone()
+            changed.shares = []
+            assert (try verify_recovered_access(changed)) is .Err(.Decode)
+        }
+        assert backup_scope(path, 0)?.sequence == before.sequence + 1
+        let store = Store.open(path)?
+        defer Store.close(move store)
+        assert (try store.query_as(old, query, [])) is .Err(.NotFound)
+        let change = AppChange { operation: .Remove, table: "notes", id: 2, expected: 1 }
+        assert (try store.change_as(old, change)) is .Err(.NotFound)
+        assert (try open_access(store, who, grants)) is .Err(.NotFound)
+        assert (try open_access(store, AppPrincipal { project: 9, principal: 1, role: 3, epoch: 11 }, grants))
+            is .Err(.NotFound)
+        let fresh = AppPrincipal { project: 8, principal: 2, role: 3, epoch: 12 }
+        let reader = store.app_session(fresh, grants)?
+        defer AppSession.close(move reader)
+        let own = store.query_as(reader, query, [])?
+        assert own.items.len() == 1 && own.items[0].vals == [.Text("Sun")]
+        let changed = AppPrincipal { project: 8, principal: 1, role: 4, epoch: 12 }
+        assert (try open_access(store, changed, grants)) is .Err(.NotFound)
+        let replacement = TableGrant { role: 4, table: "notes", visible: ["id", "title"], shared_read: true }
+        let admin = store.app_session(changed, [replacement])?
+        defer AppSession.close(move admin)
+        assert store.query_as(admin, query, [])?.items.len() == 2
+    }
+}
+
+test "K04 review binds old and requested rows beyond counts and rejects changed approval before any delete" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { Open(dir.join("policy")?) } {
+            sql.exec_script(ACCESS_SCHEMA)?
+            sql.exec_script("INSERT INTO hc_role_members VALUES(8,1,3,1),(8,2,3,2);
+                INSERT INTO hc_read_shares VALUES(8,1,2)")?
+            let approved = approved_access()
+            let plan = review_access(approved)?
+            let altered = approved.clone()
+            altered.members[0].role = 7
+            assert (try recover_access(altered, plan)) is .Err(.Transaction)
+            altered = approved.clone()
+            altered.shares = [RecoveryShare { project: 8, owner: 1, reader: 2 }]
+            assert (try recover_access(altered, plan)) is .Err(.Transaction)
+            let forged = plan.clone()
+            forged.current_members = 0
+            assert (try recover_access(approved, forged)) is .Err(.Transaction)
+            assert review_access(approved)? == plan
+            let _ = sql"UPDATE hc_role_members SET epoch=2 WHERE principal=1".exec()?
+            let changed = review_access(approved)?
+            assert changed.current_epoch == plan.current_epoch && changed.current_digest != plan.current_digest
+            assert (try recover_access(approved, plan)) is .Err(.Transaction)
+            let _ = sql"UPDATE hc_read_shares SET owner=2,reader=1".exec()?
+            assert (try recover_access(approved, changed)) is .Err(.Transaction)
+            assert sql"SELECT reader FROM hc_read_shares".scalar<i64>()? == 1
+        }
+    }
+}
+
+test "K04 explicit empty authority clears old orphan shares and missing or malformed decisions fail closed" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { Open(dir.join("policy")?) } {
+            let clear = std.json.decode<RecoveryAuthority>(r#"{"version":1,"epoch":2,"members":[],"shares":[]}"#)?
+            for raw in [r#"{"version":1,"epoch":2,"members":[]}"#,
+                r#"{"version":1,"epoch":2,"shares":[]}"#,
+                r#"{"version":1,"epoch":2,"members":[],"shares":null}"#,
+                r#"{"version":1,"epoch":2,"members":[],"shares":[],"extra":0}"#,
+                r#"{"version":1,"epoch":2,"members":[{"project":8,"principal":1,"role":3,"epoch":7}],"shares":[]}"#] {
+                assert (try std.json.decode<RecoveryAuthority>(raw)) is .Err(_)
+            }
+            assert (try review_access(clear)) is .Err(.NotFound)
+            sql.exec_script(ACCESS_SCHEMA)?
+            sql.exec_script("INSERT INTO hc_role_members VALUES(8,1,3,1); INSERT INTO hc_read_shares VALUES(8,1,2)")?
+            let ok = approved_access()
+            for i in 0u64..12 {
+                let rejected = ok.clone()
+                match i {
+                    0 => rejected.version = 2,
+                    1 => rejected.epoch = 0,
+                    2 => rejected.members[0].role = 0,
+                    3 => rejected.members[0].project = -1,
+                    4 => rejected.members[0].principal = 0,
+                    5 => rejected.members.push(RecoveryMember { project: 8, principal: 1, role: 5 }),
+                    6 => rejected.shares.push(ok.shares[0]),
+                    7 => rejected.shares[0].owner = 1,
+                    8 => rejected.shares[0].reader = 3,
+                    9 => rejected.members[0].project = 9,
+                    10 => rejected.shares[0].reader = 0,
+                    _ => rejected.shares[0].project = 0,
+                }
+                assert (try review_access(rejected)) is .Err(.Usage)
+            }
+            let plan = review_access(clear)?
+            let higher = clear.clone()
+            higher.epoch = 3
+            assert review_access(higher)?.authority_digest != plan.authority_digest
+            assert recover_access(clear, plan)? == plan
+            verify_recovered_access(clear)?
+            assert sql"SELECT COUNT(*) FROM hc_role_members".scalar<i64>()? == 0
+            assert sql"SELECT COUNT(*) FROM hc_read_shares".scalar<i64>()? == 0
+            assert review_access(higher)?.current_epoch == 0
+        }
+    }
+}
+
+test "K04 a changed schema or an incoming composite key vetoes an approved replacement including cascades" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let request = approved_access()
+        let bad = [
+            ACCESS_SCHEMA.replace("role_id INTEGER NOT NULL", "role_id INTEGER NOT NULL DEFAULT 1"),
+            ACCESS_SCHEMA.replace("epoch INTEGER NOT NULL", "epoch INTEGER"),
+            ACCESS_SCHEMA.replace("reader INTEGER NOT NULL", "reader TEXT NOT NULL"),
+            ACCESS_SCHEMA.replace("PRIMARY KEY(project,principal)", "PRIMARY KEY(project,principal,role_id)"),
+            ACCESS_SCHEMA.replace("epoch INTEGER NOT NULL,", "epoch INTEGER NOT NULL, token TEXT,")
+        ]
+        for i in 0..bad.len() {
+            provide { Open(dir.join("wrong-$i")?) } {
+                sql.exec_script(bad[i])?
+                assert (try review_access(request)) is .Err(.Usage)
+            }
+        }
+        provide { Open(dir.join("dependent")?) } {
+            sql.exec_script(ACCESS_SCHEMA)?
+            sql.exec_script("INSERT INTO hc_role_members VALUES(8,1,3,1)")?
+            let review = review_access(request)?
+            sql.exec_script("CREATE TABLE unrelated(project INTEGER, owner INTEGER,
+                FOREIGN KEY(project,owner) REFERENCES hc_role_members(project,principal) ON DELETE CASCADE);
+                INSERT INTO unrelated VALUES(8,1)")?
+            assert (try recover_access(request, review)) is .Err(.ForeignKeyViolation)
+            assert sql"SELECT owner FROM unrelated".scalar<i64>()? == 1
+            assert sql"SELECT epoch FROM hc_role_members".scalar<i64>()? == 1
+        }
+        provide { Open(dir.join("empty-child")?) } {
+            sql.exec_script(ACCESS_SCHEMA)?
+            sql.exec_script("CREATE TABLE uses(p INTEGER, a INTEGER, b INTEGER,
+                FOREIGN KEY(p,a,b) REFERENCES hc_read_shares(project,owner,reader))")?
+            assert (try review_access(request)) is .Err(.ForeignKeyViolation)
+        }
+    }
+}
+
+test "K04 a late insertion failure rolls back both complete access tables across reopen" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("policy")?
+        let request = approved_access()
+        request.shares.push(RecoveryShare { project: 8, owner: 1, reader: 2 })
+        let plan = provide { Open(path) } {
+            sql.exec_script(ACCESS_SCHEMA)?
+            sql.exec_script("INSERT INTO hc_role_members VALUES(9,5,7,2),(9,6,7,1);
+                INSERT INTO hc_read_shares VALUES(9,5,6);
+                CREATE UNIQUE INDEX per_project ON hc_read_shares(project)")?
+            let plan = review_access(request)?
+            assert (try recover_access(request, plan)) is .Err(.UniqueViolation)
+            move plan
+        }
+        provide { Open(path) } {
+            assert review_access(request)? == plan
+            assert sql"SELECT owner FROM hc_read_shares".scalar<i64>()? == 5
+            assert sql"SELECT COUNT(*) FROM hc_role_members WHERE project=9".scalar<i64>()? == 2
+        }
+    }
+}
+
+test "K04 membership and share limits count the full database and never truncate a recovery decision" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("policy")?
+        let full = RecoveryAuthority { version: 1, epoch: 1, members: [], shares: [] }
+        for i in 1i64..1025 {
+            full.members.push(RecoveryMember { project: 9, principal: i, role: 1 })
+            full.shares.push(RecoveryShare { project: 9, owner: i, reader: if i == 1024 { 1i64 } else { i + 1 } })
+        }
+        let clear = RecoveryAuthority { version: 1, epoch: 2, members: [], shares: [] }
+        provide { Open(path) } {
+            sql.exec_script(ACCESS_SCHEMA)?
+            let extra = full.clone()
+            extra.shares.push(RecoveryShare { project: 9, owner: 1, reader: 3 })
+            assert (try review_access(extra)) is .Err(.Usage)
+            extra = full.clone()
+            extra.members.push(RecoveryMember { project: 10, principal: 1, role: 1 })
+            assert (try review_access(extra)) is .Err(.Usage)
+            let plan = review_access(full)?
+            assert recover_access(full, plan)? == plan
+        }
+        provide { Open(path) } {
+            let review = review_access(clear)?
+            assert review.current_members == 1024 && review.current_shares == 1024
+            let _ = sql"INSERT INTO hc_role_members VALUES(10,1,1,1)".exec()?
+            assert (try review_access(clear)) is .Err(.Usage)
+            let _ = sql"DELETE FROM hc_role_members WHERE project=10".exec()?
+            let _ = sql"INSERT INTO hc_read_shares VALUES(9,1,3)".exec()?
+            assert (try recover_access(clear, review)) is .Err(.Usage)
+            assert sql"SELECT COUNT(*) FROM hc_read_shares".scalar<i64>()? == 1025
+        }
+    }
+}

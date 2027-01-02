@@ -1,0 +1,70 @@
+namespace hc_example
+
+test "K04 a change to the linked cover requires a new review even when old references are identical" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        retired_copies(base,true,true)?
+        let target = "$base/working/database.hcx"
+        let source = "$base/late/database.hcx"
+        let before = recovery_plan(target,source)?
+        assert before.gallery[0].live_version == .Some(2)
+        provide { hemocortex.Open(target), Editor } {
+            let upload = hc_assets.Upload { name: "today.png", media_type: "image/png", bytes: moon_png()? }
+            let newer = hc_assets.replace_here(harbor_cover(),3,"port",upload)?
+            assert newer.metadata.asset.version == 3
+        }
+        let current = hemocortex.backup_scope(target,0)?
+        assert (try story_recovery(target,source,.Some(before.approval.clone()))) is .Err(.Transaction)
+        let after = recovery_plan(target,source)?
+        assert after.source_digest == before.source_digest && after.review_id != before.review_id
+        assert after.gallery[0].source == before.gallery[0].source && after.gallery[0].new_id == 2
+        assert after.gallery[0].live_version == .Some(3) && after.linked_revision == 4
+        assert hemocortex.backup_scope(target,0)? == current && std.sys.Fs.list("$base/working/objects")?.is_empty()
+        assert story_recovery(target,source,.Some(after.approval.clone()))?.contains("recovered")
+        provide { hemocortex.Open(target), Editor } {
+            let saved = read_edition()?
+            assert saved.gallery[0].asset == before.gallery[0].source
+            let linked = hc_assets.expand(harbor_cover())?
+            assert linked.revision == 4 && linked.items[0].placement.asset.version == 3
+            assert linked.items[0].original.name == "today.png"
+            assert sql"SELECT latest FROM hc_assets WHERE project=8 AND asset_id=2".scalar<i64>()? == 3
+        }
+    }
+}
+
+test "K04 a matching ID alone never authorizes reuse of an unlinked or different original" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        for change in ["unlinked","different","unreadable"] {
+            let base = dir.join(change)?
+            std.sys.Fs.create_dir_mode(base,448)?
+            retired_copies(base,true,true)?
+            let target = "$base/working/database.hcx"
+            let source = "$base/early/database.hcx"
+            let approved = recovery_plan(target,source)?
+            provide { hemocortex.Open(target), Editor } {
+                if change == "unlinked" {
+                    assert hc_assets.edit(harbor_cover(),3,[])? == 4
+                } else if change == "different" {
+                    assert sql"UPDATE hc_asset_versions SET name='different.png'
+                        WHERE project=8 AND asset_id=2 AND revision=1".exec()? == 1
+                } else {
+                    assert sql"UPDATE stories SET owner=21 WHERE project=8 AND id=4".exec()? == 1
+                }
+            }
+            let before = hemocortex.backup_scope(target,0)?
+            assert (try recovery_plan(target,source)) is .Err(_)
+            assert (try story_recovery(target,source,.Some(approved.approval.clone()))) is .Err(_)
+            assert before == hemocortex.backup_scope(target,0)?
+            assert std.sys.Fs.list("$base/working/objects")?.is_empty()
+            provide { hemocortex.Open(target) } {
+                assert sql"SELECT COUNT(*) FROM hc_assets".scalar<i64>()? == 2
+                assert sql"SELECT COUNT(*) FROM hc_outbox".scalar<i64>()? == 0
+                assert deleted_story()?.selected.is_empty()
+            }
+        }
+    }
+}

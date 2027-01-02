@@ -1,0 +1,174 @@
+namespace hc_example
+
+// One fictional signed-in owner. A real host derives both IDs from its
+// authenticated session and checks permissions inside the same transaction.
+priv fn story_access(tx: u64, who: hc_assets.Subject, target: hc_assets.Target, expected: Option<i64>)
+    -> i64 needs { sql.Db } fails { sql.Error } {
+    if target.table != "stories" || (target.row != 3 && target != harbor_cover()) { fail .NotFound }
+    provide { sql.InTx(tx) } {
+        let project = who.project
+        let owner = who.owner
+        let id = target.row
+        if expected is .Some(v) {
+            if sql"UPDATE stories SET revision=revision+1 WHERE project=$project AND owner=$owner
+                AND id=$id AND revision=$v".exec()? != 1 { fail .Transaction }
+        }
+        sql"SELECT revision FROM stories WHERE project=$project AND owner=$owner AND id=$id".scalar<i64>()?
+    }
+}
+
+priv layer Editor: hc_assets.Host, hc_assets.RichHost needs { sql.Db } {
+    fn subject() -> hc_assets.Subject { hc_assets.Subject { project: 8, owner: 12 } }
+
+    fn access(tx: u64, who: hc_assets.Subject, target: hc_assets.Target, expected: Option<i64>)
+        -> hc_assets.Access fails { sql.Error } {
+        let field = match target.field {
+            "cover" => hc_schema.AssetField { name: "cover", kind: .Image, alt_required: true },
+            "gallery" => gallery_field(),
+            _ => fail .NotFound,
+        }
+        hc_assets.Access { field, revision: story_access(tx, who, target, expected)? }
+    }
+
+    fn authorize(tx: u64, who: hc_assets.Subject, target: hc_assets.Target, expected: Option<i64>)
+        -> hc_assets.RichAccess fails { sql.Error } {
+        if target.field != "body" { fail .NotFound }
+        hc_assets.RichAccess { field: hc_schema.RichField {}, revision: story_access(tx, who, target, expected)? }
+    }
+
+    fn follow(tx: u64, who: hc_assets.Subject, link: hc_schema.RichRow) fails { sql.Error } {
+        if link.table != "stories" || link.project != who.project { fail .NotFound }
+        provide { sql.InTx(tx) } {
+            let id = link.row
+            let project = who.project
+            let owner = who.owner
+            if sql"SELECT COUNT(*) FROM stories WHERE project=$project AND owner=$owner AND id=$id".scalar<i64>()? != 1 {
+                fail .NotFound
+            }
+        }
+    }
+}
+
+priv fn story_field(name: str) -> hc_assets.Target {
+    hc_assets.Target { table: "stories", row: 3, field: name.clone() }
+}
+
+priv fn moon_png() -> Vec<u8> fails { sql.Error } {
+    std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", .Standard) ?? fail sql.Error.Decode
+}
+
+priv fn create_story(gallery: bool = false, shared: bool = false) needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE stories(project INTEGER NOT NULL, id INTEGER NOT NULL, owner INTEGER NOT NULL,
+        title TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(project,id));
+        CREATE TABLE story_recovery(project INTEGER, story INTEGER, owner INTEGER NOT NULL,
+            deleted_revision INTEGER NOT NULL, approval TEXT NOT NULL, selected TEXT NOT NULL,
+            PRIMARY KEY(project,story));
+        ${hc_assets.SCHEMA}; ${hc_assets.RICH_SCHEMA}")?
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()), Editor } {
+            let _ = sql"INSERT INTO stories VALUES (8,3,12,'Moonrise',1),(8,4,12,'Harbor',1)".exec()?
+            let bytes = moon_png()?
+            let item = hc_assets.save(hc_assets.Upload { name: "moon.png", media_type: "image/png", bytes })?
+            let asset = item.metadata.asset
+            let cover = hc_schema.AssetPlacement { key: "front", asset, alt: "Moon" }
+            let revision = hc_assets.edit(story_field("cover"), 1, [cover])?
+            let json = "{\"version\":1,\"blocks\":[
+                {\"key\":\"intro\",\"kind\":\"paragraph\",\"spans\":[
+                    {\"key\":\"label\",\"text\":\"Visit Harbor\",\"marks\":[\"story\",\"emphasis\"]}]},
+                {\"key\":\"detail\",\"kind\":\"image\",\"image\":{\"key\":\"detail\",
+                    \"asset\":${std.json.encode(asset)},\"alt\":\"Moon detail\"}}],
+                \"marks\":[{\"key\":\"emphasis\",\"kind\":\"bold\"},
+                    {\"key\":\"story\",\"kind\":\"row\",\"target\":{\"project\":8,\"table\":\"stories\",\"row\":4}}]}"
+            let saved = hc_assets.edit_rich(story_field("body"), revision, json)?
+            if gallery { create_gallery(saved,asset,shared)? }
+        }
+    })?
+}
+
+priv fn new_moon_png() -> Vec<u8> fails { sql.Error } {
+    std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4AWO4AAAA0gDR4AOr3gAAAABJRU5ErkJggg==", .Standard) ?? fail sql.Error.Decode
+}
+
+// Export only after checking both the source and its linked targets.
+// The image remains a versioned project reference. No bytes are embedded.
+priv fn export_story() -> str needs { sql.Db } fails { sql.Error } {
+    provide { Editor, StoryEditing } { hc_story_reader.export_saved(story_field("body"))? }
+}
+
+priv fn change_cover(gallery: bool = false) needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()), Editor } {
+            let file = hc_assets.Upload { name: "new-moon.png", media_type: "image/png", bytes: new_moon_png()? }
+            let revision = selected_revision(1,gallery)
+            let next = hc_assets.replace_here(story_field("cover"), revision, "front", file)?
+            if gallery { change_gallery(revision+1,next.metadata.asset)? }
+        }
+    })?
+}
+
+priv fn delete_story(gallery: bool = false) needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()), Editor } {
+            let cover = hc_assets.expand(story_field("cover"))?
+            if cover.revision != selected_revision(2,gallery) || cover.items.len() != 1 { fail .Transaction }
+            let start = if gallery { detach_gallery(cover.revision,cover.items[0].placement.asset)? } else { cover.revision }
+            let next = hc_assets.edit(story_field("cover"), start, [])?
+            let revision = hc_assets.detach_rich(story_field("body"), next)?
+            hc_assets.remove(cover.items[0].placement.asset)?
+            let _ = sql"INSERT INTO story_recovery VALUES(8,3,12,$revision,'','')".exec()?
+            if sql"DELETE FROM stories WHERE project=8 AND owner=12 AND id=3 AND revision=$revision".exec()? != 1 {
+                fail sql.Error.Transaction
+            }
+        }
+    })?
+}
+
+priv struct Edition {
+    revision: i64
+    title: str
+    cover: hc_schema.AssetPlacement
+    body: str
+    gallery: Vec<hc_schema.AssetPlacement> = []
+    images: hc_assets.RecoveryAssets
+}
+
+priv fn read_edition() -> Edition needs { sql.Db } fails { sql.Error } {
+    // Nested library reads use savepoints. A deferred transaction allows
+    // these while keeping all reads on the same starting snapshot.
+    sql.tx_with(.Deferred, |mut tx: sql.Tx| -> Edition {
+        provide { sql.InTx(tx.id()), Editor } {
+            let field = hc_assets.expand(story_field("cover"))?
+            let body = hc_assets.read_rich(story_field("body"))?
+            if field.items.len() != 1 || body.review.images.len() != 1 || body.review.rows.len() != 1 ||
+                body.review.rows[0].row != 4 || body.review.text != "Visit Harbor" ||
+                field.items[0].placement.alt != "Moon" || body.review.images[0].alt != "Moon detail" ||
+                body.revision != field.revision { fail .Decode }
+            let cover = field.items[0].placement.asset
+            let inline = body.review.images[0].asset
+            let field_gallery = hc_assets.expand(story_field("gallery"))?
+            let gallery: Vec<hc_schema.AssetPlacement> = []
+            let refs: Vec<hc_schema.AssetRef> = [inline,cover]
+            for item in field_gallery.items {
+                gallery.push(item.placement.clone())
+                refs.push(item.placement.asset)
+            }
+            let many = !gallery.is_empty()
+            if cover.id != inline.id || inline.version != 1 || field_gallery.revision != field.revision ||
+                (cover.version != 1 && cover.version != 2) || field.items[0].original.metadata.width != 1 ||
+                (field.revision != repaired_revision(many) && field.revision != selected_revision(cover.version,many)) {
+                fail .Decode
+            }
+            // Capture each selected original once. The catalog verifies the
+            // bytes against its metadata before we check the fixture digests.
+            let images = hc_assets.capture_assets(refs)?
+            if images.versions[0].digest != std.enc.hex_32(std.crypto.sha256(moon_png()?)) ||
+                (cover.version == 2 && images.versions[1].digest != std.enc.hex_32(std.crypto.sha256(new_moon_png()?))) {
+                fail .Decode
+            }
+            let title = sql"SELECT title FROM stories WHERE project=8 AND id=3 AND owner=12".scalar<str>()?
+            Edition { revision: field.revision, title, cover: field.items[0].placement.clone(),
+                body: body.review.canonical.clone(), gallery, images }
+        }
+    })?
+}
+

@@ -1,0 +1,159 @@
+namespace hc_example
+
+test "K04 archive points before a replacement show one edition and mixed older snapshots cannot be approved" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        for (name,retire,gallery) in [("retained",false,false),("retired",true,false),("gallery",true,true)] {
+            let base = dir.join(name)?
+            std.sys.Fs.create_dir_mode(base,448)?
+            let demo = "$base/recording"
+            let mode = if gallery { StoryArchive.Gallery } else if retire { StoryArchive.Retired } else { StoryArchive.Retained }
+            object_story(demo,mode)?
+            let afternoon = std.json.decode<hemocortex.HistoryStatus>(std.sys.Fs.read_text("$demo/afternoon.json")?)?
+            let tip = std.json.decode<hemocortex.HistoryStatus>(std.sys.Fs.read_text("$demo/status.json")?)?
+            copy_edition(demo,tip,"$base/working")?
+            let target = "$base/working/database.hcx"
+            let source = "$base/before/database.hcx"
+            let _ = hemocortex.restore_history("$demo/history",tip.receipt,afternoon.receipt.utc_ns-1,"$base/before")?
+            provide { hemocortex.Open(source) } {
+                let _ = hc_objects.copy_originals("$demo/objects","$base/before/objects")?
+                assert read_edition()?.cover.asset.version == 1 && linked_download()?.revision == 1
+            }
+            let initial = hemocortex.backup_scope(target,0)?
+            let valid = recovery_plan(target,source)?
+            assert valid.cover_version == 1 && valid.attachment is .Some(file) && file.revision == 1
+            // Recreate the earlier split publication while keeping both the
+            // image catalog and the attached version individually valid.
+            provide { hemocortex.Open(source) } {
+                change_cover(gallery)?
+                assert read_edition()?.cover.asset.version == 2 && linked_download()?.revision == 1
+            }
+            assert (try story_recovery(target,source,.None,true)) is .Err(.Decode)
+            assert (try recovery_plan(target,source)) is .Err(.Decode)
+            assert (try story_recovery(target,source,.Some(valid.approval.clone()))) is .Err(.Decode)
+            assert hemocortex.backup_scope(target,0)? == initial
+            if retire { assert std.sys.Fs.list("$base/working/objects")?.is_empty() }
+        }
+    }
+}
+
+// Change only one use in the restored source, without a parent revision
+// change. A plan that only binds the cover and row would miss this edit.
+priv fn revise_gallery_source(source: str) needs { std.sys.Fs } fails { sql.Error } {
+    provide { hemocortex.Open(source) } {
+        let row = read_edition()?
+        let close = row.gallery[1].clone()
+        if close.key != "close" { fail .Decode }
+        close.caption = "From the pier"
+        close.focal = .Some(hc_schema.ImageFocal { x: 3400, y: 4050 })
+        let payload = hc_schema.encode_placements(8,gallery_field(),[close]) ?? fail sql.Error.Decode
+        if sql"UPDATE hc_asset_placements SET placement=$payload WHERE project=8 AND table_name='stories'
+            AND row_id=3 AND field_name='gallery' AND placement_key='close'".exec()? != 1 { fail sql.Error.Decode }
+    }
+}
+
+test "K04 a gallery review binds the ordered uses, extra original and projected IDs before reservation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        retired_copies(base,true)?
+        let target = "$base/working/database.hcx"
+        let source = "$base/late/database.hcx"
+        let original = recovery_plan(target,source)?
+        let initial = hemocortex.backup_scope(target,0)?
+        revise_gallery_source(source)?
+        assert (try story_recovery(target,source,.Some(original.approval.clone()))) is .Err(.Transaction)
+        let changed = recovery_plan(target,source)?
+        assert changed.selected_revision == original.selected_revision && changed.source_digest != original.source_digest
+        assert changed.gallery[1].caption == "From the pier" && changed.review_id != original.review_id
+        provide { hemocortex.Open(source) } {
+            assert sql"UPDATE hc_asset_versions SET name='pier.png' WHERE project=8 AND asset_id=2".exec()? == 1
+        }
+        assert (try story_recovery(target,source,.Some(changed.approval.clone()))) is .Err(.Transaction)
+        let renamed = recovery_plan(target,source)?
+        assert renamed.gallery == changed.gallery && renamed.source_digest != changed.source_digest
+        assert initial == hemocortex.backup_scope(target,0)?
+        assert std.sys.Fs.list("$base/working/objects")?.is_empty()
+        provide { hemocortex.Open(target), Editor } {
+            let unrelated = hc_assets.save(hc_assets.Upload { name: "current.png", media_type: "image/png", bytes: moon_png()? })?
+            assert unrelated.metadata.asset.id == 3
+            assert sql"UPDATE stories SET title='Harbor at night',revision=3 WHERE project=8 AND id=4".exec()? == 1
+        }
+        assert (try story_recovery(target,source,.Some(renamed.approval.clone()))) is .Err(.Transaction)
+        let current = recovery_plan(target,source)?
+        assert current.new_asset == 4 && current.gallery[0].new_id == 5 && current.linked_revision == 3
+        assert story_recovery(target,source,.Some(current.approval.clone()))?.contains("recovered")
+        provide { hemocortex.Open(target), Editor } {
+            let story = read_edition()?
+            assert story.gallery[1].caption == "From the pier" && story.gallery[1].asset.id == 4
+            assert hc_assets.describe(story.gallery[0].asset)?.name == "pier.png"
+            assert sql"SELECT name FROM hc_asset_versions WHERE asset_id=3 AND project=8".scalar<str>()? == "current.png"
+            assert sql"SELECT title FROM stories WHERE project=8 AND id=4 AND revision=3".scalar<str>()? == "Harbor at night"
+        }
+    }
+}
+
+test "K04 a corrupt gallery original or an unretired destination stops before publishing anything" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        retired_copies(base,true)?
+        let target = "$base/working/database.hcx"
+        let source = "$base/early/database.hcx"
+        let token = recovery_plan(target,source)?.approval
+        let initial = hemocortex.backup_scope(target,0)?
+        provide { hemocortex.Open(source) } {
+            assert sql"UPDATE hc_asset_versions SET digest='invalid' WHERE project=8 AND asset_id=2".exec()? == 1
+        }
+        assert (try story_recovery(target,source,.Some(token))) is .Err(.Decode)
+        assert hemocortex.backup_scope(target,0)? == initial
+        provide { hemocortex.Open(target) } {
+            assert sql"UPDATE hc_assets SET latest=1 WHERE project=8 AND asset_id=2".exec()? == 1
+        }
+        let before = hemocortex.backup_scope(target,0)?
+        assert (try recovery_plan(target,"$base/late/database.hcx")) is .Err(.Constraint)
+        assert hemocortex.backup_scope(target,0)? == before
+        assert std.sys.Fs.list("$base/working/objects")?.is_empty()
+    }
+}
+
+test "K04 an event failure rolls back the whole gallery and retry delivers one effect" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        retired_copies(base,true)?
+        let target = "$base/working/database.hcx"
+        let source = "$base/late/database.hcx"
+        let plan = recovery_plan(target,source)?
+        let approval = Option<str>.Some(plan.approval.clone())
+        provide { InvalidEventTime } { assert (try story_recovery(target,source,approval)) is .Err(.Usage) }
+        pending_repair(target,source,plan)?
+        provide { hemocortex.Open(target) } {
+            assert sql"SELECT COUNT(*) FROM hc_asset_placements".scalar<i64>()? == 0
+            assert sql"SELECT COUNT(*) FROM hc_assets WHERE latest=0".scalar<i64>()? == 2
+        }
+        assert story_recovery(target,source,approval)?.contains("recovered")
+        let key = event_key(plan)
+        let due = provide { hemocortex.Open(target) } {
+            let story = read_edition()?
+            assert story.gallery.len() == 3 && story.revision == 13
+            hc_jobs.lookup(recovery_events(),key)?.scheduled_at
+        }
+        let receiver = "$base/receiver.hcx"
+        create_receiver(receiver)?
+        run_repair_worker(target,receiver,key,due,true,13)?
+        let after = hemocortex.backup_scope(target,0)?
+        assert story_recovery(target,source,approval)?.contains("replayed")
+        assert after == hemocortex.backup_scope(target,0)?
+        provide { hemocortex.Open(receiver) } { assert sql"SELECT COUNT(*) FROM effects".scalar<i64>()? == 1 }
+        provide { hemocortex.Open(target) } {
+            let activity = hc_jobs.activity(recovery_events(),key)?
+            assert activity.attempts == 2 && activity.phase == "done"
+        }
+        assert !story_shared("$base/working")?
+    }
+}

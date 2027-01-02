@@ -1,0 +1,157 @@
+namespace studio
+
+priv fn worker_input(project: Project, token: str, status: u16 = 200) -> http.Response {
+    let warning = if status == 413 { "The report exceeds 4 KiB. Paste only the operator’s JSON output." }
+        else { "Check the worker report format, counts and times. Paste a complete version 1 report." }
+    let notice = if status == 200 { html.Html.empty() } else { html"<p role=\"alert\">$warning</p>" }
+    let body = html"""
+      <main class="vc-wrap vc-recovery">
+        <a href="/local/backup">Back to backup policy</a>
+        <h1>Worker activity</h1>
+        <p>On the operator host, inspect a private offline journal backup for one project, handler and event version.</p>
+        <p><code>hc_maintain worker activity JOURNAL_BACKUP PROJECT HANDLER VERSION</code></p>
+        <form class="vc-panel" method="post" action="/local/worker" autocomplete="off">
+          ${cms_token(token)}
+          $notice
+          <label for="worker-report">Worker activity JSON</label>
+          <p id="worker-help">Paste the report only, up to 4 KiB. Keep payloads, keys and file paths private.
+            Studio checks this snapshot without opening the database, starting a worker or replaying jobs.</p>
+          <textarea id="worker-report" name="report" rows="10" spellcheck="false" maxlength="${hc_jobs.JOB_REPORT_BYTES}"
+            aria-describedby="worker-help" required></textarea>
+          <button class="primary" name="intent" value="review">Review report</button>
+        </form>
+      </main>
+    """
+    let response = studio_page(project, "database", body)
+    response.status = status
+    response.with_header("Cache-Control", "private, no-store")
+}
+
+// Only called after the report validator has bounded Unix seconds.
+priv fn worker_stamp(seconds: i64) -> str {
+    let time = hc_schema.PgTimestamptz.from_sql(seconds * 1_000_000) ?? return "$seconds Unix seconds"
+    time.text().replace("T", " ").replace(".000000Z", " UTC")
+}
+
+priv fn worker_due(value: Option<i64>, sampled: i64) -> str {
+    let seconds = value ?? return "None reported"
+    let when = worker_stamp(seconds)
+    if seconds <= sampled { "$when · Due at sample" } else { move when }
+}
+
+priv fn worker_checks(r: hc_jobs.JobReport) -> html.Html {
+    let checks: Vec<html.Html> = []
+    if r.dead > 0 {
+        checks.push(html"<li>Review dead letters against handler errors, permission decisions and the receiver’s delivery log.</li>")
+    }
+    if r.expired > 0 {
+        checks.push(html"<li>Compare expired leases with worker heartbeats and receiver acknowledgements. An effect may already have occurred.</li>")
+    }
+    if r.schedules > 0 && r.next_tick.is_none() {
+        checks.push(html"<li>Active schedules have no reported next tick. Check for unfinished earlier occurrences.</li>")
+    }
+    if r.pending > 0 {
+        checks.push(html"<li>Compare pending jobs with worker availability, attempt limits and active leases at the sample time.</li>")
+    }
+    if checks.is_empty() { return html.Html.empty() }
+    html"""
+      <section class="vc-worker-checks">
+        <h2>What to inspect</h2>
+        <ul>${html.Html.concat(checks)}</ul>
+      </section>
+    """
+}
+
+priv fn worker_job(entry: hc_jobs.JobEntry, sampled: i64) -> html.Html {
+    let label = match entry.phase {
+        "pending" => "Pending", "scheduled" => "Scheduled", "leased" => "Leased",
+        "expired" => "Expired lease", "dead" => "Dead letter", _ => "Completed",
+    }
+    let expiry = if entry.expires_at is .Some(seconds) {
+        html"<div>Lease expiry · ${worker_stamp(seconds)}</div>"
+    } else { html.Html.empty() }
+    let due = if entry.next_run.is_some() {
+        let name = if entry.expires_at.is_some() { "Possible retry" } else { "Next due" }
+        html"<div>$name · ${worker_due(entry.next_run, sampled)}</div>"
+    } else if entry.phase == "dead" || entry.phase == "done" { html.Html.empty() }
+        else { html"<div>No next run under the reported limits.</div>" }
+    html"""
+      <li>
+        <div class="vc-heading">
+          <h3>Sequence ${entry.seq}</h3>
+          <strong data-phase="${entry.phase}">$label</strong>
+        </div>
+        <div>Age ${entry.age_seconds} s · Attempts ${entry.attempts} · Replays ${entry.replays}</div>
+        $expiry
+        $due
+      </li>
+    """
+}
+
+priv fn worker_summary(r: hc_jobs.JobReport) -> html.Html {
+    let age = if r.total == r.done { "None" } else { "${r.oldest_age} s" }
+    let build = if r.generation == 0 { "Default limits" }
+        else { "Generation ${r.generation} · ${r.timeout_ms} ms timeout" }
+    let rows: Vec<html.Html> = []
+    for entry in r.entries { rows.push(worker_job(entry, r.sampled_at)) }
+    let jobs = if rows.is_empty() { html"<p>No jobs in this snapshot.</p>" } else {
+        html"""
+          <p>Showing the newest ${rows.len()} of ${r.total} by sequence. Totals include the entire queue.</p>
+          <ul class="vc-worker-jobs">${html.Html.concat(rows)}</ul>
+        """
+    }
+    html"""
+      <main class="vc-wrap vc-recovery vc-worker">
+        <a href="/local/worker">Review another report</a>
+        <h1>Worker activity report</h1>
+        <p>Project ${r.project} · <code>${r.handler}</code> · Event version ${r.handler_version}</p>
+        <p>Sampled at ${worker_stamp(r.sampled_at)}. This imported snapshot cannot establish the source
+          of the backup or whether a worker is currently running.</p>
+        <section id="worker-summary" class="vc-panel" aria-labelledby="worker-queue">
+          <div class="vc-heading"><h2 id="worker-queue">Queue summary</h2><strong>Total jobs · ${r.total}</strong></div>
+          <dl class="vc-worker-counts">
+            <div><dt>Pending</dt><dd>${r.pending}</dd></div>
+            <div><dt>Scheduled</dt><dd>${r.scheduled}</dd></div>
+            <div><dt>Leased</dt><dd>${r.leased}</dd></div>
+            <div><dt>Expired leases</dt><dd>${r.expired}</dd></div>
+            <div><dt>Dead letters</dt><dd>${r.dead}</dd></div>
+            <div><dt>Completed</dt><dd>${r.done}</dd></div>
+            <div><dt>Attempts</dt><dd>${r.attempts}</dd></div>
+            <div><dt>Replays</dt><dd>${r.replays}</dd></div>
+            <div><dt>Oldest unfinished</dt><dd>$age</dd></div>
+          </dl>
+          <p>Ages are measured at the sample time. Unfinished jobs include dead letters.</p>
+        </section>
+        ${worker_checks(r)}
+        <section class="vc-panel">
+          <h2>Schedules and delivery limits</h2>
+          <dl class="vc-worker-schedule">
+            <dt>Next job due</dt><dd>${worker_due(r.next_run, r.sampled_at)}</dd>
+            <dt>Active schedules</dt><dd>${r.schedules}</dd>
+            <dt>Next tick</dt><dd>${worker_due(r.next_tick, r.sampled_at)}</dd>
+          </dl>
+          <p>$build · Attempt limit ${r.max_attempts} · Replay limit ${r.max_replays} · In flight limit ${r.max_in_flight}</p>
+          <p>Due times indicate eligibility. A leased job may finish before its possible retry.</p>
+        </section>
+        <section id="worker-jobs" class="vc-panel" aria-labelledby="worker-recent">
+          <h2 id="worker-recent">Recent jobs</h2>
+          $jobs
+        </section>
+      </main>
+    """
+}
+
+priv fn local_worker(req: http.Request, name: str, token: str) -> http.Response {
+    let title = if name.is_empty() { "Local database" } else { name.clone() }
+    let project = Project { id: 2, name: move title, kind: "backend" }
+    if !req.query().is_empty() { return worker_input(project, token, 422) }
+    if req.head.method == .Get {
+        if !req.body_bytes().is_empty() { return worker_input(project, token, 422) }
+        return worker_input(project, token)
+    }
+    let fields = form_fields(req, ["report", "intent"]) ?? return worker_input(project, token, 422)
+    if fields[1] != "review" { return worker_input(project, token, 422) }
+    if fields[0].len() > hc_jobs.JOB_REPORT_BYTES { return worker_input(project, token, 413) }
+    let report = hc_jobs.parse_job_report(fields[0]) ?? return worker_input(project, token, 422)
+    studio_page(project, "database", worker_summary(report)).with_header("Cache-Control", "private, no-store")
+}

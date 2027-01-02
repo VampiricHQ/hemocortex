@@ -1,0 +1,65 @@
+namespace hc_example
+
+test "K04 repair one deleted story, preserve a later edit, refuse stale plans and replay once" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let live = d.join("edition.hcx")?
+        let archive = d.join("archive")?
+        let copy = d.join("before")?
+        let source = "$copy/database.hcx"
+        provide { hemocortex.Open(live) } {
+            create_story()?
+            change_cover()?
+        }
+        let backup = hemocortex.backup(live, archive)?
+        assert hemocortex.restore(archive, copy)? == backup
+        assert (try story_recovery(live, source, .None)) is .Err(_)
+        provide { hemocortex.Open(live) } { delete_story()? }
+        let preview = std.json.decode<StoryPlan>(story_recovery(live, source, .None)?)?
+        assert preview.original_asset == 1 && preview.new_asset == 2 && preview.selected_revision == 4
+        provide { hemocortex.Open(live) } {
+            assert sql"UPDATE stories SET title='Harbor at dusk', revision=2 WHERE id=4".exec()? == 1
+        }
+        assert (try story_recovery(live, source, .Some(preview.approval.clone()))) is .Err(.Transaction)
+        let revised = std.json.decode<StoryPlan>(story_recovery(live, source, .None)?)?
+        assert revised.linked_revision == 2 && revised.approval != preview.approval
+        provide { hemocortex.Open(live) } {
+            assert sql"UPDATE story_recovery SET owner=21 WHERE story=3".exec()? == 1
+        }
+        assert (try story_recovery(live, source, .Some(revised.approval.clone()))) is .Err(_)
+        provide { hemocortex.Open(live) } {
+            assert sql"SELECT COUNT(*) FROM hc_asset_versions".scalar<i64>()? == 0
+            assert sql"UPDATE story_recovery SET owner=12 WHERE story=3".exec()? == 1
+        }
+        assert (try story_recovery(live, source, .Some(revised.approval.clone()))) is .Err(.Transaction)
+        let final_plan = std.json.decode<StoryPlan>(story_recovery(live, source, .None)?)?
+        let approved: Option<str> = .Some(final_plan.approval.clone())
+        assert story_recovery(live, source, approved)?.contains("recovered")
+        let after = hemocortex.backup_scope(live, 0)?
+        assert story_recovery(live, source, approved)?.contains("replayed")
+        assert hemocortex.backup_scope(live, 0)? == after
+        provide { hemocortex.Open(live) } {
+            let item = read_edition()?
+            assert item.revision == 9 && item.cover.asset.id == 2 && item.cover.asset.version == 2
+            let raw = export_story()?
+            let body = hc_schema.import_portable_text(raw, 8, hc_schema.RichField {})?
+            assert body.text == "Visit Harbor" && body.rows[0].row == 4 && body.images.len() == 1
+            let inline = body.images[0].asset
+            assert inline.id == 2 && inline.version == 1
+            provide { Editor } {
+                assert hc_assets.used_by(inline, [story_field("cover")])?.is_empty()
+                let uses = hc_assets.used_by_rich(inline, [story_field("body")])?
+                assert uses.len() == 1 && uses[0].key == "detail"
+            }
+            assert sql"SELECT latest FROM hc_assets WHERE asset_id=1".scalar<i64>()? == 0
+            assert sql"SELECT COUNT(*) FROM hc_asset_versions".scalar<i64>()? == 2
+            assert sql"SELECT title FROM stories WHERE id=4".scalar<str>()? == "Harbor at dusk"
+            assert sql"UPDATE stories SET owner=21 WHERE id=4".exec()? == 1
+            assert (try read_edition()) is .Err(.NotFound)
+            assert (try export_story()) is .Err(.NotFound)
+        }
+        assert (try story_recovery(live, source, approved)) is .Err(_)
+        provide { hemocortex.Open(source) } { assert read_story()? == 4 }
+    }
+}

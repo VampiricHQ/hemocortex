@@ -1,0 +1,39 @@
+namespace hc_example
+
+priv fn check_invoices() needs { sql.Db } fails { sql.Error } {
+    let expected = "id=$INVOICE_ID due=2028-02-29 issued=2028-01-01T00:00:00.123456Z amount=90071992547409.93"
+    if read_invoice()? != expected || sql"SELECT COUNT(*) FROM invoices".scalar<i64>()? != 2 { fail .Decode }
+    let negative = sql"SELECT issued_us FROM invoices ORDER BY amount_minor,public_id LIMIT 1".scalar<i64>()?
+    let threshold = 9_007_199_254_740_992i64
+    let found = sql"SELECT public_id FROM invoices WHERE amount_minor>$threshold ORDER BY amount_minor,public_id".scalar<str>()?
+    if negative != -1 || found != INVOICE_ID { fail .Decode }
+}
+
+test "P02 invoice UUID date offset and exact decimal bind, retry, roll back and survive both storage restores" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        let path = "$base/invoices"
+        provide { hemocortex.Open(path) } {
+            seed_invoices()?
+            let conflict = invoice(InvoiceInput { id: INVOICE_ID, day: "2028-02-29",
+                instant: "2028-01-01T00:00:00.123456Z", amount: "10.50" })?
+            assert (try record_invoice(conflict)) is .Err(.Constraint)
+            assert (try invoice(InvoiceInput { id: INVOICE_ID, day: "2028-02-29",
+                instant: "2028-01-01T00:00:00Z", amount: "9.999" })) is .Err(.Usage)
+            check_invoices()?
+        }
+        provide { hemocortex.Open(path) } { check_invoices()? }
+        let saved = hemocortex.backup(path, "$base/log")?
+        assert hemocortex.restore("$base/log", "$base/recovered")? == saved
+        provide { hemocortex.Open("$base/recovered/database.hcx") } { check_invoices()? }
+        provide { hemocortex.Paged("$base/pages", 513, true) } {
+            seed_invoices()?
+            check_invoices()?
+        }
+        let sequence = hemocortex.backup_paged("$base/pages", 513, "$base/page-copy")?
+        assert hemocortex.restore_paged("$base/page-copy", 513, "$base/page-recovery")? == sequence
+        provide { hemocortex.Paged("$base/page-recovery", 513, false) } { check_invoices()? }
+    }
+}

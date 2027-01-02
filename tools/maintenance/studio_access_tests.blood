@@ -1,0 +1,117 @@
+namespace hc_maintain
+
+// A small stand-in for the SQL edits only. The recovery entry points must
+// refuse it even with a self-consistent catalog stamp.
+priv fn sample_access_rows() needs { sql.Db } fails { sql.Error } {
+    drill_studio_fixture()?
+    sql.exec_script("
+        INSERT INTO projects VALUES (3);
+        CREATE TABLE api_users (email TEXT);
+        INSERT INTO api_users VALUES ('owner@garden.test');
+        CREATE TABLE api_rows (title TEXT);
+        INSERT INTO api_rows VALUES ('Private story');
+        CREATE TABLE api_receipts (operation TEXT);
+        INSERT INTO api_receipts VALUES ('prior receipt');
+        CREATE TABLE api_clients (id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL);
+        INSERT INTO api_clients VALUES (7,2),(9,3),(12,2);
+        DELETE FROM api_clients WHERE id=12;
+        CREATE TABLE api_cleanup (
+            project INTEGER PRIMARY KEY, interval_secs INTEGER, next_at INTEGER, generation INTEGER, runs INTEGER);
+        INSERT INTO api_cleanup VALUES (2,300,400,8,5),(3,0,0,2,1);
+        CREATE TABLE api_function_config (
+            project INTEGER PRIMARY KEY, revision INTEGER, previous INTEGER, generation INTEGER);
+        INSERT INTO api_function_config VALUES (2,0,1,4),(3,2,1,6);
+        CREATE TABLE request_windows (
+            id INTEGER PRIMARY KEY, project INTEGER, owner INTEGER, expires INTEGER, recorded INTEGER);
+        INSERT INTO request_windows VALUES (5,2,11,400,12),(6,3,11,0,1);
+        CREATE TABLE request_events (project INTEGER, ordinal INTEGER, client INTEGER);
+        INSERT INTO request_events VALUES (2,12,7);
+        CREATE TABLE api_function_runs (file INTEGER REFERENCES api_files(id) ON DELETE CASCADE);
+        INSERT INTO api_function_runs VALUES (2)")?
+}
+
+priv fn apply_sample_pause(before: hc_schema.StudioAccess) needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { pause_studio_access(before)? }
+    })?
+}
+
+test "K04 Studio pause spans staging, keeps disabled settings and history and preserves client identity" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("copy")?
+        let expected = hc_schema.StudioAccess { projects: 2, users: 1, rows: 1, files: 1, receipts: 1,
+            clients: 2, sessions: 1, requests: 1, file_links: 1, cleanup_schedules: 1, enabled_functions: 1,
+            recording_windows: 1 }
+        provide { hemocortex.Open(path) } {
+            sample_access_rows()?
+            let counts = studio_access_counts()?
+            assert counts == expected
+            assert !std.json.encode(counts).contains("garden.test")
+            apply_sample_pause(counts)?
+        }
+        provide { hemocortex.Open(path) } {
+            assert studio_access_counts()? == paused_studio(expected)
+            assert sql"SELECT COUNT(*) FROM api_cleanup WHERE project=2 AND generation=9 AND runs=5
+                AND next_at=0 AND interval_secs=0".scalar<i64>()? == 1
+            assert sql"SELECT COUNT(*) FROM api_cleanup WHERE project=3 AND generation=2 AND runs=1".scalar<i64>()? == 1
+            assert sql"SELECT COUNT(*) FROM api_function_config WHERE project=3 AND revision=0
+                AND previous=2 AND generation=7".scalar<i64>()? == 1
+            assert sql"SELECT COUNT(*) FROM api_function_config WHERE project=2 AND previous=1 AND generation=4".scalar<i64>()? == 1
+            assert sql"SELECT file FROM api_function_runs".scalar<i64>()? == 2
+            assert sql"SELECT recorded FROM request_windows WHERE id=5 AND project=2 AND owner=11 AND expires=0".scalar<i64>()? == 12
+            assert sql"SELECT recorded FROM request_windows WHERE id=6 AND expires=0".scalar<i64>()? == 1
+            assert sql"SELECT client FROM request_events WHERE project=2 AND ordinal=12".scalar<i64>()? == 7
+            assert sql"SELECT operation FROM api_receipts".scalar<str>()? == "prior receipt"
+            assert sql"SELECT title FROM api_rows".scalar<str>()? == "Private story"
+            assert sql"SELECT content FROM api_files".scalar<str>()? == "AAH/"
+            let _ = sql"INSERT INTO api_clients(project) VALUES (2)".exec()?
+            assert sql"SELECT id FROM api_clients".scalar<i64>()? == 13
+        }
+    }
+}
+
+test "K04 an unexpected final update count rolls back every deletion and schedule change" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("copy")?
+        let expected = provide { hemocortex.Open(path) } {
+            sample_access_rows()?
+            let before = studio_access_counts()?
+            let wrong = studio_access_counts()?
+            wrong.enabled_functions += 1
+            assert (try apply_sample_pause(wrong)) is .Err(.Transaction)
+            before
+        }
+        provide { hemocortex.Open(path) } {
+            assert studio_access_counts()? == expected
+            assert sql"SELECT generation FROM api_cleanup WHERE project=2".scalar<i64>()? == 8
+            assert sql"SELECT revision FROM api_function_config WHERE project=3".scalar<i64>()? == 2
+            let _ = sql"UPDATE api_files SET size=1".exec()?
+            assert (try studio_access_counts()) is .Err(.Decode)
+        }
+    }
+}
+
+test "K04 refuse an imitation Studio catalog with its own stamp and incoming cascade before touching clients" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { hemocortex.Open(dir.join("foreign")?) } {
+            sample_access_rows()?
+            sql.exec_script("CREATE TABLE private_data (
+                client INTEGER REFERENCES api_clients(id) ON DELETE CASCADE);
+                INSERT INTO private_data VALUES (7)")?
+            let columns = sql"SHOW COLUMNS".query_as<DrillColumn>()?
+            let stamp = std.enc.hex_32(std.crypto.sha256(std.json.encode(columns)))
+            let _ = sql"UPDATE hc_studio_backend SET catalog=$stamp".exec()?
+            let before = studio_access_counts()?
+            assert (try review_studio_access()) is .Err(.Usage)
+            assert (try recover_studio_access(before)) is .Err(.Usage)
+            assert studio_access_counts()? == before
+            assert sql"SELECT client FROM private_data".scalar<i64>()? == 7
+        }
+    }
+}

@@ -1,0 +1,100 @@
+namespace hc_schema
+
+/// A finite signed integer in units of 10^-scale. Bind to one declared
+/// (precision, scale) pair per SQL column. No floating-point conversion.
+@derive(Copy)
+pub struct PgNumeric { units: i64, scale: u64 }
+
+priv fn pg_power(n: u64) -> i64 {
+    let power = 1i64
+    for i in 0u64..n { power *= 10 }
+    power
+}
+
+priv fn pg_decimal_type(precision: u64, scale: u64) -> bool {
+    precision >= 1 && precision <= 18 && scale <= precision
+}
+
+pub fn PgNumeric.from_sql(value: i64, precision: u64, scale: u64) -> Option<PgNumeric> {
+    if !pg_decimal_type(precision, scale) { return .None }
+    let limit = pg_power(precision)
+    if value <= -limit || value >= limit { return .None }
+    .Some(PgNumeric { units: value, scale })
+}
+
+priv fn pg_decimal(raw: str, precision: u64, scale: u64, round: bool) -> Option<PgNumeric> {
+    if !pg_decimal_type(precision, scale) || raw.is_empty() || raw.len() > 128 { return .None }
+    let negative = raw.byte(0) == '-'
+    let start = if negative || raw.byte(0) == '+' { 1u64 } else { 0u64 }
+    if start == raw.len() || !std.text.is_ascii_digit(raw.byte(start)) { return .None }
+    let digits = 0u64
+    let point = false
+    let increment = false
+    let units = 0i64
+    let bound = pg_power(precision - 1)
+    for i in start..raw.len() {
+        let c = raw.byte(i)
+        if c == '.' && !point {
+            point = true
+            continue
+        }
+        if !std.text.is_ascii_digit(c) { return .None }
+        if point {
+            digits += 1
+            if digits > scale {
+                if !round && c != '0' { return .None }
+                if digits == scale + 1 && c >= '5' { increment = true }
+                continue
+            }
+        }
+        // Check before multiplication even on oversized decimal inputs.
+        if units >= bound { return .None }
+        units = units * 10 + (c - '0').to_i64()
+    }
+    if point && digits == 0 { return .None }
+    while digits < scale {
+        if units >= bound { return .None }
+        units *= 10
+        digits += 1
+    }
+    if increment { units += 1 }
+    PgNumeric.from_sql(if negative { -units } else { units }, precision, scale)
+}
+
+/// Strict, exact import. Additional fractional zeros lose no value.
+pub fn PgNumeric.parse(raw: str, precision: u64, scale: u64) -> Option<PgNumeric> {
+    pg_decimal(raw, precision, scale, false)
+}
+
+/// Explicit conversion to PostgreSQL's requested scale, with half ties
+/// away from zero. Reject precision overflow after applying the rounding.
+pub fn PgNumeric.rounded(raw: str, precision: u64, scale: u64) -> Option<PgNumeric> {
+    pg_decimal(raw, precision, scale, true)
+}
+
+pub fn PgNumeric.sql_value(n: PgNumeric) -> i64 { n.units }
+
+pub fn PgNumeric.text(n: PgNumeric) -> str {
+    if n.scale == 0 { return "${n.units}" }
+    let base = pg_power(n.scale)
+    let value = if n.units < 0 { -n.units } else { n.units }
+    let sign = if n.units < 0 { "-" } else { "" }
+    "$sign${value / base}.${pg_pad(value % base, n.scale)}"
+}
+
+/// Compare the whole parts before aligning the fractional parts. A
+/// fractional magnitude stays below 10^18 even at differing scales.
+pub fn PgNumeric.compare(a: PgNumeric, b: PgNumeric) -> std.Ordering {
+    if a.scale == b.scale { return a.units.cmp(b.units) }
+    let x = pg_power(a.scale)
+    let y = pg_power(b.scale)
+    let whole = (a.units / x).cmp(b.units / y)
+    if whole != .Equal { return whole }
+    let left = (a.units % x) * pg_power(18 - a.scale)
+    let right = (b.units % y) * pg_power(18 - b.scale)
+    left.cmp(right)
+}
+
+impl Eq for PgNumeric {
+    fn eq(a: PgNumeric, b: PgNumeric) -> bool { a.compare(b) == .Equal }
+}

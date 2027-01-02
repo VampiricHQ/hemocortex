@@ -1,0 +1,83 @@
+namespace hc_group_server
+
+priv fn six_minutes() -> (Vec<Ack>,Vec<PaceTiming>) {
+    let trace = lag_bursts(SUSTAINED_COUNT)
+    for i in 0u64..trace.len() {
+        let n = i/WIDTH
+        let target = if n == 0 { 500_000_000u64 } else { 1_250_000_000+(n-1)*PACE_PERIOD }
+        trace[i].start_ns += target
+        trace[i].ack_ns += target
+        trace[i].utc_ns = target.to_i64()+199_001_000_000
+    }
+    let ticks = Vec.new<PaceTiming>()
+    for i in 0u64..5u64 {
+        let shift = i*60_000_000_000
+        ticks.push(PaceTiming { first_due: 260+i.to_i64()*60, final_due: 560, pace_start_ns: 1_000_000_000,
+            spawned_ns: 61_240_000_000+shift, last_running_ns: 61_400_000_000+shift,
+            observed_ns: 61_500_000_000+shift, overlap_acks: WIDTH, observed_acks: 976+i*960,
+            stopped_ns: 361_000_000_000, final_done_ns: 365_000_000_000 })
+    }
+    (move trace,move ticks)
+}
+
+test "K02 six minutes require 5768 replies, 720 deadlines and five nonblocking captures" {
+    let (trace,ticks) = six_minutes()
+    let clocks = fixture_clocks(trace)
+    let (elapsed,pause) = sustained_trace(ticks,trace,clocks)?
+    assert trace.len() == 5768 && elapsed > 360_000_000_000 && pause < 1_000_000_000
+    assert paced_stages(ticks[0],trace,clocks)?.bursts.len() == 720
+    let report = pace_deadlines(ticks[0],trace)?
+    assert report.missed == 0 && report.bursts == 720
+    assert (try paced_trace(ticks[0],trace)) is .Err(.Decode)
+    assert (try sustained_trace(ticks[0..4],trace,clocks)) is .Err(.Decode)
+    assert (try sustained_trace(ticks,trace[0..PACE_COUNT],clocks)) is .Err(.Decode)
+    let impossible = ticks.clone()
+    impossible[0].observed_acks += 16
+    impossible[0].observed_ns += 1_000_000_000
+    assert (try sustained_trace(impossible,trace,clocks)) is .Err(.Decode)
+    for fault in 0u64..10 {
+        let changed = ticks.clone()
+        match fault {
+            0 => changed[4].overlap_acks = 0,
+            1 => changed[3].first_due -= 60,
+            2 => changed[2].observed_acks -= 8,
+            3 => changed[1].final_due += 60,
+            4 => changed[3].last_running_ns = changed[3].spawned_ns,
+            5 => changed[0].pace_start_ns = std.u64.MAX,
+            6 => changed[0].final_done_ns = 356,
+            7 => changed[4].overlap_acks = std.u64.MAX,
+            8 => changed[2].spawned_ns += 30_000_000,
+            _ => changed[3].stopped_ns -= 1,
+        }
+        assert (try sustained_trace(changed,trace,clocks)) is .Err(.Decode)
+    }
+}
+
+test "K02 a late reply in the last burst withholds the sustained timing result" {
+    let (trace,ticks) = six_minutes()
+    for i in (SUSTAINED_COUNT-WIDTH)..SUSTAINED_COUNT { trace[i].utc_ns += 250_000_000 }
+    let report = pace_deadlines(ticks[0],trace)?
+    assert report.missed == 1 && report.failures[0].burst == 720 && report.failures[0].reply_missed
+    assert (try sustained_trace(ticks,trace,fixture_clocks(trace))) is .Err(.Decode)
+}
+
+test "K02 sustained exports can share a window but cannot regress, miss or remain pending" {
+    let status = TrialStatus { status: "active", last_result: "verified", last_replica: std.text.repeat("a",64),
+        current_window: 12, next_run: 560, last_attempt: 500, missed: 0 }
+    sustained_status(status,500,12)?
+    sustained_status(status,500,9)?
+    for i in 0u64..8u64 {
+        let stale = status.clone()
+        match i {
+            0 => stale.current_window = 11,
+            1 => stale.current_window = 33,
+            2 => stale.last_attempt += 1,
+            3 => stale.missed = 1,
+            4 => stale.next_run -= 60,
+            5 => stale.last_replica = "",
+            6 => stale.replica_pending = .Some(true),
+            _ => stale.last_result = "rechecked",
+        }
+        assert (try sustained_status(stale,500,12)) is .Err(.Decode)
+    }
+}

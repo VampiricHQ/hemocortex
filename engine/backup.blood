@@ -1,6 +1,6 @@
 namespace hemocortex
 
-/// Format 1 is an offline logical backup, separate from the journal version.
+/// Format 1 is a logical backup, separate from the journal version.
 /// Index count includes physical orders backing primary and unique keys.
 @derive(std.Json, Eq)
 pub struct BackupInfo {
@@ -90,38 +90,56 @@ priv fn check_archive(directory: str, wal: std.os.Fd, image: std.os.Fd)
 /// Checkpoint without truncating or rewriting any part of the original.
 /// The complete published history remains necessary for journal recovery.
 pub fn backup(source: str, directory: str) -> BackupInfo needs { std.sys.Fs } fails { sql.Error } {
+    capture_journal(source, directory, .None)?
+}
+
+/// Require an exact match with the sorted project IDs in the approved plan.
+/// Recheck while holding the same file lock that protects the capture.
+pub fn backup_scoped(source: str, directory: str, projects: [i64]) -> BackupInfo
+    needs { std.sys.Fs } fails { sql.Error } {
+    capture_journal(source, directory, .Some(projects.to_vec()))?
+}
+
+priv fn capture_journal(source: str, directory: str, approved: Option<Vec<i64>>) -> BackupInfo
+    needs { std.sys.Fs } fails { sql.Error } {
     let source_parent = copy_parent(source)?
     let input = backup_input(source)?
     defer close_file(move input)
     lock_owner(input)?
-    let version = backup_header(input)?
-    let size = std.sys.Fs.size(input) ?? fail sql.Error.Connection
-    let tip = committed_tip(source, size)?
-    if tip.version != version { fail .Decode }
+    let tip = backup_tip(input, source)?
+    let version = tip.version
     // A killed owner can leave a visible rename awaiting directory sync.
     // Stabilize that decision just as on open, without trimming the source.
     if version == .Marker { copy_sync_dir("$source.head")? }
     copy_sync_dir(source_parent)?
+    let snapshot = backup_replay(input, tip, approved is .Some(_))?
+    if approved is .Some(ids) && snapshot.projects != ids { fail .Usage }
     let parent = backup_reserve(directory, "$source.head")?
     let image = backup_output("$directory/checkpoint.bin")?
     defer close_file(move image)
     lock_owner(image)?
-    let expected = journal_checkpoint(input, tip, image, true)?
+    let expected = checkpoint_snapshot(input, tip, image, true, move snapshot)?
     let wal = backup_output("$directory/committed.wal")?
     defer close_file(move wal)
     backup_copy(input, wal, tip.offset)?
-    if backup_header(wal)? != version || journal_checkpoint(wal, tip, image, false)? != expected { fail .Decode }
+    publish_backup(directory, parent, wal, image, tip, expected)?
+    move expected
+}
+
+priv fn publish_backup(directory: str, parent: str, wal: std.os.Fd, image: std.os.Fd, tip: Position,
+    expected: BackupInfo, manifest_limit: u64 = std.u64.MAX) needs { std.sys.Fs } fails { sql.Error } {
+    if backup_header(wal)? != tip.version || journal_checkpoint(wal, tip, image, false)? != expected { fail .Decode }
+    let text = "${std.json.encode(expected)}\n"
+    if text.len() > manifest_limit { fail .Usage }
     copy_sync_dir(directory)?
     let manifest = backup_output("$directory/manifest.json")?
     defer close_file(move manifest)
-    let text = "${std.json.encode(expected)}\n"
     write_exact_at(manifest, 0, std.bytes.of_str(text).view_of())?
     std.sys.Fs.sync(manifest, .Stable) ?? fail .Connection
     copy_sync_dir(directory)?
     copy_sync_dir(parent)?
     let bytes = std.sys.Fs.read_regular_bounded_nofollow("$directory/manifest.json", 4096) ?? fail sql.Error.Decode
     if (bytes.to_str() ?? fail sql.Error.Decode) != text { fail .Decode }
-    move expected
 }
 
 priv fn read_archive(source: str, destination: Option<str>) -> BackupInfo needs { std.sys.Fs } fails { sql.Error } {

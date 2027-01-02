@@ -1,0 +1,65 @@
+namespace hc_schema
+
+/// Read-only forecast for one retained Daily receipt, in UTC seconds.
+/// The operator computes these from its own ledger. An imported forecast
+/// never becomes policy, authorization or evidence of a successful run.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct DailyRetention {
+    pub id: str
+    pub newer_copies: u64
+    pub additional_copies: u64
+    pub age_floor_at: Option<i64>
+    pub projected_expiry: Option<i64>
+}
+
+// A page may start or end anywhere in the oldest-first receipt list. The
+// count requirement increases by one per newer receipt once it is binding.
+priv fn consecutive_daily(a: DailyRetention, b: DailyRetention) -> bool {
+    if a.newer_copies != b.newer_copies + 1 { return false }
+    if a.additional_copies == 0 {
+        if b.additional_copies > 1 { return false }
+    } else if b.additional_copies != a.additional_copies + 1 { return false }
+    if a.age_floor_at.is_some() != b.age_floor_at.is_some() { return false }
+    if a.age_floor_at is .Some(earlier) && (b.age_floor_at ?? 0) <= earlier { return false }
+    if b.projected_expiry is .Some(later) {
+        let earlier = a.projected_expiry ?? return false
+        if later < earlier || (later - earlier) % 86_400 != 0 { return false }
+        // With count alone, there is no reason for any additional delay.
+        if a.age_floor_at.is_none() {
+            let delta = if b.additional_copies > 1 { 86_400i64 } else { 0i64 }
+            if later - earlier != delta { return false }
+        }
+    }
+    true
+}
+
+/// Review at most 128 consecutive entries from the operator's retention
+/// array. Require every field, even when the operator reports a null date.
+pub fn parse_daily_retention(raw: str) -> Option<Vec<DailyRetention>> {
+    if raw.len() > 24_576 { return .None }
+    let rows = std.json.decode<Vec<DailyRetention>>(raw) ?? return .None
+    if rows.is_empty() || rows.len() > 128 { return .None }
+    let fields = std.json.decode<Vec<std.json.Value>>(raw) ?? return .None
+    let ids = Set.new<str>()
+    for i in 0u64..rows.len() {
+        let item = rows[i]
+        let .Object { keys, .. } = fields[i] else { return .None }
+        let _ = fields[i].get("age_floor_at") ?? return .None
+        let _ = fields[i].get("projected_expiry") ?? return .None
+        if keys.len() != 5 ||
+            item.id.len() != 32 || !std.enc.is_lower_hex(item.id) || !ids.insert(item.id.clone()) ||
+            item.newer_copies > 365 || item.additional_copies > 366 { return .None }
+        let count = item.newer_copies + item.additional_copies
+        if count == 0 || count > 366 { return .None }
+        // The ledger permits capture times up to 10^10 seconds. Bound
+        // the extra 365 days of retention and 366 future daily slots.
+        if item.age_floor_at is .Some(age) && (age < 86_400 || age > 10_031_536_000) { return .None }
+        if item.projected_expiry is .Some(expiry) {
+            if expiry < (item.age_floor_at ?? 0) || expiry > 10_031_622_400 || expiry % 60 != 0 ||
+                expiry < (item.additional_copies.to_i64() - 1)*86_400 { return .None }
+        }
+        if i > 0 && !consecutive_daily(rows[i-1], item) { return .None }
+    }
+    .Some(move rows)
+}

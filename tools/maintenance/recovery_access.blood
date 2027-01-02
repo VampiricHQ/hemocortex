@@ -1,0 +1,204 @@
+namespace hc_maintain
+
+// A plan and an apply each rehearse the full change in a disposable copy.
+// Only an approved apply reserves the final directory. No service, session
+// issuer, application callback or worker runs during these commands.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct RecoveryReview {
+    version: i64 = 1
+    status: str = "review"
+    archive: hemocortex.BackupInfo
+    binding: str
+    @std.Json(omit_empty) studio: Option<hc_schema.StudioAccess> = .None
+    @std.Json(omit_empty) access: Option<hemocortex.AccessReview> = .None
+    @std.Json(omit_empty) originals: Option<u64> = .None
+    cancelled_uploads: u64 = 0
+    prepared_sequence: u64 = 0
+    checks: Vec<str> = []
+    @std.Json(omit_empty) approval: str = ""
+}
+
+priv struct RecoveryRequest { source: str, target: str, mode: str, media: str }
+
+priv struct RecoveryInputs {
+    archive: str
+    parent: str
+    destination: str
+    originals: str
+    authority: Option<hemocortex.RecoveryAuthority>
+    binding: str
+}
+
+priv fn private_recovery_archive(source: str) -> str needs { std.sys.Fs } fails { sql.Error } {
+    let _ = hemocortex.backup_parent(source)?
+    let info = std.sys.Fs.lstat(source) ?? fail sql.Error.Connection
+    if info.kind != .Dir || (info.mode & 63) != 0 { fail .Usage }
+    std.sys.Fs.resolve(source) ?? fail sql.Error.Connection
+}
+
+// Require a distinct, absent destination. Bind a review to the exact
+// archive, input file and output parent without printing private paths.
+priv fn recovery_inputs(request: RecoveryRequest, inspect_existing: bool = false)
+    -> RecoveryInputs needs { std.sys.Fs } fails { sql.Error } {
+    let target = request.target
+    let mode = request.mode
+    let media = request.media
+    let archive = private_recovery_archive(request.source)?
+    let parent = private_directory(hemocortex.backup_parent(target)?)?
+    let leaf = std.path.file_name(target) ?? fail sql.Error.Usage
+    if leaf.ends_with(".head") || in_tree(parent,archive) { fail .Usage }
+    let destination = std.path.join(parent,leaf)
+    match try std.sys.Fs.lstat(destination) {
+        .Ok(existing) => {
+            if !inspect_existing || existing.kind != .Dir || (existing.mode & 63) != 0 { fail sql.Error.Usage }
+        },
+        .Err(e) => if e.kind != .NotFound { fail sql.Error.Connection },
+    }
+    let parts: Vec<str> = ["hc-recovery-input-1",fingerprint(archive)?,fingerprint(parent)?,leaf.clone()]
+    let originals = ""
+    let authority: Option<hemocortex.RecoveryAuthority> = .None
+    if mode == "studio" {
+        if !media.is_empty() { fail .Usage }
+        parts.push("studio")
+    } else {
+        let _ = hemocortex.backup_parent(mode)?
+        let file = std.sys.Fs.lstat(mode) ?? fail sql.Error.Connection
+        if file.kind != .File || file.nlink != 1 || (file.mode & 63) != 0 { fail .Usage }
+        let path = std.sys.Fs.resolve(mode) ?? fail sql.Error.Connection
+        if in_tree(path,archive) { fail .Usage }
+        let raw = review_input(path,262_144)?
+        let requested = std.json.decode<hemocortex.RecoveryAuthority>(raw) ?? fail sql.Error.Usage
+        authority = .Some(move requested)
+        parts.push("embedded")
+        parts.push(fingerprint(path)?)
+        parts.push(std.enc.hex_32(std.crypto.sha256(raw)))
+        if !media.is_empty() {
+            originals = private_directory(media)?
+            if in_tree(parent,originals) || in_tree(archive,originals) ||
+                in_tree(originals,archive) || in_tree(path,originals) { fail .Usage }
+            parts.push(fingerprint(originals)?)
+        }
+    }
+    let binding = std.enc.hex_32(std.crypto.sha256(std.json.encode(parts)))
+    RecoveryInputs { archive, parent, destination, originals, authority, binding }
+}
+
+// An embedded authority has no power to reset a standalone Studio database.
+// Refuse partial object catalogs and forbid silently omitting external bytes.
+priv fn prepare_embedded(authority: hemocortex.RecoveryAuthority, media: str, ready: str, mut review: RecoveryReview)
+    needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let columns = sql"SHOW COLUMNS".query_as<DrillColumn>()?
+    if columns.any(|c: DrillColumn| c.table_name == "hc_studio_backend" || c.table_name == "api_sessions" ||
+        c.table_name == "api_file_links" || c.table_name == "api_requests" || c.table_name == "api_clients") {
+        fail .Usage
+    }
+    let external = columns.any(|c: DrillColumn| c.table_name.starts_with("hc_object_"))
+    if external != !media.is_empty() { fail .Usage }
+    let access = hemocortex.review_access(authority)?
+    if external {
+        if !drill_column(columns,"hc_object_versions","digest","text") ||
+            !drill_column(columns,"hc_object_uploads","phase","integer") { fail .Decode }
+        review.originals = .Some(hc_objects.copy_originals(media,"$ready/objects")?)
+        review.cancelled_uploads = hc_objects.cancel_incomplete()?
+    }
+    review.access = .Some(hemocortex.recover_access(authority,access)?)
+}
+
+priv fn rehearse_recovery(inputs: RecoveryInputs, ready: str) -> RecoveryReview
+    needs { std.sys.Fs } fails { sql.Error } {
+    let archive = hemocortex.restore(inputs.archive,ready)?
+    let review = RecoveryReview { archive, binding: inputs.binding.clone() }
+    let journal = "$ready/database.hcx"
+    provide { hemocortex.Open(journal) } {
+        if inputs.authority is .Some(authority) {
+            prepare_embedded(authority,inputs.originals,ready,mut review)?
+        } else {
+            let current = review_studio_access()?
+            review.studio = .Some(recover_studio_access(current)?)
+        }
+    }
+    // Verify after reopening. The generic drill must not repair a failed
+    // scrub here, so validate the resulting authority before the drill.
+    provide { hemocortex.Open(journal) } {
+        if review.studio is .Some(previous) {
+            if review_studio_access()? != paused_studio(previous) { fail sql.Error.Decode }
+        }
+        if inputs.authority is .Some(authority) { hemocortex.verify_recovered_access(authority)? }
+        if review.originals is .Some(count) {
+            if hc_objects.verify_originals("$ready/objects")? != count { fail sql.Error.Decode }
+        }
+        review.checks = check_restored_sql(review.originals.is_some(),false)?
+        if review.studio.is_some() {
+            review.checks.push("clients_invalidated")
+            review.checks.push("automations_paused")
+        } else {
+            review.checks.push("access_reconciled")
+        }
+    }
+    review.prepared_sequence = hemocortex.backup_scope(journal,0)?.sequence
+    review.approval = recovery_approval(review)
+    move review
+}
+
+// Compute only over the rehearsal, before filling the approval field.
+priv fn recovery_approval(review: RecoveryReview) -> str {
+    std.enc.hex_32(std.crypto.sha256("hc-recovery-approval-1/${std.json.encode(review)}"))
+}
+
+// Keep the complete journal and its marker together until all checks pass.
+// A failed publication can leave a partial private directory. Never reuse it.
+priv fn publish_recovery(inputs: RecoveryInputs, ready: str) needs { std.sys.Fs } fails { sql.Error } {
+    let dest = inputs.destination
+    if (try std.sys.Fs.create_dir_mode(dest,448)) is .Err(e) {
+        if e.kind == .Exists { fail .Usage }
+        fail .Connection
+    }
+    if !inputs.originals.is_empty() {
+        std.sys.Fs.rename("$ready/objects","$dest/objects") ?? fail .Connection
+    }
+    std.sys.Fs.rename("$ready/database.hcx","$dest/database.hcx") ?? fail .Connection
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dest)) ?? fail .Connection
+    std.sys.Fs.rename("$ready/database.hcx.head","$dest/database.hcx.head") ?? fail .Connection
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dest)) ?? fail .Connection
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(ready)) ?? fail .Connection
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(inputs.parent)) ?? fail .Connection
+}
+
+priv fn recovery_command(args: [str]) -> str needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    if !args.is_empty() && args[0].starts_with("graph-") { return graph_command(args)? }
+    if args.len() == 2 && args[0] == "related-preview" { return recovery_related_preview(args[1])? }
+    if !args.is_empty() && (args[0] == "related-plan" || args[0] == "related-apply") {
+        return recovery_related_command(args)?
+    }
+    if !args.is_empty() && args[0] == "row-list" { return compare_row_archives(args)? }
+    if args.len() == 2 && args[0] == "row-preview" { return recovery_row_preview(args[1])? }
+    if !args.is_empty() && (args[0] == "row-plan" || args[0] == "row-apply") {
+        return recovery_row_command(args)?
+    }
+    if args.len() == 2 && args[0] == "preview" { return recovery_preview(args[1])? }
+    if args.len() < 4 || (args[0] != "plan" && args[0] != "apply") { fail .Usage }
+    let apply = args[0] == "apply"
+    let n = if apply { 5u64 } else { 4u64 }
+    if args.len() < n || args.len() > n+1 || (apply && !hex_id(args[4],64)) { fail .Usage }
+    let media = if args.len() == n { "" } else { args[n].clone() }
+    if args.len() > n && media.is_empty() { fail .Usage }
+    let request = RecoveryRequest { source: args[1].clone(), target: args[2].clone(), mode: args[3].clone(), media }
+    let inputs = recovery_inputs(request)?
+    let work = scratch_directory(inputs.parent)?
+    errdefer discard_scratch(work)
+    let ready = "$work/prepared"
+    let review = rehearse_recovery(inputs,ready)?
+    if apply && review.approval != args[4] { fail .Constraint }
+    let current = recovery_inputs(request)?
+    if current.binding != inputs.binding || hemocortex.verify_backup(inputs.archive)? != review.archive {
+        fail .Constraint
+    }
+    if apply {
+        publish_recovery(inputs,ready)?
+        review.status = "prepared"
+        review.approval = ""
+    }
+    std.sys.Fs.remove_tree(work) ?? fail .Connection
+    std.json.encode(review)
+}

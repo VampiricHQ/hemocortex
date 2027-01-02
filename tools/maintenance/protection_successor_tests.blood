@@ -1,0 +1,100 @@
+namespace hc_maintain
+
+// Replace a real file at a chosen lookup boundary. The old descriptor
+// remains readable but refers to an unlinked file containing invalid data.
+priv layer ReplaceSuccessor(path: str, during_stat: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(name: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if name == path && during_stat && std.sys.Fs.exists("$path.new")? {
+            let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.rename("$path.new",path)?
+            return std.sys.Fs.stat_fd(fd)?
+        }
+        std.sys.Fs.lstat(name)?
+    }
+    fn open(name: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(name,how)?
+        errdefer std.sys.Fs.close_quiet(move fd)
+        if name == path && !during_stat && std.sys.Fs.exists("$path.new")? {
+            std.sys.Fs.rename("$path.new",path)?
+        }
+        move fd
+    }
+    ..
+}
+
+test "K02 a successor replaced during lookup or open uses the single private published file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        for early in [true,false] {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let base = dir.path()
+            let path = "$base/trusted/2.json"
+            policy_fixture(base)?
+            follow_fixture(base,false)?
+            provide { PolicyEnv(base) } {
+                follow_approve(base,1,follow_review(base,1,100)?,100)?
+                std.sys.Fs.rename(path,"$path.new")?
+                std.sys.write_text(path,"retired")?
+                let done = provide { ReplaceSuccessor(path,early) } { live_tick(base,100)? }
+                assert done.status == "verified" && done.sequence == 3
+                let state = read_protection("$base/state")?
+                assert state.current_window == .Some(3) && state.missed == 0 && state.next_run == 160
+                assert !std.sys.Fs.exists("$path.new")?
+            }
+        }
+    }
+}
+
+// Keep a valid, decodable receipt at the name but unlink each descriptor
+// before metadata is collected. A busy writer cannot cause an endless spin.
+priv layer RetireEveryOpen(path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(name: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(name,how)?
+        errdefer std.sys.Fs.close_quiet(move fd)
+        if name == path { std.sys.write_text(path,std.sys.Fs.read_text(path) ?? fail std.sys.io(.Invalid,"status"))? }
+        move fd
+    }
+    ..
+}
+
+test "K02 a continuously replaced successor stops with the slot due until its receipt stabilizes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        policy_fixture(base)?
+        follow_fixture(base,false)?
+        provide { PolicyEnv(base) } {
+            follow_approve(base,1,follow_review(base,1,100)?,100)?
+            let result = provide { RetireEveryOpen("$base/trusted/2.json") } { try live_tick(base,100) }
+            assert result is .Err(.Constraint)
+            let stopped = read_protection("$base/state")?
+            assert stopped.current_window == .Some(1) && stopped.next_run == 100 && stopped.missed == 0
+            assert live_tick(base,101)?.status == "verified"
+        }
+    }
+}
+
+test "K02 a replacement with a second directory entry cannot advance the recorder" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let path = "$base/trusted/2.json"
+        policy_fixture(base)?
+        follow_fixture(base,false)?
+        provide { PolicyEnv(base) } {
+            follow_approve(base,1,follow_review(base,1,100)?,100)?
+            std.sys.Fs.rename(path,"$path.new")?
+            std.sys.Fs.link_os(std.path.OsPath.from_str("$path.new"),std.path.OsPath.from_str("$base/second-link"))?
+            std.sys.write_text(path,"retired")?
+            let result = provide { ReplaceSuccessor(path,false) } { try live_tick(base,100) }
+            assert result is .Err(.Usage)
+            let stopped = read_protection("$base/state")?
+            assert stopped.current_window == .Some(1) && stopped.next_run == 100 && stopped.missed == 0
+            std.sys.Fs.remove("$base/second-link")?
+            assert live_tick(base,101)?.status == "verified"
+        }
+    }
+}

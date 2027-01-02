@@ -1,0 +1,133 @@
+namespace hemocortex
+
+priv layer PublicationClock(utc: i64): std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: utc } }
+    ..
+}
+
+priv fn start_trace(db: str, root: str, limit: u64) -> HistoryOwner
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let store = Store.open(db)?
+    if (try seed_update(store, true)) is .Err(reason) {
+        Store.close(move store)
+        fail reason
+    }
+    provide { PublicationClock(100) } { HistoryOwner.start(move store, root, limit, 10_000_000_000)? }
+}
+
+priv fn archive_updates(mut owner: HistoryOwner) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let stmt = "UPDATE stories SET score=score+?,prior=score WHERE id=?"
+    let ops: Vec<sql.BatchOp> = [
+        .{ kind: .Exec, sql: stmt.clone(), params: [.Int(2),.Int(1)] },
+        .{ kind: .Exec, sql: stmt.clone(), params: [.Int(3),.Int(2)] },
+        .{ kind: .Exec, sql: stmt.clone(), params: [.Int(8),.Int(1)] },
+    ]
+    provide { PublicationClock(200) } {
+        let .Some(_) = owner.try_commit_group(ops)? else { fail sql.Error.Internal }
+    }
+}
+
+test "K02 resolve a complete publication by UTC, including ties and preserving earlier trusted receipts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let root = d.join("history")?
+        let path = d.join("live")?
+        let owner = start_trace(path, root, 1_048_576)?
+        defer HistoryOwner.close(move owner)
+        let first = owner.status()
+        assert first.points == 1 && first.receipt.sequence == 1 && first.receipt.utc_ns == 100
+        archive_updates(mut owner)?
+        let middle = owner.status()
+        assert middle.points == 2 && middle.receipt.sequence == 4 && middle.receipt.utc_ns == 200
+        let (window, projects) = history_scope(root, middle.receipt, first.receipt, false)?
+        assert window.sequence == 4 && projects.is_empty()
+        provide { PublicationClock(300) } {
+            let _ = owner.run(.Exec, "DELETE FROM stories WHERE id=2", [])?
+            let _ = owner.run(.Query, "SELECT score FROM stories", [])?
+            owner.exec_script("CREATE TABLE empty (id INTEGER)")?
+        }
+        let final = owner.status()
+        assert final.points == 4 && final.receipt.sequence == 6 && final.receipt.utc_ns == 300
+        assert final.gap.is_empty() && final.bytes > middle.bytes && middle.bytes > first.bytes
+        let (window, choices) = history_times(root, final.receipt)?
+        assert window.sequence == 6 && choices.len() == 3
+        assert choices[0].sequence == 1 && choices[1].sequence == 4 && choices[2].sequence == 6
+        assert choices[2].utc_ns == 300 && choices[2].journal_bytes == window.journal_bytes
+        assert plan_history(root, final.receipt, 100)?.sequence == 1
+        assert plan_history(root, final.receipt, 199)?.sequence == 1
+        assert plan_history(root, final.receipt, 200)?.sequence == 4
+        assert plan_history(root, final.receipt, 299)?.sequence == 4
+        assert plan_history(root, final.receipt, 300)?.sequence == 6
+        assert (try plan_history(root, final.receipt, 99)) is .Err(.Usage)
+        assert (try plan_history(root, final.receipt, 301)) is .Err(.Usage)
+        assert (try plan_history(root, middle.receipt, 300)) is .Err(.Usage)
+        let out = d.join("recovered")?
+        assert restore_history(root, final.receipt, 299, out)?.sequence == 4
+        provide { Open("$out/database.hcx") } {
+            assert sql"SELECT COUNT(*) FROM stories".scalar<i64>()? == 2
+            assert sql"SELECT score FROM stories WHERE id=1".scalar<i64>()? == 15
+        }
+        std.sys.Fs.remove(history_segment(root, 5))?
+        assert (try history_times(root, final.receipt)) is .Err(_)
+        assert (try plan_history(root, final.receipt, 300)) is .Err(_)
+        assert plan_history(root, final.receipt, 200)?.sequence == 4
+        std.sys.Fs.remove(history_record(root, 5))?
+        assert (try plan_history(root, final.receipt, 200)) is .Err(_)
+        assert plan_history(root, middle.receipt, 200)?.sequence == 4
+    }
+}
+
+test "K02 a clock reversal, missing archive or capacity limit freezes coverage and never retries a write" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        for failure in ["clock_reversed", "archive_unavailable", "archive_limit"] {
+            let d = std.r#test.TempDir.new()?
+            defer d.close_quiet()
+            let root = d.join("history")?
+            let path = d.join("live")?
+            {
+                let owner = start_trace(path, root, 1_048_576)?
+                defer HistoryOwner.close(move owner)
+                let first = owner.status()
+                if failure == "archive_limit" { owner.limit = first.bytes + 4096 }
+                if failure == "archive_unavailable" {
+                    std.sys.Fs.rename(root, d.join("held")?)?
+                    std.sys.Fs.create_dir_mode(root, 448)?
+                }
+                let utc = if failure == "clock_reversed" { 99i64 } else { 200i64 }
+                provide { PublicationClock(utc) } { owner.exec_script("UPDATE stories SET score=score+1 WHERE id=1")? }
+                assert owner.status().gap == failure && owner.status().receipt == first.receipt
+                if failure == "archive_unavailable" {
+                    assert std.sys.Fs.list(root)?.is_empty()
+                    std.sys.Fs.rename(root, d.join("replacement")?)?
+                    std.sys.Fs.rename(d.join("held")?, root)?
+                }
+                provide { PublicationClock(400) } { owner.exec_script("UPDATE stories SET score=score+1 WHERE id=1")? }
+                assert owner.status().receipt == first.receipt && owner.status().points == 1
+                assert plan_history(root, first.receipt, 100)?.sequence == 1
+            }
+            provide { Open(path) } { assert sql"SELECT score FROM stories WHERE id=1".scalar<i64>()? == 7 }
+        }
+    }
+}
+
+test "K02 foreign lineages with identical SQL cannot substitute for the trusted record" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let root = d.join("history")?
+        let other = d.join("foreign")?
+        let a = start_trace(d.join("a")?, root, 1_048_576)?
+        defer HistoryOwner.close(move a)
+        let b = start_trace(d.join("b")?, other, 1_048_576)?
+        defer HistoryOwner.close(move b)
+        archive_updates(mut a)?
+        archive_updates(mut b)?
+        assert a.status().lineage != b.status().lineage
+        assert (try plan_history(root, b.status().receipt, 200)) is .Err(.Decode)
+        std.sys.Fs.write(history_record(root, 1), std.sys.Fs.read(history_record(other, 1))?)?
+        assert (try plan_history(root, a.status().receipt, 200)) is .Err(.Decode)
+        assert (try restore_history(root, a.status().receipt, 200, d.join("out")?)) is .Err(.Decode)
+        assert !std.sys.Fs.exists(d.join("out")?)?
+    }
+}

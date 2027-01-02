@@ -1,0 +1,136 @@
+namespace hc_group_server
+
+@timeout(ms: 180_000)
+test "K02 a short loss trial stops the primary before returning the mirror and proves the last recoverable instant" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let server = std.sys.Env.var("HC_REPLICA_TEST_SERVER") ?? ""
+        let maint = std.sys.Env.var("HC_REPLICA_TEST_MAINTAIN") ?? ""
+        if server.is_empty() && maint.is_empty() {
+            std.r#test.skip("Set HC_REPLICA_TEST_SERVER and HC_REPLICA_TEST_MAINTAIN to absolute executable paths")
+        }
+        assert server.starts_with("/") && maint.starts_with("/")
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("trial")?
+        let trial = ReplicaTrial { server, maint, root: root.clone() }
+        prepare_trial(trial)?
+        let run = loss_run(trial,false)?
+        assert !std.sys.Fs.exists("$root/primary")? && std.sys.Fs.exists("$root/offline/journal")?
+        assert std.sys.Fs.list("$root/refused")?.is_empty() && !std.sys.Fs.exists("$root/too-late")?
+        assert std.sys.Fs.read("$root/first/database.hcx")? == std.sys.Fs.read("$root/again/database.hcx")?
+        let trace = std.json.decode<Vec<Ack>>(std.sys.Fs.read_text("$root/observer/acks.json")?)?
+        assert trace.len() == 152 && run.failed_attempts == 1 && run.unavailable_ns > 0
+        assert run.first.recovered == 8 && run.again.recovered == 8 && run.first.generation == run.again.generation
+        assert run.first.sequence == 9 && run.again.sequence == 9 && run.window.plan.sequence == 9
+        assert run.refused_utc_ns == run.window.through_ns+1 && run.missing_acks == 144
+        assert run.first_missing_id == 8 && run.last_missing_id == 151
+        let lag = run.lag_before_loss
+        assert lag.status == "within_goal" && lag.replica_pending && lag.alert
+        let sample = lag.observation ?? fail sql.Error.Decode
+        assert sample.protected_sequence == 9 && sample.latest_sequence == 153 && sample.pending_sequences == 144
+        let oldest = trace[8].ack_ns
+        for item in trace[8..trace.len()] { oldest = std.num.min(oldest,item.ack_ns) }
+        assert run.oldest_missing_age_ns == run.loss_ns-oldest
+        assert run.first.lag_ns == run.first.sample_ns-oldest && run.again.lag_ns == run.again.sample_ns-oldest
+    }
+}
+
+// Model the timed run without waiting. Replies arrive in reverse ID order
+// within each burst. Only the sixteenth slot by ID identifies the oldest
+// missing reply, even though ID eight is the lowest missing row.
+priv fn loss_timer_fixture() -> (ReplicaLoss,LossHead,Vec<Ack>) {
+    let trace = lag_bursts(632)
+    for i in 0u64..trace.len() {
+        let burst = i/WIDTH
+        let second = if burst <= 16 { burst*3 } else { 60+(burst-16)*5 }
+        let offset = second*1_000_000_000
+        trace[i].start_ns += offset
+        trace[i].ack_ns += offset
+        trace[i].utc_ns += offset.to_i64()
+    }
+    let first = repeat_fixture_sample("a",373,632,8)
+    let again = repeat_fixture_sample("a",374,632,8)
+    let oldest = trace[15].ack_ns
+    first.lag_ns = first.sample_ns-oldest
+    again.lag_ns = again.sample_ns-oldest
+    let head = LossHead { status: "verified",destination: "mirror",generation: first.generation.clone(),
+        known_generation: first.generation.clone(), publication: 1, known_publication: 1,
+        sampled_ns: 372_000_000_000, age_ns: 371_999_999_000, recorded_lag: "unmeasured",
+        timeline: LossTip { id: std.text.repeat("a",32), through_ns: 1000 } }
+    let window = RetainedWindow { oldest_ns: 1, through_ns: 1000, retained_seconds: 300, target_met: false,
+        plan: RetainedPosition { sequence: 9, selected_ns: 1000, target_ns: 1000 } }
+    let lag_before_loss = hc_schema.ProtectionLag { version: 1, target: "replica", active: true,
+        status: "missed", reason: "none", alert: true, replica_pending: true,
+        sampled_ns: 371_000_000_000, goal_seconds: 300,
+        observation: .Some(hc_schema.LagSample { protected_sequence: 9, protected_ns: 1000, latest_sequence: 633,
+            latest_ns: 370_000_000_000, windows: 5, pending_sequences: 624,
+            first_pending_ns: .Some(3_000_000_000), lag_ns: 368_000_000_000 }) }
+    let run = ReplicaLoss { due: 60, failed_attempts: 6, unavailable_ns: 311_000_000_000, loss_ns: 371_000_000_000,
+        replica_age_ns: head.age_ns, window, refused_utc_ns: 1001, first, again, missing_acks: 624,
+        first_missing_id: 8, last_missing_id: 631, oldest_missing_age_ns: 371_000_000_000-oldest, lag_before_loss }
+    (move run,move head,move trace)
+}
+
+test "K02 primary loss requires a verified original publication older than the retention interval" {
+    let generation = std.text.repeat("a",64)
+    let (valid,head,trace) = loss_timer_fixture()
+    verify_loss(valid,trace,head,generation,true)?
+    assert (try verify_loss(valid,trace,head,generation,false)) is .Err(.Decode)
+    for fault in 0u64..18 {
+        let h = head.clone()
+        let w = valid.window
+        match fault {
+            0 => h.generation = std.text.repeat("b",64),
+            1 => h.known_generation = "",
+            2 => h.destination = "primary",
+            3 => h.status = "pending",
+            4 => h.recorded_lag = "0",
+            5 => h.publication = 2,
+            6 => h.known_publication = 0,
+            7 => h.timeline.id = "unverified",
+            8 => h.timeline.through_ns -= 1,
+            9 => h.age_ns -= 1,
+            10 => { h.age_ns = 300_000_000_000; h.sampled_ns = h.timeline.through_ns+h.age_ns },
+            11 => h.sampled_ns = std.i64.MIN,
+            12 => w.plan.sequence = 10,
+            13 => w.plan.target_ns -= 1,
+            14 => w.plan.selected_ns -= 1,
+            15 => w.oldest_ns = std.i64.MIN,
+            16 => w.target_met = true,
+            _ => w.retained_seconds = 0,
+        }
+        assert (try verify_loss_head(h,generation,w,true)) is .Err(.Decode)
+    }
+}
+
+test "K02 primary loss rejects early disconnection, altered observations and optimistic recovery counts" {
+    let generation = std.text.repeat("a",64)
+    for fault in 0u64..21 {
+        let (r,h,trace) = loss_timer_fixture()
+        match fault {
+            0 => r.unavailable_ns = 300_000_000_000,
+            1 => r.failed_attempts = 5,
+            2 => r.loss_ns = 369_000_000_000,
+            3 => r.unavailable_ns = std.u64.MAX,
+            4 => r.replica_age_ns += 1,
+            5 => r.refused_utc_ns = r.window.through_ns,
+            6 => r.missing_acks = 623,
+            7 => r.first_missing_id = 15,
+            8 => r.last_missing_id = 632,
+            9 => r.oldest_missing_age_ns = r.loss_ns-trace[8].ack_ns,
+            10 => r.first.lag_ns -= 1,
+            11 => r.again.lag_ns = r.first.lag_ns,
+            12 => r.first.generation = std.text.repeat("b",64),
+            13 => r.again.generation = std.text.repeat("b",64),
+            14 => r.again.sequence = 10,
+            15 => { r.first.recovered = 9; r.first.sequence = 10 },
+            16 => r.again.acknowledged = 631,
+            17 => r.first.sample_ns = r.loss_ns,
+            18 => r.again.sample_ns = r.first.sample_ns,
+            19 => trace[80].score += 1,
+            _ => trace.truncate(624),
+        }
+        assert (try verify_loss(r,trace,h,generation,true)) is .Err(.Decode)
+    }
+}

@@ -1,0 +1,154 @@
+namespace hc_schema
+
+test "P02 projections keep SQL null, missing, JSON null and the string null distinct" {
+    for mode in [PgJsonMode.Json, .Jsonb] {
+        let absent = PgJson.from_sql(.None, mode)?
+        assert absent.sql_value() is .None && absent.path([])? == .SqlNull
+        assert absent.key("n")? == .SqlNull && absent.index(0)? == .SqlNull
+        let doc = PgJson.parse(r#"{"n":null,"s":"null","v":false,"0":"key"}"#, mode)?
+        let n = doc.key("n")?
+        let s = doc.key("s")?
+        let missing = doc.key("absent")?
+        assert n == .JsonNull && n.json_value() == .Some("null") && n.text_value() is .None
+        assert s == .Value { json: "\"null\"", text: "null" }
+        assert missing == .Missing && missing.json_value() is .None && missing.text_value() is .None
+        assert doc.path(["n","next"])? == .Missing
+        assert doc.key("v")?.text_value() == .Some("false")
+        assert doc.key("0")?.text_value() == .Some("key") && doc.index(0)? == .Missing
+        assert PgJson.from_sql(.Some("null"), mode)?.path([])? == .JsonNull
+        if mode == .Jsonb {
+            assert absent.contains(doc)? is .None && doc.contains(absent)? is .None
+        } else { assert (try doc.contains(doc)) is .Err(.RequiresJsonb) }
+    }
+}
+
+test "P02 JSON duplicate keys preserve source spelling and JSONB normalizes the last decoded key" {
+    let raw = r#"  {"long": 1, "é": [], "aa":3,"k":0, "u":"\u0061", "\u006b":2, "n":null, "arr":[2, 1, 2]}  "#
+    let expected = r#"{"k": 2, "n": null, "u": "a", "aa": 3, "é": [], "arr": [2, 1, 2], "long": 1}"#
+    let original = PgJson.parse(raw, .Json)?
+    let normalized = PgJson.parse(raw, .Jsonb)?
+    assert original.sql_value() == .Some(raw.clone()) && normalized.sql_value() == .Some(expected)
+    assert original.path([])?.json_value() == .Some(raw.trim())
+    assert original.key("k")?.json_value() == .Some("2") && normalized.key("k")?.json_value() == .Some("2")
+    assert original.key("u")? == .Value { json: r#""\u0061""#, text: "a" }
+    assert normalized.key("u")? == .Value { json: "\"a\"", text: "a" }
+    assert (try PgJson.from_sql(.Some(raw.clone()), .Jsonb)) is .Err(.Noncanonical)
+    let again = PgJson.from_sql(normalized.sql_value(), .Jsonb)?
+    assert again.path(["arr","-1"])?.json_value() == .Some("2")
+    // json #> returns the last *complete* path. Following -> twice can
+    // differ when the second duplicate contains no matching nested key.
+    let duplicate = r#"{"k":{"a":1},"k":{}}"#
+    let ordinary = PgJson.parse(duplicate, .Json)?
+    assert ordinary.key("k")?.json_value() == .Some("{}")
+    assert ordinary.path(["k","a"])?.json_value() == .Some("1")
+    assert PgJson.parse(duplicate, .Jsonb)?.path(["k","a"])? == .Missing
+}
+
+test "P02 JSON paths match signed array positions without flattening arrays or confusing text keys" {
+    for mode in [PgJsonMode.Json, .Jsonb] {
+        let doc = PgJson.parse(r#"["x","y"]"#, mode)?
+        assert doc.index(-2)?.text_value() == .Some("x") && doc.index(-1)?.text_value() == .Some("y")
+        assert doc.index(0)?.text_value() == .Some("x") && doc.index(1)?.text_value() == .Some("y")
+        assert doc.key("0")? == .Missing && doc.index(2)? == .Missing && doc.index(-3)? == .Missing
+        assert (try doc.index(std.i64.MIN)) is .Err(.Bounds)
+        for k in ["+1"," 1","01","-1"] { assert doc.path([k.clone()])?.text_value() == .Some("y") }
+        for k in ["-2","-0"] { assert doc.path([k.clone()])?.text_value() == .Some("x") }
+        for k in ["1 ","1.0","x","-3","-2147483648","2147483648",""] { assert doc.path([k.clone()])? == .Missing }
+        let scalar = PgJson.parse("42", mode)?
+        assert scalar.path(["0"])? == .Missing && scalar.path(["-1"])? == .Missing
+        if mode == .Jsonb {
+            assert scalar.index(0)?.json_value() == .Some("42") && scalar.index(-1)?.json_value() == .Some("42")
+            assert PgJson.parse("null", mode)?.index(0)? == .JsonNull
+        } else { assert scalar.index(0)? == .Missing && scalar.index(-1)? == .Missing }
+        let story = PgJson.parse(r#"{"parts":[{"title":"first"},{"title":"last"}]}"#, mode)?
+        assert story.path(["parts","1","title"])?.text_value() == .Some("last")
+        assert story.path(["parts","0","title"])?.text_value() == .Some("first")
+    }
+}
+
+test "P02 JSONB projections and 1024 containment outcomes agree with the PostgreSQL 18.6 corpus" {
+    let corpus = [
+        "null","false","true","0","0.00","1","1.00",r#""1""#,r#""é""#,
+        "9007199254740992","9007199254740993","0.000000000000000001",
+        "[]","[1]","[2,1]","[1,2,2]","[null]","[[1]]",r#"[["1",1],2]"#,
+        "{}",r#"{"a":null}"#,r#"{"a":1}"#,r#"{"a":[1]}"#,r#"{"a":[2,1,2]}"#,
+        r#"{"b":2,"a":1}"#,r#"[{"a":1}]"#,r#"[{"a":1},{"b":2}]"#,r#"[{"a":1,"b":2}]"#,
+        r#"{"a":[{"b":1,"q":2}]}"#,r#"{"a":[{"q":2}]}"#,
+        r#"{"long":1,"é":[],"aa":3,"k":0,"u":"\u0061","\u006b":2}"#,
+        r#"[-0.00,0.10,{"aaa":2,"a":1.00,"aa":3}]"#
+    ]
+    let samples: Vec<PgJson> = []
+    let output = std.crypto.Sha256.new()
+    let matrix = std.crypto.Sha256.new()
+    for raw in corpus {
+        let doc = PgJson.parse(raw, .Jsonb)?
+        let wire = doc.sql_value() ?? fail std.NotFound {}
+        output.update(wire)
+        output.update("\n")
+        samples.push(move doc)
+    }
+    assert samples.len() == 32
+    assert samples[5].contains(samples[6])? == .Some(true)
+    assert samples[9].contains(samples[10])? == .Some(false)
+    assert samples[14].contains(samples[15])? == .Some(true)
+    assert samples[17].contains(samples[13])? == .Some(false)
+    assert samples[26].contains(samples[27])? == .Some(false)
+    assert samples[28].contains(samples[29])? == .Some(true)
+    for left in samples {
+        for right in samples {
+            let yes = left.contains(right)? ?? fail std.NotFound {}
+            matrix.update(if yes { "1" } else { "0" })
+        }
+    }
+    assert std.enc.hex_32(output.finish()) == "348837c52b3047f9b5233a7a3de060cc439831c21840b58d2459cf2418053a78"
+    assert std.enc.hex_32(matrix.finish()) == "b83c58b468a5dbd09862c56e54e802dbcaba0e02a7de4a668d1e3a9f6ae74a32"
+}
+
+test "P02 JSON refuses lossy numbers, bad Unicode and malformed input in either import mode" {
+    for mode in [PgJsonMode.Json, .Jsonb] {
+        for raw in ["", "[] trailing", "null null", "01", "NaN", "[1,]", "{x:1}", r#""\ud800""#,
+            r#""\udc20""#, r#"{"\u0000":3}"#, r#""a\u0000b""#, r#"{"a":"\ud800"}"#] {
+            assert (try PgJson.parse(raw, mode)) is .Err(.Invalid)
+        }
+        for raw in ["1e+1", "1.00E-5", "1000000000000000000", "0.1234567890123456789",
+            r#"{"n":123456789012345678.1}"#, r#"{"n":1e25,"n":3}"#] {
+            assert (try PgJson.parse(raw, mode)) is .Err(.Number)
+        }
+        let emoji = PgJson.parse(r#"{"\ud83c\udfa1":"\ud83c\udfa1"}"#, mode)?
+        assert emoji.key("🎡")?.text_value() == .Some("🎡")
+        assert (try emoji.key("a\0")) is .Err(.Invalid)
+        assert (try emoji.path([std.text.repeat("x",257)])) is .Err(.Bounds)
+        assert (try emoji.path(Vec.filled<str>(17,"a"))) is .Err(.Bounds)
+    }
+}
+
+priv fn pg_zero_array(count: u64) -> str {
+    let prefix = std.text.repeat("0,", count - 1)
+    "[${prefix}0]"
+}
+
+test "P02 JSON bounds include superseded members and normalized storage size" {
+    let room = std.text.repeat(" ", PG_JSON_BYTES - 2)
+    let deep = "${std.text.repeat("[",16)}0${std.text.repeat("]",16)}"
+    let row = pg_zero_array(64)
+    let within = "[$row,$row,$row,${pg_zero_array(59)}]"
+    let over = "[$row,$row,$row,${pg_zero_array(60)}]"
+    let repeated = std.text.repeat("\"x\":1,", 64)
+    let key = std.text.repeat("k", 256)
+    for mode in [PgJsonMode.Json, .Jsonb] {
+        let _ = PgJson.parse("$room{}", mode)?
+        let _ = PgJson.parse(deep, mode)?
+        let _ = PgJson.parse(within, mode)?
+        let _ = PgJson.parse("{\"$key\":1}", mode)?
+        assert (try PgJson.parse(" $room{}", mode)) is .Err(.Bounds)
+        assert (try PgJson.parse("[$deep]", mode)) is .Err(.Bounds)
+        assert (try PgJson.parse(pg_zero_array(65), mode)) is .Err(.Bounds)
+        assert (try PgJson.parse(over, mode)) is .Err(.Bounds)
+        assert (try PgJson.parse("{${repeated}\"x\":1}", mode)) is .Err(.Bounds)
+        assert (try PgJson.parse("{\"k$key\":1}", mode)) is .Err(.Bounds)
+    }
+    let full = "[\"${std.text.repeat("a", PG_JSON_BYTES - 6)}\",1]"
+    assert full.len() == PG_JSON_BYTES
+    let _ = PgJson.parse(full, .Json)?
+    assert (try PgJson.parse(full, .Jsonb)) is .Err(.Bounds)
+}

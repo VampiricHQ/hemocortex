@@ -26,7 +26,8 @@ priv fn backend_write_header(req: http.Request, name: str) -> str fails { sql.Er
 }
 
 // Scope the receipt across a user's clients. Collection zero is reserved for
-// private files. A deleted target leaves its receipt so a retry cannot recreate it.
+// private files. Slots -1 to -16 hold insert batches and -17 to -32 hold
+// transactions. Deleted targets keep their receipts to prevent recreation.
 priv fn backend_operation(req: http.Request, actor: BackendActor, collection: i64,
     binding: str = "", stale: bool = false) -> BackendOperation
     needs { sql.Db } fails { sql.Error } {
@@ -35,6 +36,11 @@ priv fn backend_operation(req: http.Request, actor: BackendActor, collection: i6
     let operation = backend_digest(key)
     let digest = std.enc.hex_str(std.hash.blake3(req.body_bytes()))
     if !binding.is_empty() { digest = backend_digest("$binding/$digest") }
+    backend_receipt(actor, collection, operation, digest, stale)?
+}
+
+priv fn backend_receipt(actor: BackendActor, collection: i64, operation: str, digest: str, stale: bool)
+    -> BackendOperation needs { sql.Db } fails { sql.Error } {
     let project = actor.project
     let owner = actor.owner
     let op = BackendOperation { project, owner, collection, operation: operation.clone(), digest: digest.clone() }
@@ -178,24 +184,101 @@ priv fn backend_input_body(input: std.json.Value, kind: str) -> str fails { sql.
     fail .Usage
 }
 
-// Enough room for fully percent-encoded 512-byte text, a 160-byte title and
-// all paging controls. Only the list endpoint and its explorer accept these.
+// A shared budget across the title, both field predicates and paging controls.
 priv const BACKEND_LIST_QUERY_BYTES: u64 = 2304
 
-// Optional cells store plain text or the same canonical decimal / boolean
-// spelling used for writes. Unpublished and unknown names fail identically.
-priv fn backend_match_field(specs: [FieldSpec], name: str, value: str) -> i64 fails { sql.Error } {
+priv enum BackendFieldFilter {
+    Equals(i64, str)
+    Missing(i64, bool)
+    Range(i64, i64, i64)
+}
+
+// Resolve against the current API projection, never against all Studio fields.
+// The explorer and the actual request must accept exactly the same comparisons.
+priv fn backend_field_filter(specs: [FieldSpec], field: str, pairs: [(str, str)]) -> BackendFieldFilter fails { sql.Error } {
+    if pairs.is_empty() || pairs.len() > 2 { fail .Usage }
     for spec in specs {
-        if spec.exposed == 1 && spec.name == name {
-            if value.len() > 512 { fail .Usage }
-            backend_validate(spec.kind, name, value)?
-            return spec.id
+        if spec.exposed != 1 || spec.name != field { continue }
+        if pairs.len() == 1 {
+            let value = pairs[0].1
+            if pairs[0].0 == "equals" {
+                if value.len() > 512 { fail .Usage }
+                backend_validate(spec.kind, field, value)?
+                return .Equals(spec.id, value.clone())
+            }
+            if pairs[0].0 == "is_null" {
+                if value != "true" && value != "false" { fail .Usage }
+                return .Missing(spec.id, value == "true")
+            }
         }
+        if spec.kind != "number" { fail .Usage }
+        // Normalize strict bounds once, checking the two overflow cases before
+        // shifting an endpoint. The resulting integer interval must be nonempty.
+        let lower: Option<i64> = .None
+        let upper: Option<i64> = .None
+        for (key, raw) in pairs {
+            let value = std.num.parse_i64(raw) ?? fail sql.Error.Usage
+            if raw != "$value" { fail .Usage }
+            if key == "gt" || key == "gte" {
+                if lower is .Some || (key == "gt" && value == std.i64.MAX) { fail .Usage }
+                lower = .Some(if key == "gt" { value + 1 } else { value })
+            } else if key == "lt" || key == "lte" {
+                if upper is .Some || (key == "lt" && value == std.i64.MIN) { fail .Usage }
+                upper = .Some(if key == "lt" { value - 1 } else { value })
+            } else { fail .Usage }
+        }
+        let low = lower ?? std.i64.MIN
+        let high = upper ?? std.i64.MAX
+        if low > high { fail .Usage }
+        return .Range(spec.id, low, high)
     }
     fail .Usage
 }
 
-priv fn backend_list(req: http.Request, scope: sql.Query, project: i64, table: BackendTable, specs: [FieldSpec]) -> http.Response
+@derive(std.Json, Copy)
+priv struct BackendCount { count: i64 }
+
+priv fn backend_count_response(total: i64) -> http.Response {
+    http.Response.json(200, BackendCount { count: total }).with_header("Cache-Control", "private, no-store")
+}
+
+@derive(sql.Row)
+priv struct BackendRangeCell { id: i64, content: str }
+
+// Each join refers to one exposed field and is anchored to the authorized
+// rows. Keep the field in ON so a missing value can coexist with other cells.
+priv fn backend_cell_source(scope: sql.Query, condition: BackendFieldFilter) -> sql.Query {
+    let cells = sql"api_cells c ON c.project=api_rows.project AND c.collection=api_rows.collection AND c.row_id=api_rows.id"
+    match condition {
+        .Equals(column, value) => sql"api_rows JOIN $cells AND c.field_id=$column $scope AND c.content=$value",
+        .Missing(column, missing) => {
+            let presence = if missing { sql"AND c.row_id IS NULL" } else { sql"AND c.row_id IS NOT NULL" }
+            sql"api_rows LEFT JOIN $cells AND c.field_id=$column $scope $presence"
+        },
+        .Range(column, _, _) => sql"api_rows JOIN $cells AND c.field_id=$column $scope",
+    }
+}
+
+// A table has at most 100 rows. Carry only scoped IDs between comparisons,
+// in the same read transaction. Never page the first comparison on its own.
+priv fn backend_matching_rows(source: sql.Query, condition: BackendFieldFilter, order: sql.Query, cap: u64)
+    -> Vec<BackendId> needs { sql.Db } fails { sql.Error } {
+    let .Range(_, low, high) = condition else {
+        return sql"SELECT id FROM $source".query_as<BackendId>()?
+    }
+    // Cells store decimal text. Compare signed integers, never lexical order.
+    let candidates = sql"SELECT id,c.content FROM $source $order".query_as<BackendRangeCell>()?
+    let matches: Vec<BackendId> = []
+    for cell in candidates {
+        let number = std.num.parse_i64(cell.content) ?? fail sql.Error.Decode
+        if number < low || number > high { continue }
+        matches.push(BackendId { id: cell.id })
+        if matches.len() == cap { break }
+    }
+    matches
+}
+
+priv fn backend_list(req: http.Request, scope: sql.Query, project: i64, table: BackendTable, specs: [FieldSpec], count_only: bool) -> http.Response
     needs { sql.Db } fails { sql.Error } {
     let query = std.bytes.to_str(req.query()) ?? fail sql.Error.Usage
     let pairs = http.parse_query_pairs(query) ?? fail sql.Error.Usage
@@ -204,10 +287,13 @@ priv fn backend_list(req: http.Request, scope: sql.Query, project: i64, table: B
     let after = 0i64
     let title = ""
     let field = ""
-    let equals = ""
+    let comparisons: Vec<(str, str)> = []
+    let field2 = ""
+    let comparisons2: Vec<(str, str)> = []
     let descending = false
     for pair in pairs {
         if seen.contains(pair.0) { fail .Usage }
+        if count_only && (pair.0 == "limit" || pair.0 == "after" || pair.0 == "order") { fail .Usage }
         seen.push(pair.0.clone())
         match pair.0 {
             "limit" => {
@@ -216,7 +302,12 @@ priv fn backend_list(req: http.Request, scope: sql.Query, project: i64, table: B
             },
             "after" => { after = vamp_web.positive_id(pair.1) ?? fail sql.Error.Usage },
             "field" => { field = pair.1.clone() },
-            "equals" => { equals = pair.1.clone() },
+            "equals" | "is_null" | "gt" | "gte" | "lt" | "lte" => { comparisons.push(pair.clone()) },
+            "field2" => { field2 = pair.1.clone() },
+            "equals2" | "is_null2" | "gt2" | "gte2" | "lt2" | "lte2" => {
+                let key = pair.0.strip_suffix("2") ?? fail sql.Error.Usage
+                comparisons2.push((key.clone(), pair.1.clone()))
+            },
             "title" => {
                 if pair.1.is_empty() || pair.1.len() > 160 { fail .Usage }
                 title = pair.1.clone()
@@ -228,46 +319,156 @@ priv fn backend_list(req: http.Request, scope: sql.Query, project: i64, table: B
             _ => fail .Usage,
         }
     }
-    if seen.contains("field") != seen.contains("equals") { fail .Usage }
-    // The cell primary key gives at most one match per row. An inner join
-    // distinguishes a stored empty string from an omitted or cleared value.
-    let source = if seen.contains("field") {
-        let column = backend_match_field(specs, field, equals)?
-        sql"api_rows JOIN api_cells c ON c.project=api_rows.project AND c.collection=api_rows.collection
-            AND c.row_id=api_rows.id $scope AND c.field_id=$column AND c.content=$equals"
-    } else { sql"api_rows $scope" }
+    if seen.contains("field") == comparisons.is_empty() { fail .Usage }
+    if seen.contains("field2") == comparisons2.is_empty() { fail .Usage }
+    // Validate both before looking for matches. Even an empty first result
+    // must reject a hidden, withdrawn or ill-typed second field.
+    let conditions: Vec<BackendFieldFilter> = []
+    if !comparisons.is_empty() { conditions.push(backend_field_filter(specs, field, comparisons)?) }
+    if !comparisons2.is_empty() {
+        if conditions.is_empty() || field2 == field { fail .Usage }
+        conditions.push(backend_field_filter(specs, field2, comparisons2)?)
+    }
+    let filter = if title.is_empty() { sql"" } else { sql"AND title=$title" }
     let order = if descending { sql"ORDER BY id DESC" } else { sql"ORDER BY id ASC" }
     let cursor = if after == 0 { sql"" } else if descending { sql"AND id < $after" } else { sql"AND id > $after" }
-    let filter = if title.is_empty() { sql"" } else { sql"AND title=$title" }
-    let rows = sql"SELECT id,owner,title,body,version FROM $source $filter $cursor
+    let narrowed = sql"$scope $filter $cursor"
+    let source = sql"api_rows $narrowed"
+    for index in 0..conditions.len() {
+        let last = index + 1 == conditions.len()
+        let condition = conditions[index]
+        source = backend_cell_source(narrowed, condition)
+        if last && !(condition is .Range(_, _, _)) { break }
+        let cap = if last && !count_only { limit.to_u64() } else { 0u64 }
+        let matches = backend_matching_rows(source, condition, order, cap)?
+        if count_only && (last || matches.is_empty()) { return backend_count_response(matches.len().to_i64()) }
+        if matches.is_empty() {
+            let empty: Vec<BackendVisibleRow> = []
+            return http.Response.json(200, empty)
+        }
+        let ids = sql"${matches[0].id}"
+        for n in 1..matches.len() { ids = sql"$ids,${matches[n].id}" }
+        narrowed = sql"$scope AND id IN ($ids)"
+        source = sql"api_rows $narrowed"
+    }
+    if count_only { return backend_count_response(sql"SELECT count(*) FROM $source".scalar<i64>()?) }
+    let rows = sql"SELECT id,owner,title,body,version FROM $source
         $order LIMIT $limit".query_as<BackendRow>()?
     let output: Vec<BackendVisibleRow> = []
     for row in rows { output.push(backend_wire(project, table, specs, row)?) }
     http.Response.json(200, output)
 }
 
+priv fn backend_create_row(actor: BackendActor, table: BackendTable, specs: [FieldSpec],
+    input: std.json.Value, op: BackendOperation) -> i64 needs { sql.Db } fails { sql.Error } {
+    let custom = backend_custom(input, specs)?
+    if op.target != 0 { return op.target }
+    let id = backend_insert(actor.project, table, actor.owner, backend_field(input, "title")?,
+        backend_input_body(input, table.kind)?)?
+    if custom is .Some(fields) { field_write(actor.project, table.id, id, fields, true)? }
+    backend_record(op, id)?
+    id
+}
+
+priv fn batch_action(item: std.json.Value, mixed: bool) -> str fails { sql.Error } {
+    let .Object { keys, .. } = item else { fail sql.Error.Usage }
+    let action = if mixed { backend_field(item, "op")? } else { "insert" }
+    if action != "insert" && action != "update" && action != "delete" { fail .Usage }
+    let seen: Vec<str> = []
+    for n in 0..keys.len() {
+        let key = keys[n]
+        if seen.contains(key) { fail .Usage }
+        seen.push(key.clone())
+        if key == "table" || (mixed && key == "op") { continue }
+        if action != "insert" && (key == "id" || key == "version") { continue }
+        if action != "delete" && (key == "title" || key == "body" || key == "fields") { continue }
+        fail .Usage
+    }
+    action
+}
+
+priv fn batch_positive(item: std.json.Value, key: str) -> i64 fails { sql.Error } {
+    let number = (item.get(key) ?? fail sql.Error.Usage).as_i64() ?? fail sql.Error.Usage
+    if number < 1 { fail .Usage }
+    number
+}
+
+// The surrounding API transaction commits the rows, cells, notifications
+// and receipts together. Every position binds the entire ordered request.
+priv fn backend_batch(req: http.Request, actor: BackendActor, mixed: bool)
+    -> http.Response needs { sql.Db } fails { sql.Error } {
+    if actor.owner < 1 { fail .NotFound }
+    let input = backend_json(req, ["rows"])?
+    let rows = input.get("rows") ?? fail sql.Error.Usage
+    if (try rows.at(0)) is .Err || (try rows.at(16)) is .Ok { fail .Usage }
+    let first = if mixed { -17i64 } else { -1i64 }
+    let op = backend_operation(req, actor, first, if mixed { "transaction/v1" } else { "batch/v1" })?
+    let replay = op.target != 0
+    let output: Vec<Option<BackendVisibleRow>> = []
+    let touched: Vec<i64> = []
+    for i in 0..16 {
+        let item = rows.at(i) ?? break
+        let action = batch_action(item, mixed)?
+        let table = backend_named_table(actor.project, backend_field(item, "table")?)?
+        let scope = backend_visible(actor.project, table, actor.owner, true)?
+        let specs = field_specs(actor.project, table.id, true)?
+        if i > 0 {
+            op = backend_receipt(actor, first - i.to_i64(), op.operation, op.digest, replay)?
+        }
+        if (op.target != 0) != replay { fail .Transaction }
+        let id = 0i64
+        let expected = 1i64
+        if action == "insert" {
+            id = backend_create_row(actor, table, specs, item, op)?
+        } else {
+            id = batch_positive(item, "id")?
+            let version = batch_positive(item, "version")?
+            if touched.contains(id) { fail .Usage }
+            if replay && op.target != id { fail .Transaction }
+            if action == "delete" {
+                // Replaying the receipt acknowledges the original delete. It
+                // never executes a second delete or returns the old contents.
+                if !replay {
+                    backend_change(scope, id, version, table.kind, "", "", true)?
+                    backend_record(op, id)?
+                }
+                touched.push(id)
+                output.push(.None)
+                continue
+            }
+            let custom = backend_custom(item, specs)?
+            if !replay {
+                backend_change(scope, id, version, table.kind, backend_field(item, "title")?,
+                    backend_input_body(item, table.kind)?, false)?
+                if custom is .Some(fields) { field_write(actor.project, table.id, id, fields, true)? }
+                backend_record(op, id)?
+            }
+            expected = version + 1
+        }
+        touched.push(id)
+        let row = sql"SELECT id,owner,title,body,version FROM api_rows $scope AND id=$id".query_one<BackendRow>()?
+        if row.version != expected { fail .Transaction }
+        output.push(.Some(backend_wire(actor.project, table, specs, row)?))
+    }
+    http.Response.json(if mixed || replay { 200 } else { 201 }, output).with_header("Cache-Control", "private, no-store")
+}
+
 priv fn backend_table_response(req: http.Request, action: str, actor: BackendActor)
     -> http.Response needs { sql.Db } fails { sql.Error } {
     let table = backend_named_table(actor.project, req.param(1) ?? "")?
     if action == "backend_changes" || action == "backend_stream" { return backend_changes(req, actor, table)? }
-    let write = action != "backend_show" && action != "backend_list"
+    let collection_read = action == "backend_list" || action == "backend_count"
+    let write = action != "backend_show" && !collection_read
     let scope = backend_visible(actor.project, table, actor.owner, write)?
     let specs = field_specs(actor.project, table.id, true)?
-    if action == "backend_list" { return backend_list(req, scope, actor.project, table, specs)? }
+    if collection_read { return backend_list(req, scope, actor.project, table, specs, action == "backend_count")? }
     let id = 0i64
     let status = 200u16
     if action == "backend_create" {
         let input = backend_json(req, ["title", "body", "fields"])?
-        let custom = backend_custom(input, specs)?
         let op = backend_operation(req, actor, table.id)?
-        id = op.target
-        if id == 0 {
-            id = backend_insert(actor.project, table, actor.owner, backend_field(input, "title")?,
-                backend_input_body(input, table.kind)?)?
-            if custom is .Some(fields) { field_write(actor.project, table.id, id, fields, true)? }
-            backend_record(op, id)?
-            status = 201
-        }
+        id = backend_create_row(actor, table, specs, input, op)?
+        if op.target == 0 { status = 201 }
     } else {
         id = vamp_web.positive_id(req.param(2) ?? "") ?? fail sql.Error.NotFound
         if write {

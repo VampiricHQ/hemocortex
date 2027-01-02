@@ -1,0 +1,138 @@
+namespace hc_maintain
+
+// Fail before or after a real filesystem operation, preserving the exact
+// on-disk state that a new process would observe.
+priv layer RegistryCut(base: str, fault: str): std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        if path != "$base/safe/hc-replicas.json" { return std.sys.Fs.write(path,bytes)? }
+        let index = std.json.decode<ReplicaRegistry>(std.bytes.to_str(bytes) ?? fail std.sys.io(.Invalid,"text"))
+            ?? fail std.sys.io(.Invalid,"registry")
+        if fault == "before" && index.pending.is_some() { fail std.sys.io(.Invalid,"not saved") }
+        if fault == "register" && index.generations.len() == 1 && index.adding.is_empty() {
+            fail std.sys.io(.Invalid,"after publication")
+        }
+        std.sys.Fs.write(path,bytes)?
+        if (fault == "intent" && index.pending.is_some()) ||
+            (fault == "adding" && !index.adding.is_empty()) ||
+            (fault == "done" && index.completed.is_some()) { fail std.sys.io(.Invalid,"lost write reply") }
+    }
+    fn rename(path: str, to: str) fails { std.sys.IoError } {
+        std.sys.Fs.rename(path,to)?
+        if fault == "rename" && to.starts_with("$base/safe/.retired-") { fail std.sys.io(.Invalid,"lost rename reply") }
+        if fault == "mount" && to.starts_with("$base/safe/.retired-") {
+            // Simulate a different mount containing identical marker and files.
+            std.sys.Fs.rename("$base/mirror","$base/detached")?
+            std.sys.Fs.create_dir_mode("$base/mirror",448)?
+            let files = std.sys.Fs.list_lossless("$base/detached")?
+            for entry in files.entries {
+                std.sys.Fs.write("$base/mirror/${entry.name}",std.sys.Fs.read("$base/detached/${entry.name}")?)?
+            }
+        }
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        std.sys.Fs.remove(path)?
+        if fault == "unlink" && path.starts_with("$base/mirror/hc-history-") { fail std.sys.io(.Invalid,"lost remove reply") }
+    }
+    ..
+}
+
+test "K02 retirement cannot unlink from a cloned replacement vault after withdrawing the manifest" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        provide { PolicyEnv(base), MirrorEnv(base) } {
+            let (plan,first,second) = managed_pair(base)?
+            provide { RegistryCut(base,"mount") } { assert (try expire_generation(base,plan)) is .Err(.Constraint) }
+            for id in [first.clone(),second.clone()] {
+                assert std.sys.Fs.read(history_copy_path("$base/mirror",id))? ==
+                    std.sys.Fs.read(history_copy_path("$base/detached",id))?
+            }
+            assert (try expire_generation(base,plan)) is .Err(.Constraint)
+            std.sys.Fs.rename("$base/mirror","$base/replacement")?
+            std.sys.Fs.rename("$base/detached","$base/mirror")?
+            assert expire_generation(base,plan)?.status == "retired"
+            assert std.sys.Fs.exists(history_copy_path("$base/replacement",first))?
+            assert !std.sys.Fs.exists(history_copy_path("$base/mirror",first))?
+        }
+    }
+}
+
+test "K02 replica publication retries both sides of a manifest publication without registering twice" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        for fault in ["adding","register"] {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let base = dir.path()
+            mirror_fixture(base)?
+            provide { PolicyEnv(base), MirrorEnv(base) } {
+                apply_live(base,review_live(base,100)?,100)?
+                let _ = manage(base,"replica-init")?
+                provide { RegistryCut(base,fault) } { assert (try live_tick(base,100)) is .Err(.Connection) }
+                let saved = read_protection("$base/state")?
+                assert saved.replica_pending == .Some(true) && saved.next_run == 100
+                let id = saved.copies[0].id
+                let file = history_copy_path("$base/mirror",id)
+                let info = std.sys.Fs.lstat(file)?
+                assert (try inventory(base)) is .Err(.Busy)
+                assert live_tick(base,101)?.id == id
+                let catalog = inventory(base)?
+                assert catalog.generations.len() == 1 && catalog.unique_files == 1
+                assert catalog.generations[0].generation == read_protection("$base/state")?.last_replica
+                assert std.sys.Fs.lstat(file)? == info && live_tick(base,102)?.status == "not_due"
+            }
+        }
+    }
+}
+
+test "K02 replica retirement survives lost replies at intent, withdrawal, unlink and completion" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        for fault in ["before","intent","rename","unlink","done"] {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let base = dir.path()
+            provide { PolicyEnv(base), MirrorEnv(base) } {
+                let (plan,first,second) = managed_pair(base)?
+                let old = "$base/safe/${plan.generation}"
+                let audit = "$base/safe/.retired-${plan.generation}"
+                let journal = history_copy_path("$base/mirror",first)
+                let retained = history_copy_path("$base/mirror",second)
+                let unchanged = std.sys.Fs.read(retained)?
+                let earlier = std.sys.Fs.read(journal)?
+                let saved = std.sys.Fs.read(protection_file("$base/state"))?
+                provide { RegistryCut(base,fault) } {
+                    assert (try expire_generation(base,plan)) is .Err(.Connection)
+                }
+                let state = inventory(base)?
+                let withdrawn = fault == "rename" || fault == "unlink" || fault == "done"
+                assert std.sys.Fs.exists(old)? != withdrawn && std.sys.Fs.exists(audit)? == withdrawn
+                assert std.sys.Fs.exists(journal)? == (fault != "unlink" && fault != "done")
+                assert state.pending.is_some() == (fault != "before" && fault != "done")
+                if state.pending is .Some(open) {
+                    assert std.json.encode(open) == std.json.encode(plan)
+                    assert std.json.encode(expiry_review(base,plan.generation)?) == std.json.encode(plan)
+                    assert (try manage(base,"replica-expire",plan.generation,std.text.repeat("9",64))) is .Err(.Constraint)
+                    assert (try manage(base,"replicate")) is .Err(.Busy)
+                    std.sys.Fs.write(retained,b"damaged".to_vec())?
+                    assert (try expire_generation(base,plan)) is .Err(_)
+                    std.sys.Fs.write(retained,unchanged)?
+                    if fault == "rename" {
+                        std.sys.Fs.write(journal,b"replacement".to_vec())?
+                        assert (try expire_generation(base,plan)) is .Err(_)
+                        assert std.sys.Fs.read(journal)? == b"replacement"
+                        std.sys.Fs.write(journal,earlier)?
+                    }
+                }
+                let retired = expire_generation(base,plan)?
+                assert retired.status == "retired" && retired.approval == plan.approval
+                assert std.json.encode(expire_generation(base,plan)?) == std.json.encode(retired)
+                assert std.sys.Fs.read(protection_file("$base/state"))? == saved
+                let final = inventory(base)?
+                assert final.pending.is_none() && final.unique_files == 1 && final.generations.len() == 1
+                assert !std.sys.Fs.exists(journal)? && std.sys.Fs.read(retained)? == unchanged
+                assert !std.sys.Fs.exists(old)? && std.sys.Fs.exists(replica_manifest(audit))?
+                assert timed_sample("$base/safe/${plan.replacement}",500_000_000_000)?.id == second
+            }
+        }
+    }
+}

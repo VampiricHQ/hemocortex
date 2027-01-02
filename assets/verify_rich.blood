@@ -1,0 +1,75 @@
+namespace hc_assets
+
+@derive(sql.Row)
+priv struct RichIdentity {
+    project: i64, table_name: str, row_id: i64, field_name: str, owner: i64, revision: i64
+}
+
+priv fn verify_inline(scope: Authorized, images: [hc_schema.AssetPlacement])
+    needs { sql.Db } fails { sql.Error } {
+    let project = scope.who.project
+    let owner = scope.who.owner
+    let checked: Vec<hc_schema.AssetRef> = []
+    for i in 0..images.len() {
+        let image = images[i]
+        let ordinal = i.to_i64()
+        let payload = hc_schema.encode_placements(project, scope.field, [image.clone()]) ?? fail sql.Error.Decode
+        // Ordinary fields may outlive unrelated row edits. Inline uses are
+        // rewritten with their own rich field, so this revision must match.
+        if sql"SELECT COUNT(*) FROM hc_asset_placements WHERE project=$project AND owner=$owner
+            AND table_name=${scope.target.table} AND row_id=${scope.target.row} AND field_name=${scope.target.field}
+            AND ordinal=$ordinal AND row_revision=${scope.revision} AND placement=$payload".scalar<i64>()? != 1 {
+            fail .Decode
+        }
+        let asset = image.asset
+        if checked.contains(asset) { continue }
+        if sql"SELECT COUNT(*) FROM hc_assets WHERE project=$project AND owner=$owner
+            AND asset_id=${asset.id} AND latest>=${asset.version}".scalar<i64>()? != 1 { fail .Decode }
+        let _ = permitted(scope, image) ?? fail sql.Error.Decode
+        let _ = verified_bytes(scope.who, asset) ?? fail sql.Error.Decode
+        checked.push(asset)
+    }
+}
+
+priv fn verify_rich_projection(row: RichIdentity) -> i64 needs { sql.Db } fails { sql.Error } {
+    if row.project <= 0 || row.row_id <= 0 || row.owner <= 0 || row.revision <= 0 ||
+        !hc_schema.identifier(row.table_name) || !hc_schema.identifier(row.field_name) { fail .Decode }
+    // A malformed import can lack the primary key. Do not count the same
+    // source twice or load an unbounded number of matching documents.
+    if sql"SELECT COUNT(*) FROM hc_rich_fields WHERE project=${row.project} AND table_name=${row.table_name}
+        AND row_id=${row.row_id} AND field_name=${row.field_name}".scalar<i64>()? != 1 { fail .Decode }
+    // The database stores the document, not the host's field restrictions.
+    // Validate the full codec, including hosts that allow decorative images.
+    let field = hc_schema.RichField { image_alt_required: false }
+    let scope = Authorized {
+        who: Subject { project: row.project, owner: row.owner },
+        target: Target { table: row.table_name.clone(), row: row.row_id, field: row.field_name.clone() },
+        field: hc_schema.rich_image_field(field), revision: row.revision
+    }
+    let stored = stored_rich(scope, field) ?? fail sql.Error.Decode
+    let review = stored ?? fail sql.Error.Decode
+    verify_inline(scope, review.images)?
+    review.rows.len().to_i64()
+}
+
+/// Operator-only consistency check on a private restored copy. Check one
+/// document, its bounded projections and one original at a time. Target
+/// names are data only. The host still owns row existence, permissions and
+/// field-specific restrictions. No host code runs and no records are returned.
+pub fn verify_rich_fields() needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let count = sql"SELECT COUNT(*) FROM hc_rich_fields".scalar<i64>()?
+            let remaining = sql"SELECT COUNT(*) FROM hc_rich_links".scalar<i64>()?
+            for i in 0i64..count {
+                let row = sql"SELECT project,table_name,row_id,field_name,owner,revision FROM hc_rich_fields
+                    ORDER BY project,table_name,row_id,field_name LIMIT 1 OFFSET $i".query_one<RichIdentity>()?
+                let used = verify_rich_projection(row)?
+                if used > remaining { fail sql.Error.Decode }
+                remaining -= used
+            }
+            // Also catch links with no source document in a damaged import.
+            if remaining != 0 { fail sql.Error.Decode }
+        }
+    })?
+}

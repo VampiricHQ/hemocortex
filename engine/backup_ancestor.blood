@@ -1,0 +1,70 @@
+namespace hemocortex
+
+@derive(Eq)
+priv struct AncestorLayout {
+    root: std.sys.FileId
+    checkpoint: std.sys.Stat
+    wal: std.sys.Stat
+    manifest: std.sys.Stat
+}
+
+priv fn ancestor_file(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { sql.Error } {
+    let info = std.sys.Fs.lstat(path) ?? fail sql.Error.Connection
+    if info.kind != .File || info.nlink != 1 || info.file_id() is .None { fail .Usage }
+    info
+}
+
+priv fn ancestor_layout(path: str) -> AncestorLayout needs { std.sys.Fs } fails { sql.Error } {
+    let _ = copy_parent(path)?
+    let dir = std.sys.Fs.lstat(path) ?? fail sql.Error.Connection
+    if dir.kind != .Dir { fail .Usage }
+    AncestorLayout {
+        root: dir.file_id() ?? fail sql.Error.Usage,
+        checkpoint: ancestor_file("$path/checkpoint.bin")?,
+        wal: ancestor_file("$path/committed.wal")?,
+        manifest: ancestor_file("$path/manifest.json")?
+    }
+}
+
+priv fn ancestor_lock(path: str, expected: std.sys.Stat) -> std.os.Fd needs { std.sys.Fs } fails { sql.Error } {
+    let fd = backup_input(path)?
+    errdefer close_file(move fd)
+    lock_owner(fd)?
+    if (std.sys.Fs.stat_fd(fd) ?? fail sql.Error.Connection) != expected { fail .Constraint }
+    move fd
+}
+
+/// Verify both offline backups and require a strict byte-for-byte prefix
+/// ending on an earlier publication. This establishes shared journal content,
+/// not the identity of the machine or database that produced the archives.
+pub fn verify_backup_ancestor(earlier: str, current: str) -> (BackupInfo, BackupInfo)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let first = ancestor_layout(earlier)?
+    let last = ancestor_layout(current)?
+    if first.root == last.root { fail .Usage }
+
+    // Hold both owners through replay and comparison. All locks are nonblocking.
+    let before = ancestor_lock("$earlier/checkpoint.bin", first.checkpoint)?
+    defer close_file(move before)
+    let after = ancestor_lock("$current/checkpoint.bin", last.checkpoint)?
+    defer close_file(move after)
+    let a = ancestor_lock("$earlier/committed.wal", first.wal)?
+    defer close_file(move a)
+    let b = ancestor_lock("$current/committed.wal", last.wal)?
+    defer close_file(move b)
+    let (_, old) = check_archive(earlier, a, before)?
+    let (_, new) = check_archive(current, b, after)?
+    if old.journal != new.journal || old.sequence >= new.sequence || old.journal_bytes >= new.journal_bytes {
+        fail .Constraint
+    }
+    let offset = 0u64
+    while offset < old.journal_bytes {
+        let size = std.num.min(65_536u64, old.journal_bytes - offset)
+        let left = read_block(a, offset, size)?
+        let right = read_block(b, offset, size)?
+        if left.view_of() != right.view_of() { fail .Constraint }
+        offset += size
+    }
+    if ancestor_layout(earlier)? != first || ancestor_layout(current)? != last { fail .Constraint }
+    (move old, move new)
+}

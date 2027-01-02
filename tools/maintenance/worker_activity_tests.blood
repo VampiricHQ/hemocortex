@@ -1,0 +1,42 @@
+namespace hc_maintain
+
+test "L03 operator inspects a private verified backup without work activation or payload output" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let path = "$base/journal"
+        let source = "$base/backup"
+        let scope = hc_jobs.Scope { project: 8, handler: "publish", version: 1 }
+        provide { hemocortex.Open(path) } {
+            sql.exec_script(hc_jobs.SCHEMA)?
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                let _ = hc_jobs.enqueue(tx, scope, hc_jobs.Event {
+                    event_id: "secret_marker", row_id: 7, revision: 1, created_at: 100, scheduled_at: 110 })?
+            })?
+        }
+        let original = hemocortex.backup(path, source)?
+        let count = std.sys.Fs.list(base)?.len()
+        let args = ["activity",source.clone(),"8","publish","1"]
+        let raw = worker_activity(args, 105)?
+        let report = hc_jobs.parse_job_report(raw) ?? fail sql.Error.Decode
+        assert report.total == 1 && report.scheduled == 1 && report.pending == 0
+        assert !raw.contains("secret_marker") && !raw.contains("row_id") && !raw.contains(base)
+        let later = hc_jobs.parse_job_report(worker_activity(args, 111)?) ?? fail sql.Error.Decode
+        assert later.pending == 1 && later.attempts == 0
+        assert worker_activity(args, 105)? == raw
+        let empty = worker_activity(["activity",source.clone(),"9","publish","1"], 105)?
+        assert (hc_jobs.parse_job_report(empty) ?? fail sql.Error.Decode).total == 0
+        for bad in [("08","publish","1"),("0","publish","1"),("8","Publish","1"),("8","publish","65536"),
+                    ("8","publish","01"),("8","publish","0")] {
+            assert (try worker_activity(["activity",source.clone(),bad.0.clone(),bad.1.clone(),bad.2.clone()],105)) is .Err(.Usage)
+        }
+        assert (try worker_activity(["activate",source.clone(),"8","publish","1"],105)) is .Err(.Usage)
+        assert (try worker_activity(["activity",path.clone(),"8","publish","1"],105)) is .Err(_)
+        assert hemocortex.verify_backup(source)? == original
+        assert std.sys.Fs.list(base)?.len() == count
+        std.sys.write_text("$source/manifest.json","{}")?
+        assert (try worker_activity(args,105)) is .Err(.Decode)
+        assert std.sys.Fs.list(base)?.len() == count
+    }
+}

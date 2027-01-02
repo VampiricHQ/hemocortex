@@ -1,0 +1,90 @@
+namespace hc_maintain
+
+// The caller owns the mirror lock, pins the approved vault, and selects
+// only unshared members of one generation. Neither an archive nor a receipt
+// can supply a pathname to the removal step.
+priv struct ReclaimMember {
+    id: str
+    originals: bool
+    size: u64
+    digest: str
+    observed: Option<std.sys.Stat> = .None
+}
+
+priv fn reclaim_members(copies: [SealedHistory]) -> Vec<ReclaimMember> fails { sql.Error } {
+    if copies.len() > 64 { fail .Usage }
+    let ids = Set.new<str>()
+    let members = Vec.new<ReclaimMember>()
+    for item in copies {
+        if item.format != 1 || !hex_id(item.id, 32) || !ids.insert(item.id.clone()) ||
+            item.bytes <= SEALED_HEADER || item.bytes > std.sys.MAX_FILE_LEN ||
+            !hex_id(item.digest, 64) || !valid_originals(item) { fail .Decode }
+        if item.object_bytes is .Some(size) {
+            if size > std.sys.MAX_FILE_LEN { fail .Decode }
+            members.push(ReclaimMember { id: item.id.clone(), originals: true,
+                size, digest: item.object_digest.clone() })
+        }
+        members.push(ReclaimMember { id: item.id.clone(), originals: false,
+            size: item.bytes, digest: item.digest.clone() })
+    }
+    move members
+}
+
+priv fn reclaim_member(vault: str, parent: std.sys.FileId, item: ReclaimMember, resume: bool, remove: bool)
+    -> Option<std.sys.Stat> needs { std.sys.Fs } fails { sql.Error } {
+    let path = if item.originals { original_path(vault, item.id) } else { history_copy_path(vault, item.id) }
+    if replica_parent_id(path)? != parent { fail .Constraint }
+    let prior = match try std.sys.Fs.lstat(path) {
+        .Ok(info) => info,
+        .Err(e) if e.kind == .NotFound => {
+            if replica_parent_id(path)? != parent { fail .Constraint }
+            if !resume || (remove && item.observed.is_some()) { fail .Decode }
+            return .None
+        },
+        .Err(_) => fail sql.Error.Connection,
+    }
+    // A file absent in preflight cannot be adopted later in the same run.
+    if remove && item.observed != .Some(prior) { fail .Constraint }
+    let fd = sealed_input(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if replica_stat(path, fd, item.size)? != prior { fail .Constraint }
+    let magic = std.sys.Fs.read_exact_at(fd, 0, 8) ?? fail sql.Error.Connection
+    if magic != b"HCXSEA01" || sealed_hash(fd, item.size)? != item.digest { fail .Decode }
+    if replica_parent_id(path)? != parent || replica_stat(path, fd, item.size)? != prior { fail .Constraint }
+    if remove {
+        std.sys.Fs.remove(path) ?? fail .Connection
+        if replica_parent_id(path)? != parent || (std.sys.Fs.exists(path) ?? fail sql.Error.Connection) {
+            fail .Constraint
+        }
+    }
+    .Some(prior)
+}
+
+priv fn reviewed_members(vault: str, copies: [SealedHistory], resume: bool, parent: std.sys.FileId)
+    -> Vec<ReclaimMember> needs { std.sys.Fs } fails { sql.Error } {
+    let members = reclaim_members(copies)?
+    for i in 0u64..members.len() {
+        members[i].observed = reclaim_member(vault, parent, members[i], resume, false)?
+    }
+    move members
+}
+
+priv fn check_reclaim(vault: str, copies: [SealedHistory], resume: bool)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let parent = replica_parent_id("$vault/probe")?
+    let _ = reviewed_members(vault, copies, resume, parent)?
+}
+
+// Only after durable intent. Check the entire selection before the first
+// unlink, then compare the identity and bytes again for each deletion.
+// A lost reply or sync failure leaves the caller's intent retryable.
+priv fn reclaim_files(vault: str, copies: [SealedHistory], pinned: Option<std.sys.FileId> = .None)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let parent = replica_parent_id("$vault/probe")?
+    if pinned.is_some() && pinned != .Some(parent) { fail .Constraint }
+    let members = reviewed_members(vault, copies, true, parent)?
+    for item in members { let _ = reclaim_member(vault, parent, item, true, true)? }
+    if replica_parent_id("$vault/probe")? != parent { fail .Constraint }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(vault)) ?? fail .Connection
+    if replica_parent_id("$vault/probe")? != parent { fail .Constraint }
+}

@@ -1,0 +1,103 @@
+namespace hemocortex
+
+test "K04 a Boolean id restores false as true without using the integer receipt ledger" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let journal = related_fixture(d.join("flags")?,"CREATE TABLE flags(project INT,owner INT,id BOOLEAN,
+            revision INT NOT NULL,caption TEXT NOT NULL,PRIMARY KEY(project,owner,id));
+            INSERT INTO flags VALUES (7,7,FALSE,3,'Selected'),(7,8,TRUE,5,'Other owner'),(8,7,TRUE,2,'Other project')")?
+        let grant = TableGrant { role: 9,table: "flags",visible: ["id","revision","caption"],
+            editable: ["id","caption"],create: true }
+        let key = GraphKey { source: [GraphKeyPart { field: "id",boolean: .Some(false) }],
+            replacement: [GraphKeyPart { field: "id",boolean: .Some(true) }] }
+        let r = GraphRequest { version: 2,project: 7,owner: 7,role: 9,
+            rows: [GraphPick { grant,key: .Some(key.clone()) }] }
+        for source in [true,false] {
+            let wrong = key.clone()
+            if source { wrong.source[0] = GraphKeyPart { field: "id",integer: .Some(0) } }
+            else { wrong.replacement[0] = GraphKeyPart { field: "id",integer: .Some(1) } }
+            r.rows[0].key = .Some(move wrong)
+            assert (try select_recovery_graph(journal,r)) is .Err(.Usage)
+        }
+        r.rows[0].key = .Some(move key)
+        let selection = select_recovery_graph(journal,r)?
+        provide { Open(journal) } { sql.exec_script("DELETE FROM flags WHERE project=7 AND owner=7 AND id=FALSE")? }
+        let change = recover_graph(journal,selection,4)?
+        assert change.key_receipt_table_created == .Some(true) && !change.receipt_table_created
+        assert change.rows[0].source_revision == 3 && change.rows[0].revision == 1
+        verify_recovery_graph(journal,selection,4,change)?
+        let archive = d.join("archive")?
+        let copy = d.join("copy")?
+        let saved = backup(journal,archive)?
+        assert restore(archive,copy)? == saved
+        verify_recovery_graph("$copy/database.hcx",selection,4,change)?
+        let db = Store.open("$copy/database.hcx")?
+        defer Store.close(move db)
+        let who = AppPrincipal { project: 7,principal: 7,role: 9,epoch: 4 }
+        let reader = db.key_reader(who,[TableGrant { role: 9,table: "flags",visible: ["id","revision","caption"] }])?
+        defer AppSession.close(move reader)
+        let text = "SELECT id,revision,caption FROM flags WHERE id=?"
+        assert db.query_as(reader,text,[.Bool(false)])?.items.is_empty()
+        assert db.query_as(reader,text,[.Bool(true)])?.items == [.{ vals: [.Bool(true),.Int(1),.Text("Selected")] }]
+    }
+}
+
+test "K04 an integer-ID repair keeps the exact parent behind a binary and Boolean alternate key" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let earlier = related_fixture(d.join("earlier")?,"CREATE TABLE posts(project INT,owner INT,id INT,
+            revision INT NOT NULL,packet BYTEA NOT NULL,enabled BOOLEAN NOT NULL,
+            PRIMARY KEY(project,owner,id),UNIQUE(owner,packet,project,enabled));
+            CREATE TABLE replies(project INT,owner INT,id INT,revision INT NOT NULL,token BYTEA NOT NULL,
+            flag BOOLEAN NOT NULL,PRIMARY KEY(project,owner,id),
+            FOREIGN KEY(owner,token,project,flag) REFERENCES posts(owner,packet,project,enabled))")?
+        provide { Open(earlier) } {
+            let _ = sql.Db.run(.Auto,.Exec,"INSERT INTO posts VALUES (7,7,11,3,?,FALSE),
+                (7,7,22,1,?,TRUE),(7,7,33,2,?,FALSE)",[.Bytes([0,255]),.Bytes([0,255]),.Bytes([255])],0)?
+            let _ = sql.Db.run(.Auto,.Exec,"INSERT INTO replies VALUES (7,7,12,2,?,FALSE),
+                (7,7,13,1,?,TRUE),(7,7,14,1,?,FALSE)",[.Bytes([0,255]),.Bytes([0,255]),.Bytes([255])],0)?
+        }
+        let r = related_pick()
+        r.child.visible = ["id","revision","token","flag"]
+        r.child.editable = ["token","flag"]
+        r.parent.visible = ["id","revision","packet","enabled"]
+        let selection = select_related_row(earlier,r)?
+        let archive = d.join("backup")?
+        let saved = backup(earlier,archive)?
+        let copy = d.join("current")?
+        assert restore(archive,copy)? == saved
+        let current = "$copy/database.hcx"
+        provide { Open(current) } {
+            sql.exec_script("DELETE FROM replies WHERE id=12; UPDATE posts SET revision=4 WHERE id=11")?
+        }
+        let find = IncomingRequest { version: 1,project: 7,owner: 7,role: 9,parent: r.parent.clone(),
+            row: 11,children: [r.child.clone()] }
+        let found = incoming_recovery_graph(earlier,current,find,4)?
+        assert found.matches == [IncomingMatch { child: 1,row: 12,revision: 2,current_revision: 0,links: [1] }]
+        // Reassign the alternate tuple while preserving the original parent ID.
+        provide { Open(current) } {
+            let _ = sql.Db.run(.Auto,.Exec,"UPDATE posts SET packet=? WHERE id=11",[.Bytes([1,255])],0)?
+            let _ = sql.Db.run(.Auto,.Exec,"INSERT INTO posts VALUES (7,7,44,1,?,FALSE)",[.Bytes([0,255])],0)?
+        }
+        let before = std.sys.Fs.read(current)?
+        assert (try recover_related_row(current,selection,4)) is .Err(.Transaction)
+        assert std.sys.Fs.read(current)? == before
+        provide { Open(current) } {
+            sql.exec_script("DELETE FROM posts WHERE id=44")?
+            let _ = sql.Db.run(.Auto,.Exec,"UPDATE posts SET packet=?,revision=5 WHERE id=11",[.Bytes([0,255])],0)?
+        }
+        let done = recover_related_row(current,selection,4)?
+        assert done.parent_id == 11 && done.parent_revision == 5 && done.receipt_table_created
+        verify_related_row(current,selection,4,done)?
+        provide { Open(current) } {
+            let result = sql.Db.run(.Auto,.Query,"SELECT r.token,r.flag,p.id FROM replies r JOIN posts p
+                ON r.owner=p.owner AND r.project=p.project AND r.token=p.packet AND r.flag=p.enabled
+                WHERE r.id=15 AND r.revision=1",[],0)?
+            assert result == (.Rows { rows: .{ columns: ["token","flag","id"],items: [
+                .{ vals: [.Bytes([0,255]),.Bool(false),.Int(11)] }] } })
+            assert sql"SELECT COUNT(*) FROM hc_recovered_rows WHERE source_id=12 AND replacement=15".scalar<i64>()? == 1
+        }
+    }
+}

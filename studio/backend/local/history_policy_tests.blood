@@ -1,0 +1,254 @@
+namespace studio
+
+priv fn history_fields(action: str, originals: str) -> Vec<(str, str)> {
+    [("intent", action.clone()), ("destination", "archive-1"), ("keyRef", "winter-key"),
+     ("originals", originals.clone()), ("intervalSeconds", "120"), ("retainCopies", "3")]
+}
+
+test "K02 K03 Studio owner can review and download either history policy without a database" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let path = "/local/backup/history"
+        let host = "Host: 127.0.0.1:4121"
+        assert listener_text("/local/backup", host).contains("href=\"$path\"")
+        let form = listener_text(path, host)
+        assert import_header(form, "token")? == "fixture"
+        assert import_header(form, "intervalSeconds")? == "900" && import_header(form, "retainCopies")? == "4"
+        assert import_header(form, "retainSeconds")? == "" && form.contains("604800 for seven days")
+        assert import_header(form, "replicaDestination")? == "" && import_header(form, "replicaReceipts")? == ""
+        for alias in ["", "media"] {
+            let response = import_post(path, history_fields("preview", alias))
+            assert response.status == 200 && response.header("Cache-Control") == .Some("private, no-store")
+            let preview = edit_response(response)
+            assert preview.contains("120 seconds") && preview.contains("3 verified copies")
+            assert preview.contains("by count alone") && import_header(preview, "retainSeconds")? == ""
+            assert !preview.contains("Scheduled replica")
+            assert preview.contains("hc_maintain protection plan") && preview.contains("protection status STATE")
+            assert preview.contains("External files are excluded") == alias.is_empty()
+            assert preview.contains("Incomplete uploads are excluded") == !alias.is_empty()
+            let fields: Vec<(str, str)> = []
+            for key in ["destination", "keyRef", "originals", "intervalSeconds", "retainCopies"] {
+                fields.push((key.clone(), import_header(preview, key)?))
+            }
+            fields.push(("intent", "edit"))
+            let edit = edit_response(import_post(path, fields))
+            assert import_header(edit, "originals")? == alias && import_header(edit, "intervalSeconds")? == "120"
+            fields[5] = ("intent", "download")
+            let download = import_post(path, fields)
+            assert download.status == 200 && download.content_type == "application/json"
+            assert download.header("Content-Disposition") == .Some("attachment; filename=hemocortex-history-policy.json")
+            assert download.header("Cache-Control") == .Some("private, no-store")
+            let raw = edit_response(download)
+            assert !raw.contains("fixture") && raw.contains("originals") == !alias.is_empty()
+            assert !raw.contains("retainSeconds")
+            assert !raw.contains("replicaDestination") && !raw.contains("replicaReceipts")
+            let expected = hc_schema.HistoryPolicy { version: 1, destination: "archive-1", keyRef: "winter-key",
+                intervalSeconds: 120, retainCopies: 3, originals: alias.clone() }
+            assert hc_schema.parse_history_policy(raw) == .Some(expected)
+        }
+    }
+}
+
+test "K02 K03 Studio keeps independent replica aliases through review, edit, download and removal" {
+    let path = "/local/backup/history"
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        for receipts in ["trusted", "mirror"] {
+            let rolling = receipts == "mirror"
+            let form = history_fields("preview", if rolling { "media" } else { "" })
+            if rolling {
+                form.push(("retainSeconds", "604800"))
+                form.push(("followWindows", "4"))
+            }
+            form.push(("replicaDestination", "mirror"))
+            form.push(("replicaReceipts", receipts.clone()))
+            let response = import_post(path, form)
+            assert response.status == 200 && response.header("Cache-Control") == .Some("private, no-store")
+            let preview = edit_response(response)
+            assert preview.contains("<h2>Scheduled replica</h2>") && preview.contains("pending replica blocks primary expiry")
+            assert preview.contains("Older replica generations") && preview.contains("Downloading this file schedules nothing")
+            assert preview.contains("<strong>mirror</strong>") && preview.contains("<strong>$receipts</strong>")
+            let fields: Vec<(str, str)> = []
+            for key in ["destination", "keyRef", "originals", "intervalSeconds", "retainCopies",
+                        "retainSeconds", "followWindows", "replicaDestination", "replicaReceipts"] {
+                fields.push((key.clone(), import_header(preview, key)?))
+            }
+            fields.push(("intent", "edit"))
+            let edit = edit_response(import_post(path, fields))
+            assert import_header(edit, "replicaDestination")? == "mirror" && import_header(edit, "replicaReceipts")? == receipts
+            fields[9] = ("intent", "download")
+            let saved = import_post(path, fields)
+            assert saved.status == 200 && saved.content_type == "application/json"
+            let policy = hc_schema.parse_history_policy(edit_response(saved)) ?? fail sql.Error.Decode
+            assert policy.replicaDestination == "mirror" && policy.replicaReceipts == receipts
+            assert policy.destination == "archive-1" && policy.retainCopies == 3 && policy.keyRef == "winter-key"
+            if rolling {
+                assert policy.followWindows == .Some(4) && policy.retainSeconds == .Some(604800) && policy.originals == "media"
+            } else {
+                assert policy.followWindows.is_none() && policy.retainSeconds.is_none() && policy.originals.is_empty()
+            }
+            fields[7] = ("replicaDestination", "")
+            fields[8] = ("replicaReceipts", "")
+            let disabled = edit_response(import_post(path, fields))
+            policy.replicaDestination = ""
+            policy.replicaReceipts = ""
+            assert disabled == std.json.encode(policy) && !disabled.contains("replica")
+        }
+    }
+}
+
+test "K02 K03 Studio refuses incomplete, conflicting or unsafe replica policies before download" {
+    let path = "/local/backup/history"
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        for action in ["preview", "edit", "download"] {
+            for key in ["replicaDestination", "replicaReceipts"] {
+                let partial = history_fields(action, "")
+                partial.push((key.clone(), "mirror"))
+                assert import_post(path, partial).status == 422
+                let duplicate = history_fields(action, "")
+                duplicate.push(("replicaDestination", "mirror"))
+                duplicate.push(("replicaReceipts", "trusted"))
+                duplicate.push((key.clone(), "other"))
+                assert import_post(path, duplicate).status == 422
+            }
+            for (destination, receipts) in [("archive-1", "trusted"), ("", "trusted"), ("mirror", ""),
+                ("/private/vault", "trusted"), ("mirror", "../private/receipts"), ("mirror", "<img src=x>")] {
+                let invalid = history_fields(action, "media")
+                invalid.push(("replicaDestination", destination.clone()))
+                invalid.push(("replicaReceipts", receipts.clone()))
+                let answer = import_post(path, invalid)
+                assert answer.status == 422 && answer.header("Content-Disposition") == .None
+                let error = edit_response(answer)
+                assert error.contains("role=\"alert\"") && !error.contains("/private/") && !error.contains("<img src=x>")
+            }
+        }
+    }
+}
+
+test "K02 Studio preserves time retention across preview, edit and download and allows opting out" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let path = "/local/backup/history"
+        for seconds in [60i64, 604_800i64, 31_536_000i64] {
+            let form = history_fields("preview", "media")
+            form.push(("retainSeconds", "$seconds"))
+            let response = import_post(path, form)
+            assert response.status == 200 && response.header("Cache-Control") == .Some("private, no-store")
+            let preview = edit_response(response)
+            assert preview.contains("<strong>$seconds seconds</strong>")
+            assert preview.contains("the latest 3 verified copies as a minimum") && preview.contains("64 copies total")
+            assert preview.contains("newer base") && preview.contains("terminal")
+            assert preview.contains("shorter than requested") && !preview.contains("by count alone")
+            let fields: Vec<(str, str)> = []
+            for key in ["destination", "keyRef", "originals", "intervalSeconds", "retainCopies", "retainSeconds"] {
+                fields.push((key.clone(), import_header(preview, key)?))
+            }
+            fields.push(("intent", "edit"))
+            let edit = edit_response(import_post(path, fields))
+            assert import_header(edit, "retainSeconds")? == "$seconds" && import_header(edit, "retainCopies")? == "3"
+            fields[6] = ("intent", "download")
+            let download = import_post(path, fields)
+            assert download.status == 200 && download.content_type == "application/json"
+            let policy = hc_schema.parse_history_policy(edit_response(download)) ?? fail sql.Error.Decode
+            assert policy.retainSeconds == .Some(seconds) && policy.retainCopies == 3 && policy.originals == "media"
+            fields[5] = ("retainSeconds", "")
+            let count_only = edit_response(import_post(path, fields))
+            assert !count_only.contains("retainSeconds")
+            assert count_only == edit_response(import_post(path, history_fields("download", "media")))
+        }
+    }
+}
+
+test "K02 Studio preserves optional rolling bounds and refuses a count-only handoff" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let path = "/local/backup/history"
+        for action in ["preview", "edit", "download"] {
+            let form = history_fields(action, "media")
+            form.push(("retainSeconds", "604800"))
+            form.push(("followWindows", "4"))
+            let response = import_post(path, form)
+            assert response.status == 200
+            let body = edit_response(response)
+            if action == "download" {
+                let policy = hc_schema.parse_history_policy(body) ?? fail sql.Error.Decode
+                assert policy.followWindows == .Some(4) && policy.retainSeconds == .Some(604800)
+            } else {
+                assert import_header(body, "followWindows")? == "4"
+                if action == "preview" {
+                    assert body.contains("4 numbered windows") && body.contains("can retire additional copies")
+                    assert body.contains("protection timeline STATE latest")
+                }
+            }
+            form[6] = ("retainSeconds", "")
+            assert import_post(path, form).status == 422
+            form[6] = ("retainSeconds", "60")
+            for bad in ["1", "65", "abc"] {
+                form[7] = ("followWindows", bad.clone())
+                assert import_post(path, form).status == 422
+            }
+        }
+    }
+}
+
+test "K02 Studio never downgrades invalid or ambiguous durations to count-only retention" {
+    let path = "/local/backup/history"
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        for action in ["preview", "edit", "download"] {
+            for bad in ["null", "0", "-60", "59", "31536001", "60.5", "9223372036854775808", "false", "7d"] {
+                let form = history_fields(action, "")
+                form.push(("retainSeconds", bad.clone()))
+                let rejected = import_post(path, form)
+                assert rejected.status == 422 && rejected.header("Content-Disposition") == .None
+                assert edit_response(rejected).contains("role=\"alert\"")
+            }
+            let form = history_fields(action, "")
+            form.push(("retainSeconds", "120"))
+            form.push(("retainSeconds", ""))
+            assert import_post(path, form).status == 422
+            let incomplete = history_fields(action, "")
+            incomplete[5] = ("retainSeconds", "120")
+            assert import_post(path, incomplete).status == 422
+        }
+    }
+}
+
+test "K02 K03 Studio history policy rejects unsafe fields, invalid schedules, requests from other origins and activation" {
+    let path = "/local/backup/history"
+    let host = "127.0.0.1:4121"
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase } {
+        provide { ListenerTest(LocalEditor { host: host.clone(), token: "" }) } {
+            assert http.call(.Get, path, "Host: $host").status == 303
+            assert import_post(path, history_fields("download", "media")).status == 403
+        }
+        provide { ListenerTest(LocalEditor { host: host.clone(), token: "fixture" }) } {
+            assert http.call(.Get, path, "Host: example.test").status == 403
+            assert http.call(.Get, "$path?path=private", "Host: $host").status == 422
+            let form = "Host: $host\r\nContent-Type: application/x-www-form-urlencoded"
+            assert http.call(.Post, path, "$form\r\nOrigin: https://other.test", "token=fixture").status == 403
+            assert http.call(.Post, path, "$form\r\nOrigin: http://$host", "token=wrong").status == 403
+            for action in ["preview", "download"] {
+                for bad in [("destination", "/private/copy"), ("keyRef", "../winter"), ("originals", "/private/store"),
+                            ("intervalSeconds", "59"), ("intervalSeconds", "86401"), ("retainCopies", "0"), ("retainCopies", "65")] {
+                    let fields = history_fields(action, "media")
+                    for i in 0..fields.len() {
+                        if fields[i].0 == bad.0 { fields[i] = bad.clone() }
+                    }
+                    let response = import_post(path, fields)
+                    assert response.status == 422 && response.header("Content-Disposition") == .None
+                    let error = edit_response(response)
+                    assert error.contains("role=\"alert\"") && !error.contains("/private/") && !error.contains("../winter")
+                }
+                for extra in ["originals", "key", "dailyUTC"] {
+                    let fields = history_fields(action, "")
+                    fields.push((extra.clone(), "do-not-echo"))
+                    let rejected = import_post(path, fields)
+                    assert rejected.status == 422 && !edit_response(rejected).contains("do-not-echo")
+                }
+            }
+            assert import_post(path, history_fields("apply", "")).status == 422
+        }
+    }
+}

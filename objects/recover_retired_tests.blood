@@ -1,0 +1,227 @@
+namespace hc_objects
+
+priv fn recovery_points(base: str) -> RecoverySource
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { sql.Error, std.sys.IoError } {
+    let tip = retired_window(base)?.previous.receipt
+    let _ = hemocortex.restore_history("$base/history", tip, tip.utc_ns - 1, "$base/from")?
+    let _ = hemocortex.restore_history("$base/history", tip, tip.utc_ns, "$base/to")?
+    let object = ObjectRef { project: 7, id: 1, version: 1 }
+    provide { hemocortex.Open("$base/to/database.hcx") } {
+        assert copy_originals("$base/live/media", "$base/to/media")? == 0
+    }
+    provide { hemocortex.Open("$base/from/database.hcx"), Local("$base/from/media", 7, 23, 8) } {
+        assert copy_originals("$base/live/media", "$base/from/media")? == 1
+        std.sys.Fs.remove_tree("$base/live")?
+        provide { Local("$base/from/media", 7, 24, 8) } {
+            assert (try recovery_source(object)) is .Err(.NotFound)
+        }
+        let source = recovery_source(object)?
+        let original = source.metadata()
+        assert original.object == object && original.size == 4 && original.digest == hash(b"only")
+        move source
+    }
+}
+
+priv fn proposed_id(source: RecoverySource) -> i64 needs { sql.Db, Host, std.sys.Fs } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> i64 { recovery_id(tx, source)? })?
+}
+
+priv fn reserve_copy(source: RecoverySource, id: i64) needs { sql.Db, Host, std.sys.Fs } fails { sql.Error } {
+    let _ = sql.tx_with(.Immediate, |mut tx: sql.Tx| -> i64 {
+        reserve_recovery(tx, source, id)?
+        id
+    })?
+}
+
+priv fn publish_copy(source: RecoverySource, id: i64) -> Original
+    needs { sql.Db, Host, std.sys.Fs } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> Original { publish_recovery(tx, source, id)? })?
+}
+
+test "K04 a pending retirement stays charged while a new object survives short writes and a rolled back seal" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let source = recovery_points(base)?
+        let db = "$base/to/database.hcx"
+        let root = "$base/to/media"
+        let part = "$root/p7-u2.part"
+        let blob = "$root/p7-u2.blob"
+        let fresh_ref = ObjectRef { project: 7, id: 2, version: 1 }
+        provide { Local(root, 7, 23, 8) } {
+            provide { hemocortex.Open(db) } {
+                provide { Local(root, 7, 23, 7) } {
+                    assert (try proposed_id(source)) is .Err(.Constraint)
+                }
+                assert proposed_id(source)? == 2 && latest_upload(7)? == 1
+                assert (try reserve_copy(source, 3)) is .Err(.Transaction)
+                assert (try publish_copy(source, 2)) is .Err(.NotFound)
+                reserve_copy(source, 2)?
+                assert std.sys.Fs.list(root)?.is_empty()
+                assert stage(7, 23, 2)? == recovery_stage(source, 2)
+                assert (try start(1, hash(b"x"), BINARY, 5)) is .Err(.Constraint)
+                assert (try resume(2)) is .Err(.NotFound)
+                assert (try append(2, 0, b"only")) is .Err(.NotFound)
+                assert (try finish(2)) is .Err(.NotFound)
+                assert expired_uploads(0, 64)?.items.is_empty()
+            }
+            provide { hemocortex.Open(db) } {
+                provide { ShortBlock } { assert (try publish_copy(source, 2)) is .Err(.Connection) }
+                assert (try cancel(2)) is .Err(.NotFound)
+                assert (try cancel_incomplete()) is .Err(.Constraint)
+                assert std.sys.Fs.read(part)? == b"o" && !std.sys.Fs.exists(blob)?
+                assert (try read_range(fresh_ref, 0, 1)) is .Err(.NotFound)
+                provide { CommitCut(false) } { assert (try publish_copy(source, 2)) is .Err(.Connection) }
+                assert (try cancel(2)) is .Err(.NotFound)
+                assert (try cancel_incomplete()) is .Err(.Constraint)
+                assert std.sys.Fs.read(blob)? == b"only" && !std.sys.Fs.exists(part)?
+                assert (try read_range(fresh_ref, 0, 1)) is .Err(.NotFound)
+                assert stage(7, 23, 2)? == recovery_stage(source, 2)
+            }
+            provide { hemocortex.Open(db) } {
+                let copy = publish_copy(source, 2)?
+                assert copy.object == fresh_ref && copy.digest == source.metadata().digest
+                assert read_range(fresh_ref, 0, 4)? == b"only" && verify_originals(root)? == 1
+                assert resume(2)? == 4 && finish(2)? == copy && cancel_incomplete()? == 0
+                assert (try read_range(source.metadata().object, 0, 4)) is .Err(.NotFound)
+                assert (try publish_copy(source, 2)) is .Err(.Transaction)
+                assert stage(7, 23, 1)?.phase == 1 && stage(7, 23, 2)?.received == 4
+                assert std.sys.Fs.read("$base/from/media/p7-u1.blob")? == b"only"
+            }
+        }
+    }
+}
+
+test "K04 a released retirement requires separate roots, exact receipts and owner checks through publication" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let source = recovery_points(base)?
+        let root = "$base/to/media"
+        let old = "$root/p7-u1.blob"
+        provide { hemocortex.Open("$base/to/database.hcx"), Local(root, 7, 23, 4), Later(100) } {
+            provide { Local(root, 7, 24, 4) } { assert (try proposed_id(source)) is .Err(.NotFound) }
+            provide { Local(root, 8, 23, 4) } { assert (try proposed_id(source)) is .Err(.NotFound) }
+            provide { Local("$base/from/media", 7, 23, 8) } {
+                assert (try proposed_id(source)) is .Err(.Usage)
+            }
+            std.sys.Fs.create_dir_mode("$base/from/media/nested", 448)?
+            provide { Local("$base/from/./media/nested", 7, 23, 8) } {
+                assert (try proposed_id(source)) is .Err(.Usage)
+            }
+            assert release_retired(1)?
+            let cancelled = start(1, hash(b"z"), BINARY, 10)?
+            cancel(cancelled)?
+            assert proposed_id(source)? == 3 && latest_upload(7)? == 2
+            std.sys.Fs.write(old, b"only")?
+            assert (try reserve_copy(source, 3)) is .Err(.Constraint)
+            std.sys.Fs.remove(old)?
+            let was = stage(7, 23, 1)?.expires
+            assert sql"UPDATE hc_object_uploads SET expires=1 WHERE upload_id=1".exec()? == 1
+            assert (try proposed_id(source)) is .Err(.Decode)
+            assert sql"UPDATE hc_object_uploads SET expires=$was WHERE upload_id=1".exec()? == 1
+            reserve_copy(source, 3)?
+            provide { Local(root, 7, 23, 3) } {
+                assert (try publish_copy(source, 3)) is .Err(.Constraint)
+            }
+            assert std.sys.Fs.list(root)?.is_empty()
+            provide { OneRetirementGrant("$base/allowed") } {
+                assert (try publish_copy(source, 3)) is .Err(.NotFound)
+            }
+            assert stage(7, 23, 3)?.phase == 0 && verify_originals(root)? == 0
+            let copy = publish_copy(source, 3)?
+            assert copy.object.id == 3 && read_range(copy.object, 0, 4)? == b"only"
+            assert stage(7, 23, 1)?.phase == 2 && latest_upload(7)? == 3
+        }
+    }
+}
+
+test "K04 reject unexpected parts, altered reservations and substituted source files without publishing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let source = recovery_points(base)?
+        let root = "$base/to/media"
+        let part = "$root/p7-u2.part"
+        let original = "$base/from/media/p7-u1.blob"
+        provide { hemocortex.Open("$base/to/database.hcx"), Local(root, 7, 23, 8) } {
+            std.sys.Fs.symlink("$root/missing", part)?
+            assert (try proposed_id(source)) is .Err(.Usage)
+            std.sys.Fs.remove(part)?
+            reserve_copy(source, 2)?
+            std.sys.Fs.symlink(original, part)?
+            assert (try publish_copy(source, 2)) is .Err(.Usage)
+            std.sys.Fs.remove(part)?
+            std.sys.Fs.write(part, b"off")?
+            assert (try publish_copy(source, 2)) is .Err(.Decode)
+            assert std.sys.Fs.read(part)? == b"off"
+            std.sys.Fs.remove(part)?
+            assert sql"UPDATE hc_object_uploads SET received=1 WHERE upload_id=2".exec()? == 1
+            assert (try publish_copy(source, 2)) is .Err(.Transaction)
+            assert sql"UPDATE hc_object_uploads SET received=0 WHERE upload_id=2".exec()? == 1
+            std.sys.Fs.rename(original, "$base/saved")?
+            std.sys.Fs.write(original, b"only")?
+            assert (try publish_copy(source, 2)) is .Err(.Transaction)
+            assert std.sys.Fs.list(root)?.is_empty() && verify_originals(root)? == 0
+            assert std.sys.Fs.read("$base/saved")? == b"only"
+        }
+    }
+}
+
+test "K04 recovering a retired middle revision streams across blocks and preserves the remaining version chain" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let from = "$base/from"
+        let to = "$base/to"
+        let db = "$base/example"
+        std.sys.Fs.create_dir_mode(from, 448)?
+        let middle = ObjectRef { project: 1, id: 1, version: 2 }
+        provide { hemocortex.Open(db), Local(from, 1, 4, 200_000) } {
+            sql.exec_script(SCHEMA)?
+            sql.exec_script(RETIREMENT_SCHEMA)?
+            let first = finish(upload_bytes(b"first")?)?.object
+            let payload = Vec.filled<u8>(CHUNK_BYTES + 2, 19)
+            let upload = start(65_538, hash(payload), BINARY, 60, .Some(first))?
+            assert append(upload, 0, payload[0..CHUNK_BYTES])? == 65_536
+            assert append(upload, 65_536, [19u8, 19])? == 65_538
+            assert finish(upload)?.object == middle
+        }
+        let snapshot = hemocortex.backup(db, "$base/snapshot")?
+        assert hemocortex.restore("$base/snapshot", "$base/before")? == snapshot
+        provide { hemocortex.Open(db), Local(from, 1, 4, 200_000) } {
+            let _ = finish(upload_bytes(b"third", .Some(middle))?)?
+            assert retire(middle, 0)? == 2
+            assert copy_originals(from, to)? == 2
+        }
+        let terminal = hemocortex.backup(db, "$base/terminal")?
+        assert hemocortex.restore("$base/terminal", "$base/after")? == terminal
+        let source = provide { hemocortex.Open("$base/before/database.hcx"), Local(from, 1, 4, 200_000) } {
+            recovery_source(middle)?
+        }
+        provide { hemocortex.Open("$base/after/database.hcx"), Local(to, 1, 4, 200_000) } {
+            assert proposed_id(source)? == 4
+            reserve_copy(source, 4)?
+            // A well-formed two-block map must still exactly match the earlier snapshot.
+            let changed = std.enc.base64_str(Vec.filled<u8>(64, 0), .Standard)
+            let expected = retired_row(1, 4, 2)?.blocks
+            assert sql"UPDATE hc_object_retirements SET blocks=$changed WHERE upload_id=2".exec()? == 1
+            assert (try publish_copy(source, 4)) is .Err(.Decode)
+            assert sql"UPDATE hc_object_retirements SET blocks=$expected WHERE upload_id=2".exec()? == 1
+            // A previous attempt stopped one byte into the second block.
+            std.sys.Fs.write("$to/p1-u4.part", Vec.filled<u8>(CHUNK_BYTES + 1, 19))?
+            let copy = publish_copy(source, 4)?
+            assert copy.object.id == 4 && copy.object.version == 1 && copy.digest == source.metadata().digest
+            assert read_range(copy.object, 65_535, 3)? == [19u8, 19, 19]
+            assert (try read_range(middle, 0, 1)) is .Err(.NotFound)
+            assert read_range(ObjectRef { project: 1, id: 1, version: 3 }, 0, 5)? == b"third"
+            let next = finish(upload_bytes(b"new", .Some(copy.object))?)?.object
+            assert next.id == 4 && next.version == 2 && read_range(next, 0, 3)? == b"new"
+            assert verify_originals(to)? == 4
+        }
+    }
+}

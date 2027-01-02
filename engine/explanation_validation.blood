@@ -1,0 +1,72 @@
+namespace hemocortex
+
+priv fn explanation_access(label: str) -> Option<ReadAccess> {
+    for kind in [ReadAccess.Scan, .PrimaryPoint, .UniquePoint, .Prefix, .Range, .MultiSeek] {
+        if access_label(kind) == label { return .Some(kind) }
+    }
+    .None
+}
+
+priv fn valid_estimate(e: ReadEstimate, limits: ReadLimits) -> bool {
+    if e.shape.len() != 64 || !std.enc.is_lower_hex(e.shape) ||
+        e.source_rows > std.sys.MAX_FILE_LEN || e.equality_columns > 512 { return false }
+    let access = explanation_access(e.access) ?? return false
+    if access == .Scan {
+        return e.equality_columns == 0 && e.candidate_upper_bound == e.source_rows
+    }
+    // choose_seek budgets an eight-byte ordinal for every table row.
+    // A range needs a column beyond the equality prefix.
+    if e.source_rows > limits.workspace_bytes / 8 { return false }
+    if access == .Range {
+        return e.equality_columns < 512 && e.candidate_upper_bound == e.source_rows
+    }
+    if e.equality_columns == 0 { return false }
+    let point = access == .PrimaryPoint || access == .UniquePoint
+    e.candidate_upper_bound == (if point { std.num.min(1u64, e.source_rows) } else { e.source_rows })
+}
+
+priv fn valid_measurement(t: ReadTrace, limits: ReadLimits) -> bool {
+    if t.request != 1 || t.shape.len() != 64 || !std.enc.is_lower_hex(t.shape) ||
+        t.access.len() > DIAGNOSTIC_SOURCES || t.visited > 4_000_000 || t.returned > limits.rows ||
+        t.peak_stage_bytes > limits.workspace_bytes || t.peak_stage_bytes < t.returned * 64 ||
+        t.returned > std.num.max(1u64, t.visited) { return false }
+    // A constant SELECT has no sources. An aggregate can produce one row
+    // even if no candidates were visited.
+    if t.access.is_empty() { return t.visited == 0 && t.probes == 0 && t.index_steps == 0 }
+    // One probe on the first table, then at most one per incoming row.
+    if t.probes == 0 || t.probes > 1 + (t.access.len() - 1) * limits.rows { return false }
+    let intervals = 0u64
+    for label in t.access {
+        let access = explanation_access(label) ?? return false
+        if access == .Scan { continue }
+        if t.access.len() == 1 {
+            if t.visited > 0 && t.index_steps == 0 { return false }
+            if (access == .PrimaryPoint || access == .UniquePoint) && t.visited > 1 { return false }
+        }
+        intervals = std.num.max(intervals, if access == .MultiSeek { 16u64 } else { 1u64 })
+    }
+    // Up to two binary searches per interval. 2^19 candidate ordinals
+    // fit in the operator budget, so either search takes at most 20 steps.
+    t.index_steps <= t.probes * intervals * 2 * 20
+}
+
+/// Decode one redacted operator report. This checks the shape and the
+/// execution limits, without opening a database or proving its provenance.
+pub fn parse_explanation(raw: str) -> Option<BackupExplanation> {
+    if raw.len() > 4096 { return .None }
+    let report = std.json.decode<BackupExplanation>(raw) ?? return .None
+    // Each published transaction has at least a prefix, a byte and a trailer.
+    if report.sequence > (std.sys.MAX_FILE_LEN - 16) / (PREFIX + 1 + TRAILER) { return .None }
+    let limits = operator_read_limits()
+    if report.estimate is .Some(e) {
+        if report.measured.is_some() || !valid_estimate(e, limits) { return .None }
+    } else {
+        let .Some(t) = report.measured else { return .None }
+        if !valid_measurement(t, limits) { return .None }
+    }
+    // Only one variant may be present, even if the other is explicit null.
+    let value = std.json.decode<std.json.Value>(raw) ?? return .None
+    let .Object { keys, .. } = value else { return .None }
+    if keys.len() != 2 { return .None }
+    .Some(move report)
+}

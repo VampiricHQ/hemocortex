@@ -1,0 +1,316 @@
+namespace hemocortex
+
+// Prepared pages and grouped totals checked against PostgreSQL 18.6.
+priv const CHAIN_FEED: str = "WITH visible_posts(story) AS (
+        SELECT s.id,s.author,s.score FROM stories s WHERE s.visible=$$1),
+    ranked AS (
+        SELECT story,author,score,ROW_NUMBER() OVER (
+            PARTITION BY author ORDER BY score DESC NULLS LAST,story) AS pos FROM visible_posts),
+    picks AS (SELECT story,author,score FROM ranked WHERE pos<=$$2),
+    feed AS (
+        SELECT story,author,score,DENSE_RANK() OVER (ORDER BY score DESC NULLS LAST) AS tier FROM picks)
+    SELECT f.story,f.author,f.score,f.tier FROM feed f ORDER BY f.tier,f.story LIMIT $$3 OFFSET $$4"
+priv const CHAIN_GROUPS: str = "WITH by_author(\"Who\",n,total) AS (
+        SELECT author,COUNT(*),SUM(score) FROM stories WHERE visible=$$1
+        GROUP BY author HAVING COUNT(*) >= $$2 ORDER BY author NULLS LAST LIMIT 3),
+    leaders AS (SELECT \"Who\" AS creator,total FROM by_author WHERE n>=$$2 ORDER BY total DESC LIMIT 2)
+    SELECT creator,total FROM leaders WHERE total>$$3 ORDER BY creator DESC"
+
+priv fn chain_provider(seed: bool) needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    if seed { sql.exec_script("$CTE_STORIES; $CTE_ROWS")? }
+    let args: Vec<sql.Val> = [.Bool(true),.Int(1),.Int(10),.Int(0)]
+    let columns: Vec<str> = ["story","author","score","tier"]
+    let old = sql.Db.run(.Auto,.Query,CHAIN_FEED,args,0)?
+    assert old == (.Rows { rows: .{ columns: columns.clone(), items: [
+        .{ vals: [.Int(4),.Int(20),.Int(9),.Int(1)] },
+        .{ vals: [.Int(1),.Int(10),.Int(7),.Int(2)] },
+        .{ vals: [.Int(7),.Null,.Int(3),.Int(3)] }] } })
+    let page = sql.Db.run(.Auto,.Query,CHAIN_FEED,[.Bool(true),.Int(2),.Int(4),.Int(1)],0)?
+    assert page == (.Rows { rows: .{ columns: columns.clone(), items: [
+        .{ vals: [.Int(1),.Int(10),.Int(7),.Int(2)] },
+        .{ vals: [.Int(2),.Int(10),.Int(7),.Int(2)] },
+        .{ vals: [.Int(7),.Null,.Int(3),.Int(3)] },
+        .{ vals: [.Int(5),.Int(20),.Null,.Int(4)] }] } })
+    for i in 0u64..2 {
+        let empty = args.clone()
+        empty[i] = .Null
+        assert sql.Db.run(.Auto,.Query,CHAIN_FEED,empty,0)? == (.Rows { rows: .{ columns: columns.clone(), items: [] } })
+    }
+    let grouped = sql.Db.run(.Auto,.Query,CHAIN_GROUPS,[.Bool(true),.Int(2),.Int(0)],0)?
+    assert grouped == (.Rows { rows: .{ columns: ["creator","total"], items: [
+        .{ vals: [.Int(20),.Int(9)] },.{ vals: [.Int(10),.Int(18)] }] } })
+    let reader = sql.Db.begin(.ReadOnly)?
+    let writer = sql.Db.begin(.Immediate)?
+    let publish = "UPDATE stories SET visible=TRUE WHERE id=8"
+    let _ = sql.Db.run(.In(writer),.Exec,publish,[],0)?
+    let own = sql.Db.run(.In(writer),.Query,CHAIN_FEED,args,0)?
+    assert own == (.Rows { rows: .{ columns, items: [
+        .{ vals: [.Int(8),.Int(10),.Int(100),.Int(1)] },
+        .{ vals: [.Int(4),.Int(20),.Int(9),.Int(2)] },
+        .{ vals: [.Int(7),.Null,.Int(3),.Int(3)] }] } })
+    let bad = "WITH x AS (SELECT id FROM stories), y AS (SELECT score FROM x) SELECT * FROM y"
+    assert (try sql.Db.run(.In(writer),.Query,bad,[],0)) is .Err(.NotFound)
+    assert sql.Db.run(.In(writer),.Query,CHAIN_FEED,args,0)? == own
+    assert sql.Db.run(.In(reader),.Query,CHAIN_FEED,args,0)? == old
+    sql.Db.rollback(writer)?
+    assert sql.Db.run(.Auto,.Query,CHAIN_FEED,args,0)? == old
+    let _ = sql.Db.run(.Auto,.Exec,publish,[],0)?
+    assert sql.Db.run(.In(reader),.Query,CHAIN_FEED,args,0)? == old
+    assert sql.Db.run(.Auto,.Query,CHAIN_FEED,args,0)? == own
+    sql.Db.rollback(reader)?
+    let _ = sql.Db.run(.Auto,.Exec,"UPDATE stories SET visible=FALSE WHERE id=8",[],0)?
+    for table in ["visible_posts","ranked","picks","feed"] {
+        assert (try sql.Db.run(.Auto,.Query,"SELECT * FROM $table",[],0)) is .Err(.NotFound)
+    }
+}
+
+test "P03 CTE chains rank per author and globally across rollback, commit, reopen and both restores" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("chain.hcx")?
+        let pages = dir.join("pages")?
+        for seed in [true,false] {
+            provide { Open(file) } { chain_provider(seed)? }
+            provide { Paged(pages,225,seed) } { chain_provider(seed)? }
+        }
+        let journal_copy = dir.join("journal-copy")?
+        let image_copy = dir.join("image-copy")?
+        let journal = backup(file,"$file-archive")?
+        let text = CHAIN_FEED.replace("$$1","TRUE").replace("$$2","1").replace("$$3","10").replace("$$4","0")
+        let analysis = explain_backup("$file-archive",text,true)?
+        round_trip_explanation(analysis)?
+        let trace = analysis.measured ?? fail sql.Error.Internal
+        assert trace.visited == 28 && trace.returned == 3 && trace.probes == 5 && trace.access.len() == 5
+        assert !std.json.encode(analysis).contains("picks")
+        assert restore("$file-archive",journal_copy)? == journal
+        let sequence = backup_paged(pages,225,"$pages-archive")?
+        assert restore_paged("$pages-archive",225,image_copy)? == sequence
+        provide { Open("$journal_copy/database.hcx") } { chain_provider(false)? }
+        provide { Paged(image_copy,225,false) } { chain_provider(false)? }
+    }
+}
+
+test "P03 CTE chains bind schema and parameters up front and inspect the whole plan in order" {
+    let tx = PageCatalog.from_entries([],1,325)?
+    let _ = tx.run(.Exec,CTE_STORIES,[])?
+    let args: Vec<sql.Val> = [.Bool(true),.Int(1),.Int(10),.Int(0)]
+    let q = tx.bind(CHAIN_FEED,args)?
+    assert q.columns == ["story","author","score","tier"] && q.types == [.Integer,.Integer,.Integer,.Integer]
+    assert tx.inspect(q)?.rows.items.is_empty()
+    let _ = tx.run(.Exec,CTE_ROWS,[])?
+    let typed = tx.bind("WITH a AS (SELECT NULL AS x), b AS (SELECT x FROM a) SELECT x FROM b",[])?
+    assert typed.types == [.Text] && tx.inspect(typed)?.rows.items == [.{ vals: [.Null] }]
+    let quoted = "WITH x AS (SELECT id FROM stories WHERE id>?), \"X\"(n) AS
+        (SELECT id FROM x ORDER BY id DESC LIMIT ?) SELECT n FROM \"X\" WHERE n>? ORDER BY n"
+    let expected = tx.inspect(q)?.rows
+    for path in [ReadPath.Automatic,.Reference] {
+        let result = tx.inspect(q,path)?
+        assert result.rows == expected && result.rows.items.len() == 3
+        let names: Vec<str> = ["stories","visible_posts","ranked","picks","feed"]
+        let scans: Vec<u64> = [8,7,7,3,3]
+        assert result.plan.sources.len() == 5 && result.plan.rows_visited == 28
+        for i in 0u64..5 {
+            assert result.plan.sources[i].table == names[i] && result.plan.sources[i].visited == scans[i]
+        }
+        let page = tx.read(quoted,[.Int(0),.Int(2),.Int(0)],path)?
+        assert page.columns == ["n"] && page.items == [.{ vals: [.Int(7)] },.{ vals: [.Int(8)] }]
+    }
+    assert tx.table_count() == 1 && tx.table("stories")?.rows == 8
+    let _ = tx.run(.Exec,"CREATE TABLE friends(viewer INTEGER, author INTEGER)",[])?
+    assert (try tx.query(q)) is .Err(.Transaction)
+    let _ = tx.run(.Exec,"INSERT INTO friends VALUES (42,10),(42,10),(99,20),(42,NULL)",[])?
+    let friends = "WITH picked AS (SELECT s.id FROM stories s WHERE EXISTS
+        (SELECT 1 FROM friends f WHERE f.author=s.author AND f.viewer=?)),
+        recent AS (SELECT id FROM picked ORDER BY id DESC LIMIT 2)
+        SELECT id FROM recent ORDER BY id"
+    assert tx.read(friends,[.Int(42)])?.items == [.{ vals: [.Int(3)] },.{ vals: [.Int(8)] }]
+}
+
+test "P03 CTEs reject unused definitions, recursion, writes and invalid later scopes before evaluation" {
+    let tx = PageCatalog.from_entries([],1,326)?
+    let _ = tx.run(.Exec,CTE_STORIES,[])?
+    let first = "WITH x AS (SELECT id FROM stories)"
+    let pair = "$first, y AS (SELECT id FROM x)"
+    let four = "$pair, z AS (SELECT * FROM y), w AS (SELECT * FROM z)"
+    assert tx.read("$four SELECT * FROM w",[])?.items.is_empty()
+    let duplicate = "$first, y AS (SELECT * FROM x JOIN stories s ON s.id=x.id)"
+    assert tx.bind("$duplicate SELECT * FROM y",[])?.columns == ["id","id","author","score","visible"]
+    assert (try tx.bind("$duplicate SELECT id FROM y",[])) is .Err(.Usage)
+    assert (try tx.read("WITH x AS (SELECT 1/0 AS n), y AS (SELECT n FROM x) SELECT missing FROM y",[])) is .Err(.NotFound)
+    assert (try tx.read("$first, y AS (SELECT id FROM x WHERE id=?) SELECT * FROM y LIMIT 0",
+        [.Text("wrong")])) is .Err(.Constraint)
+    assert (try tx.read("$pair SELECT id FROM y WHERE id=? LIMIT 0",[.Text("bad")])) is .Err(.Constraint)
+    for bad in [
+        "$four, fifth AS (SELECT * FROM w) SELECT * FROM fifth",
+        "$first, X AS (SELECT * FROM x) SELECT * FROM x",
+        "$first, y AS (SELECT 1) SELECT * FROM y", "$pair SELECT * FROM x",
+        "$first, y AS (SELECT * FROM stories) SELECT * FROM y", "$pair, z AS (SELECT * FROM x) SELECT * FROM z",
+        "$first, y AS (SELECT * FROM x WHERE EXISTS (SELECT 1 FROM x)) SELECT * FROM y",
+        "$first, y AS (SELECT * FROM y) SELECT * FROM y", "$first, y AS (SELECT * FROM z), z AS (SELECT * FROM y) SELECT * FROM z",
+        "WITH x AS (SELECT * FROM unknown), unknown AS (SELECT * FROM x) SELECT * FROM unknown",
+        "$first, y AS (WITH z AS (SELECT id FROM x) SELECT id FROM z) SELECT * FROM y",
+        "$first, y AS MATERIALIZED (SELECT * FROM x) SELECT * FROM y",
+        "$first, y AS (SELECT * FROM x UNION ALL SELECT * FROM x) SELECT * FROM y",
+        "$first, y(a,b) AS (SELECT * FROM x) SELECT * FROM y", "$first, y(a,a) AS (SELECT id,id FROM x) SELECT * FROM y",
+        "$first, y AS (SELECT id,id FROM x) SELECT y.id FROM y",
+        "$first, y AS (DELETE FROM stories RETURNING id) SELECT * FROM y", "$pair DELETE FROM stories",
+        "$pair SELECT * FROM y; DELETE FROM stories", "$pair SELECT * FROM y UNION ALL SELECT 1"
+    ] { assert (try tx.bind(bad,[])) is .Err(_) }
+    let mixed = "$first, y AS (SELECT id FROM x WHERE id=?) SELECT * FROM y WHERE id=$$1"
+    assert (try tx.bind(mixed,[.Int(1)])) is .Err(.Usage)
+    let good = "$pair SELECT id FROM y"
+    for kind in [sql.BatchKind.Exec,.Returning] { assert (try tx.run(kind,good,[])) is .Err(.Usage) }
+    assert (try hc_script(good)) is .Err(_) && pg_preflight("$CTE_STORIES; $good").blocked > 0
+}
+
+test "P03 all CTE outputs share a row and byte budget independent of the final result" {
+    let db = empty_catalog()
+    let _ = evaluate(mut db,.Exec,"CREATE TABLE numbers(id INTEGER)",[])?
+    let _ = evaluate(mut db,.Exec,"INSERT INTO numbers VALUES (1),(2)",[])?
+    let q = "WITH x AS (SELECT id FROM numbers), y AS (SELECT id FROM x) SELECT id FROM y WHERE id=1 LIMIT 1"
+    // Two materializations of two 128-byte rows plus a 66-byte label.
+    let exact = ReadLimits { rows: 4, row_bytes: 128, workspace_bytes: 644, result_bytes: 194 }
+    for path in [ReadPath.Automatic,.Reference] {
+        let result = db.inspect(q,[],path,exact)?
+        assert result.rows.items == [.{ vals: [.Int(1)] }] && result.plan.rows_visited == 6
+        assert result.plan.materialized_bytes == 644 && result.plan.projection_bytes == 256
+        for smaller in [ReadLimits { rows: 3 },ReadLimits { row_bytes: 127 },
+            ReadLimits { workspace_bytes: 643 },ReadLimits { result_bytes: 193 }] {
+            assert (try db.inspect(q,[],path,smaller)) is .Err(.Usage)
+        }
+        let .With(raw) = hc_parse(.Query,q,[],true)? else { fail sql.Error.Internal }
+        assert (try execute_cte(db,bind_cte(db,move raw)?,path,exact,5)) is .Err(.Usage)
+        let empty = q.replace("FROM numbers","FROM numbers WHERE FALSE")
+        assert db.inspect(empty,[],path,ReadLimits { workspace_bytes: 132 })?.plan.materialized_bytes == 132
+        assert (try db.inspect(empty,[],path,ReadLimits { workspace_bytes: 131 })) is .Err(.Usage)
+    }
+    for i in 2u64..8192 { db.tables[0].rows.push(.{ vals: [.Int(i.to_i64())] }) }
+    assert db.inspect(q,[])?.rows.items.len() == 1
+    db.tables[0].rows.push(.{ vals: [.Int(0)] })
+    assert (try db.inspect(q,[])) is .Err(.Usage)
+}
+
+test "P03 an indexed first join and later CTE scans share the reference probe ceiling" {
+    let db = empty_catalog()
+    let _ = evaluate(mut db,.Exec,"CREATE TABLE numbers(id INTEGER)",[])?
+    let _ = evaluate(mut db,.Exec,"CREATE TABLE people(id INTEGER)",[])?
+    for i in 0u64..1999 {
+        db.tables[0].rows.push(.{ vals: [.Int(i.to_i64())] })
+        db.tables[1].rows.push(.{ vals: [.Int(i.to_i64())] })
+    }
+    let _ = evaluate(mut db,.Exec,"CREATE UNIQUE INDEX people_id ON people(id)",[])?
+    let first = "WITH x AS (SELECT n.id FROM numbers n JOIN people p ON p.id=n.id LIMIT 1)"
+    let chain = "$first, y AS (SELECT * FROM x) SELECT id FROM y"
+    assert db.inspect(chain,[])?.rows.items == [.{ vals: [.Int(0)] }]
+    // The definition now costs exactly 2,000 + (2,000 * 1,999)
+    // reference probes. Its indexed plan visits only 3,999 candidates.
+    db.tables[0].rows.push(.{ vals: [.Int(2000)] })
+    let one = db.inspect("$first SELECT id FROM x",[])?
+    assert one.plan.sources[1].access == .UniquePoint && one.plan.rows_visited == 4000
+    assert (try db.inspect(chain,[])) is .Err(.Usage)
+}
+
+test "P03 chained grouping and DISTINCT work cannot restart their counters at temporary scans" {
+    let db = empty_catalog()
+    let _ = evaluate(mut db,.Exec,"CREATE TABLE numbers(id INTEGER)",[])?
+    // Either stage alone needs fewer than 8 million comparisons. Combined
+    // they require 2 * 2900 * 2899 / 2, even with a one-row result.
+    for i in 0u64..2900 { db.tables[0].rows.push(.{ vals: [.Int(i.to_i64())] }) }
+    let groups = "WITH x AS (SELECT id FROM numbers GROUP BY id), y AS (SELECT id FROM x GROUP BY id)
+        SELECT id FROM y LIMIT 1"
+    let distinct = "WITH x AS (SELECT DISTINCT id FROM numbers), y AS (SELECT id FROM x)
+        SELECT COUNT(DISTINCT id) FROM y"
+    assert (try db.inspect(groups,[])) is .Err(.Usage)
+    assert (try db.inspect(distinct,[])) is .Err(.Usage)
+    let small = distinct.replace("FROM numbers","FROM numbers WHERE id<2")
+    assert db.inspect(small,[])?.rows.items == [.{ vals: [.Int(2)] }]
+}
+
+test "X01 ranking in a later CTE preserves base estimates, ordered scans and diagnostic limits" {
+    provide { std.sys.Clock.Fixed } {
+        let db = empty_catalog()
+        let _ = evaluate(mut db,.Exec,CTE_STORIES,[])?
+        let _ = evaluate(mut db,.Exec,CTE_ROWS,[])?
+        let scope = DiagnosticScope { project: 4, role: 5 }
+        let meter = ReadMeter.open(scope)?
+        let args: Vec<sql.Val> = [.Bool(true),.Int(1),.Int(10),.Int(0)]
+        let limits = ReadLimits { rows: 20 }
+        let estimate = db.explain(scope,CHAIN_FEED,args,limits)?
+        let (page,trace) = meter.measure(scope,db,CHAIN_FEED,args,limits)?
+        assert estimate.source_rows == 8 && trace.shape == estimate.shape && trace.visited == 28
+        assert trace.access == ["scan","scan","scan","scan","scan"] && trace.returned == 3
+        let reference = db.inspect(CHAIN_FEED,args,.Reference,limits)?
+        assert reference.rows == page && reference.plan.materialized_bytes == trace.peak_stage_bytes
+        assert (try meter.measure(scope,db,CHAIN_FEED,args,ReadLimits { rows: 19 })) is .Err(.Usage)
+        let first = "WITH x AS (SELECT id FROM stories)"
+        let rank = "ROW_NUMBER() OVER (ORDER BY id) AS pos"
+        let bad = "$first, y AS (SELECT id,1/0 AS n,$rank FROM x) SELECT id FROM y"
+        assert db.explain(scope,bad,[],limits)?.source_rows == 8
+        assert (try meter.measure(scope,db,bad,[],limits)) is .Err(_)
+        // The three definitions each materialize eight rows. The outer scan
+        // contributes visits but spends a separate response budget.
+        let grouped = "$first, y AS (SELECT id FROM x GROUP BY id)"
+        let ranked = "$grouped, z AS (SELECT $rank FROM y) SELECT * FROM z"
+        let budget = ReadLimits { rows: 24 }
+        let plan = db.explain(scope,ranked,[],limits)?
+        assert plan.source_rows == 8 && !plan.grouped
+        let (positions,measured) = meter.measure(scope,db,ranked,[],budget)?
+        assert positions == db.inspect(ranked,[],.Reference,budget)?.rows
+        assert measured.shape == plan.shape && measured.visited == 32 && measured.returned == 8
+        assert measured.access == ["scan","scan","scan","scan"]
+        assert (try meter.measure(scope,db,ranked,[],ReadLimits { rows: 23 })) is .Err(.Usage)
+        // Ranking is allowed inside a definition, but not in the outer read.
+        let outer_rank = "$grouped SELECT $rank FROM y"
+        assert db.inspect(outer_rank,[])?.rows.items.len() == 8
+        for text in [
+            "$first, y AS (SELECT id FROM x) SELECT * FROM y",
+            "$first, y AS (SELECT id,$rank FROM x ORDER BY id) SELECT * FROM y",
+            "$first, y AS (SELECT DISTINCT id,$rank FROM x) SELECT * FROM y",
+            outer_rank
+        ] {
+            assert (try db.explain(scope,text,[],limits)) is .Err(.Usage)
+            assert (try meter.measure(scope,db,text,[],limits)) is .Err(.Usage)
+        }
+    }
+}
+
+test "P03 CTE chains and ranking diagnostics honor fresh grants and every projection boundary" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let store = Store.open(dir.join("app")?)?
+        defer Store.close(move store)
+        app_seed(store)?
+        let session = store.app_session(app_user(8,2),grants_for_test())?
+        defer AppSession.close(move session)
+        let scope = DiagnosticScope { project: 8, role: 3 }
+        let meter = ReadMeter.open(scope)?
+        let limits = ReadLimits {}
+        let text = "WITH visible AS (SELECT id,title FROM notes),
+            notes AS (SELECT title,ROW_NUMBER() OVER (ORDER BY id) AS pos FROM visible)
+            SELECT title FROM notes WHERE pos=1"
+        let shared = cte_visible_catalog(store,session)?
+        let page = store.query_as(session,text,[])?
+        assert page.items == [.{ vals: [.Text("Moon")] }] && shared.explain(scope,text,[],limits)?.source_rows == 2
+        let (same,trace) = meter.measure(scope,shared,text,[],limits)?
+        assert same == page && trace.visited == 6
+        for hidden in [
+            text.replace("id,title FROM notes","secret,title FROM notes WHERE FALSE"),
+            text.replace("ORDER BY id","ORDER BY revision"), text.replace("ORDER BY id","ORDER BY owner"),
+            text.replace("SELECT title FROM notes","SELECT id FROM notes")
+        ] {
+            assert (try store.query_as(session,hidden,[])) is .Err(.NotFound)
+            assert (try shared.explain(scope,hidden,[],limits)) is .Err(.NotFound)
+            assert (try meter.measure(scope,shared,hidden,[],limits)) is .Err(.NotFound)
+        }
+        store.exec_script("DELETE FROM hc_read_shares WHERE project=8 AND owner=1 AND reader=2")?
+        let own = cte_visible_catalog(store,session)?
+        let (after,smaller) = meter.measure(scope,own,text,[],limits)?
+        assert after == store.query_as(session,text,[])? && after.items == [.{ vals: [.Text("Sun")] }]
+        assert own.explain(scope,text,[],limits)?.source_rows == 1 && smaller.visited == 3
+        store.exec_script("UPDATE hc_role_members SET epoch=2 WHERE project=8 AND principal=2")?
+        assert (try store.query_as(session,text,[])) is .Err(.NotFound)
+        assert (try cte_visible_catalog(store,session)) is .Err(.NotFound)
+    }
+}

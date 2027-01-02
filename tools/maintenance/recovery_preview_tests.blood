@@ -1,0 +1,68 @@
+namespace hc_maintain
+
+test "K04 preview binds an external original rehearsal to its private plan without disclosure" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let source = access_documents(base)?
+        let args = ["plan","$base/backup","$base/pending","$base/authority","$base/media"]
+        let plan = recovery_summary(args)?
+        let file = "$base/plan.json"
+        let raw = std.json.encode(plan)
+        replica_fixture_file(file,"$raw\n")?
+        let count = std.sys.Fs.list(base)?.len()
+        let summary = recovery_command(["preview",file.clone()])?
+        let preview = hc_schema.parse_access_preview(summary) ?? fail sql.Error.Decode
+        assert summary == recovery_preview(file)? && count == std.sys.Fs.list(base)?.len()
+        assert preview.sequence == source.sequence && preview.prepared_sequence == plan.prepared_sequence
+        assert preview.originals == .Some(1) && preview.cancelled_uploads == 1 && preview.checks == plan.checks
+        let authority = plan.access ?? fail sql.Error.Decode
+        assert preview.access is .Some(a) && a.current_members == 3 && a.epoch == 17 && a.shares == 1
+        for private in [base.clone(),plan.approval,plan.binding,authority.current_digest,authority.authority_digest,
+            source.journal_sha256.clone(),source.checkpoint_sha256.clone(),"authority","reader","approval","principal"] {
+            assert !summary.contains(private)
+        }
+        assert (try recovery_command(["apply","$base/backup","$base/pending","$base/authority",
+            preview.review_id.clone(),"$base/media"])) is .Err(.Constraint)
+        let other = recovery_summary(["plan","$base/backup","$base/other","$base/authority","$base/media"])?
+        replica_fixture_file("$base/other.json",std.json.encode(other))?
+        let changed = hc_schema.parse_access_preview(recovery_preview("$base/other.json")?) ?? fail sql.Error.Decode
+        assert changed.review_id != preview.review_id && changed.access == preview.access
+        assert !std.sys.Fs.exists("$base/pending")? && !std.sys.Fs.exists("$base/other")?
+        assert hemocortex.verify_backup("$base/backup")? == source
+    }
+}
+
+test "K04 preview refuses changed or unapproved reports, wrong shapes and nonprivate input" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        recovery_fixture("$base/live")?
+        let _ = hemocortex.backup("$base/live","$base/backup")?
+        replica_fixture_file("$base/access",DECISIONS)?
+        let plan = recovery_summary(["plan","$base/backup","$base/pending","$base/access"])?
+        let raw = std.json.encode(plan)
+        replica_fixture_file("$base/plan",raw)?
+        assert hc_schema.parse_access_preview(recovery_preview("$base/plan")?) is .Some(p) && p.originals.is_none()
+        replica_fixture_file("$base/shared",raw,420)?
+        if (std.sys.Fs.lstat("$base/shared")?.mode & 63) != 0 {
+            assert (try recovery_preview("$base/shared")) is .Err(.Usage)
+        }
+        replica_fixture_file("$base/long",std.text.repeat(" ",8193))?
+        assert (try recovery_preview("$base/long")) is .Err(.Usage)
+        assert (try recovery_command(["preview","$base/plan","$base/pending"])) is .Err(.Usage)
+        let altered = raw.replace(plan.binding,std.text.repeat("1",64))
+        replica_fixture_file("$base/altered",altered)?
+        assert (try recovery_preview("$base/altered")) is .Err(.Constraint)
+        let n = 0u64
+        for bad in [raw.replace("review","prepared"),raw.replace(plan.approval,""),
+            raw.replace("journal_bytes", "unknown"),recovery_preview("$base/plan")?,DECISIONS] {
+            n += 1
+            replica_fixture_file("$base/sample-$n",bad)?
+            assert (try recovery_preview("$base/sample-$n")) is .Err(.Usage)
+        }
+        assert !std.sys.Fs.exists("$base/pending")?
+    }
+}

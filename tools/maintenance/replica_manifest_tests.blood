@@ -1,0 +1,131 @@
+namespace hc_maintain
+
+priv fn transfer_to_other(base: str) -> ReplicaResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let raw = protection_command(["replicate","$base/state","alternate","$base/safe"],110)?
+    std.json.decode<ReplicaResult>(raw) ?? fail sql.Error.Decode
+}
+
+test "K02 a recovery generation is canonical, portable and read-only after loss of the schedule" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        let state = "$base/state"
+        mirror_fixture(base)?
+        std.sys.write_text("$base/policy",FREQUENT)?
+        provide { PolicyEnv(base), MirrorEnv(base) } {
+            apply_live(base,review_live(base,100)?,100)?
+            let result = live_tick(base,100)?
+            let unchanged = std.sys.Fs.read(protection_file(state))?
+            for target in ["offsite","state","archive","../bad"] {
+                assert (try protection_command(["replicate",state.clone(),target.clone(),"$base/safe"],110)) is .Err(.Usage)
+            }
+            for output in ["$base/other","$base/state","$base/vault","$base/archive",base.clone()] {
+                assert (try protection_command(["replicate",state.clone(),"alternate",output.clone()],110)) is .Err(.Usage)
+            }
+            assert std.sys.Fs.list("$base/safe")?.is_empty() && std.sys.Fs.list("$base/other")?.is_empty()
+            let anchor = history_anchor_path(state,result.id)
+            std.sys.Fs.rename(anchor,"$base/withheld")?
+            assert (try transfer_to_other(base)) is .Err(_)
+            std.sys.Fs.rename("$base/withheld",anchor)?
+            // A damaged key cannot create an apparently usable manifest.
+            std.sys.Fs.rename("$base/key","$base/right")?
+            std.sys.Fs.write("$base/key",std.bytes.of_str(std.text.repeat("x",32)))?
+            assert (try transfer_to_other(base)) is .Err(_)
+            assert std.sys.Fs.list("$base/safe")?.is_empty()
+            std.sys.Fs.rename("$base/right","$base/key")?
+            let copy = transfer_to_other(base)?
+            assert copy.reused == 1 && copy.uploaded == 0 && copy.uploaded_bytes == 0
+            assert copy.status == "verified" && copy.timeline.id == result.id && !copy.timeline.originals
+            assert std.sys.Fs.read(protection_file(state))? == unchanged
+            let root = "$base/safe/${copy.generation}"
+            let file = replica_manifest(root)
+            let raw = std.sys.Fs.read_text(file)?
+            assert std.enc.hex_32(std.crypto.sha256(raw)) == copy.generation
+            for value in [base.clone(),"offsite","status_file","archive_id","key_id","hc-protection","next_run"] {
+                assert !raw.contains(value)
+            }
+            assert std.sys.Fs.list(root)?.len() == 1
+            std.sys.write_text(file,raw.replace("alternate","offsite"))?
+            assert (try transfer_to_other(base)) is .Err(.Decode)
+            assert std.sys.Fs.read_text(file)? != raw
+            assert (try sealed_history_command(["inspect",root.clone(),result.id.clone()])) is .Err(.Decode)
+            std.sys.write_text(file,raw)?
+            std.sys.Fs.rename(root,"$base/wrong-name")?
+            assert (try timed_sample("$base/wrong-name",111_000_000_000)) is .Err(.Decode)
+            std.sys.Fs.rename("$base/wrong-name",root)?
+            std.sys.Fs.remove_tree(state)?
+            std.sys.Fs.remove_tree("$base/vault")?
+            std.sys.Fs.remove_tree("$base/archive")?
+            std.sys.Fs.remove("$base/status.json")?
+            for action in ["cancel","tick","status"] {
+                assert (try protection_command([action.clone(),root.clone()],112)) is .Err(.Usage)
+            }
+            let point = std.json.decode<ProtectionTimeline>(protection_command(["timeline",root.clone(),"200"],112)?)?
+            assert point.plan.sequence == 1 && point.id == result.id
+            let _ = sealed_history_command(["recover",root.clone(),point.id.clone(),"200","$base/restored"])?
+            provide { hemocortex.Open("$base/restored/database.hcx") } {
+                assert sql"SELECT title FROM stories WHERE id=3".scalar<str>()? == "Morning"
+            }
+            assert std.sys.Fs.read_text(file)? == raw && std.sys.Fs.list(root)?.len() == 1
+        }
+    }
+}
+
+test "K02 a pending sealed batch reaches its replica while the original recorder is unavailable" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        let root = "$base/state"
+        mirror_fixture(base)?
+        provide { PolicyEnv(base), MirrorEnv(base) } {
+            apply_live(base,review_live(base,100)?,100)?
+            std.sys.Fs.rename("$base/safe","$base/wait")?
+            assert (try live_tick(base,100)) is .Err(_)
+            let held = read_protection(root)?
+            assert held.replica_pending == .Some(true) && held.last_replica.is_empty()
+            std.sys.Fs.rename("$base/wait","$base/safe")?
+            std.sys.Fs.rename("$base/archive","$base/down")?
+            assert (try live_tick(base,101)) is .Err(_)
+            let saved = read_protection(root)?
+            assert saved.replica_pending.is_none() && saved.next_run == 100 && saved.verified == 0
+            assert saved.copies[0].id == held.copies[0].id && !saved.last_replica.is_empty()
+            let at = "$base/safe/${saved.last_replica}"
+            assert timed_sample(at,101_000_000_000)?.id == saved.copies[0].id
+            std.sys.Fs.rename("$base/down","$base/archive")?
+            assert live_tick(base,105)?.id == saved.copies[0].id
+            assert std.sys.Fs.list("$base/mirror")?.len() == 1 && read_protection(root)?.next_run == 160
+        }
+    }
+}
+
+test "K02 manifest publication tolerates an orphaned private stage and never replaces unrelated entries" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        mirror_fixture(base)?
+        std.sys.write_text("$base/policy",FREQUENT)?
+        provide { PolicyEnv(base) } {
+            apply_live(base,review_live(base,100)?,100)?
+            let _ = live_tick(base,100)?
+            let root = "$base/state"
+            let state = read_protection(root)?
+            let paths = replica_paths(root,state,"alternate","$base/safe")?
+            let raw = generation_text(recovery_set(root,state,paths,"alternate")?)
+            let dir = "$base/safe/${std.enc.hex_32(std.crypto.sha256(raw))}"
+            std.sys.Fs.create_dir_mode(dir,448)?
+            let other = "$dir/unrelated"
+            std.sys.write_text(other,"keep")?
+            assert (try transfer_to_other(base)) is .Err(.Usage)
+            assert !std.sys.Fs.exists(replica_manifest(dir))? && std.sys.Fs.read_text(other)? == "keep"
+            let prior = "$dir/.hc-replica-${std.text.repeat("a",32)}.pending"
+            std.sys.Fs.rename(other,prior)?
+            let copy = transfer_to_other(base)?
+            assert copy.reused == 1 && read_replica(dir)?.copies.len() == 1
+            assert std.sys.Fs.read_text(prior)? == "keep"
+        }
+    }
+}

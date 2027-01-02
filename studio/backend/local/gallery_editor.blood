@@ -1,0 +1,300 @@
+namespace studio
+
+/// Bind a route to one application field and a private per-session secret.
+/// No caller-supplied form value chooses the user, project or source row.
+pub struct GalleryEditor {
+    pub host: str
+    pub secure: bool = true
+    pub secret: str
+    pub target: hc_assets.Target
+}
+
+pub struct GalleryChoices {
+    pub images: Vec<hc_schema.AssetRef> = []
+    // Requires permission to download whole original PNGs, outside crops too.
+    pub originals: bool = false
+    // Disjoint fields from the host's current parent list, independent of
+    // image usage. Both lists together may contain at most 32 entries.
+    pub usage_fields: Vec<hc_assets.Target> = []
+    pub rich_usage_fields: Vec<hc_assets.Target> = []
+    // A positive project-wide inline byte limit grants creation of one
+    // new PNG per edit. Return the new pin on the post-write grant check.
+    pub upload_quota_bytes: u64 = 0
+}
+
+pub service GalleryHost {
+    /// Check edit permission in sql.InTx(tx), including on GET. List at most
+    /// 32 exact versions, including current uses. Deny with NotFound.
+    fn gallery(tx: u64, who: hc_assets.Subject, target: hc_assets.Target) -> GalleryChoices fails { sql.Error }
+}
+
+// The ordinary mount has no authority over documents. A nonempty rich
+// candidate list on that route is a configuration error, not an empty hit.
+priv service GalleryDocuments {
+    fn enabled() -> bool
+    fn uses(tx: sql.Tx, asset: hc_schema.AssetRef, candidates: [hc_assets.Target], pins: Vec<hc_schema.AssetRef>)
+        -> Vec<hc_assets.Usage> fails { sql.Error }
+}
+
+priv layer OrdinaryGallery: GalleryDocuments {
+    fn enabled() -> bool { false }
+    fn uses(_tx: sql.Tx, _asset: hc_schema.AssetRef, _candidates: [hc_assets.Target], _pins: Vec<hc_schema.AssetRef>)
+        -> Vec<hc_assets.Usage> fails { sql.Error } { fail .Usage }
+}
+
+priv layer DocumentGallery: GalleryDocuments needs { sql.Db, hc_assets.Host, hc_assets.RichHost } {
+    fn enabled() -> bool { true }
+    fn uses(tx: sql.Tx, asset: hc_schema.AssetRef, candidates: [hc_assets.Target], pins: Vec<hc_schema.AssetRef>)
+        -> Vec<hc_assets.Usage> fails { sql.Error } {
+        hc_assets.used_by_rich_in(tx, asset, candidates, .Some(pins.clone()))?
+    }
+}
+
+priv struct Gallery {
+    who: hc_assets.Subject
+    revision: i64
+    field: hc_schema.AssetField
+    originals: bool
+    usage_fields: Vec<hc_assets.Target>
+    rich_usage_fields: Vec<hc_assets.Target>
+    upload_quota_bytes: u64
+    versions: Vec<hc_assets.Version> = []
+    saved: Vec<hc_schema.AssetPlacement> = []
+    baseline: str = ""
+    filter: str = ""
+}
+
+priv fn gallery_has_usage(scope: Gallery) -> bool {
+    !scope.usage_fields.is_empty() || !scope.rich_usage_fields.is_empty()
+}
+
+// Check every selected version, including unedited siblings and placements
+// scheduled for removal. A missing permission cannot turn into a blank list.
+priv fn gallery_allowed(scope: Gallery, items: [hc_schema.AssetPlacement]) fails { sql.Error } {
+    for item in items {
+        let found = for image in scope.versions {
+            if image.metadata.asset == item.asset { break true }
+        } else { false }
+        if !found { fail .NotFound }
+    }
+}
+
+priv fn open_gallery(tx: sql.Tx, config: GalleryEditor) -> Gallery
+    needs { sql.Db, hc_assets.Host, GalleryHost, GalleryDocuments } fails { sql.Error } {
+    let target = config.target
+    let opening = hc_assets.open_field_in(tx, target)?
+    let who = opening.subject
+    if opening.field.kind != .Image { fail .NotFound }
+    let menu = GalleryHost.gallery(tx.id(), who, target)?
+    if menu.images.len() > hc_schema.MAX_PLACEMENTS ||
+        menu.usage_fields.len() + menu.rich_usage_fields.len() > hc_assets.MAX_USAGE_FIELDS {
+        fail .Constraint
+    }
+    if !menu.rich_usage_fields.is_empty() && !GalleryDocuments.enabled() { fail .Usage }
+    for field in menu.rich_usage_fields { if menu.usage_fields.contains(field) { fail .Usage } }
+    let scope = Gallery { who, revision: opening.value.revision, field: opening.field.clone(),
+        originals: menu.originals, usage_fields: menu.usage_fields.clone(), rich_usage_fields: menu.rich_usage_fields.clone(),
+        upload_quota_bytes: menu.upload_quota_bytes }
+    provide { sql.InTx(tx.id()) } {
+        for asset in menu.images {
+            if asset.project != who.project { fail sql.Error.NotFound }
+            for other in scope.versions { if other.metadata.asset == asset { fail sql.Error.Usage } }
+            let image = for used in opening.value.items {
+                if used.placement.asset == asset { break used.original.clone() }
+            } else { hc_assets.describe(asset)? }
+            let probe = hc_schema.AssetPlacement { key: "choice", asset, alt: "Image" }
+            if image.metadata.media_type != "image/png" ||
+                !hc_schema.matches_asset(scope.field, who.project, probe, image.metadata) { fail sql.Error.NotFound }
+            scope.versions.push(move image)
+        }
+    }
+    for item in opening.value.items { scope.saved.push(item.placement.clone()) }
+    gallery_allowed(scope, scope.saved)?
+    // A restore can revisit a revision number on another history. Bind the
+    // form to the actual persisted order, rules and exact version metadata.
+    // Returning the same choices in another order must not invalidate it.
+    let pins = Vec.new<str>()
+    for version in scope.versions { pins.push(std.json.encode(version)) }
+    pins.sort()
+    if scope.upload_quota_bytes > 0 { pins.push("upload/${scope.upload_quota_bytes}") }
+    pins.push(hc_schema.encode_asset_field(scope.field) ?? fail sql.Error.Decode)
+    pins.push(hc_schema.encode_placements(who.project, scope.field, scope.saved) ?? fail sql.Error.Decode)
+    scope.baseline = gallery_proof(config, who, "${scope.revision}", "opening/${std.json.encode(pins)}")
+    move scope
+}
+
+priv fn gallery_proof(config: GalleryEditor, who: hc_assets.Subject, revision: str, value: str) -> str {
+    let target = config.target
+    let source = "hc-studio-gallery-1/${who.project}/${who.owner}/${target.table}/${target.row}/${target.field}"
+    std.enc.hex_32(std.crypto.hmac_sha256(config.secret, "$source/$revision/$value"))
+}
+
+priv fn gallery_preview_id(config: GalleryEditor, scope: Gallery, image: hc_assets.Version) -> str {
+    gallery_proof(config, scope.who, "${scope.revision}", "png/${image_option(image.metadata.asset)}/${image.digest}")
+}
+
+// The opaque URL is only a selector. Reopen the current source and choices
+// on every request. Never substitute a newer version for the displayed pin.
+priv fn gallery_png(tx: sql.Tx, config: GalleryEditor, scope: Gallery, query: [u8]) -> http.Response
+    needs { sql.Db, hc_assets.Host } fails { sql.Error } {
+    if !scope.originals || query.len() != 72 { fail .NotFound }
+    let raw = std.bytes.to_str(query) ?? fail sql.Error.NotFound
+    for image in scope.versions {
+        if raw != "preview=${gallery_preview_id(config, scope, image)}" { continue }
+        let bytes = hc_assets.download_in(tx, image.metadata.asset)?
+        return http.Response.bytes(200, move bytes).with_header("Content-Type", "image/png")
+    }
+    fail .NotFound
+}
+
+// Keep enough room in the 64 KiB form for the signed snapshot, percent
+// encoding of every text control, and the bounded placement controls.
+priv const GALLERY_DRAFT_BYTES: u64 = 8192
+
+priv fn gallery_draft(scope: Gallery, items: [hc_schema.AssetPlacement]) -> Option<str> {
+    let raw = hc_schema.encode_placements(scope.who.project, scope.field, items) ?? return .None
+    if raw.len() > GALLERY_DRAFT_BYTES { return .None }
+    .Some(std.enc.base64_str(raw, .UrlNoPad))
+}
+
+priv fn gallery_request(req: http.Request, config: GalleryEditor, tx: sql.Tx, form: GalleryForm) -> http.Response
+    needs { sql.Db, hc_assets.Host, GalleryHost, GalleryDocuments } fails { sql.Error } {
+    let scope = open_gallery(tx, config)?
+    if !req.query().is_empty() { return gallery_png(tx, config, scope, req.query())? }
+    let saved = gallery_draft(scope, scope.saved) ?? fail sql.Error.Constraint
+    if req.head.method == .Get { return gallery_page(config, scope, scope.saved, saved) }
+    let pairs = form.pairs
+    let revision = draft_param(pairs, "revision") ?? fail sql.Error.Usage
+    let draft = draft_param(pairs, "draft") ?? fail sql.Error.Usage
+    let baseline = draft_param(pairs, "baseline") ?? fail sql.Error.Usage
+    let token = gallery_proof(config, scope.who, revision, "form/$baseline/$draft")
+    if form.proof is .Some(proof) {
+        // gallery_response verified Host and Origin before parsing the file.
+        if proof != token { return http.Response.status(403) }
+    } else if !editor_allowed(req, LocalEditor { host: config.host.clone(), secure: config.secure, token }) {
+        return http.Response.status(403)
+    }
+    if revision != "${scope.revision}" { fail .Transaction }
+    let bytes = std.enc.base64_decode_vec(draft, .UrlNoPad) ?? fail sql.Error.Usage
+    let raw = std.bytes.to_str(bytes) ?? fail sql.Error.Usage
+    let current = hc_schema.parse_placements(raw, scope.who.project, scope.field) ?? fail sql.Error.Usage
+    gallery_allowed(scope, current)?
+    if form.file is .Some && !gallery_can_upload(scope, current) { fail .NotFound }
+    if baseline != scope.baseline { fail .Transaction }
+    // Read controls by the signed placement keys, independent of DOM order.
+    // The optional order is submitted only after a pointer move.
+    let order = draft_param(pairs,"placement_order")
+    let keys = gallery_keys(scope, current)
+    if order.is_some() { keys.push("placement_order") }
+    let fields = vamp_web.checked_fields(pairs, keys) ?? fail sql.Error.Usage
+    if order.is_some() { fields.truncate(fields.len()-1) }
+    if fields[2] == "upload" && form.file is .None { fail .Usage }
+    // A normal submit includes the selected filename but no bytes. Never
+    // let another submitter silently discard that file and commit edits.
+    if gallery_can_upload(scope, current) && !fields[fields.len()-1].is_empty() {
+        return gallery_page(config, scope, current, draft, "pending_file")
+    }
+    if fields[2] != "clear_search" {
+        scope.filter = gallery_filter(fields[4]) ?? return gallery_page(config, scope, current, draft, "bad_filter")
+    }
+    // Only an exact version in this request's menu can be inspected. No
+    // candidate field names or previous results travel in the signed draft.
+    let inspect: Option<hc_schema.AssetRef> = .None
+    if fields[2].starts_with("uses:") {
+        if !gallery_has_usage(scope) { fail .NotFound }
+        for image in scope.versions {
+            let asset = image.metadata.asset
+            if fields[2] == "uses:${image_option(asset)}" { inspect = .Some(asset); break }
+        }
+        if inspect is .None { fail .NotFound }
+        fields[2] = "preview"
+    }
+    let changed = gallery_changes(scope, current, fields, order) ??
+        return gallery_page(config, scope, current, draft, "invalid")
+    let next = if form.file is .Some(file) {
+        // Validate existing pins before admitting the newly allocated ID.
+        // From create_in through the final grant check every error must
+        // escape the transaction, including a rejected placement or draft.
+        let fresh = hc_assets.create_in(tx, scope.who, scope.upload_quota_bytes, file)?
+        let at = fields.len() - 5
+        fields[at] = image_option(fresh.metadata.asset)
+        scope.versions.push(move fresh)
+        let key = gallery_fresh(scope, changed)
+        let added = gallery_item(scope, key, fields[at..at+4]) ?? fail sql.Error.Usage
+        changed.push(move added)
+        gallery_draft(scope, changed) ?? fail sql.Error.Usage
+    } else { gallery_draft(scope, changed) ?? return gallery_page(config, scope, current, draft, "invalid") }
+    gallery_allowed(scope, changed)?
+    if inspect is .Some(asset) {
+        let hits = if scope.usage_fields.is_empty() { Vec.new<hc_assets.Usage>() }
+            else { hc_assets.used_by_in(tx, asset, scope.usage_fields)? }
+        let inline = if scope.rich_usage_fields.is_empty() { Vec.new<hc_assets.Usage>() } else {
+            let pins = Vec.new<hc_schema.AssetRef>()
+            for version in scope.versions { pins.push(version.metadata.asset) }
+            GalleryDocuments.uses(tx, asset, scope.rich_usage_fields, pins)?
+        }
+        return gallery_page(config, scope, changed, next, "draft", .Some(gallery_usage(asset, hits, inline)))
+    }
+    if fields[2] != "save" && fields[2] != "upload" { return gallery_page(config, scope, changed, next, "draft") }
+    let revision_after = hc_assets.edit_in(tx, config.target, scope.revision, changed)?
+    let updated = open_gallery(tx, config)?
+    if updated.who != scope.who || updated.revision != revision_after || updated.saved != changed { fail .Transaction }
+    if fields[2] != "upload" { updated.filter = scope.filter.clone() }
+    gallery_page(config, updated, changed, next, "saved")
+}
+
+priv fn gallery_response(req: http.Request, config: GalleryEditor) -> http.Response
+    needs { sql.Db, hc_assets.Host, GalleryHost, GalleryDocuments } fails { sql.Error } {
+    let editor = LocalEditor { host: config.host.clone(), secure: config.secure, token: "" }
+    if config.host.is_empty() || config.secret.len() < 32 || !editor_origin(req, editor) {
+        return http.Response.status(403)
+    }
+    if req.head.method == .Get {
+        if !req.body_bytes().is_empty() { fail .Usage }
+    } else if req.head.method != .Post || !req.query().is_empty() { fail .Usage }
+    let media = req.header("Content-Type") ?? ""
+    let multipart = media.split(";")[0].trim().eq_ignore_ascii_case("multipart/form-data")
+    let limit = if multipart { GALLERY_UPLOAD_BODY } else { vamp_web.MAX_FORM_BYTES }
+    if req.body_bytes().len() > limit { return http.Response.status(413) }
+    let form = if req.head.method == .Get { GalleryForm {} }
+        else if multipart { gallery_multipart(media, req.body_bytes())? }
+        else { GalleryForm { pairs: editor_pairs(req)? } }
+    let write = form.file is .Some || draft_param(form.pairs, "intent") == .Some("save")
+    let mode: sql.TxMode = if write { .Immediate } else { .ReadOnly }
+    sql.tx_with(mode, |mut tx: sql.Tx| -> http.Response { gallery_request(req, config, tx, form)? })?
+}
+
+/// App-mounted GET and POST handler for one image or an ordered gallery.
+/// The standalone Studio owner listener has no route to this handler.
+pub fn gallery_editor(req: http.Request, config: GalleryEditor) -> http.Response
+    needs { sql.Db, hc_assets.Host, GalleryHost } {
+    provide { OrdinaryGallery } { gallery_mounted(req, config) }
+}
+
+/// Enable Used by for explicitly supplied rich fields. Bind RichHost to
+/// the same authenticated session and database as Host and GalleryHost.
+pub fn gallery_editor_with_rich(req: http.Request, config: GalleryEditor) -> http.Response
+    needs { sql.Db, hc_assets.Host, hc_assets.RichHost, GalleryHost } {
+    provide { DocumentGallery } { gallery_mounted(req, config) }
+}
+
+priv fn gallery_mounted(req: http.Request, config: GalleryEditor) -> http.Response
+    needs { sql.Db, hc_assets.Host, GalleryHost, GalleryDocuments } {
+    let result = match try gallery_response(req, config) {
+        .Ok(response) => response.clone(),
+        .Err(.NotFound) => http.Response.text(404, "This field or an image is unavailable."),
+        .Err(.Transaction) | .Err(.UniqueViolation) =>
+            http.Response.text(409, "The row or available images changed. Reload the gallery before saving."),
+        .Err(.Usage) => http.Response.text(422, "Check the image form and any selected PNG. No changes were saved."),
+        .Err(.Constraint) => http.Response.text(422, "This edit exceeds an editor limit or upload quota. No changes were saved."),
+        .Err(.Busy) | .Err(.Timeout) | .Err(.Connection) => http.Response.status(503),
+        .Err(_) => http.Response.status(500),
+    }
+    if result.header("Content-Security-Policy").is_none() {
+        result = result.with_header("Content-Security-Policy",gallery_policy(false))
+    }
+    result.with_header("Cache-Control", "private, no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Cross-Origin-Resource-Policy", "same-origin")
+        .with_header("Referrer-Policy", "same-origin")
+}

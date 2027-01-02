@@ -1,0 +1,225 @@
+namespace hc_objects
+
+test "C02 cleanup previews a bounded page by upload ID and releases only the selected reservation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("objects")?
+        let path = dir.join("journal")?
+        std.sys.Fs.create_dir_mode(root, 448)?
+        provide { hemocortex.Open(path), Local(root, 1, 4, 21) } {
+            sql.exec_script(SCHEMA)?
+            for grace in [-1i64, 31_536_001, std.i64.MAX] {
+                assert (try expired_uploads(grace, 1)) is .Err(.Usage)
+            }
+            for limit in [0u64, 65, std.u64.MAX] {
+                assert (try expired_uploads(0, limit)) is .Err(.Usage)
+            }
+            provide { Later(100) } {
+                // The oldest ID expires after the next two. The fourth stays live.
+                assert start(6, hash(b"record"), BINARY, 20)? == 1
+                assert append(1, 0, b"re")? == 2
+                assert start(3, hash(b"sun"), BINARY, 5)? == 2
+                assert append(2, 0, b"sun")? == 3
+                assert start(4, hash(b"lamp"), BINARY, 9)? == 3
+                assert start(8, hash(b"daylight"), BINARY, 45)? == 4
+                assert append(4, 0, b"day")? == 3
+            }
+            provide { Later(104) } {
+                let early = expired_uploads(0, 1)?
+                assert early.items.is_empty() && !early.more
+                assert early.reserved_bytes == 0 && early.staged_bytes == 0
+            }
+            provide { Later(105) } {
+                let exact = expired_uploads(0, 1)?
+                assert exact.items.len() == 1 && exact.items[0].upload == 2 && !exact.more
+            }
+            provide { Later(122) } {
+                let before = expired_uploads(3, 2)?
+                assert before.items.len() == 2 && !before.more
+                assert before.items[0].upload == 2 && before.items[1].upload == 3
+                assert before.reserved_bytes == 7 && before.staged_bytes == 3
+            }
+            provide { Later(123) } {
+                let page = expired_uploads(3, 2)?
+                assert page.items.len() == 2 && page.more
+                let first = page.items[0]
+                assert first.upload == 1 && first.expires == 120 && first.grace_seconds == 3
+                assert first.reserved_bytes == 6 && first.received == 2 && first.staged_bytes == 2
+                assert !first.sealed && !first.missing && page.items[1].upload == 2
+                assert page.reserved_bytes == 9 && page.staged_bytes == 5
+                assert (try start(1, hash(b"x"), BINARY, 60)) is .Err(.Constraint)
+                assert std.sys.Fs.read("$root/p1-u1.part")? == b"re"
+                assert expire_upload(first)?
+                assert !expire_upload(first)?
+                assert !std.sys.Fs.exists("$root/p1-u1.part")?
+                assert std.sys.Fs.read("$root/p1-u2.part")? == b"sun" && resume(4)? == 3
+                assert start(6, hash(b"record"), BINARY, 60)? == 5
+                assert (try start(1, hash(b"x"), BINARY, 60)) is .Err(.Constraint)
+                let next = expired_uploads(3, 2)?
+                assert next.items.len() == 2 && !next.more && next.items[0].upload == 2
+                let empty = next.items[1]
+                assert empty.upload == 3 && empty.received == 0 && empty.staged_bytes == 0
+                assert !empty.missing && !empty.sealed && expire_upload(empty)?
+            }
+            provide { Later(31_536_104) } { assert expired_uploads(31_536_000, 64)?.items.is_empty() }
+            provide { Later(31_536_105) } {
+                let year = expired_uploads(31_536_000, 64)?
+                assert year.items.len() == 1 && year.items[0].upload == 2 && !year.more
+                assert year.items[0].grace_seconds == 31_536_000
+            }
+        }
+    }
+}
+
+test "C02 the 65th expired reservation stays outside the 64-item preview and its totals" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("objects")?
+        let path = dir.join("journal")?
+        std.sys.Fs.create_dir_mode(root, 448)?
+        provide { hemocortex.Open(path), Local(root, 1, 4, 65) } {
+            sql.exec_script(SCHEMA)?
+            for i in 1i64..66 { assert start(1, hash(b"x"), BINARY, 1)? == i }
+            provide { Later(1) } {
+                let page = expired_uploads(0, 64)?
+                assert page.items.len() == 64 && page.more && page.reserved_bytes == 64 && page.staged_bytes == 0
+                for i in 0u64..64 { assert page.items[i].upload == i.to_i64() + 1 }
+                assert expire_upload(page.items[0])?
+                let tail = expired_uploads(0, 64)?
+                assert tail.items.len() == 64 && !tail.more && tail.items[0].upload == 2 && tail.items[63].upload == 65
+            }
+        }
+    }
+}
+
+test "C02 preview and cleanup isolate other owners and an identical upload ID in another project" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("objects")?
+        let path = dir.join("journal")?
+        std.sys.Fs.create_dir_mode(root, 448)?
+        provide { hemocortex.Open(path) } {
+            sql.exec_script(SCHEMA)?
+            for project in [1i64, 2] {
+                provide { Local(root, project, 4, 8) } {
+                    assert start(4, hash(b"lamp"), BINARY, 10)? == 1
+                    assert append(1, 0, b"la")? == 2
+                }
+            }
+            provide { Local(root, 1, 5, 8) } {
+                assert start(4, hash(b"book"), BINARY, 10)? == 2
+                assert append(2, 0, b"boo")? == 3
+            }
+            provide { Later(10), Local(root, 1, 4, 8) } {
+                let own = expired_uploads(0, 1)?
+                assert own.items.len() == 1 && !own.more && own.items[0].upload == 1
+                assert own.reserved_bytes == 4 && own.staged_bytes == 2
+                provide { Local(root, 1, 5, 8) } {
+                    let other = expired_uploads(0, 64)?
+                    assert other.items.len() == 1 && other.items[0].upload == 2 && other.staged_bytes == 3
+                    assert (try expire_upload(own.items[0])) is .Err(.NotFound)
+                    assert (try start(1, hash(b"x"), BINARY, 5)) is .Err(.Constraint)
+                }
+                provide { Local(root, 2, 4, 8) } {
+                    assert (try expire_upload(own.items[0])) is .Err(.NotFound)
+                    assert expired_uploads(0, 64)?.items.len() == 1
+                }
+                assert expire_upload(own.items[0])?
+                assert expired_uploads(0, 64)?.items.is_empty()
+                assert std.sys.Fs.read("$root/p2-u1.part")? == b"la"
+                assert std.sys.Fs.read("$root/p1-u2.part")? == b"boo"
+                provide { Local(root, 1, 5, 8) } {
+                    assert start(4, hash(b"song"), BINARY, 5)? == 3
+                    assert (try start(1, hash(b"x"), BINARY, 5)) is .Err(.Constraint)
+                }
+            }
+        }
+    }
+}
+
+test "C02 reclaim an expired failed seal after reopen without removing either published version" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("objects")?
+        let path = dir.join("journal")?
+        std.sys.Fs.create_dir_mode(root, 448)?
+        provide { Local(root, 1, 4, 11) } {
+            let (first, second) = provide { hemocortex.Open(path), Later(100) } {
+                sql.exec_script(SCHEMA)?
+                let one = finish(upload_bytes(b"one")?)?.object
+                let two = finish(upload_bytes(b"two", .Some(one))?)?.object
+                assert one.id == two.id && one.version == 1 && two.version == 2
+                assert upload_bytes(b"trial", .Some(two))? == 3
+                provide { CommitCut(false) } { assert (try finish(3)) is .Err(.Connection) }
+                assert std.sys.Fs.read("$root/p1-u3.blob")? == b"trial"
+                assert !std.sys.Fs.exists("$root/p1-u3.part")?
+                assert verify_originals(root)? == 2 && expired_uploads(0, 64)?.items.is_empty()
+                (one, two)
+            }
+            provide { hemocortex.Open(path), Later(160) } {
+                assert (try finish(3)) is .Err(.Timeout)
+                let page = expired_uploads(0, 64)?
+                assert page.items.len() == 1 && !page.more && page.items[0].upload == 3
+                assert page.reserved_bytes == 5 && page.staged_bytes == 5
+                let item = page.items[0]
+                assert item.sealed && !item.missing && item.received == 5
+                assert (try start(1, hash(b"x"), BINARY, 60)) is .Err(.Constraint)
+                assert expire_upload(item)?
+                assert !expire_upload(item)?
+                assert !std.sys.Fs.exists("$root/p1-u3.blob")?
+                assert expired_uploads(0, 64)?.items.is_empty()
+                assert finish(1)?.object == first && finish(2)?.object == second
+                assert read_range(first, 0, 3)? == b"one" && read_range(second, 0, 3)? == b"two"
+                assert verify_originals(root)? == 2 && std.sys.Fs.list(root)?.len() == 2
+                assert (try start(6, hash(b"excess"), BINARY, 60)) is .Err(.Constraint)
+                assert start(5, hash(b"trial"), BINARY, 60, .Some(second))? == 4
+            }
+        }
+    }
+}
+
+test "C02 preview distinguishes unacknowledged tails from short or missing acknowledged bytes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("objects")?
+        let path = dir.join("journal")?
+        std.sys.Fs.create_dir_mode(root, 448)?
+        provide { hemocortex.Open(path), Local(root, 1, 4, 19) } {
+            sql.exec_script(SCHEMA)?
+            assert start(6, hash(b"record"), BINARY, 5)? == 1
+            assert append(1, 0, b"re")? == 2
+            assert start(4, hash(b"book"), BINARY, 5)? == 2
+            provide { CommitCut(false) } {
+                assert (try append(1, 2, b"xx")) is .Err(.Connection)
+                assert (try append(2, 0, b"boo")) is .Err(.Connection)
+            }
+            assert resume(1)? == 2 && resume(2)? == 0
+            assert start(4, hash(b"lamp"), BINARY, 5)? == 3
+            assert append(3, 0, b"lamp")? == 4
+            std.sys.Fs.write("$root/p1-u3.part", b"la")?
+            assert start(5, hash(b"light"), BINARY, 5)? == 4
+            assert append(4, 0, b"ligh")? == 4
+            std.sys.Fs.remove("$root/p1-u4.part")?
+            provide { Later(5) } {
+                let page = expired_uploads(0, 64)?
+                assert page.items.len() == 4 && !page.more
+                assert page.reserved_bytes == 19 && page.staged_bytes == 9
+                assert page.items[0].received == 2 && page.items[0].staged_bytes == 4 && !page.items[0].missing
+                assert page.items[1].received == 0 && page.items[1].staged_bytes == 3 && !page.items[1].missing
+                assert page.items[2].received == 4 && page.items[2].staged_bytes == 2 && page.items[2].missing
+                assert page.items[3].received == 4 && page.items[3].staged_bytes == 0 && page.items[3].missing
+                assert std.sys.Fs.read("$root/p1-u1.part")? == b"rexx"
+                assert std.sys.Fs.read("$root/p1-u2.part")? == b"boo"
+                assert std.sys.Fs.read("$root/p1-u3.part")? == b"la"
+                for item in page.items { assert !item.sealed && expire_upload(item)? }
+                assert std.sys.Fs.list(root)?.is_empty() && expired_uploads(0, 64)?.items.is_empty()
+                assert start(19, hash(b"1234567890123456789"), BINARY, 5)? == 5
+            }
+        }
+    }
+}

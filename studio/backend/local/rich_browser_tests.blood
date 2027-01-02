@@ -1,0 +1,233 @@
+namespace studio
+
+// Exercise the app mount on a real ephemeral origin. The standalone
+// hc_studio executable has no access to the application's private data.
+priv fn field_driver(url: str, body: str = "{}", method: str = "POST") -> std.json.Value
+    needs { http.Client } fails { http.ClientError, std.sys.IoError } {
+    let request = match method {
+        "DELETE" => http.ClientRequest.delete(url),
+        "GET" => http.ClientRequest.get(url),
+        _ => http.ClientRequest.post(url).with_json_body(body),
+    }
+    let response = http.Client.execute(request.with_timeout(.{ total_ms: 15_000 }))?
+    let payload = std.json.decode<std.json.Value>(response.text()?) ?? fail std.sys.io(.Invalid, "Driver JSON")
+    let value = payload.get("value") ?? fail std.sys.io(.Invalid, "Driver result")
+    if response.status != 200 {
+        let error = value.get("error") ?? fail std.sys.io(.Invalid, "Driver error")
+        let action = if url.ends_with("/click") { "click" } else if url.ends_with("/value") { "value" } else { "control" }
+        let target = if url.ends_with("/element") { body.clone() } else { action.clone() }
+        fail std.sys.io(.Invalid, "WebDriver $method $target ${std.json.encode(error)}")
+    }
+    value
+}
+
+priv fn field_element(session: str, selector: str) -> str
+    needs { http.Client } fails { http.ClientError, std.sys.IoError } {
+    let query = "{\"using\":\"css selector\",\"value\":${std.json.encode(selector)}}"
+    let found = field_driver("$session/element", query)?
+    let key = found.get("element-6066-11e4-a52e-4f735466cecf") ?? fail std.sys.io(.Invalid, selector)
+    "$session/element/${key.as_str() ?? fail std.sys.io(.Invalid, selector)}"
+}
+
+priv fn field_journey(session: str, host: str)
+    needs { http.Client } fails { http.ClientError, std.sys.IoError } {
+    let location = "{\"url\":\"http://$host$FIELD_URL\"}"
+    let _ = field_driver("$session/timeouts", r#"{"implicit":3000}"#)?
+    let _ = field_driver("$session/url", location)?
+    let stale = field_driver("$session/window", "{}", "GET")?
+    let draft = field_element(session, "[name=new_text]")?
+    let _ = field_driver("$draft/value", r#"{"text":"Earlier draft"}"#)?
+    let tab = field_driver("$session/window/new", r#"{"type":"tab"}"#)?
+    let active = tab.get("handle") ?? fail std.sys.io(.Invalid, "New tab")
+    let _ = field_driver("$session/window", "{\"handle\":${std.json.encode(active)}}")?
+    let _ = field_driver("$session/url", location)?
+    let text = field_element(session, "[name=new_text]")?
+    let _ = field_driver("$text/value", r#"{"text":"A harbor story"}"#)?
+    let add = field_element(session, "button[value=add]")?
+    let _ = field_driver("$add/click")?
+    for name in ["row_span_1", "add_image"] {
+        let select = field_element(session, "select[name=$name]")?
+        let _ = field_driver("$select/value", r#"{"text":"\uE015"}"#)?
+    }
+    let alt = field_element(session, "[name=image_alt]")?
+    let _ = field_driver("$alt/value", r#"{"text":"Moon over water"}"#)?
+    let caption = field_element(session, "[name=image_caption]")?
+    let _ = field_driver("$caption/value", r#"{"text":"After sunset"}"#)?
+    let image = field_element(session, "button[value=insert_image]")?
+    let _ = field_driver("$image/click")?
+    let _ = field_element(session, "article [data-hc-image]")?
+    let _ = field_element(session, "article [data-hc-row]")?
+    let _ = field_driver("$session/window/rect", r#"{"width":390,"height":844}"#)?
+    // Browser serialization sends textarea line breaks as CRLF. Preview
+    // them on the phone, undo the whole batch, then paste again and save.
+    for step in 0u64..2 {
+        let box = field_element(session, "[name=new_text]")?
+        let _ = field_driver("$box/value", r#"{"text":"Sail   home\n\n<img src=x> & pier"}"#)?
+        let paste = field_element(session, "button[value=paste]")?
+        let _ = field_driver("$paste/click")?
+        let tail = field_element(session, "article p:last-child")?
+        if field_driver("$tail/text", "{}", "GET")?.as_str() != .Some("<img src=x> & pier") {
+            fail std.sys.io(.Invalid,"Paste was not literal")
+        }
+        if step == 0 {
+            let undo = field_element(session, "button[value=undo]")?
+            let _ = field_driver("$undo/click")?
+            let _ = field_element(session,"main:not(:has([name=text_span_2])) article [data-hc-row]")?
+        }
+    }
+    let save = field_element(session, "button[value=save]")?
+    let _ = field_driver("$save/click")?
+    let status = field_element(session, "[role=status]")?
+    if field_driver("$status/text", "{}", "GET")?.as_str() != .Some("Saved revision 2.") {
+        fail std.sys.io(.Invalid, "Missing save confirmation")
+    }
+    let _ = field_driver("$session/url", location)?
+    // The saved page and the new GET have the same form controls. Wait
+    // for the fresh view before keeping any element references.
+    let _ = field_element(session, "main:not(:has([role=status])) [name=alt_photo_1]")?
+    for (selector, expected) in [("[name=row_span_1]","stories:4"), ("[name=alt_photo_1]","Moon over water"),
+        ("[name=caption_photo_1]","After sunset"), ("[name=text_span_1]","A harbor story"),
+        ("[name=text_span_2]","Sail home"), ("[name=text_span_3]","<img src=x> & pier")] {
+        let control = field_element(session, selector)?
+        if field_driver("$control/property/value", "{}", "GET")?.as_str() != .Some(expected.clone()) {
+            fail std.sys.io(.Invalid, "Incorrect saved value for $selector")
+        }
+    }
+    for width in [390u32,1440] {
+        let _ = field_driver("$session/window/rect", "{\"width\":$width,\"height\":844}")?
+        for selector in ["html","main","form","article"] {
+            let box = field_element(session, selector)?
+            if field_driver("$box/property/scrollWidth", "{}", "GET")? !=
+                field_driver("$box/property/clientWidth", "{}", "GET")? {
+                fail std.sys.io(.Invalid, "Horizontal overflow on $selector at $width")
+            }
+        }
+    }
+    // A maxlength on the shared textarea can silently turn an invalid
+    // 4097-byte paste into a valid 4096-byte paragraph before submission.
+    let oversize = "${std.text.repeat("x",4096)}!"
+    let extra = field_element(session,"[name=new_text]")?
+    let _ = field_driver("$extra/value","{\"text\":${std.json.encode(oversize)}}")?
+    if field_driver("$extra/property/value","{}","GET")?.as_str() != .Some(oversize) {
+        fail std.sys.io(.Invalid,"The browser clipped oversized text before validation")
+    }
+    let paste = field_element(session,"button[value=paste]")?
+    let _ = field_driver("$paste/click")?
+    let rejected = field_element(session,"body > pre")?
+    let message = field_driver("$rejected/text","{}","GET")?
+    if !(message.as_str() ?? "").starts_with("Paste rejected. Use up to 4 KiB") {
+        fail std.sys.io(.Invalid,"An oversized paste did not reach the editor's refusal")
+    }
+    let _ = field_driver("$session/window", "{\"handle\":${std.json.encode(stale)}}")?
+    let old = field_element(session, "button[value=save]")?
+    let _ = field_driver("$old/click")?
+    let body = field_element(session, "body > pre")?
+    if field_driver("$body/text", "{}", "GET")?.as_str() != .Some("This row changed. Reload the field before saving.") {
+        fail std.sys.io(.Invalid, "Missing stale editor warning")
+    }
+}
+
+priv service FieldJourney {
+    fn exercise(session: str, host: str) fails { http.ClientError, std.sys.IoError }
+}
+
+priv layer StoryJourney: FieldJourney needs { http.Client } {
+    fn exercise(session: str, host: str) fails { http.ClientError, std.sys.IoError } {
+        field_journey(session, host)?
+    }
+}
+
+priv fn field_browser(host: str, home: str, listener: std.os.Fd)
+    needs { http.Client, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll,
+        http.App, std.tasks.Tasks, FieldJourney }
+    fails { http.ClientError, std.sys.IoError } {
+    let browser = std.sys.which("chromium", .BinaryOnly) ?? fail std.sys.io(.Invalid, "Chromium missing")
+    let path = std.sys.which("chromedriver", .BinaryOnly) ?? fail std.sys.io(.Invalid, "ChromeDriver missing")
+    let command = std.sys.command(path)
+    command.args = ["--port=0"]
+    command.env = .Some(["HOME=$home","TMPDIR=$home","PATH=/usr/local/bin:/usr/bin:/bin"])
+    let driver = std.sys.spawn_io(command, .{ stdin: .Null, stdout: .Capture, stderr: .Null,
+        own_group: true, reset_sigpipe: true })?
+    defer driver.abort()
+    let output = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while output.len() < 4096 {
+        let now = std.sys.Clock.now()
+        if now >= deadline || driver.read_stdout_within(mut output, deadline - now)? == 0 { break }
+        let text = output.to_str() ?? continue
+        let match_line = text.split_once("started successfully on port ") ?? continue
+        let line = match_line.after.split_once("\n") ?? continue
+        let port = std.num.parse_u16(line.before.strip_suffix(".") ?? line.before.clone()) ??
+            fail std.sys.io(.Invalid, "Driver port")
+        let url = "http://127.0.0.1:$port/session"
+        let options = """
+            {"capabilities":{"alwaysMatch":{"browserName":"chrome","goog:chromeOptions":{
+                "binary":${std.json.encode(browser)},
+                "args":["--headless","--disable-background-networking","--disable-dev-shm-usage","--window-size=1440,960"]
+            }}}}
+            """
+        let reply = field_driver(url, options)?
+        let id = reply.get("sessionId") ?? fail std.sys.io(.Invalid, "Driver session")
+        let session = "$url/${id.as_str() ?? fail std.sys.io(.Invalid, "Driver session ID")}"
+        defer { let _: Option<std.json.Value> = try field_driver(session, "{}", "DELETE") }
+        let done = std.sync.Atomic.new<bool>(false)
+        let stop = std.sys.Clock.now() + 90_000_000_000
+        let serve = http.ServeOptions { tick_ms: .Some(5), drain_ms: 200, max_conns: 8,
+            config: http.Config { max_body: vamp_web.MAX_FORM_BYTES, idle_ms: 5000, write_ms: 5000 } }
+        scope {
+            let client = fork {
+                defer done.store(true, .SeqCst)
+                try {
+                    FieldJourney.exercise(session, host)?
+                    ""
+                } catch {
+                    std.sys.IoError { path, .. } => path.clone(),
+                    http.ClientError.Request { .. } => "Field browser request failed",
+                    http.ClientError.Response { status, .. } => "Field browser response failed (HTTP $status)",
+                }
+            }
+            let served: Option<()> = try http.serve_on(listener, serve, |_ms: u64| -> http.TickAction {
+                if done.load(.SeqCst) || std.sys.Clock.now() >= stop { .Stop } else { .Continue }
+            })
+            let result = std.tasks.Task.join_ok(move client)
+            if !result.is_empty() { fail std.sys.io(.Invalid, result) }
+            if served.is_none() { fail std.sys.io(.Invalid, "Story editor server failed") }
+        }
+        return
+    }
+    fail std.sys.io(.TimedOut, "ChromeDriver startup")
+}
+
+@timeout(ms: 120_000)
+test "C04 Chromium saves a private pinned image and row link in an app and reopens both at phone and desktop widths" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live,
+        http.DnsLookup, http.ClientFetch(.{ allow_http: true, allow_private_ips: true }), http.TlsNone,
+        std.tasks.PoolTasks } {
+        if std.sys.Env.var("HC_STUDIO_BROWSER") != .Some("1") {
+            std.r#test.skip("Set HC_STUDIO_BROWSER=1 with chromium and chromedriver on PATH")
+        }
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("story.hcx")?
+        let home = dir.path().clone()
+        let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.from_bits(0x7f00_0001), port: 0 }, .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let host = "127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        provide { hemocortex.Open(file), StorySession(12,true,true), StoryEditor(host), StoryJourney } {
+            field_seed()?
+            try {
+                field_browser(host, home, listener)?
+            } catch {
+                std.sys.IoError { path, .. } => std.r#test.fail_msg(path),
+                _ => std.r#test.fail_msg("Field driver startup failed"),
+            }
+        }
+        provide { hemocortex.Open(file), StorySession(12,true,true) } {
+            let saved = hc_assets.read_rich(field_target())?
+            assert saved.revision == 2 && saved.review.text == "A harbor story\nSail home\n<img src=x> & pier"
+            assert saved.review.rows[0].row == 4 && saved.review.images[0].asset.version == 1
+            assert saved.review.images[0].caption == "After sunset"
+        }
+    }
+}

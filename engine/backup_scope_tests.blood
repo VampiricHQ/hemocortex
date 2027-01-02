@@ -1,0 +1,105 @@
+namespace hemocortex
+
+priv fn scope_fixture() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE hc_studio_backend(id INTEGER PRIMARY KEY, catalog TEXT NOT NULL);
+        CREATE TABLE projects(id INTEGER PRIMARY KEY, name TEXT NOT NULL, archived INTEGER NOT NULL);
+        INSERT INTO projects VALUES (9, 'staging', 0), (2, 'Moon', 0), (5, 'closed', 1)")?
+}
+
+test "K01 scope guards both journal formats before reserving the archive" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        for version in [JournalVersion.Legacy, JournalVersion.Marker] {
+            let d = std.r#test.TempDir.new()?
+            defer d.close_quiet()
+            let db = d.join("database.hcx")?
+            let archive = d.join("copy")?
+            let created = acquire(db, version)?
+            close_file(move created)
+            provide { Open(db) } {
+                scope_fixture()?
+                assert (try backup_scope(db, 0)) is .Err(.Busy)
+                assert (try backup_scoped(db, archive, [])) is .Err(.Busy)
+            }
+            let plan = backup_scope(db, 0)?
+            assert plan.projects == [2i64, 5, 9] && plan.sequence == 1
+            assert plan.bytes == std.sys.Fs.lstat(db)?.len
+            provide { Open(db) } {
+                sql.exec_script("INSERT INTO projects VALUES (7, 'temporary', 0);
+                    DELETE FROM projects WHERE id=7")?
+            }
+            // This project no longer has a row but is in the captured WAL.
+            assert (try backup_scoped(db, archive, plan.projects)) is .Err(.Usage)
+            assert !std.sys.Fs.exists(archive)?
+            let fresh = backup_scope(db, 0)?
+            assert fresh.projects == [2i64, 5, 7, 9] && fresh.sequence == 2
+            let capture = backup_scoped(db, archive, fresh.projects)?
+            assert capture.sequence == fresh.sequence && capture.journal_bytes == fresh.bytes
+            let restored = d.join("restored")?
+            assert restore(archive, restored)? == capture
+            assert backup_scope("$restored/database.hcx", 0)? == fresh
+        }
+    }
+}
+
+test "K01 planning leaves unpublished bytes intact and ignores ordinary project tables" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let db = d.join("plain.hcx")?
+        assert (try backup_scope(db, 0)) is .Err(_) && !std.sys.Fs.exists(db)?
+        provide { Open(db) } {
+            sql.exec_script("CREATE TABLE projects(id INTEGER PRIMARY KEY);
+                INSERT INTO projects VALUES (3)")?
+        }
+        let size = std.sys.Fs.lstat(db)?.len
+        {
+            let owner = acquire(db)?
+            defer close_file(move owner)
+            write_exact_at(owner, size, b"pending")?
+        }
+        let bytes = std.sys.Fs.read(db)?
+        assert backup_scope(db, 0)? == BackupScope { sequence: 1, projects: [], bytes: size }
+        assert (try backup_parent("$db.head/nested")) is .Err(.Usage)
+        assert backup_scoped(db, d.join("archive")?, [])?.records == 1
+        assert std.sys.Fs.read(db)? == bytes
+    }
+}
+
+test "K01 page preview replays without trimming a tail or collecting inactive files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let db = d.join("pages")?
+        let archive = d.join("archive")?
+        provide { Paged(db, 14, true) } {
+            scope_fixture()?
+            assert (try backup_scope(db, 14)) is .Err(.Busy)
+            assert (try backup_paged_scoped(db, 14, archive, [])) is .Err(.Busy)
+        }
+        let (_, tip) = page_manifest(db, 14)?
+        let log = "$db/log.hcw"
+        {
+            let file = std.sys.Fs.open(log, .ReadWriteNoFollow)?
+            defer close_file(move file)
+            write_exact_at(file, tip.end, b"pending")?
+        }
+        let bytes = std.sys.Fs.read(log)?
+        std.sys.Fs.write("$db/base-b.hcp", [1, 2, 3])?
+        assert (try backup_scope(db, 15)) is .Err(.Decode)
+        let plan = backup_scope(db, 14)?
+        assert plan.projects == [2i64, 5, 9] && plan.sequence == tip.sequence
+        assert plan.bytes == PAGE_SIZE + tip.end
+        assert (try backup_paged_scoped(db, 14, archive, [2])) is .Err(.Usage)
+        assert !std.sys.Fs.exists(archive)? && std.sys.Fs.read(log)? == bytes
+        assert std.sys.Fs.read("$db/base-b.hcp")? == [1u8, 2, 3]
+        assert backup_paged_scoped(db, 14, archive, plan.projects)? == tip.sequence
+        let restored = d.join("restored")?
+        assert restore_paged(archive, 14, restored)? == tip.sequence
+        assert backup_scope(restored, 14)?.projects == plan.projects
+        provide { Paged(db, 14, false) } {
+            assert sql"INSERT INTO projects VALUES (11,'other',0)".exec()? == 1
+        }
+        assert (try backup_paged_scoped(db, 14, d.join("new")?, plan.projects)) is .Err(.Usage)
+        assert backup_scope(db, 14)?.projects == [2i64, 5, 9, 11]
+    }
+}

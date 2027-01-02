@@ -1,0 +1,114 @@
+namespace hemocortex
+
+@derive(Copy, Eq)
+pub enum AppOperation { Create, Update, Remove }
+
+/// The caller supplies an application row key and the revision it observed.
+/// A creation requires revision zero and publishes revision one.
+pub struct AppChange {
+    pub operation: AppOperation
+    pub table: str
+    pub id: i64
+    pub expected: i64
+    pub fields: Vec<(str, sql.Val)> = []
+}
+
+priv fn writable_table(db: Catalog, grant: TableGrant) -> u64 fails { sql.Error } {
+    let at = app_table(db, grant)?
+    let t = db.tables[at]
+    if t.primary != ["project","owner","id"] || !t.refs.is_empty() { fail .Usage }
+    // Reject implicit writes and dependencies on another principal's rows.
+    for key in t.keys {
+        if !key.contains("project") || !key.contains("owner") { fail .Usage }
+    }
+    for col in t.columns { if col.identity { fail .Usage } }
+    for other in db.tables {
+        for fk in other.refs { if fk.parent == t.name { fail .Usage } }
+    }
+    at
+}
+
+priv fn change_for(db: Catalog, who: AppPrincipal, grant: TableGrant, change: AppChange)
+    -> (str, Vec<sql.Val>) fails { sql.Error } {
+    let at = writable_table(db, grant)?
+    let t = db.tables[at]
+    let create = change.operation == .Create
+    let remove = change.operation == .Remove
+    if change.id <= 0 || change.expected < 0 || change.expected == std.i64.MAX ||
+        create != (change.expected == 0) || (create && !grant.create) || (remove && !grant.remove) ||
+        change.fields.len() > grant.editable.len() || remove != change.fields.is_empty() { fail .Usage }
+    let names = Vec.new<str>()
+    let values = Vec.new<sql.Val>()
+    let bytes = 0u64
+    for (name,value) in change.fields {
+        if !grant.editable.contains(name) || names.contains(name) { fail .Usage }
+        hc_charge(mut bytes, value)?
+        names.push(name.clone())
+        values.push(value.clone())
+    }
+
+    // Validate the old row under the same mutex as publication. A shared
+    // reader never acquires write access. Owner, project and revision are
+    // generated here and cannot be supplied as arbitrary expressions.
+    let project = hc_column(t, "project")?
+    let owner = hc_column(t, "owner")?
+    let key = hc_column(t, "id")?
+    let rev = hc_column(t, "revision")?
+    let exists = for row in read_rows(t) {
+        if row.vals[project] != .Int(who.project) || row.vals[owner] != .Int(who.principal) ||
+            row.vals[key] != .Int(change.id) { continue }
+        if create || row.vals[rev] != .Int(change.expected) { fail .Transaction }
+        break true
+    } else { false }
+    if !create && !exists { fail .NotFound }
+    let table = "\"${grant.table}\""
+    let statement = ""
+    if create {
+        statement = "INSERT INTO $table ("
+        for name in names { statement.push("\"$name\",") }
+        statement.push("project,owner,id,revision) VALUES (")
+        for _ in names { statement.push("?,") }
+        statement.push("?,?,?,1)")
+    } else {
+        if remove { statement = "DELETE FROM $table" }
+        else {
+            statement = "UPDATE $table SET "
+            for name in names { statement.push("\"$name\"=?,") }
+            statement.push("revision=revision+1")
+        }
+        statement.push(" WHERE project=? AND owner=? AND id=? AND revision=?")
+    }
+    values.push(.Int(who.project))
+    values.push(.Int(who.principal))
+    values.push(.Int(change.id))
+    if !create { values.push(.Int(change.expected)) }
+    statement.push(" RETURNING ")
+    for i in 0u64..grant.visible.len() {
+        if i > 0 { statement.push(",") }
+        statement.push("\"${grant.visible[i]}\"")
+    }
+    (move statement, move values)
+}
+
+priv fn publish_as(fd: std.os.Fd, mut db: Database, session: AppSession, change: AppChange)
+    -> sql.Rows needs { std.sys.Fs } fails { sql.Error } {
+    require_member(db, session.who)?
+    for grant in session.grants {
+        if grant.table != change.table { continue }
+        let (statement, params) = change_for(db.visible, session.who, grant, change)?
+        let .Rows { rows } = run_statement(fd, mut db, .Auto, .Returning, statement, params)?
+            else { fail sql.Error.Internal }
+        return move rows
+    }
+    fail .NotFound
+}
+
+/// Only the typed, owner-bound operations above are enabled. The journal
+/// stores an ordinary parameterized mutation and replays without credentials.
+pub fn Store.change_as(store: Store, session: AppSession, change: AppChange)
+    -> sql.Rows needs { std.sys.Fs } fails { sql.Error } {
+    if session.key_reader { fail .Usage }
+    if app_origin(store.fd)? != app_origin(session.pin)? { fail .Constraint }
+    std.sync.Mutex.with<Database, Result<sql.Rows, sql.Error>>(store.state,
+        |mut db: Database| -> Result<sql.Rows, sql.Error> { try publish_as(store.fd, mut db, session, change) })?
+}

@@ -1,0 +1,84 @@
+namespace studio
+
+test "C01 pointer order must permute exactly the signed placements and retain every unsaved edit across restore" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("drag.hcx")?
+        let host = "Host: $FIELD_HOST"
+        let menu = gallery_grant()
+        let one = menu.images[0]
+        let two = menu.images[1]
+        let before = provide { hemocortex.Open(path), PhotoSession(8,12,menu.clone()), PhotoEditor(FIELD_HOST) } {
+            field_seed()?
+            let empty = http.call(.Get,GALLERY_PATH,host)
+            assert !edit_response(empty).contains("<script>") && empty.header("Content-Security-Policy") == .Some(gallery_policy(false))
+            assert hc_assets.edit(gallery_target(),1,[
+                hc_schema.AssetPlacement { key: "first", asset: one, alt: "Original" },
+                hc_schema.AssetPlacement { key: "again", asset: one, alt: "Second" },
+                hc_schema.AssetPlacement { key: "last", asset: two, alt: "Latest" }
+            ])? == 2
+            let response = http.call(.Get,GALLERY_PATH,host)
+            let page = edit_response(response)
+            let csp = response.header("Content-Security-Policy") ?? fail sql.Error.Decode
+            let script = (page.split_once("<script>")?).after.split_once("</script>")?
+            let hash = std.enc.base64_str(std.crypto.sha256(script.before),.Standard)
+            assert script.before == GALLERY_ORDER_SCRIPT && !script.after.contains("<script>")
+            assert csp.contains("script-src 'sha256-$hash';") && csp.contains("default-src 'none'")
+            assert csp.contains("frame-ancestors 'none'") && csp.contains("form-action 'self'")
+            assert page.contains("data-move hidden") && page.contains("value=\"up:again\"")
+            let form = gallery_form(page,"save")?
+            for order in ["","2,1","1,2,2","1,2,3,4","1,2,0","1,4,2","1,+2,3","02,1,3","2,1,3,",
+                "2,,1,3","2,1, 3","1,last,3",std.text.repeat("2",96)] {
+                let bad = form.clone()
+                bad.push(("placement_order",order.clone()))
+                assert field_submit(bad,[],GALLERY_PATH).status == 422
+            }
+            let ordered = form.clone()
+            ordered.push(("placement_order","3,1,2"))
+            let duplicate = ordered.clone()
+            duplicate.push(("placement_order","2,1,3"))
+            assert field_submit(duplicate,[],GALLERY_PATH).status == 422
+            assert field_submit(ordered,[("version_first","2:1")],GALLERY_PATH).status == 422
+            assert field_submit(ordered,[("token","incorrect")],GALLERY_PATH).status == 403
+            assert field_submit(ordered,[],GALLERY_PATH,"https://elsewhere.test").status == 403
+            // Up and Down operate on the visible order after a drag. A
+            // preview must not commit either movement to the database.
+            let up = field_submit(ordered,[("intent","up:again")],GALLERY_PATH)
+            let draft = edit_response(up)
+            assert up.status == 200 && draft.contains("1 · last") && draft.contains("2 · again") && draft.contains("3 · first")
+            let original = hc_assets.expand(gallery_target())?
+            assert original.revision == 2 && original.items[0].placement.key == "first"
+            let changes: Vec<(str,str)> = [("caption_last","<script>never run</script>"),("version_first","1:2"),
+                ("alt_again","Different description"), ("left_first","0"),("top_first","0"),
+                ("width_first","4500"),("height_first","5000"),("focus_x_first","1000"),("focus_y_first","1500")]
+            let saved = field_submit(ordered,changes,GALLERY_PATH)
+            assert saved.status == 200 && edit_response(saved).contains("Saved revision 3.")
+            assert !edit_response(saved).contains("<script>never run</script>")
+            assert field_submit(ordered,[],GALLERY_PATH).status == 409
+            move ordered
+        }
+        let archive = dir.join("archive")?
+        let restored = dir.join("copy")?
+        let snapshot = hemocortex.backup(path,archive)?
+        assert hemocortex.restore(archive,restored)? == snapshot
+        provide { hemocortex.Open("$restored/database.hcx"),PhotoSession(8,12,menu),PhotoEditor(FIELD_HOST) } {
+            let value = hc_assets.expand(gallery_target())?
+            assert value.revision == 3 && value.items.len() == 3
+            let first = value.items[0].placement
+            let second = value.items[1].placement
+            let last = value.items[2].placement
+            assert first.key == "last" && first.caption == "<script>never run</script>" && first.asset == two
+            assert second.key == "first" && second.asset == two && second.alt == "Original"
+            assert second.crop == .Some(hc_schema.ImageCrop { x: 0,y: 0,width: 4500,height: 5000 })
+            assert second.focal == .Some(hc_schema.ImageFocal { x: 1000,y: 1500 })
+            assert last.key == "again" && last.asset == one && last.alt == "Different description"
+            assert field_submit(before,[],GALLERY_PATH).status == 409
+            let fresh = gallery_form(listener_text(GALLERY_PATH,host),"save")?
+            fresh.push(("placement_order","3,2,1"))
+            let _ = sql"UPDATE stories SET editable=0 WHERE project=8 AND id=3".exec()?
+            assert field_submit(fresh,[],GALLERY_PATH).status == 404
+            assert hc_assets.expand(gallery_target())?.revision == 3
+        }
+    }
+}

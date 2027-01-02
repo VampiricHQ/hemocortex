@@ -1,0 +1,146 @@
+namespace hemocortex
+
+/// A trusted host supplies current grants, the original owner's identity
+/// and a reserved replacement ID. Never accept the grants from a client.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RelatedRequest {
+    pub version: i64
+    pub project: i64
+    pub owner: i64
+    pub role: i64
+    pub row: i64
+    pub replacement: i64
+    pub child: TableGrant
+    pub parent: TableGrant
+}
+
+/// Summary for private operator review. The child starts at revision 1.
+/// Original values, credentials and grants stay outside the report.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct RelatedChange {
+    pub project: i64
+    pub child: str
+    pub row: i64
+    pub source_revision: i64
+    pub replacement: i64
+    pub fields: u64
+    pub parent: str
+    pub parent_id: i64
+    pub earlier_parent_revision: i64
+    pub parent_revision: i64
+    pub receipt_table_created: bool
+}
+
+@derive(Eq)
+priv struct RelatedColumn { name: str, kind: HcType, required: bool }
+
+@derive(Eq)
+priv struct RelatedLayout {
+    child: Vec<RelatedColumn>
+    parent: Vec<RelatedColumn>
+    child_keys: Vec<Vec<str>>
+    parent_keys: Vec<Vec<str>>
+    child_primary: Vec<str>
+    parent_primary: Vec<str>
+    reference: RecoveryLink
+}
+
+/// Opaque, in-memory selection from a private copy of the earlier archive.
+pub struct RelatedSelection {
+    request: RelatedRequest
+    layout: RelatedLayout
+    child: sql.Record
+    parent: sql.Record
+    parent_id: i64
+    source_revision: i64
+    parent_revision: i64
+}
+
+priv fn related_columns(t: HcTable) -> Vec<RelatedColumn> fails { sql.Error } {
+    if t.columns.len() > 66 || !t.checks.is_empty() { fail .Usage }
+    for key in t.keys {
+        if !key.contains("project") || !key.contains("owner") { fail .Usage }
+    }
+    let shape = Vec.new<RelatedColumn>()
+    for col in t.columns {
+        if !app_name(col.name) || col.identity || col.bit || col.fallback.is_some() { fail .Usage }
+        shape.push(RelatedColumn { name: col.name.clone(), kind: col.kind, required: col.required })
+    }
+    move shape
+}
+
+priv fn related_table(db: Catalog, grant: TableGrant, role: i64) -> u64 fails { sql.Error } {
+    let at = app_table(db,grant)?
+    if grant.role != role || !grant.visible.contains("id") || !grant.visible.contains("revision") { fail .Usage }
+    let _ = recovery_id_key(db.tables[at])?
+    at
+}
+
+// One non-null owner-scoped reference. New dependencies and hidden fields
+// must stop the repair, including columns with a null value in this row.
+priv fn related_layout(db: Catalog, r: RelatedRequest) -> RelatedLayout fails { sql.Error } {
+    if r.version != 1 || r.project <= 0 || r.owner <= 0 || r.role <= 0 || r.row <= 0 ||
+        r.replacement <= 0 || r.replacement == r.row || r.child.table == r.parent.table ||
+        !r.child.create { fail .Usage }
+    let child = db.tables[related_table(db,r.child,r.role)?]
+    let parent = db.tables[related_table(db,r.parent,r.role)?]
+    if child.refs.len() != 1 || !parent.refs.is_empty() { fail .Usage }
+    for t in db.tables {
+        for fk in t.refs {
+            if fk.parent == child.name || fk.parent == "hc_recovered_rows" { fail .Usage }
+        }
+    }
+    let reference = recovery_link(db,child,r.child,child.refs[0])?
+    check_link_grant(reference,r.parent)?
+    for col in child.columns {
+        if col.name != "project" && col.name != "owner" && col.name != "id" &&
+            col.name != "revision" && !r.child.editable.contains(col.name) { fail .Usage }
+    }
+    RelatedLayout { child: related_columns(child)?, parent: related_columns(parent)?,
+        child_keys: child.keys.clone(), parent_keys: parent.keys.clone(),
+        child_primary: child.primary.clone(), parent_primary: parent.primary.clone(), reference }
+}
+
+priv fn related_slot(t: HcTable, r: RelatedRequest, id: i64) -> Option<u64> fails { sql.Error } {
+    scoped_row_slot(t,r.project,r.owner,id)?
+}
+
+priv fn related_integer(t: HcTable, row: sql.Record, name: str) -> i64 fails { sql.Error } {
+    let .Int(value) = row.vals[hc_column(t,name)?] else { fail sql.Error.Decode }
+    if value <= 0 { fail .Constraint }
+    value
+}
+
+priv fn read_related_pair(db: Catalog, r: RelatedRequest) -> RelatedSelection fails { sql.Error } {
+    let layout = related_layout(db,r)?
+    let child = db.tables[hc_table(db,r.child.table)?]
+    let parent = db.tables[hc_table(db,r.parent.table)?]
+    let row = child.rows[related_slot(child,r,r.row)? ?? fail sql.Error.NotFound]
+    if related_slot(child,r,r.replacement)?.is_some() { fail .Constraint }
+    let linked = parent.rows[linked_parent(child,row,layout.reference,parent)?]
+    let parent_id = related_integer(parent,linked,"id")?
+    let bytes = 0u64
+    hc_charge_row(mut bytes,row.vals)?
+    hc_charge_row(mut bytes,linked.vals)?
+    RelatedSelection { request: r.clone(), layout, child: row.clone(), parent: linked.clone(), parent_id,
+        source_revision: related_integer(child,row,"revision")?,
+        parent_revision: related_integer(parent,linked,"revision")? }
+}
+
+priv fn related_store(path: str) -> Store needs { std.sys.Fs } fails { sql.Error } {
+    let file = std.sys.Fs.lstat(path) ?? fail sql.Error.Connection
+    if file.kind != .File || file.nlink != 1 || (file.mode & 63) != 0 { fail .Usage }
+    Store.open(path)?
+}
+
+/// Use only with the operator's isolated restore of a verified earlier
+/// backup. The operator verifies strict journal ancestry before selection.
+pub fn select_related_row(earlier_path: str, request: RelatedRequest) -> RelatedSelection
+    needs { std.sys.Fs } fails { sql.Error } {
+    let store = related_store(earlier_path)?
+    defer Store.close(move store)
+    std.sync.Mutex.with<Database, Result<RelatedSelection, sql.Error>>(store.state,
+        |mut db: Database| -> Result<RelatedSelection, sql.Error> { try read_related_pair(db.visible,request) })?
+}

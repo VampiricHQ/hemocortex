@@ -1,0 +1,148 @@
+namespace hc_objects
+
+priv fn upload_bytes(bytes: [u8], previous: Option<ObjectRef> = .None)
+    -> i64 needs { sql.Db, Host, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let id = start(bytes.len().to_i64(), hash(bytes), BINARY, 60, previous)?
+    let _ = append(id, 0, bytes)?
+    id
+}
+
+priv const GUIDE_FILES: str = "CREATE TABLE guide_files (
+    project INTEGER NOT NULL, guide_id INTEGER NOT NULL, owner INTEGER NOT NULL,
+    object_id INTEGER NOT NULL, revision INTEGER NOT NULL,
+    PRIMARY KEY(project,guide_id),
+    FOREIGN KEY(project,object_id,owner,revision)
+        REFERENCES hc_object_versions(project,object_id,owner,revision))"
+
+priv fn guide_revision() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT revision FROM guide_files WHERE project=1 AND guide_id=7 AND owner=4".scalar<i64>()?
+}
+
+test "C02 K03 restore a lost original store and select only versions present at an earlier SQL point" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("live")?
+        let db = dir.join("database")?
+        let early = dir.join("early")?
+        let tip = dir.join("tip")?
+        let pack = dir.join("bundle")?
+        let first = ObjectRef { project: 1, id: 1, version: 1 }
+        let second = ObjectRef { project: 1, id: 1, version: 2 }
+        std.sys.Fs.create_dir_mode(root, 448)?
+        provide { hemocortex.Open(db), Local(root, 1, 4, 24) } {
+            sql.exec_script(SCHEMA)?
+            sql.exec_script(GUIDE_FILES)?
+            let upload = upload_bytes(b"first")?
+            assert (try sql"INSERT INTO guide_files VALUES(1,7,4,1,1)".exec()) is .Err(.ForeignKeyViolation)
+            assert finish(upload)?.object == first
+            assert (try sql"INSERT INTO guide_files VALUES(1,7,5,1,1)".exec()) is .Err(.ForeignKeyViolation)
+            assert sql"INSERT INTO guide_files VALUES(1,7,4,1,1)".exec()? == 1
+            // The early snapshot sees a pending replacement but cannot
+            // reference the new bytes yet.
+            assert upload_bytes(b"second", .Some(first))? == 2
+        }
+        let morning = hemocortex.backup(db, early)?
+        provide { hemocortex.Open(db), Local(root, 1, 4, 24) } {
+            let stale = upload_bytes(b"third", .Some(first))?
+            assert finish(2)?.object == second
+            assert guide_revision()? == 1
+            assert sql"UPDATE guide_files SET revision=2 WHERE project=1 AND guide_id=7 AND owner=4
+                AND object_id=1 AND revision=1".exec()? == 1
+            assert (try finish(stale)) is .Err(.Transaction)
+            cancel(stale)?
+            assert finish(1)?.object == first
+            assert (try start(5, hash(b"third"), BINARY, 60, .Some(first))) is .Err(.Transaction)
+            assert start(4, hash(b"news"), BINARY, 60)? == 4
+            assert append(4, 0, b"ne")? == 2
+            assert read_range(first, 0, 5)? == b"first" && read_range(second, 0, 6)? == b"second"
+            assert pack_originals(root, pack)? == 2
+            assert std.sys.Fs.list(pack)?.len() == 3
+            assert std.sys.Fs.read("$pack/objects.bin")? == b"HCOBJS01firstsecond"
+            assert (try pack_originals(root, pack)) is .Err(.Usage)
+            assert (try copy_originals(root, "$root/inside")) is .Err(.Usage)
+        }
+        let evening = hemocortex.backup(db, tip)?
+        std.sys.Fs.remove_tree(root)?
+        let recovery = dir.join("recovery")?
+        let all = dir.join("all")?
+        assert hemocortex.restore(tip, recovery)? == evening
+        provide { hemocortex.Open("$recovery/database.hcx"), Local(all, 1, 4, 15) } {
+            assert guide_revision()? == 2
+            assert unpack_originals(pack, all)? == 2
+            assert verify_originals(all)? == 2 && std.sys.Fs.list(all)?.len() == 2
+            assert cancel_incomplete()? == 1 && cancel_incomplete()? == 0
+            assert (try resume(4)) is .Err(.NotFound)
+            assert read_range(first, 0, 5)? == b"first" && read_range(second, 0, 6)? == b"second"
+            assert start(4, hash(b"news"), BINARY, 60)? == 5
+            assert (try unpack_originals(pack, all)) is .Err(.Usage)
+        }
+        let restored = dir.join("restored")?
+        let chosen = dir.join("chosen")?
+        assert hemocortex.restore(early, restored)? == morning
+        provide { hemocortex.Open("$restored/database.hcx"), Local(chosen, 1, 4, 24) } {
+            assert guide_revision()? == 1
+            assert (try unpack_originals(pack, dir.join("mismatch")?)) is .Err(.Decode)
+            assert copy_originals(all, chosen)? == 1
+            assert cancel_incomplete()? == 1 && verify_originals(chosen)? == 1
+            assert std.sys.Fs.list(chosen)?.len() == 1 && read_range(first, 0, 5)? == b"first"
+            assert (try resume(2)) is .Err(.NotFound)
+            assert (try read_range(second, 0, 6)) is .Err(.NotFound)
+        }
+    }
+}
+
+test "K03 object transports reject damaged files, unexpected names, and a mismatched trusted SQL tip" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("live")?
+        let db = dir.join("database")?
+        let pack = dir.join("pack")?
+        let empty = dir.join("empty")?
+        std.sys.Fs.create_dir_mode(root, 448)?
+        provide { hemocortex.Open(db), Local(root, 1, 4, 30) } {
+            sql.exec_script(SCHEMA)?
+            let id = upload_bytes(b"under the moon")?
+            assert pack_originals(root, empty)? == 0
+            assert std.sys.Fs.read("$empty/objects.bin")? == b"HCOBJS01"
+            assert unpack_originals(empty, dir.join("no-originals")?)? == 0
+            let item = finish(id)?
+            assert pack_originals(root, pack)? == 1
+            assert (try unpack_originals(empty, dir.join("wrong")?)) is .Err(_)
+            for file in ["objects.bin", "index.json", "manifest.json"] {
+                let path = "$pack/$file"
+                let before = std.sys.Fs.read(path)?
+                assert std.sys.Fs.lstat(path)?.mode & 511 == 384
+                let changed = before.clone()
+                changed[changed.len()-1] = changed[changed.len()-1] ^ 1u8
+                std.sys.Fs.write(path, changed)?
+                let output = dir.join("changed-$file")?
+                assert (try unpack_originals(pack, output)) is .Err(.Decode)
+                if file != "objects.bin" { assert std.sys.Fs.list(output)?.is_empty() }
+                std.sys.Fs.write(path, before)?
+            }
+            std.sys.Fs.write("$pack/extra", [1u8])?
+            assert (try unpack_originals(pack, dir.join("extra")?)) is .Err(.Decode)
+            std.sys.Fs.remove("$pack/extra")?
+            let path = "$root/p1-u1.blob"
+            let hidden = dir.join("hidden")?
+            std.sys.Fs.rename(path, hidden)?
+            assert (try finish(id)) is .Err(.Connection)
+            assert (try resume(id)) is .Err(.Connection)
+            assert (try copy_originals(root, dir.join("missing")?)) is .Err(.Connection)
+            std.sys.Fs.symlink(hidden, path)?
+            assert (try read_range(item.object, 0, 1)) is .Err(.Usage)
+            assert (try pack_originals(root, dir.join("linked")?)) is .Err(.Usage)
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.link_os(std.path.OsPath.from_str(hidden), std.path.OsPath.from_str(path))?
+            assert (try read_range(item.object, 0, 1)) is .Err(.Usage)
+            assert (try verify_originals(root)) is .Err(.Usage)
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.rename(hidden, path)?
+            let _ = sql"UPDATE hc_object_versions SET blocks='invalid' WHERE project=1".exec()?
+            assert (try verify_originals(root)) is .Err(.Decode)
+            assert (try unpack_originals(pack, dir.join("bad-sql")?)) is .Err(.Decode)
+        }
+    }
+}

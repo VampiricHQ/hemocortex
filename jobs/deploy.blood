@@ -1,0 +1,146 @@
+namespace hc_jobs
+
+/// Append-only metadata. The host compiles and binds its own application.
+/// No journal field contains a URL, executable, credential or handler body.
+pub const DEPLOYMENT_SCHEMA: str = "
+    CREATE TABLE hc_deployments (
+        project INTEGER NOT NULL, handler TEXT NOT NULL, handler_version INTEGER NOT NULL,
+        generation INTEGER NOT NULL, build INTEGER NOT NULL, destination INTEGER NOT NULL,
+        max_attempts INTEGER NOT NULL, max_replays INTEGER NOT NULL, max_in_flight INTEGER NOT NULL,
+        timeout_ms INTEGER NOT NULL, rollback_to INTEGER NOT NULL, actor INTEGER NOT NULL, created_at INTEGER NOT NULL,
+        PRIMARY KEY(project,handler,handler_version,generation),
+        CHECK(project>0 AND handler_version>0 AND handler_version<=65535),
+        CHECK(generation>0 AND generation<=64 AND build>0 AND destination>0),
+        CHECK(max_attempts>0 AND max_attempts<=4 AND max_replays>=0 AND max_replays<=3),
+        CHECK(max_in_flight>0 AND max_in_flight<=2 AND timeout_ms>0 AND timeout_ms<=29000),
+        CHECK(rollback_to>=0 AND rollback_to<generation AND actor>0 AND created_at>=0))"
+
+pub const MAX_DEPLOYMENTS: i64 = 64
+pub const MAX_TIMEOUT_MS: i64 = 29_000
+
+/// Build numbers version a trusted local binding independently of the
+/// handler's event schema version. Destinations are host-owned aliases.
+@derive(Copy, Eq)
+pub struct Build {
+    pub number: i64
+    pub destination: i64
+    pub max_attempts: i64
+    pub max_replays: i64
+    pub max_in_flight: i64
+    pub timeout_ms: i64
+}
+
+@derive(Eq)
+pub struct Deployment {
+    pub scope: Scope
+    pub generation: i64
+    pub build: Build
+    pub rollback_to: i64
+    pub actor: i64
+    pub created_at: i64
+}
+
+@derive(sql.Row)
+priv struct DeploymentRow {
+    generation: i64, build: i64, destination: i64, max_attempts: i64, max_replays: i64,
+    max_in_flight: i64, timeout_ms: i64, rollback_to: i64, actor: i64, created_at: i64
+}
+
+priv fn valid_build(build: Build) -> bool {
+    build.number > 0 && build.destination > 0 &&
+        build.max_attempts > 0 && build.max_attempts <= MAX_ATTEMPTS &&
+        build.max_replays >= 0 && build.max_replays <= MAX_REPLAYS &&
+        build.max_in_flight > 0 && build.max_in_flight <= MAX_IN_FLIGHT &&
+        build.timeout_ms > 0 && build.timeout_ms <= MAX_TIMEOUT_MS
+}
+
+/// One bounded snapshot. A rollback must exactly reproduce an earlier
+/// build, including its permissions. Forward releases never reuse a number.
+pub fn deployments(scope: Scope) -> Vec<Deployment> needs { sql.Db } fails { sql.Error } {
+    if !valid_scope(scope) { fail .Usage }
+    let rows = sql"SELECT generation,build,destination,max_attempts,max_replays,max_in_flight,timeout_ms,
+        rollback_to,actor,created_at FROM hc_deployments WHERE project=${scope.project}
+        AND handler=${scope.handler} AND handler_version=${scope.version} ORDER BY generation LIMIT 65"
+        .query_as<DeploymentRow>()?
+    let history = Vec.new<Deployment>()
+    let head = 0i64
+    let highest = 0i64
+    for row in rows {
+        let build = Build { number: row.build, destination: row.destination, max_attempts: row.max_attempts,
+            max_replays: row.max_replays, max_in_flight: row.max_in_flight, timeout_ms: row.timeout_ms }
+        if !valid_build(build) || row.generation != head+1 || row.generation > MAX_DEPLOYMENTS ||
+            row.rollback_to < 0 || row.rollback_to >= row.generation || row.actor <= 0 ||
+            row.created_at < 0 || row.created_at > LAST_TICK { fail .Decode }
+        if row.rollback_to == 0 {
+            if row.build <= highest { fail .Decode }
+            highest = row.build
+        } else if build != history[(row.rollback_to-1).to_u64()].build ||
+            build == history[(head-1).to_u64()].build { fail .Decode }
+        head += 1
+        history.push(Deployment { scope: scope.clone(), generation: row.generation, build,
+            rollback_to: row.rollback_to, actor: row.actor, created_at: row.created_at })
+    }
+    move history
+}
+
+pub linear struct Deployer { permit: Approval, actor: i64 }
+
+pub fn Deployer.open(path: str, scope: Scope, actor: i64) -> Deployer needs { std.sys.Fs } fails { sql.Error } {
+    if actor <= 0 { fail .Usage }
+    Deployer { permit: approve(path, scope)?, actor }
+}
+
+pub fn Deployer.close(move operator: Deployer) needs { std.sys.Fs } {
+    let Deployer { permit, .. } = move operator
+    Approval.close(move permit)
+}
+
+priv fn publish_build(operator: Deployer, worker: Worker, expected: i64, proposed: Option<Build>, rollback_to: i64)
+    -> Deployment needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if operator.permit.identity != worker.approval || worker.approval.origin != origin(worker.approval.path)? ||
+        worker.enabled || expected < 0 || rollback_to < 0 || rollback_to > expected { fail .Usage }
+    let scope = worker.approval.scope
+    let now = clock_seconds()?
+    provide { Local(worker) } {
+        sql.tx_with(.Immediate, |mut tx: sql.Tx| -> Deployment {
+            provide { sql.InTx(tx.id()) } {
+                let history = deployments(scope)?
+                if expected != history.len().to_i64() { fail sql.Error.Transaction }
+                if expected >= MAX_DEPLOYMENTS { fail sql.Error.Constraint }
+                let build = match proposed {
+                    .Some(candidate) => {
+                        if !valid_build(candidate) || history.any(|d: Deployment| d.build.number >= candidate.number) {
+                            fail sql.Error.Usage
+                        }
+                        candidate
+                    },
+                    .None => {
+                        if rollback_to == 0 { fail sql.Error.Usage }
+                        let earlier = history[(rollback_to-1).to_u64()].build
+                        if earlier == history[(expected-1).to_u64()].build { fail sql.Error.Usage }
+                        earlier
+                    },
+                }
+                if sql"SELECT COUNT(*) FROM hc_outbox WHERE project=${scope.project} AND handler=${scope.handler}
+                    AND handler_version=${scope.version} AND phase='leased' AND expires_at>$now".scalar<i64>()? != 0 {
+                    fail sql.Error.Transaction
+                }
+                let generation = expected+1
+                let _ = sql"INSERT INTO hc_deployments VALUES (${scope.project},${scope.handler},${scope.version},
+                    $generation,${build.number},${build.destination},${build.max_attempts},${build.max_replays},
+                    ${build.max_in_flight},${build.timeout_ms},$rollback_to,${operator.actor},$now)".exec()?
+                Deployment { scope: scope.clone(), generation, build, rollback_to, actor: operator.actor, created_at: now }
+            }
+        })?
+    }
+}
+
+pub fn Deployer.deploy(operator: Deployer, worker: Worker, expected: i64, build: Build)
+    -> Deployment needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    publish_build(operator, worker, expected, .Some(build), 0)?
+}
+
+pub fn Deployer.rollback(operator: Deployer, worker: Worker, expected: i64, to_generation: i64)
+    -> Deployment needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    publish_build(operator, worker, expected, .None, to_generation)?
+}

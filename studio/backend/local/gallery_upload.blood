@@ -1,0 +1,69 @@
+namespace studio
+
+/// Allow space for one 32 KiB PNG, the signed draft and a boundary and
+/// headers for every placement control. Other requests keep the 64 KiB cap.
+pub const GALLERY_UPLOAD_BODY: u64 = 131_072
+
+priv struct GalleryForm {
+    pairs: Vec<(str,str)> = []
+    proof: Option<str> = .None
+    file: Option<hc_assets.Upload> = .None
+}
+
+// The Upload and save submitter is the only multipart action. Accept a
+// single browser file control, plain UTF-8 controls and no other headers.
+// Never decode the binary body as text or interpret a filename as a path.
+priv fn gallery_multipart(media: str, body: [u8]) -> GalleryForm fails { sql.Error } {
+    if body.len() > GALLERY_UPLOAD_BODY { fail .Usage }
+    let type_parts = media.split_once(";") ?? fail sql.Error.Usage
+    if !type_parts.before.trim().eq_ignore_ascii_case("multipart/form-data") { fail .Usage }
+    let boundary = type_parts.after.trim().strip_prefix("boundary=") ?? fail sql.Error.Usage
+    if boundary.starts_with("\"") && boundary.ends_with("\"") && boundary.len() > 2 {
+        boundary = boundary[1..boundary.len()-1].clone()
+    }
+    if boundary.is_empty() || boundary.len() > 70 { fail .Usage }
+    for i in 0..boundary.len() {
+        let c = boundary.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && c != '.' { fail .Usage }
+    }
+    let first = "--$boundary\r\n"
+    if !std.bytes.starts_with(body, first) { fail .Usage }
+    let marker = "\r\n--$boundary"
+    let result = GalleryForm {}
+    let start = first.len()
+    loop {
+        if result.pairs.len() >= 330 { fail .Usage }
+        let split = std.bytes.find(body, start, body.len(), b"\r\n\r\n")
+        if split == body.len() || split - start > 360 { fail .Usage }
+        let header = std.bytes.to_str(body[start..split]) ?? fail sql.Error.Usage
+        let part = header.strip_prefix("Content-Disposition: form-data; name=\"") ?? fail sql.Error.Usage
+        let data = split + 4
+        let end = std.bytes.find(body, data, body.len(), marker)
+        if end == body.len() { fail .Usage }
+        if part.starts_with("png\"; filename=\"") {
+            let file = part.strip_prefix("png\"; filename=\"") ?? fail sql.Error.Usage
+            let name = file.strip_suffix("\"\r\nContent-Type: image/png") ?? fail sql.Error.Usage
+            if result.file is .Some || name.contains("\"") || name.len() > 180 ||
+                end == data || end - data > hc_assets.MAX_INLINE { fail .Usage }
+            result.file = .Some(hc_assets.Upload { name, media_type: "image/png", bytes: body[data..end].to_vec() })
+            result.pairs.push(("png",""))
+        } else {
+            let key = part.strip_suffix("\"") ?? fail sql.Error.Usage
+            if key.is_empty() || key.len() > 96 || key.contains("\"") || key == "png" ||
+                end - data > 12_000 { fail .Usage }
+            let value = std.bytes.to_str(body[data..end]) ?? fail sql.Error.Usage
+            if key == "token" {
+                if result.proof is .Some || value.len() != 64 { fail .Usage }
+                result.proof = .Some(value)
+            } else { result.pairs.push((key,value)) }
+        }
+        let after = end + marker.len()
+        if std.bytes.eq(body[after..], "--") || std.bytes.eq(body[after..], "--\r\n") { break }
+        if !std.bytes.starts_with(body[after..], "\r\n") { fail .Usage }
+        start = after + 2
+    }
+    if result.file is .None || result.proof is .None || draft_param(result.pairs,"intent") != .Some("upload") {
+        fail .Usage
+    }
+    move result
+}

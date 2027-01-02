@@ -1,0 +1,43 @@
+namespace hc_maintain
+
+// An alias can outlive its last primary copy. Admission checks each reused
+// alias, so a single registered journal proves the binding for that alias.
+// Keep key bytes out of the registry and all scratch under the locked state.
+priv fn verify_replica_aliases(root: str, paths: ReplicaPaths, index: ReplicaRegistry, aliases: [str])
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    let needed = Set.new<str>()
+    for name in aliases {
+        if !hc_schema.policy_alias(name) { fail .Usage }
+        let _ = needed.insert(name.clone())
+    }
+    // Review cannot finish an interrupted registration. A published
+    // receipt already pins its aliases, even before the next transfer
+    // records it in the registry. An empty staging directory does not.
+    let generations = index.generations.clone()
+    if !index.adding.is_empty() && replica_exists("${paths.receipts}/${index.adding}")? &&
+        has_replica(indexed_directory(paths, index, index.adding)?)? {
+        generations.push(index.adding.clone())
+    }
+    let cursor = generations.len()
+    while cursor > 0 && !needed.is_empty() {
+        cursor -= 1
+        let id = generations[cursor]
+        // Approved retirement can have removed part of this generation.
+        // New transfers wait for the retirement to finish.
+        if index.pending is .Some(plan) && plan.generation == id { continue }
+        let set = read_generation(indexed_directory(paths, index, id)?, id)?
+        if id == index.adding &&
+            (index.publication == std.u64.MAX || set.publication != .Some(index.publication + 1)) { fail .Decode }
+        for item in set.copies {
+            if !needed.remove(item.key_ref) { continue }
+            if history_vault(root, item.destination)? != paths.mirror { fail .Constraint }
+            let key = std.crypto.Secret.new(policy_key(item.key_ref, root, paths.mirror)?)
+            defer std.crypto.Secret.wipe(move key)
+            let work = scratch_directory(root)?
+            errdefer discard_scratch(work)
+            let _ = history_fetch(paths.mirror, key.expose_bytes(), item, work)?
+            std.sys.Fs.remove_tree(work) ?? fail .Connection
+            if needed.is_empty() { return }
+        }
+    }
+}

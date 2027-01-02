@@ -1,0 +1,133 @@
+namespace hemocortex
+
+priv fn outgoing_caption() -> OutgoingRequest {
+    let pair = incoming_request()
+    OutgoingRequest { version: 1, project: 7, owner: 7, role: 9, child: incoming_captions(),
+        row: 25, parents: [pair.children[0].clone(),pair.parent.clone()] }
+}
+
+test "K04 outgoing links follow earlier FK order and compare only the original scoped IDs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let (earlier,current) = incoming_fixture(dir.join("linked")?,
+            "$RELATED_PAIR; $CAPTION_GRAPH;
+            INSERT INTO replies VALUES (7,12,8,22,'Shared',11),(8,12,7,31,'Other',11);
+            INSERT INTO captions VALUES (7,7,26,7,13,12,11,'Private'),
+                (7,8,25,70,15,15,11,'Shared'),(8,7,25,81,15,15,11,'Other')",
+            "DELETE FROM captions WHERE project=7 AND owner=7 AND id=25;
+            UPDATE captions SET credit=13,post=22,revision=9,label='New' WHERE id=26;
+            DELETE FROM replies WHERE project=7 AND owner=7 AND id=12;
+            UPDATE replies SET post=22,revision=8 WHERE id=13;
+            UPDATE posts SET revision=4 WHERE project=7 AND owner=7 AND id=11")?
+        let before = std.sys.Fs.read(earlier)?
+        let after = std.sys.Fs.read(current)?
+        let r = outgoing_caption()
+        let result = outgoing_recovery_graph(earlier,current,r,5)?
+        assert result == OutgoingReport { version: 1, project: 7, row: 25, revision: 5,
+            current_revision: 0, parent_tables: 2, links: [
+                OutgoingLink { parent: 2, row: 11, revision: 3, current_revision: 4 },
+                OutgoingLink { parent: 1, row: 12, revision: 2, current_revision: 0 },
+                OutgoingLink { parent: 1, row: 12, revision: 2, current_revision: 0 }
+            ] }
+        let raw = std.json.encode(result)
+        for private in ["owner","role","post","reply","captions","Shared","Other","Private","New"] {
+            assert !raw.contains(private)
+        }
+        r.child = caption_pick().grant.clone()
+        r.row = 26
+        r.parents = [related_pick().parent.clone(),related_pick().child.clone()]
+        assert outgoing_recovery_graph(earlier,current,r,5)? == OutgoingReport {
+            version: 1, project: 7, row: 26, revision: 7, current_revision: 9, parent_tables: 2, links: [
+                OutgoingLink { parent: 1, row: 11, revision: 3, current_revision: 4 },
+                OutgoingLink { parent: 2, row: 13, revision: 1, current_revision: 8 },
+                OutgoingLink { parent: 2, row: 12, revision: 2, current_revision: 0 }
+            ] }
+        // Both a shared owner and another project have reply 15. Neither counts.
+        r.row = 15
+        r.child = incoming_request().children[0].clone()
+        r.parents = [related_pick().parent.clone()]
+        assert (try outgoing_recovery_graph(earlier,current,r,5)) is .Err(.NotFound)
+        assert std.sys.Fs.read(earlier)? == before && std.sys.Fs.read(current)? == after
+    }
+}
+
+test "K04 outgoing discovery requires exact current grants, visible links and matching layouts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let (earlier,current) = incoming_fixture(dir.join("grants")?,
+            "$RELATED_PAIR; $CAPTION_GRAPH;
+            CREATE TABLE notes(project INT,owner INT,id INT,revision INT NOT NULL,PRIMARY KEY(project,owner,id))",
+            "DELETE FROM captions")?
+        let request = outgoing_caption()
+        assert (try outgoing_recovery_graph(earlier,current,request,4)) is .Err(.NotFound)
+        assert (try outgoing_recovery_graph(earlier,current,request,0)) is .Err(.Usage)
+        assert (try outgoing_recovery_graph(current,current,request,5)) is .Err(.Busy)
+        for fault in 0u64..16 {
+            let r = outgoing_caption()
+            match fault {
+                0 => r.version = 2,
+                1 => r.project = 8,
+                2 => r.owner = 0,
+                3 => r.role = 8,
+                4 => r.row = 0,
+                5 => r.child.role = 8,
+                6 => r.child.visible = ["id","revision","reply","post"],
+                7 => r.parents[0].visible = ["id","revision"],
+                8 => r.parents[1].visible = ["id"],
+                9 => r.parents[1].role = 8,
+                10 => r.parents = [],
+                11 => r.parents = [related_pick().parent.clone()],
+                12 => r.parents.push(related_pick().parent.clone()),
+                13 => r.parents.push(incoming_captions()),
+                14 => r.parents.push(TableGrant { role: 9, table: "notes", visible: ["id","revision"] }),
+                _ => r.parents[0].table = "hc_role_members",
+            }
+            std.r#test.assert_eq("outgoing selection $fault",
+                (try outgoing_recovery_graph(earlier,current,r,5)) is .Err(_),true)
+        }
+        provide { Open(current) } { sql.exec_script("ALTER TABLE replies ADD COLUMN hidden TEXT")? }
+        assert (try outgoing_recovery_graph(earlier,current,request,5)) is .Err(.Constraint)
+        provide { Open(current) } { sql.exec_script("DELETE FROM hc_role_members WHERE principal=7")? }
+        // Authorize before opening even the earlier journal.
+        assert (try outgoing_recovery_graph("$current-absent",current,request,5)) is .Err(.NotFound)
+    }
+}
+
+test "K04 outgoing discovery supports fifteen parent grants and at most sixteen edges" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        for count in [16u64,17u64] {
+            let schema = ""
+            let parents = Vec.new<TableGrant>()
+            for i in 1u64..16 {
+                schema.push("CREATE TABLE node$i(project INT,owner INT,id INT,revision INT NOT NULL,
+                    PRIMARY KEY(project,owner,id)); INSERT INTO node$i VALUES (7,7,$i,1); ")
+                parents.push(TableGrant { role: 9, table: "node$i", visible: ["id","revision"] })
+            }
+            let child = TableGrant { role: 9, table: "child", visible: ["id","revision"] }
+            schema.push("CREATE TABLE child(project INT,owner INT,id INT,revision INT NOT NULL")
+            let keys = ",PRIMARY KEY(project,owner,id)"
+            let values = "INSERT INTO child VALUES (7,7,99,2"
+            for i in 0u64..count {
+                let id = 1+i%15
+                child.visible.push("field$i")
+                schema.push(",field$i INT NOT NULL")
+                keys.push(",FOREIGN KEY(project,owner,field$i) REFERENCES node$id")
+                values.push(",$id")
+            }
+            let (earlier,current) = incoming_fixture(dir.join("edges-$count")?,
+                "$schema$keys); $values)", "DELETE FROM child")?
+            let r = OutgoingRequest { version: 1, project: 7, owner: 7, role: 9, child, row: 99, parents }
+            if count == 16 {
+                let report = outgoing_recovery_graph(earlier,current,r,5)?
+                assert report.parent_tables == 15 && report.links.len() == 16
+                assert report.links[14].parent == 15 && report.links[15] == report.links[0]
+            } else {
+                assert (try outgoing_recovery_graph(earlier,current,r,5)) is .Err(.Usage)
+            }
+        }
+    }
+}

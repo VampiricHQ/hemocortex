@@ -1,0 +1,91 @@
+namespace hemocortex
+
+priv fn round_trip_explanation(report: BackupExplanation) fails { sql.Error } {
+    let raw = std.json.encode(report)
+    let decoded = parse_explanation(" \t${raw}\r\n") ?? fail sql.Error.Decode
+    assert std.json.encode(decoded) == raw
+    for private_text in ["SELECT", "secret_title", "newspaper", "private_name"] {
+        assert !raw.contains(private_text)
+    }
+}
+
+test "X01 parser accepts fresh redacted reports for estimate, join, empty, aggregate and source-free reads" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let live = d.join("live")?
+        let path = d.join("archive")?
+        provide { Open(live) } {
+            sql.exec_script("CREATE TABLE newspaper (id INTEGER PRIMARY KEY, title TEXT, issue INTEGER);
+                CREATE UNIQUE INDEX private_name ON newspaper(title);
+                CREATE INDEX by_issue ON newspaper(issue, id);
+                CREATE TABLE empty_news (id INTEGER PRIMARY KEY);
+                INSERT INTO newspaper VALUES (1,'secret_title',7),(2,'second_title',7)")?
+        }
+        let info = backup(live, path)?
+        for statement in ["SELECT id FROM newspaper", "SELECT id FROM newspaper WHERE id=1",
+            "SELECT id FROM newspaper WHERE title='secret_title'", "SELECT id FROM newspaper WHERE issue=7",
+            "SELECT id FROM newspaper WHERE id>1", "SELECT id FROM newspaper WHERE id IN (1,2)",
+            "SELECT DISTINCT issue FROM newspaper", "SELECT count(*) FROM empty_news WHERE id=1"] {
+            let preview = explain_backup(path, statement, false)?
+            let actual = explain_backup(path, statement, true)?
+            round_trip_explanation(preview)?
+            round_trip_explanation(actual)?
+            let .Some(e) = preview.estimate else { fail sql.Error.Internal }
+            let .Some(t) = actual.measured else { fail sql.Error.Internal }
+            assert e.shape == t.shape && e.access == t.access[0]
+        }
+        for statement in ["SELECT 1", "SELECT a.id FROM newspaper a LEFT JOIN empty_news b ON a.id=b.id"] {
+            round_trip_explanation(explain_backup(path, statement, true)?)?
+        }
+        assert verify_backup(path)? == info
+    }
+}
+
+priv const EXPLANATION_ESTIMATE: str = r#"{"sequence":4,"estimate":{"shape":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","access":"primary_point","source_rows":50,"candidate_upper_bound":1,"equality_columns":1,"grouped":false,"distinct":false}}"#
+priv const EXPLANATION_MEASURED: str = r#"{"sequence":4,"measured":{"request":1,"shape":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","access":["scan"],"elapsed_ns":24,"visited":50,"returned":5,"probes":1,"index_steps":0,"peak_stage_bytes":1024}}"#
+
+test "X01 parser refuses ambiguous, duplicate, malformed, oversized and private report fields" {
+    let raw = EXPLANATION_ESTIMATE
+    let measured = EXPLANATION_MEASURED
+    assert parse_explanation(raw).is_some() && parse_explanation(measured).is_some()
+    let padded = "${raw}${std.text.repeat(" ",4096-raw.len())}"
+    assert parse_explanation(padded).is_some() && parse_explanation("${padded}\n").is_none()
+    for bad in ["", "{", "{}", "$raw $measured", r#"{"sequence":4}"#,
+        raw.replace("\"sequence\":4,", ""), raw.replace("\"sequence\":4","\"sequence\":4,\"sequence\":4"),
+        raw.replace("\"sequence\":4","\"sequence\":18446744073709551615"),
+        raw.replace("\"sequence\":4","\"sequence\":4,\"measured\":null"),
+        raw.replace("\"sequence\":4","\"sequence\":4,\"sql\":\"SELECT 1\""),
+        raw.replace("\"estimate\":{","\"estimate\":{\"sql\":\"SELECT 1\","),
+        raw.replace("\"grouped\":false","\"grouped\":false,\"grouped\":true"),
+        raw.replace("\"grouped\":false","\"grouped\":false,\"\\u0067rouped\":false"),
+        measured.replace("\"measured\":{","\"measured\":{\"result\":\"private\","),
+        measured.replace("\"request\":1","\"request\":1,\"request\":1"),
+        raw.replace("0123456789abcdef","0123456789ABCDEF"),
+        measured.replace("0123456789abcdef","a"), raw.replace("primary_point","private_index"),
+        measured.replace("scan","<script>"), measured.replace("scan","SCAN")] {
+        assert parse_explanation(bad).is_none()
+    }
+    let both = parse_explanation(raw) ?? fail sql.Error.Decode
+    both.measured = (parse_explanation(measured) ?? fail sql.Error.Decode).measured
+    assert parse_explanation(std.json.encode(both)).is_none()
+}
+
+test "X01 parser enforces candidate, equality, visitation, probe and stage constraints" {
+    let raw = EXPLANATION_ESTIMATE
+    let measured = EXPLANATION_MEASURED
+    for bad in [raw.replace("upper_bound\":1","upper_bound\":2"),
+        raw.replace("columns\":1","columns\":0"), raw.replace("columns\":1","columns\":513"),
+        raw.replace("rows\":50","rows\":0"), raw.replace("rows\":50","rows\":524289"),
+        raw.replace("primary_point","scan"), raw.replace("primary_point","multi_seek"),
+        measured.replace("request\":1","request\":2"), measured.replace("visited\":50","visited\":4"),
+        measured.replace("visited\":50","visited\":4000001"), measured.replace("returned\":5","returned\":4097"),
+        measured.replace("probes\":1","probes\":2"), measured.replace("probes\":1","probes\":0"),
+        measured.replace("bytes\":1024","bytes\":4194305"), measured.replace("steps\":0","steps\":1"),
+        measured.replace("scan","primary_point").replace("steps\":0","steps\":2"),
+        measured.replace("scan","prefix").replace("steps\":0","steps\":41"),
+        measured.replace("scan","multi_seek").replace("steps\":0","steps\":641"),
+        measured.replace("\"scan\"",""), measured.replace("\"scan\"","${std.text.repeat("\"scan\",",8)}\"scan\"")] {
+        assert parse_explanation(bad).is_none()
+    }
+}

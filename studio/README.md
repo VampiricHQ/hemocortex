@@ -7,6 +7,7 @@ For launcher integrations, the development build supports `hc_studio --version -
 | To work with | Start with | Default target |
 | --- | --- | --- |
 | An application's SQL tables, relationships, CSV and local developer API | `vamp db studio` | The example's development database or `storage/databases/development.hcx` for new projects |
+| A [disposable backend for app tests](../docs/app-clients.md#try-a-disposable-backend) with matching development builds | `vamp db studio --sandbox --app-origin http://localhost:3000` | Fresh temporary journal with a registered client and sample tables |
 | A dedicated database with typed tables, [worksheets](backend/README.md#combine-edits-and-inserts), app users, policies, storage and a project API | [`vamp db studio --backend`](backend/README.md) | `tmp/backend.hcx` |
 | A local [MCP client](MCP.md) using raw database tools | `vamp db studio --mcp` | The development target over standard input and output |
 

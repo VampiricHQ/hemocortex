@@ -1,0 +1,115 @@
+namespace studio
+
+// Start from the same authorized blank field in each client. The host
+// deliberately offers image version 1 even though version 2 is current.
+priv fn studio_insertions() -> str needs { http.App, std.r#test.Asserts } fails { sql.Error } {
+    let page = listener_text(FIELD_URL,"Host: $FIELD_HOST")
+    let title = field_submit(field_controls(page,"add")?,[("new_style","h2"),("new_text","Sail")])
+    if title.status != 200 { fail .Decode }
+    let span = field_submit(field_controls(edit_response(title),"add")?,
+        [("new_style","append:block_1"),("new_text"," home 🌕")])
+    if span.status != 200 { fail .Decode }
+    let image = field_submit(field_controls(edit_response(span),"insert_image")?,
+        [("row_span_2","stories:4"),("add_image","1:1"),("image_alt","Harbor at night")])
+    if image.status != 200 { fail .Decode }
+    let saved = field_submit(field_controls(edit_response(image),"save")?,
+        [("caption_photo_1","From the water")])
+    if saved.status != 200 { fail .Decode }
+    let download = field_submit(export_controls(edit_response(saved))?)
+    if download.status != 200 { fail .Decode }
+    edit_response(download).clone()
+}
+
+priv fn inserted_draft() -> hc_story_reader.Draft
+    needs { sql.Db, hc_assets.Host, hc_assets.RichHost, hc_story_reader.EditorHost } fails { sql.Error } {
+    let draft = hc_story_reader.begin_edit(field_target(),1)?
+    for command in ["add h2 Sail","append block_1  home 🌕","row span_2 harbor",
+        "image moon Harbor at night","caption photo_1 From the water"] {
+        hc_story_reader.change(mut draft,command)?
+    }
+    move draft
+}
+
+test "C04 new terminal blocks, typed links and pinned images match a signed Studio insertion after restore" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let db = "$root/source"
+        provide { hemocortex.Open(db), StorySession(12,true,true) } { field_seed()? }
+        let original = hemocortex.backup(db,"$root/empty")?
+        assert hemocortex.restore("$root/empty","$root/terminal")? == original
+        let (portable,review,rendered) = provide { hemocortex.Open(db), StorySession(12,true,true),
+            PortableEditor, NativeEditing } {
+            assert (try hc_story_reader.export_saved(field_target())) is .Err(.NotFound)
+            let stale = inserted_draft()?
+            let portable = studio_insertions()?
+            assert (try hc_story_reader.save(stale)) is .Err(.Transaction)
+            let saved = hc_assets.read_rich(field_target())?
+            assert saved.revision == 2 && saved.review.text == "Sail home 🌕"
+            assert hc_schema.import_portable_text(portable,8,hc_schema.RichField {})? == saved.review
+            let view = hc_assets.render_native_rich(field_target())?
+            assert view.blocks.len() == 2 && view.blocks[0].kind == "heading" && view.blocks[0].level == 2
+            assert view.blocks[0].spans.len() == 2 && view.blocks[0].spans[0].marks.is_empty()
+            assert view.blocks[0].spans[1].marks == ["row_1"] && view.blocks[1].key == "photo_1"
+            assert view.pngs.len() == 1 && view.pngs[0].base64 == FIELD_MOON
+            (move portable,saved.review,move view)
+        }
+        let second = "$root/terminal/database.hcx"
+        provide { hemocortex.Open(second), StorySession(12,true,true), NativeEditing, PortableEditor } {
+            let pending = field_controls(listener_text(FIELD_URL,"Host: $FIELD_HOST"),"save")?
+            let draft = inserted_draft()?
+            assert hc_story_reader.save(draft)? == 2
+            assert field_submit(pending).status == 409
+            assert hc_assets.read_rich(field_target())?.review == review
+            assert hc_story_reader.export_saved(field_target())? == portable
+            assert hc_assets.render_native_rich(field_target())? == rendered
+        }
+        let saved = hemocortex.backup(second,"$root/edited")?
+        assert hemocortex.restore("$root/edited","$root/restored")? == saved
+        provide { hemocortex.Open("$root/restored/database.hcx"), StorySession(12,true,true), NativeEditing, PortableEditor } {
+            let page = listener_text(FIELD_URL,"Host: $FIELD_HOST")
+            assert page.contains("stories:4\" selected") && page.contains("From the water")
+            assert edit_response(field_submit(export_controls(page)?)) == portable
+            assert hc_story_reader.export_saved(field_target())? == portable
+            assert hc_assets.render_native_rich(field_target())? == rendered
+            assert hc_assets.follow_rich_row(field_target(),2,"row_1")?.row == 4
+            assert sql"SELECT COUNT(*) FROM hc_rich_links WHERE target_row=4 AND mark_key='row_1'".scalar<i64>()? == 1
+            assert sql"SELECT COUNT(*) FROM hc_asset_placements WHERE revision=1 AND placement_key='photo_1'".scalar<i64>()? == 1
+            assert sql"SELECT latest FROM hc_assets WHERE asset_id=1".scalar<i64>()? == 2
+        }
+    }
+}
+
+test "C04 the native editor rechecks uncommitted row and image choices and never leaves partial content" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { hemocortex.Open(dir.join("withdrawn")?) } {
+            let draft = provide { StorySession(12,true,true), NativeEditing } {
+                field_seed()?
+                inserted_draft()?
+            }
+            for i in 0u64..2 {
+                provide { StorySession(12,i!=0,i!=1), NativeEditing } {
+                    assert (try hc_story_reader.save(draft)) is .Err(.Transaction)
+                    let fresh = hc_story_reader.begin_edit(field_target(),1)?
+                    hc_story_reader.change(mut fresh,"add paragraph Home")?
+                    let command = if i == 0 { "image moon A moon" } else { "row span_1 harbor" }
+                    assert (try hc_story_reader.change(mut fresh,command)) is .Err(.NotFound)
+                }
+            }
+            provide { StorySession(12,true,true), NativeEditing } {
+                assert sql"UPDATE stories SET owner=19 WHERE id=4".exec()? == 1
+                assert (try hc_story_reader.save(draft)) is .Err(.NotFound)
+                assert sql"UPDATE stories SET owner=12 WHERE id=4".exec()? == 1
+                assert sql.exec("UPDATE hc_asset_versions SET content=? WHERE revision=1",[.Bytes([1,2,3])])? == 1
+                assert (try hc_story_reader.save(draft)) is .Err(.Decode)
+                assert sql"SELECT revision FROM stories WHERE id=3".scalar<i64>()? == 1
+                assert sql"SELECT COUNT(*) FROM hc_rich_fields".scalar<i64>()? == 0
+                assert sql"SELECT COUNT(*) FROM hc_rich_links".scalar<i64>()? == 0
+                assert sql"SELECT COUNT(*) FROM hc_asset_placements".scalar<i64>()? == 0
+            }
+        }
+    }
+}

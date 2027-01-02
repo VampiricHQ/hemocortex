@@ -37,6 +37,14 @@ priv fn backend_remove_file(project: i64, id: i64, actor: i64 = 0) needs { sql.D
 priv struct StudioFile {
     metadata: BackendFile
     version: str
+    link: str = ""
+}
+
+priv fn studio_link_proof(project: i64, scope: str, file: i64, transfer: i64, now: i64)
+    -> str needs { sql.Db } fails { sql.Error } {
+    let digest = sql"SELECT digest FROM api_file_links WHERE project=$project AND file=$file
+        AND transfer=$transfer AND expires>$now".scalar_opt<str>()? ?? return ""
+    backend_digest("$scope/link/$file/$digest")
 }
 
 @derive(std.Json)
@@ -64,9 +72,10 @@ priv fn studio_file_version(scope: str, state: BackendFileState) -> str {
     backend_digest("$scope/${state.tag}")
 }
 
-priv fn studio_file_list(project: Project, scope: str, picks: [StudioFilePick] = [])
+priv fn studio_file_list(project: Project, scope: str, picks: [StudioFilePick] = [], now: i64 = 0)
     -> Vec<StudioFile> needs { sql.Db } fails { sql.Error } {
     let result: Vec<StudioFile> = []
+    let transfer = if now > 0 { schema_transfer(project.id)? } else { 0i64 }
     for meta in backend_files(project.id)? {
         let expected = ""
         if !picks.is_empty() {
@@ -80,7 +89,8 @@ priv fn studio_file_list(project: Project, scope: str, picks: [StudioFilePick] =
         let state = backend_file_state(project.id, meta.owner, meta.id)?
         let version = studio_file_version(scope, state)
         if !expected.is_empty() && expected != version { fail .Transaction }
-        result.push(StudioFile { metadata: meta.clone(), version })
+        let link = if now > 0 { studio_link_proof(project.id, scope, meta.id, transfer, now)? } else { "" }
+        result.push(StudioFile { metadata: meta.clone(), version, link })
     }
     if !picks.is_empty() && result.len() != picks.len() { fail .NotFound }
     result
@@ -92,14 +102,19 @@ priv fn studio_file_download(project: Project, scope: str, id: i64, version: str
         ?? fail sql.Error.NotFound
     let state = backend_file_state(project.id, owner, id)?
     if studio_file_version(scope, state) != version { fail .Transaction }
+    file_attachment_bytes(project.id, id, state)?
+}
+
+priv fn file_attachment_bytes(project: i64, id: i64, state: BackendFileState) -> http.Response fails { sql.Error } {
     let bytes = std.enc.base64_decode_vec(state.file.content, .Standard) ?? fail sql.Error.Decode
     if bytes.len().to_i64() != state.file.size || bytes.is_empty() || bytes.len() > 32_768 { fail .Decode }
     // The app user's display name must never supply a response header or
     // decide how the owner's browser interprets these bytes.
     http.Response.bytes(200, move bytes)
         .with_header("Content-Type", "application/octet-stream")
-        .with_header("Content-Disposition", "attachment; filename=studio-${project.id}-file-$id.bin")
+        .with_header("Content-Disposition", "attachment; filename=studio-$project-file-$id.bin")
         .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "no-referrer")
         .with_header("Cache-Control", "private, no-store")
 }
 
@@ -155,6 +170,7 @@ priv fn backend_store(project: i64, owner: i64, name: str, content: str, replace
                     WHERE project=$project AND owner=$owner AND id=$id".exec()? != 1 { fail sql.Error.NotFound }
                 // Even disabled and rolled-back revisions must forget the previous bytes.
                 let _ = sql"DELETE FROM api_function_runs WHERE project=$project AND file=$id".exec()?
+                let _ = sql"DELETE FROM api_file_links WHERE project=$project AND file=$id".exec()?
             }
             let revision = function_config(project)?.revision
             if revision != 0 {
@@ -164,4 +180,52 @@ priv fn backend_store(project: i64, owner: i64, name: str, content: str, replace
             id
         }
     })?
+}
+
+@derive(std.Json)
+priv struct FileLink { ticket: str, expires: i64 }
+
+@derive(sql.Row)
+priv struct FileGrant { file: i64, client: i64, session_digest: str, transfer: i64 }
+
+// Issue a single replaceable grant for the current bytes. The token itself
+// only leaves in the response. Session deletion and file deletion cascade.
+priv fn file_link_response(req: http.Request, actor: BackendActor, token: str)
+    -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    if actor.owner < 1 { fail .NotFound }
+    let project = actor.project
+    let file = vamp_web.positive_id(req.param(1) ?? "") ?? fail sql.Error.NotFound
+    let state = backend_file_state(project, actor.owner, file)?
+    if backend_file_precondition(req)? != state.tag { fail .Transaction }
+    if req.head.method == .Delete {
+        backend_no_input(req)?
+        let _ = sql"DELETE FROM api_file_links WHERE project=$project AND file=$file".exec()?
+        return http.Response.empty(204)
+    }
+    let input = backend_json(req, ["seconds"])?
+    let seconds = (input.get("seconds") ?? fail sql.Error.Usage).as_i64() ?? fail sql.Error.Usage
+    if seconds < 1 || seconds > 900 { fail .Usage }
+    let session = backend_digest(token)
+    let grant = session_grant(project, actor.client, session, actor.now)?
+    let expires = actor.now + seconds
+    if expires > grant.expires { expires = grant.expires }
+    let ticket = backend_secret()?
+    let digest = backend_digest(ticket)
+    let transfer = schema_transfer(project)?
+    let _ = sql"DELETE FROM api_file_links WHERE project=$project AND file=$file".exec()?
+    let _ = sql"INSERT INTO api_file_links(file,project,client,session_digest,digest,transfer,expires)
+        VALUES ($file,$project,${actor.client},$session,$digest,$transfer,$expires)".exec()?
+    http.Response.json(201, FileLink { ticket, expires }).with_header("Cache-Control", "private, no-store")
+}
+
+priv fn file_attachment(project: i64, ticket: str, now: i64)
+    -> http.Response needs { sql.Db } fails { sql.Error } {
+    if !file_digest_valid(ticket) { fail .NotFound }
+    let digest = backend_digest(ticket)
+    let link = sql"SELECT file,client,session_digest,transfer FROM api_file_links
+        WHERE project=$project AND digest=$digest AND expires>$now".query_one<FileGrant>()?
+    if link.transfer != schema_transfer(project)? { fail .NotFound }
+    let grant = session_grant(project, link.client, link.session_digest, now)?
+    let state = backend_file_state(project, grant.owner, link.file)?
+    file_attachment_bytes(project, link.file, state)?
 }

@@ -1,0 +1,80 @@
+namespace hc_maintain
+
+// A verified interval ending at the later tip. These are whole encrypted
+// file lengths. No deletion authority or knowledge of other consumers.
+@derive(std.Json)
+priv struct HistoryRetention {
+    first_id: str
+    second_id: str
+    oldest_ns: i64
+    from_ns: i64
+    boundary_ns: i64
+    through_ns: i64
+    requires_first: bool
+    first_bytes: u64
+    second_bytes: u64
+    bytes_outside_window: u64
+    originals: bool
+    shared_versions: u64
+    shared_original_bytes: u64
+    additional_original_bytes: u64
+}
+
+priv fn sealed_length(item: SealedHistory) -> u64 fails { sql.Error } {
+    let objects = item.object_bytes ?? 0
+    if item.bytes > std.u64.MAX - objects { fail .Decode }
+    item.bytes + objects
+}
+
+// Called after rehearsal has reconstructed and verified the external files
+// and checked every version against the complete restored SQL catalog.
+priv fn window_payload(work: str, item: SealedHistory) -> (u64,u64,u64)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let count = item.object_count ?? fail sql.Error.Decode
+    let retired = hemocortex.history_retired("$work/history",item.status.receipt)?
+    let (live,bytes) = provide { hemocortex.Open("$work/drill/database.hcx") } {
+        let live = sql"SELECT COUNT(*) FROM hc_object_versions".scalar<i64>()?
+        (live,sql"SELECT COALESCE(SUM(size),0) FROM hc_object_versions".scalar<i64>()?)
+    }
+    if live < 0 || live.to_u64() + retired.len() != count || bytes < live || bytes > 1_073_741_824 { fail .Decode }
+    let total = bytes.to_u64()
+    for original in retired {
+        if original.size <= 0 || original.size.to_u64() > 1_073_741_824 - total { fail .Decode }
+        total += original.size.to_u64()
+    }
+    (live.to_u64(),bytes.to_u64(),total)
+}
+
+priv fn retention_review(old: str, prior: SealedHistory, new: str, next: SealedHistory, at: i64) -> str
+    needs { std.sys.Fs } fails { sql.Error } {
+    if prior.id == next.id { fail .Constraint }
+    let originals = !prior.object_digest.is_empty()
+    let earlier = prior.status.receipt
+    let later = next.status.receipt
+    // The new base reproduces the previous tip. Only versions still live
+    // there are shared. The successor also covers its own retirements.
+    let (first, _) = hemocortex.history_scope("$old/history", earlier, earlier, originals)?
+    let shared = 0u64
+    let versions = 0u64
+    let extra = 0u64
+    if originals {
+        let _ = hemocortex.history_scope("$new/history", later, later, true)?
+        let (prior_count,live_bytes,_) = window_payload(old,prior)?
+        let next_count = next.object_count ?? fail sql.Error.Decode
+        versions = prior_count
+        shared = live_bytes
+        let (_,_,total) = window_payload(new,next)?
+        if next_count < prior_count || total < shared || (next_count == prior_count) != (total == shared) { fail .Decode }
+        extra = total - shared
+    }
+    let keep = at < earlier.utc_ns
+    let size = sealed_length(prior)?
+    std.json.encode(HistoryRetention {
+        first_id: prior.id.clone(), second_id: next.id.clone(),
+        oldest_ns: first.oldest_ns, from_ns: at, boundary_ns: earlier.utc_ns, through_ns: later.utc_ns,
+        requires_first: keep, first_bytes: size, second_bytes: sealed_length(next)?,
+        bytes_outside_window: if keep { 0 } else { size },
+        originals, shared_versions: versions, shared_original_bytes: shared,
+        additional_original_bytes: extra
+    })
+}

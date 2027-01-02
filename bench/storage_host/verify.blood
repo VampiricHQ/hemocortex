@@ -1,0 +1,109 @@
+namespace hc_storage_host
+
+@derive(std.Json)
+priv struct Report {
+    version: u64 = 1
+    status: str = "verified"
+    shipment: Shipment
+    retrieved_ns: u64
+    outage_acknowledged: u64
+    outage_recovered: u64
+    outage_missing: u64
+    outage_lag_ns: u64
+    acknowledged: u64
+    recovered: u64
+    latest_missing: u64
+    latest_sequence: u64
+    through_ns: i64
+    windows: u64
+    checked_at_ns: i64
+    selected_ns: i64
+    retained_rows: u64
+    checked_300s: bool
+    refusals: Vec<str>
+}
+
+priv fn retention(e: Evidence, first: Window, latest: Window) -> i64 fails { sql.Error } {
+    if first.plan.database != latest.plan.database || first.through_ns >= latest.through_ns ||
+        latest.windows < 2 { fail .Decode }
+    if e.trace.len() == 19 {
+        if latest.windows != 3 { fail .Decode }
+        return first.through_ns
+    }
+    if !latest.target_met { fail .Decode }
+    let edge = latest.through_ns - 300_000_000_000
+    let known = 0u64
+    for item in e.trace {
+        if item.utc_ns <= edge { known += 1 }
+    }
+    let retained = e.retained_sequence - 1
+    if known == 0 || retained < known || retained > known+8 { fail .Decode }
+    edge
+}
+
+priv fn check_receiver(client: Client, route: Route) needs { std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let operator = client.executable
+    let work = client.work
+    let key = client.key
+    let trust = route.trust
+    let data = route.data
+    isolated([operator.clone(),trust.clone(),key.clone(),data.clone(),work.clone()])?
+    if std.sys.Fs.lstat(operator)?.kind != .File || std.sys.Fs.resolve(operator)? != operator ||
+        file_size(key,32)? != 32 { fail sql.Error.Usage }
+    private_dir(trust)?
+    private_dir(data)?
+    if std.sys.Fs.lstat(trust)?.file_id() == std.sys.Fs.lstat(data)?.file_id() { fail sql.Error.Usage }
+}
+
+priv fn receive_files(work: str, route: Route, generations: [str]) -> (Shipment,u64)
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    let trust = route.trust
+    let data = route.data
+    create_dir(work)?
+    let files = Vec.new<Sealed>()
+    for id in generations {
+        if !hex(id,64) { fail sql.Error.Decode }
+        let text = read_text("$trust/$id.json",65_536)?
+        collect_files(text,id,mut files,if generations.len() == 6 { 32u64 } else { 16u64 })?
+        create_dir("$work/$id")?
+        std.sys.write_text("$work/$id/hc-recovery.json",text)?
+    }
+    // Materialize only the referenced sealed files. The operator is never
+    // shown the transport, the source trial or either original receipt path.
+    let inventory = std.sys.Fs.list_lossless(data)?
+    if !inventory.invalid.is_empty() || inventory.entries.len() != files.len() { fail sql.Error.Usage }
+    let start = std.sys.Clock.now()
+    let shipment = transfer(data,"$work/mirror",files)?
+    let finish = std.sys.Clock.now()
+    if finish < start { fail sql.Error.Decode }
+    (shipment,finish-start)
+}
+
+priv fn verify(client: Client, route: Route) -> Report
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    check_receiver(client,route)?
+    let raw = read_text("${route.trust}/evidence.json",262_144)?
+    let e = std.json.decode<Evidence>(raw) ?? fail sql.Error.Decode
+    if raw != "${std.json.encode(e)}\n" { fail sql.Error.Decode }
+    validate(e)?
+    let a = e.first.generation
+    let b = e.latest.generation
+    let (shipment,retrieved_ns) = receive_files(client.work,route,[a.clone(),b.clone()])?
+    let first = timeline(client,a,e.first.sequence)?
+    let latest = timeline(client,b,e.latest.sequence)?
+    let edge = retention(e,first,latest)?
+    let past = timeline(client,b,e.retained_sequence,"$edge")?
+    if past.through_ns != latest.through_ns || past.oldest_ns != latest.oldest_ns ||
+        past.plan.database != latest.plan.database || past.windows != latest.windows { fail sql.Error.Decode }
+    reopen(client,a,first,"before",e.first_hash,e.trace)?
+    reopen(client,b,past,"retained",e.retained_hash,e.trace)?
+    refusals(client,b,latest)?
+    reopen(client,b,latest,"after",e.latest_hash,e.trace)?
+    Report { shipment, retrieved_ns, outage_acknowledged: e.first.acknowledged,
+        outage_recovered: e.first.recovered, outage_missing: e.first.acknowledged-e.first.recovered,
+        outage_lag_ns: e.first.lag_ns, acknowledged: e.trace.len(), recovered: e.latest.recovered,
+        latest_missing: e.trace.len()-e.latest.recovered, latest_sequence: latest.plan.sequence,
+        through_ns: latest.through_ns, windows: latest.windows, checked_at_ns: edge,
+        selected_ns: past.plan.selected_ns, retained_rows: past.plan.sequence-1, checked_300s: e.trace.len() == 936,
+        refusals: ["beyond_tip","missing_ciphertext","changed_ciphertext"] }
+}

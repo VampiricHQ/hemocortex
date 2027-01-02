@@ -1,0 +1,110 @@
+namespace hc_maintain
+
+priv const KEYS_ONLY: str = r#"{"version":2,"project":8,"owner":12,"role":1,"rows":[
+    {"grant":{"table":"drafts","role":1,"create":true,"visible":["id","revision","body"],"editable":["id","body"]},
+     "key":{"source":[{"field":"id","text":"draft-one"}],"replacement":[{"field":"id","text":"draft-two"}]}}]}"#
+
+test "K04 single text primary key review, redaction, lost reply, withdrawn membership and second backup" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let root = d.path()
+        let live = "$root/live"
+        recovery_fixture(live)?
+        provide { hemocortex.Open(live) } {
+            sql.exec_script("CREATE TABLE drafts(project INT, owner INT, id TEXT, revision INT NOT NULL,
+                body TEXT, PRIMARY KEY(project,owner,id));
+                INSERT INTO drafts VALUES (8,12,'draft-one',4,'private content'), (8,12,'keep',5,'neighbor')")?
+        }
+        let _ = hemocortex.backup(live,"$root/earlier")?
+        provide { hemocortex.Open(live) } {
+            sql.exec_script("DELETE FROM drafts WHERE id='draft-one';
+                UPDATE drafts SET body='newer',revision=6 WHERE id='keep'")?
+        }
+        let _ = hemocortex.backup(live,"$root/current")?
+        std.sys.Fs.remove(live)?
+        replica_fixture_file("$root/grants",DECISIONS)?
+        replica_fixture_file("$root/selection",KEYS_ONLY)?
+        let args: Vec<str> = ["graph-plan","$root/earlier","$root/current","$root/ready","$root/grants","$root/selection"]
+        let plan = graph_review(args)?
+        assert plan.version == 2 && plan.change.key_receipt_table_created == .Some(true)
+        assert !plan.change.receipt_table_created && plan.output.tables == plan.current.tables+1
+        assert plan.output.records == plan.current.records+2 && plan.output.sequence == plan.current.sequence+2
+        assert plan.checks.contains("outbox_dispatch_disabled")
+        let raw = std.json.encode(plan)
+        replica_fixture_file("$root/plan",raw)?
+        let preview = recovery_command(["graph-preview","$root/plan"])?
+        assert (hc_schema.parse_access_preview(preview) ?? fail sql.Error.Decode).version == 5
+        for text in ["draft-one","draft-two","private content","neighbor","newer","editable","private_event"] {
+            assert !raw.contains(text) && !preview.contains(text)
+        }
+        assert !preview.contains("drafts") && !preview.contains(plan.approval)
+        let apply = args.clone()
+        apply[0] = "graph-apply"
+        apply.push(plan.approval.clone())
+        std.sys.write_text(args[5],KEYS_ONLY.replace("draft-two","different"))?
+        assert (try graph_review(apply)) is .Err(.Constraint)
+        std.sys.write_text(args[5],KEYS_ONLY)?
+        std.sys.write_text(args[4],DECISIONS.replace("\"principal\":12,\"role\":1","\"principal\":12,\"role\":2"))?
+        assert (try graph_review(args)) is .Err(.NotFound)
+        assert !std.sys.Fs.exists(args[3])?
+        std.sys.write_text(args[4],DECISIONS)?
+        let fresh = graph_review(args)?
+        apply[6] = fresh.approval.clone()
+        assert graph_review(apply)?.status == "prepared"
+        let ready = "$root/ready/database.hcx"
+        let saved = std.sys.Fs.read(ready)?
+        assert graph_review(apply)?.status == "replayed"
+        assert std.sys.Fs.read(ready)? == saved
+        assert hemocortex.backup(ready,"$root/again")? == fresh.output
+        assert hemocortex.restore("$root/again","$root/check")? == fresh.output
+        provide { hemocortex.Open("$root/check/database.hcx") } {
+            assert sql"SELECT body FROM drafts WHERE id='draft-two' AND revision=1".scalar<str>()? == "private content"
+            assert sql"SELECT body FROM drafts WHERE id='keep' AND revision=6".scalar<str>()? == "newer"
+            assert sql"SELECT COUNT(*) FROM hc_recovered_keys".scalar<i64>()? == 1
+            assert sql"SELECT COUNT(*) FROM hc_outbox WHERE attempts=0 AND phase='pending'".scalar<i64>()? == 1
+        }
+    }
+}
+
+test "K04 a key and its integer child publish once and account for both receipt tables" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let root = d.path()
+        let live = "$root/live"
+        recovery_fixture(live)?
+        provide { hemocortex.Open(live) } {
+            sql.exec_script("CREATE TABLE drafts(project INT,owner INT,id TEXT,revision INT NOT NULL,
+                body TEXT,PRIMARY KEY(project,owner,id));
+                CREATE TABLE notes(project INT,owner INT,id INT,revision INT NOT NULL,
+                post TEXT NOT NULL,PRIMARY KEY(project,owner,id),
+                FOREIGN KEY(project,owner,post) REFERENCES drafts);
+                INSERT INTO drafts VALUES (8,12,'draft-one',4,NULL);
+                INSERT INTO notes VALUES (8,12,7,2,'draft-one')")?
+        }
+        let _ = hemocortex.backup(live,"$root/earlier")?
+        provide { hemocortex.Open(live) } { sql.exec_script("DELETE FROM notes; DELETE FROM drafts")? }
+        let _ = hemocortex.backup(live,"$root/current")?
+        let r = graph_input(KEYS_ONLY)?
+        r.rows.push(hemocortex.GraphPick { row: 7,replacement: 77,grant: hemocortex.TableGrant { role: 1,table: "notes",
+            visible: ["revision","id","post"],editable: ["post"],create: true } })
+        replica_fixture_file("$root/grants",DECISIONS)?
+        replica_fixture_file("$root/selection",std.json.encode(r))?
+        let args: Vec<str> = ["graph-plan","$root/earlier","$root/current","$root/ready","$root/grants","$root/selection"]
+        let plan = graph_review(args)?
+        assert plan.change.key_receipt_table_created == .Some(true) && plan.change.receipt_table_created
+        assert plan.output.tables == plan.current.tables+2 && plan.output.records == plan.current.records+4
+        let preview = graph_projection(plan)?
+        assert (hc_schema.parse_access_preview(preview) ?? fail sql.Error.Decode).version == 5
+        args[0] = "graph-apply"
+        args.push(plan.approval.clone())
+        assert graph_review(args)?.status == "prepared" && graph_review(args)?.status == "replayed"
+        provide { hemocortex.Open("$root/ready/database.hcx") } {
+            assert sql"SELECT COUNT(*) FROM drafts WHERE body IS NULL AND id='draft-two'".scalar<i64>()? == 1
+            assert sql"SELECT post FROM notes WHERE id=77".scalar<str>()? == "draft-two"
+            assert sql"SELECT COUNT(*) FROM hc_recovered_rows".scalar<i64>()? == 1
+            assert sql"SELECT COUNT(*) FROM hc_recovered_keys".scalar<i64>()? == 1
+        }
+    }
+}

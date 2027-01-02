@@ -1,0 +1,94 @@
+namespace hc_schema
+
+priv const ARTICLE_SCHEMA: str = r#"{"format":"hemocortex-schema","version":2,"tables":[{"name":"stories","kind":"rich_text","blocks":["paragraph","image"],"marks":["bold","row"],"columns":[{"name":"stock","kind":"number"},{"name":"cover","kind":"image","alt":"required"},{"name":"gallery","kind":"image","many":true,"max":4},{"name":"guide","kind":"file","accept":["text/plain"]}]}]}"#
+
+test "content schema v2 binds the rich body, file constraints and gallery limit in source order" {
+    assert parse(ARTICLE_SCHEMA) is .None
+    let schema = parse_content(ARTICLE_SCHEMA) ?? fail std.NotFound {}
+    assert encode_content(schema) == .Some(ARTICLE_SCHEMA.clone())
+    let table = schema.tables[0]
+    assert table.kind == "rich_text" && table.name == "stories"
+    assert table.columns[0].name == "stock" && table.columns[0].asset is .None
+    let field = table.rich ?? fail std.NotFound {}
+    assert (review_rich_text(RICH_ARTICLE, 8, field) ?? fail std.NotFound {}).images.len() == 1
+    assert review_rich_text(RICH_LINK, 8, field) is .None
+    let cover = table.columns[1].asset ?? fail std.NotFound {}
+    let gallery = table.columns[2].asset ?? fail std.NotFound {}
+    let file = table.columns[3].asset ?? fail std.NotFound {}
+    assert cover.alt_required && !cover.many && gallery.many && gallery.max == 4
+    assert file.kind == .File && file.accept == ["text/plain"]
+    let padding = std.text.repeat(" ", MAX_BYTES - ARTICLE_SCHEMA.len())
+    assert parse_content("$padding$ARTICLE_SCHEMA") is .Some
+    assert parse_content(" $padding$ARTICLE_SCHEMA") is .None
+}
+
+test "a host must declare support for every requested content capability before using a schema" {
+    let all = ["file","row_links","gallery","rich_text","image"]
+    let schema = negotiate_content(ARTICLE_SCHEMA, all) ?? fail std.NotFound {}
+    assert content_requirements(schema) == ["rich_text","row_links","image","gallery","file"]
+    for missing in all {
+        let partial = Vec.new<str>()
+        for cap in all { if cap != missing { partial.push(cap.clone()) } }
+        assert negotiate_content(ARTICLE_SCHEMA, partial) is .None
+    }
+    let inline = r#"{"format":"hemocortex-schema","version":2,"tables":[{"name":"stories","kind":"rich_text","blocks":["image"],"marks":[],"columns":[]}]}"#
+    assert negotiate_content(inline, ["rich_text"]) is .None
+    assert negotiate_content(inline, ["rich_text","image"]) is .Some
+    let files = r#"{"format":"hemocortex-schema","version":2,"tables":[{"name":"notes","kind":"text","columns":[{"name":"photos","kind":"file","many":true,"max":3}]}]}"#
+    assert negotiate_content(files, ["file"]) is .None
+    let parsed = negotiate_content(files, ["file","file_list"]) ?? fail std.NotFound {}
+    assert encode_content(parsed) == .Some(files.clone())
+    assert parse_content(files.replace("\"many\":true", "\"many\":null")) is .None
+}
+
+test "content schema rejects contradictory fields, custom kinds, extra keys and malformed limits" {
+    for invalid in [
+        ARTICLE_SCHEMA.replace("\"version\":2", "\"version\":1"),
+        ARTICLE_SCHEMA.replace("\"tables\":", "\"keys\":[],\"tables\":"),
+        ARTICLE_SCHEMA.replace("\"version\":2", "\"version\":2,\"version\":2"),
+        ARTICLE_SCHEMA.replace("\"stock\"", "\"cover\""),
+        ARTICLE_SCHEMA.replace("\"stock\"", "\"body\""),
+        ARTICLE_SCHEMA.replace("\"stock\"", "\"Stock\""),
+        ARTICLE_SCHEMA.replace("\"number\"", "\"number\",\"many\":false"),
+        ARTICLE_SCHEMA.replace("\"number\"", "\"number\",\"accept\":null"),
+        ARTICLE_SCHEMA.replace("\"rich_text\"", "\"boolean\""),
+        ARTICLE_SCHEMA.replace("\"paragraph\"", "\"html\""),
+        ARTICLE_SCHEMA.replace("\"bold\"", "\"row\""),
+        ARTICLE_SCHEMA.replace("\"marks\":[\"bold\",\"row\"]", "\"marks\":null"),
+        ARTICLE_SCHEMA.replace("\"marks\":[\"bold\",\"row\"],", ""),
+        ARTICLE_SCHEMA.replace("\"many\":true", "\"many\":null"),
+        ARTICLE_SCHEMA.replace("\"max\":4", "\"max\":33"),
+        ARTICLE_SCHEMA.replace("\"max\":4", "\"max\":2,\"max\":4"),
+        ARTICLE_SCHEMA.replace("\"required\"", "null"),
+        ARTICLE_SCHEMA.replace("\"text/plain\"", "\"text/*\""),
+    ] { assert parse_content(invalid) is .None }
+    let table = r#"{"name":"stats","kind":"number","columns":[]}"#
+    let prefix = r#"{"format":"hemocortex-schema","version":2,"tables":["#
+    assert parse_content("$prefix]}") is .None
+    assert parse_content("$prefix$table,$table]}") is .None
+    let tables = Vec.new<str>()
+    for i in 0..33 { tables.push(table.replace("stats", "stats$i")) }
+    let many = std.text.join(tables, ",")
+    assert parse_content("$prefix$many]}") is .None
+    let cols = Vec.new<str>()
+    for i in 0..13 { cols.push("{\"name\":\"a$i\",\"kind\":\"text\"}") }
+    let columns = std.text.join(cols, ",")
+    let wide = table.replace("[]", "[$columns]")
+    assert parse_content("$prefix$wide]}") is .None
+}
+
+test "typed edits cannot silently lose field restrictions in a schema download" {
+    let schema = parse_content(ARTICLE_SCHEMA) ?? fail std.NotFound {}
+    let changed = schema.clone()
+    changed.tables[0].columns[1].name = "hero"
+    assert encode_content(changed) is .None
+    changed = schema.clone()
+    changed.tables[0].rich = .Some(RichField { max_depth: 1 })
+    assert encode_content(changed) is .None
+    changed = schema.clone()
+    changed.tables[0].columns[2].kind = "file"
+    assert encode_content(changed) is .None
+    changed = schema.clone()
+    changed.tables[0].columns[3].asset = .None
+    assert encode_content(changed) is .None
+}

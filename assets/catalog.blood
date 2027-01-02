@@ -1,0 +1,189 @@
+namespace hc_assets
+
+/// Run explicitly on a fresh catalog. The host owns its story tables and
+/// their row lifecycle. Retired IDs remain reserved, even after byte removal.
+pub const SCHEMA: str = "
+    CREATE TABLE hc_assets (
+        project INTEGER NOT NULL, asset_id INTEGER NOT NULL, owner INTEGER NOT NULL, latest INTEGER NOT NULL,
+        PRIMARY KEY(project,asset_id), UNIQUE(project,asset_id,owner),
+        CHECK(project>0 AND asset_id>0 AND owner>0 AND latest>=0));
+    CREATE TABLE hc_asset_versions (
+        project INTEGER NOT NULL, asset_id INTEGER NOT NULL, owner INTEGER NOT NULL, revision INTEGER NOT NULL,
+        name TEXT NOT NULL, media_type TEXT NOT NULL, size INTEGER NOT NULL, digest TEXT NOT NULL,
+        width INTEGER NOT NULL, height INTEGER NOT NULL, content BYTEA NOT NULL,
+        PRIMARY KEY(project,asset_id,owner,revision),
+        FOREIGN KEY(project,asset_id,owner) REFERENCES hc_assets(project,asset_id,owner),
+        CHECK(revision>0 AND size>0 AND size<=32768 AND width>=0 AND height>=0));
+    CREATE TABLE hc_asset_placements (
+        project INTEGER NOT NULL, table_name TEXT NOT NULL, row_id INTEGER NOT NULL, field_name TEXT NOT NULL,
+        ordinal INTEGER NOT NULL, placement_key TEXT NOT NULL, row_revision INTEGER NOT NULL,
+        asset_id INTEGER NOT NULL, owner INTEGER NOT NULL, revision INTEGER NOT NULL, placement TEXT NOT NULL,
+        PRIMARY KEY(project,table_name,row_id,field_name,ordinal),
+        UNIQUE(project,table_name,row_id,field_name,placement_key),
+        FOREIGN KEY(project,asset_id,owner,revision) REFERENCES hc_asset_versions(project,asset_id,owner,revision),
+        CHECK(row_id>0 AND row_revision>0 AND ordinal>=0 AND ordinal<32))"
+
+@derive(Copy, Eq)
+pub struct Subject { pub project: i64, pub owner: i64 }
+
+@derive(Eq)
+pub struct Target { pub table: str, pub row: i64, pub field: str }
+
+pub struct Access { pub field: hc_schema.AssetField, pub revision: i64 }
+
+/// Bind to trusted session state. A read checks the host row and field. On
+/// edit the host must compare the expected revision and advance it once.
+/// Use sql.InTx(tx) over the enclosing Db when accessing the host table.
+/// Deny missing and unauthorized objects alike with sql.Error.NotFound.
+pub service Host {
+    fn subject() -> Subject fails { sql.Error }
+    fn access(tx: u64, who: Subject, target: Target, expected: Option<i64>) -> Access fails { sql.Error }
+}
+
+@derive(Eq, std.Json)
+pub struct Version {
+    pub metadata: hc_schema.AssetMetadata
+    pub name: str
+    pub digest: str
+}
+
+pub struct Upload { pub name: str, pub media_type: str, pub bytes: Vec<u8> }
+
+priv fn subject() -> Subject needs { Host } fails { sql.Error } {
+    let who = Host.subject()?
+    if who.project <= 0 || who.owner <= 0 { fail .NotFound }
+    who
+}
+
+priv fn check_reference(who: Subject, asset: hc_schema.AssetRef) fails { sql.Error } {
+    if who.project != asset.project || asset.id <= 0 || asset.version <= 0 { fail .NotFound }
+}
+
+// Metadata projections never ask the database for the BYTEA column.
+@derive(sql.Row)
+priv struct Facts { name: str, media_type: str, size: i64, digest: str, width: i64, height: i64 }
+
+priv fn lookup(who: Subject, asset: hc_schema.AssetRef) -> Version needs { sql.Db } fails { sql.Error } {
+    check_reference(who, asset)?
+    let row = sql"SELECT name,media_type,size,digest,width,height FROM hc_asset_versions
+        WHERE project=${who.project} AND owner=${who.owner} AND asset_id=${asset.id} AND revision=${asset.version}"
+        .query_one<Facts>()?
+    Version { name: row.name.clone(), digest: row.digest.clone(), metadata: hc_schema.AssetMetadata {
+        asset, media_type: row.media_type.clone(), size: row.size, width: row.width, height: row.height } }
+}
+
+pub fn describe(asset: hc_schema.AssetRef) -> Version needs { sql.Db, Host } fails { sql.Error } {
+    lookup(subject()?, asset)?
+}
+
+priv fn current(who: Subject, asset: hc_schema.AssetRef) needs { sql.Db } fails { sql.Error } {
+    check_reference(who, asset)?
+    let latest = sql"SELECT latest FROM hc_assets WHERE project=${who.project}
+        AND owner=${who.owner} AND asset_id=${asset.id} AND latest>0".scalar_opt<i64>()? ?? fail sql.Error.NotFound
+    if latest != asset.version { fail .Transaction }
+}
+
+// The immediate transaction serializes ID allocation with replacement and
+// retirement. A stale edit cannot supersede somebody else's version.
+priv fn store(who: Subject, previous: Option<hc_schema.AssetRef>, upload: Upload)
+    -> Version needs { sql.Db } fails { sql.Error } {
+    let project = who.project
+    let owner = who.owner
+    let id = 0i64
+    let revision = 1i64
+    if previous is .Some(asset) {
+        current(who, asset)?
+        if asset.version == std.i64.MAX { fail .Constraint }
+        id = asset.id
+        revision = asset.version + 1
+        if sql"UPDATE hc_assets SET latest=$revision WHERE project=$project AND asset_id=$id
+            AND owner=$owner AND latest=${asset.version}".exec()? != 1 { fail .Transaction }
+    } else {
+        let prior = sql"SELECT asset_id FROM hc_assets WHERE project=$project ORDER BY asset_id DESC LIMIT 1".scalar_opt<i64>()? ?? 0
+        if prior == std.i64.MAX { fail .Constraint }
+        id = prior + 1
+        let _ = sql"INSERT INTO hc_assets VALUES ($project,$id,$owner,1)".exec()?
+    }
+    let item = inspect(hc_schema.AssetRef { project, id, version: revision }, upload)?
+    let meta = item.metadata
+    let _ = sql.exec("INSERT INTO hc_asset_versions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        [.Int(project), .Int(id), .Int(owner), .Int(revision), .Text(item.name.clone()),
+         .Text(meta.media_type.clone()), .Int(meta.size), .Text(item.digest.clone()),
+         .Int(meta.width), .Int(meta.height), .Bytes(upload.bytes.clone())])?
+    move item
+}
+
+/// Pass no prior reference to allocate a new asset. Passing the current
+/// version appends a new immutable version without changing any placement.
+pub fn save(upload: Upload, previous: Option<hc_schema.AssetRef> = .None)
+    -> Version needs { sql.Db, Host } fails { sql.Error } {
+    let who = subject()?
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> Version {
+        provide { sql.InTx(tx.id()) } { store(who, previous, upload)? }
+    })?
+}
+
+/// Allocate a fresh version-one asset inside an application-owned immediate
+/// transaction. Account for every inline version in the project, including
+/// older versions and other owners. The caller must authorize the upload,
+/// attach it in the same transaction and propagate all errors to roll back.
+pub fn create_in(tx: sql.Tx, expected: Subject, quota_bytes: u64, upload: Upload)
+    -> Version needs { sql.Db, Host } fails { sql.Error } {
+    let who = subject()?
+    if who != expected || quota_bytes == 0 { fail .NotFound }
+    if upload.bytes.is_empty() || upload.bytes.len() > MAX_INLINE { fail .Usage }
+    provide { sql.InTx(tx.id()) } {
+        let used = sql"SELECT COALESCE(SUM(size),0) FROM hc_asset_versions
+            WHERE project=${who.project}".scalar<i64>()?
+        if used < 0 || used.to_u64() > quota_bytes || upload.bytes.len() > quota_bytes - used.to_u64() {
+            fail sql.Error.Constraint
+        }
+        store(who, .None, upload)?
+    }
+}
+
+priv fn verified_bytes(who: Subject, asset: hc_schema.AssetRef) -> Vec<u8> needs { sql.Db } fails { sql.Error } {
+    verified_content(who, lookup(who, asset)?)?
+}
+
+// Only use metadata from an authorized lookup in the same transaction.
+// A native document checks its aggregate budget before fetching any blobs.
+priv fn verified_content(who: Subject, info: Version) -> Vec<u8> needs { sql.Db } fails { sql.Error } {
+    let asset = info.metadata.asset
+    let .Rows { rows } = sql.Db.run(.Auto, .Query, "SELECT content FROM hc_asset_versions
+        WHERE project=? AND owner=? AND asset_id=? AND revision=?",
+        [.Int(who.project),.Int(who.owner),.Int(asset.id),.Int(asset.version)], 0)? else { fail sql.Error.Decode }
+    if rows.items.len() != 1 { fail sql.Error.NotFound }
+    let .Bytes(bytes) = rows.items[0].vals[0] else { fail sql.Error.Decode }
+    let file = Upload { name: info.name.clone(), media_type: info.metadata.media_type.clone(), bytes: bytes.clone() }
+    if (inspect(asset, file) ?? fail sql.Error.Decode) != info { fail sql.Error.Decode }
+    move file.bytes
+}
+
+pub fn download(asset: hc_schema.AssetRef) -> Vec<u8> needs { sql.Db, Host } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> Vec<u8> {
+        download_in(tx, asset)?
+    })?
+}
+
+/// Check ownership and verify one original in the same snapshot as the
+/// caller's delivery grant. No placement by itself grants access to bytes.
+pub fn download_in(tx: sql.Tx, asset: hc_schema.AssetRef) -> Vec<u8> needs { sql.Db, Host } fails { sql.Error } {
+    let who = subject()?
+    provide { sql.InTx(tx.id()) } { verified_bytes(who, asset)? }
+}
+
+/// Retire every revision together. The database rejects deletion of any
+/// referenced revision, including uses that the subject cannot enumerate.
+pub fn remove(asset: hc_schema.AssetRef) needs { sql.Db, Host } fails { sql.Error } {
+    let who = subject()?
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            current(who, asset)?
+            let _ = sql"DELETE FROM hc_asset_versions WHERE project=${who.project}
+                AND owner=${who.owner} AND asset_id=${asset.id}".exec()?
+            if sql"UPDATE hc_assets SET latest=0 WHERE project=${who.project} AND owner=${who.owner}
+                AND asset_id=${asset.id} AND latest=${asset.version}".exec()? != 1 { fail sql.Error.Transaction }
+        }
+    })?
+}

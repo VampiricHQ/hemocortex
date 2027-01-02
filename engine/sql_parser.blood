@@ -4,7 +4,10 @@ namespace hemocortex
 // steps. Parameter slots supply typed leaves, never fragments of SQL text.
 priv enum HcStatement {
     Select(HcSelect),
+    UnionAll(HcUnion),
+    With(HcCte),
     ShowColumns,
+    ShowForeignKeys,
     CreateTable { table: HcTable, optional: bool },
     CreateIndex { index: HcIndex, optional: bool },
     AddColumn(HcTable),
@@ -13,15 +16,24 @@ priv enum HcStatement {
     Delete(HcChange),
 }
 
-priv fn hc_statement(mut p: HcParser, kind: sql.BatchKind, params: [sql.Val]) -> HcStatement fails { sql.Error } {
+priv fn hc_statement(mut p: HcParser, kind: sql.BatchKind, params: [sql.Val], extended_reads: bool = false)
+    -> HcStatement fails { sql.Error } {
     if hc_take(mut p, "show") {
         if kind != .Query || !params.is_empty() { fail .Usage }
+        if hc_take(mut p, "foreign") {
+            hc_need(mut p, "keys")?
+            return .ShowForeignKeys
+        }
         hc_need(mut p, "columns")?
         return .ShowColumns
     }
     if hc_take(mut p, "select") {
         if kind != .Query { fail .Usage }
-        return .Select(hc_parse_select(mut p, params)?)
+        return hc_parse_read(mut p, params, extended_reads)?
+    }
+    if extended_reads && hc_take(mut p, "with") {
+        if kind != .Query { fail .Usage }
+        return .With(hc_parse_cte(mut p, params)?)
     }
     if hc_at(p, "create") || hc_at(p, "alter") {
         if kind != .Exec || !params.is_empty() { fail .Usage }
@@ -37,8 +49,18 @@ priv fn hc_statement(mut p: HcParser, kind: sql.BatchKind, params: [sql.Val]) ->
     .Delete(hc_parse_change(mut p, params, kind, true)?)
 }
 
-priv fn hc_parse(kind: sql.BatchKind, statement: str, params: [sql.Val]) -> HcStatement fails { sql.Error } {
+// Compatibility reviews and single-plan diagnostics opt in to new grammar
+// separately from runtime reads. Their default grammar stays conservative.
+priv fn hc_parse(kind: sql.BatchKind, statement: str, params: [sql.Val], extended_reads: bool = false)
+    -> HcStatement fails { sql.Error } {
     let p = hc_lex(statement, params.len())?
+    hc_parse_tokens(kind, move p, params, extended_reads)?
+}
+
+// A diagnostic fingerprints the same tokens it binds. The lexer has
+// already checked every parameter slot against the supplied arity.
+priv fn hc_parse_tokens(kind: sql.BatchKind, move p: HcParser, params: [sql.Val], extended_reads: bool)
+    -> HcStatement fails { sql.Error } {
     for v in params {
         if v is .Ext { .. } { fail .Usage }
         if v is .Real(n) && !n.is_finite() { fail .Constraint }
@@ -47,7 +69,7 @@ priv fn hc_parse(kind: sql.BatchKind, statement: str, params: [sql.Val]) -> HcSt
     for token in p.tokens {
         if token.kind == .Bind { hc_charge(mut bind_bytes, params[token.slot])? }
     }
-    let tree = hc_statement(mut p, kind, params)?
+    let tree = hc_statement(mut p, kind, params, extended_reads)?
     hc_end(mut p)?
     move tree
 }
@@ -74,9 +96,8 @@ priv fn hc_script(text: str) -> Vec<HcScriptEntry> fails { sql.Error } {
 
 priv fn hc_query(db: Catalog, move tree: HcStatement) -> sql.BatchOut fails { sql.Error } {
     match move tree {
-        .Select(s) => hc_select(db, hc_bind_select(db, move s)?)?,
         .ShowColumns => hc_show_columns(db)?,
-        _ => fail .Usage,
+        read => hc_bound_query(db, bind_owner_read(db, move read)?)?,
     }
 }
 
@@ -95,5 +116,5 @@ priv fn hc_execute(mut db: Catalog, move tree: HcStatement) -> sql.BatchOut fail
 
 /// Execute against a working snapshot. The caller discards it on failure.
 pub fn evaluate(mut db: Catalog, kind: sql.BatchKind, statement: str, params: [sql.Val]) -> sql.BatchOut fails { sql.Error } {
-    hc_execute(mut db, hc_parse(kind, statement, params)?)?
+    hc_execute(mut db, hc_parse(kind, statement, params, true)?)?
 }

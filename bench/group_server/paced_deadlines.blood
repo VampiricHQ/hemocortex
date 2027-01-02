@@ -1,0 +1,94 @@
+namespace hc_group_server
+
+@derive(std.Json, Eq)
+priv struct BurstDeadline {
+    burst: u64
+    first_id: i64
+    target_utc_ns: i64
+    start_delay_ns: i64
+    reply_delay_ns: i64
+    estimated_send_delay_ns: i64
+    request_span_ns: u64
+    send_span_ns: u64
+    pause_ns: u64
+    start_missed: bool
+    reply_missed: bool
+}
+
+@derive(std.Json, Eq)
+priv struct PaceDeadlines {
+    kind: str = "diagnostic_only"
+    bursts: u64
+    missed: u64
+    largest_pause_ns: u64
+    slowest: BurstDeadline
+    longest_requests: BurstDeadline
+    failures: Vec<BurstDeadline>
+}
+
+// Keep the anchor unsigned. Only the difference has to fit a signed delay.
+priv fn start_delay(start: u64, target: u64) -> i64 fails { sql.Error } {
+    let distance = std.num.max(start,target)-std.num.min(start,target)
+    if distance > std.i64.MAX.to_u64() { fail .Decode }
+    if start < target { -distance.to_i64() } else { distance.to_i64() }
+}
+
+priv fn last_reply(trace: [Ack], first: u64) -> u64 {
+    let finish = 0u64
+    for i in first..(first+WIDTH) { finish = std.num.max(finish,trace[i].ack_ns) }
+    finish
+}
+
+priv fn check_pace_observations(t: PaceTiming, trace: [Ack]) fails { sql.Error } {
+    let long = trace.len() == SUSTAINED_COUNT
+    if (!long && trace.len() != PACE_COUNT) || t.first_due < 60 || t.first_due > 9_000_000_000 ||
+        t.pace_start_ns > std.u64.MAX-(if long { 361_000_000_000u64 } else { 121_000_000_000u64 }) {
+        fail .Decode
+    }
+    check_burst_acks(trace,t.stopped_ns)?
+}
+
+// Only the complete, structurally valid observer trace is evidence. Collect
+// every missed slot before paced_trace rejects the run at its first miss.
+priv fn pace_deadlines(t: PaceTiming, trace: [Ack]) -> PaceDeadlines fails { sql.Error } {
+    check_pace_observations(t,trace)?
+    let previous = last_reply(trace,0)
+    let bursts = trace.len()/WIDTH-1
+    let observations = Vec.with_capacity<BurstDeadline>(bursts)
+    for burst in 0u64..bursts {
+        let i = (burst+1)*WIDTH
+        let first = trace[i]
+        let (target,wall,start_missed,reply_missed) = burst_deadline(t,burst,first)
+        let finish = last_reply(trace,i)
+        let request_span_ns = finish-first.start_ns
+        let reply_delay_ns = first.utc_ns-wall
+        // UTC is sampled only after all replies. Subtract the monotonic
+        // exchange span once, since the eight requests overlap.
+        if request_span_ns > std.i64.MAX.to_u64() ||
+            reply_delay_ns < std.i64.MIN+request_span_ns.to_i64() { fail .Decode }
+        observations.push(BurstDeadline { burst: burst+1, first_id: first.id, target_utc_ns: wall,
+            start_delay_ns: start_delay(first.start_ns,target)?, reply_delay_ns,
+            estimated_send_delay_ns: reply_delay_ns-request_span_ns.to_i64(), request_span_ns,
+            send_span_ns: trace[i+WIDTH-1].start_ns-first.start_ns,
+            pause_ns: first.start_ns-previous, start_missed, reply_missed })
+        previous = finish
+    }
+    let slowest = observations[0].clone()
+    let longest_requests = observations[0].clone()
+    let largest_pause_ns = 0u64
+    let failures = Vec.new<BurstDeadline>()
+    for item in observations {
+        if item.reply_delay_ns > slowest.reply_delay_ns { slowest = item.clone() }
+        if item.request_span_ns > longest_requests.request_span_ns { longest_requests = item.clone() }
+        largest_pause_ns = std.num.max(largest_pause_ns,item.pause_ns)
+        if item.start_missed || item.reply_missed { failures.push(item.clone()) }
+    }
+    PaceDeadlines { bursts: observations.len(), missed: failures.len(), largest_pause_ns,
+        slowest, longest_requests, failures: move failures }
+}
+
+priv fn save_deadlines(observer: str, t: PaceTiming, trace: [Ack])
+    needs { std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let raw = std.json.encode(pace_deadlines(t,trace)?)
+    std.sys.write_text("$observer/deadlines.json","$raw\n")?
+}

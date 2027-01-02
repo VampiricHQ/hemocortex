@@ -1,0 +1,75 @@
+namespace hc_schema
+
+priv fn comparison_fixture() -> RowComparison {
+    RowComparison {
+        version: 1, comparison_id: std.text.repeat("cf",32), earlier_sequence: 30, sequence: 44,
+        project: 2, table: 8, policy: "owner", schema_changed: false,
+        earlier_rows: 9, current_rows: 8, added: 2, changed: 4, deleted: 3, filtered: false,
+        entries: [
+            DeletedRow { row: 3, source_version: 6, app_owned: true, cells: 5, exposed_cells: 3,
+                status: "candidate" },
+            DeletedRow { row: 7, source_version: 1, app_owned: false, cells: 0, exposed_cells: 0,
+                status: "already_recovered" },
+            DeletedRow { row: 9, source_version: 2, app_owned: true, cells: 2, exposed_cells: 1,
+                status: "owner_changed" }
+        ]
+    }
+}
+
+test "K04 import only consistent, scoped comparisons and never accept embedded private fields" {
+    let report = comparison_fixture()
+    let raw = std.json.encode(report)
+    assert parse_row_comparison(raw) == .Some(report.clone())
+    for (field,replacement) in [
+        ("version\":1,\"comparison_id","version\":2,\"comparison_id"),
+        (report.comparison_id.clone(),std.text.repeat("g",64)),
+        ("earlier_sequence\":30","earlier_sequence\":44"),
+        ("project\":2","project\":1"),("table\":8","table\":0"),("owner\"","custom\""),
+        ("earlier_rows\":9","earlier_rows\":101"),("current_rows\":8","current_rows\":9"),
+        ("added\":2","added\":9"),("deleted\":3","deleted\":10"),("changed\":4","changed\":7"),
+        ("deleted\":3","deleted\":18446744073709551615"),("candidate","table_full"),
+        ("candidate","schema_changed"),("already_recovered","owner_changed"),
+        ("owner_changed","private"),("row\":7","row\":3"),("row\":7","row\":10"),
+        ("row\":3","row\":0"),("source_version\":6","source_version\":0"),
+        ("cells\":5","cells\":13"),("exposed_cells\":3","exposed_cells\":6"),
+        ("schema_changed\":false","schema_changed\":true"),
+        ("\"project\":2","\"project\":3,\"project\":2"),
+        ("\"row\":7","\"row\":7,\"title\":\"private\""),
+        ("\"entries\":","\"approval\":\"private\",\"entries\":")
+    ] {
+        let bad = raw.replace(field,replacement)
+        std.r#test.assert_eq(field,parse_row_comparison(bad),.None)
+        assert raw != bad
+    }
+    report.entries.truncate(2)
+    assert parse_row_comparison(std.json.encode(report)) is .None
+    report.filtered = true
+    assert parse_row_comparison(std.json.encode(report)) == .Some(report.clone())
+    report.entries.truncate(0)
+    assert parse_row_comparison(std.json.encode(report)) == .Some(report.clone())
+}
+
+test "K04 the comparison fits a full table at maximal IDs and enforces the byte budget" {
+    let report = comparison_fixture()
+    report.entries.truncate(0)
+    report.earlier_rows = 100
+    report.current_rows = 0
+    report.deleted = 100
+    report.changed = 0
+    report.added = 0
+    for n in 0i64..100 {
+        report.entries.push(DeletedRow { row: std.i64.MAX-99+n, source_version: std.i64.MAX, app_owned: false,
+            cells: 12, exposed_cells: 12, status: "already_recovered" })
+    }
+    let raw = std.json.encode(report)
+    assert raw.len() < ROW_COMPARISON_BYTES && parse_row_comparison(raw) == .Some(report.clone())
+    let filling = std.text.repeat(" ",ROW_COMPARISON_BYTES - raw.len())
+    assert parse_row_comparison("$raw$filling").is_some() && parse_row_comparison("$raw$filling ") is .None
+    report.entries[0].status = "table_full"
+    assert parse_row_comparison(std.json.encode(report)) is .None
+    report.current_rows = 100
+    report.added = 100
+    assert parse_row_comparison(std.json.encode(report)).is_some()
+    report.entries[0].status = "candidate"
+    assert parse_row_comparison(std.json.encode(report)) is .None
+}

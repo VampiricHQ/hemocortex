@@ -3,7 +3,112 @@ namespace studio
 // Leave room for the encoded document and approval in the review form.
 priv const SCHEMA_FILE_BYTES: u64 = hc_schema.MAX_BYTES
 
+priv fn app_table_visible(table: BackendTable) -> bool {
+    table.policy == "owner" || table.policy == "public"
+}
+
+// Read the API catalog in the same transaction as the client or owner check.
+// Never start from a full deployment export containing private definitions.
+priv fn backend_app_schema(project: i64) -> hc_schema.Document needs { sql.Db } fails { sql.Error } {
+    let file = hc_schema.Document { format: "hemocortex-schema", version: 1, tables: [] }
+    for table in backend_tables(project)? {
+        if !app_table_visible(table) { continue }
+        let columns: Vec<hc_schema.Column> = []
+        for field in field_specs(project, table.id, true)? {
+            columns.push(hc_schema.Column { name: field.name.clone(), kind: field.kind.clone() })
+        }
+        file.tables.push(hc_schema.Table { name: table.name.clone(), kind: table.kind.clone(), columns })
+    }
+    let _ = hc_schema.encode(file) ?? fail sql.Error.Decode
+    file
+}
+
 priv fn schema_file_encode(schema: ProjectSchema) -> str fails { sql.Error } {
+    hc_schema.encode(schema_document(schema)?) ?? fail sql.Error.Usage
+}
+
+// The portable file has no database IDs, connection details, rows or grants.
+// Check the complete projection before returning anything to the owner.
+priv fn access_file_encode(schema: ProjectSchema) -> str fails { sql.Error } {
+    let definitions = schema_document(schema)?
+    let file = hc_schema.AccessDocument { format: "hemocortex-access", version: 1, tables: [] }
+    for table in schema.tables {
+        let columns: Vec<hc_schema.AccessColumn> = []
+        for spec in schema_columns(schema, table.id) {
+            if spec.exposed != 0 && spec.exposed != 1 { fail .Usage }
+            columns.push(hc_schema.AccessColumn { name: spec.name.clone(), kind: spec.kind.clone(), exposed: spec.exposed == 1 })
+        }
+        file.tables.push(hc_schema.AccessTable {
+            name: table.name.clone(), kind: table.kind.clone(), policy: table.policy.clone(), columns,
+        })
+    }
+    let _ = hc_schema.app_projection(definitions, file) ?? fail sql.Error.Usage
+    hc_schema.encode_access(file) ?? fail sql.Error.Usage
+}
+
+// File ordinals are used only for name-and-type matching. A listed table
+// must match every column, even if that column would stay hidden. Other
+// destination tables do not participate in this access change.
+priv fn access_file_source(file: hc_schema.AccessDocument) -> ProjectSchema {
+    let schema = ProjectSchema { project: 0, owner: 0, name: "", transfer: 0, tables: [], columns: [] }
+    for table in file.tables {
+        let id = schema.tables.len().to_i64() + 1
+        schema.tables.push(SchemaTable { id, name: table.name.clone(), kind: table.kind.clone(),
+            policy: table.policy.clone(), feed_epoch: 0 })
+        for column in table.columns {
+            let field = schema.columns.len().to_i64() + 1
+            schema.columns.push(SchemaColumn { id: field, collection: id, name: column.name.clone(),
+                kind: column.kind.clone(), exposed: if column.exposed { 1 } else { 0 } })
+        }
+    }
+    schema
+}
+
+priv fn access_file_review(target: Project, file: hc_schema.AccessDocument) -> AccessGroup
+    needs { sql.Db } fails { sql.Error } {
+    let destination = project_schema(target.id, target.actor)?
+    let changes = schema_access(access_file_source(file), destination)
+    if changes.is_empty() || changes.len() != file.tables.len() { fail .Transaction }
+    let tables: Vec<i64> = []
+    for diff in changes {
+        if diff.blocked { fail .Transaction }
+        tables.push(diff.table.id)
+    }
+    let fingerprint = backend_digest(std.json.encode(file))
+    let scope = "access-file/v1/${target.id}/${target.actor}/${schema_file_basis(destination)}/$fingerprint"
+    let reviews = access_audience(target.id, target.actor, changes, tables, scope)?
+    let group = access_summary(move reviews, scope)?
+    let verb = if group.wider > 0 { "WIDEN" } else { "APPLY" }
+    let noun = if group.changed == 1 { "TABLE" } else { "TABLES" }
+    group.confirmation = "$verb ${group.changed} $noun"
+    group
+}
+
+priv fn access_file_receipt(group: AccessGroup, approval: str, confirm: str) -> str {
+    let digest = backend_digest("access-file-receipt/v1/$approval/$confirm/${group.approval}")
+    "Applied access file · $digest"
+}
+
+// Always called inside the host's immediate write transaction. Let all
+// storage errors propagate so a failed update cannot commit a partial batch.
+priv fn apply_access_file_changes(target: Project, file: hc_schema.AccessDocument, group: AccessGroup, by: i64)
+    -> AccessGroup needs { sql.Db } fails { sql.Error } {
+    for review in group.reviews {
+        if review.diff.changed { apply_access_diff(target.id, review.diff, by)? }
+    }
+    let after = access_file_review(target, file)?
+    if after.changed != 0 { fail .Transaction }
+    after
+}
+
+priv fn apply_access_file(target: Project, file: hc_schema.AccessDocument, group: AccessGroup)
+    needs { sql.Db } fails { sql.Error } {
+    let after = apply_access_file_changes(target, file, group, target.actor)?
+    let receipt = access_file_receipt(after, group.approval, group.confirmation)
+    audit(target.id, receipt, group.changed, target.actor)?
+}
+
+priv fn schema_document(schema: ProjectSchema) -> hc_schema.Document fails { sql.Error } {
     if schema.tables.len() > 32 || schema.columns.len() > 384 { fail .Usage }
     let file = hc_schema.Document { format: "hemocortex-schema", version: 1, tables: [] }
     let ids: Vec<i64> = []
@@ -22,11 +127,14 @@ priv fn schema_file_encode(schema: ProjectSchema) -> str fails { sql.Error } {
         file.tables.push(hc_schema.Table { name: table.name.clone(), kind: table.kind.clone(), columns })
     }
     if included != schema.columns.len() { fail .Usage }
-    hc_schema.encode(file) ?? fail sql.Error.Usage
+    file
 }
 
 priv fn schema_file_decode(text: str) -> ProjectSchema fails { sql.Error } {
-    let file = hc_schema.parse(text) ?? fail sql.Error.Usage
+    schema_file_source(hc_schema.parse(text) ?? fail sql.Error.Usage)
+}
+
+priv fn schema_file_source(file: hc_schema.Document) -> ProjectSchema {
     // Ordinals connect columns to tables for the diff only. The destination
     // assigns its own IDs and grants no API access to new definitions.
     let schema = ProjectSchema { project: 0, owner: 0, name: "", transfer: 0, tables: [], columns: [] }

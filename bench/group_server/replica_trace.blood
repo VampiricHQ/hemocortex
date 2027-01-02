@@ -1,0 +1,85 @@
+namespace hc_group_server
+
+// An observation by the client. Only the monotonic times are used for
+// latency and lag. The UTC time is for matching the external event log.
+@derive(std.Json, Copy)
+priv struct Ack {
+    id: i64
+    score: i64
+    start_ns: u64
+    ack_ns: u64
+    utc_ns: i64
+}
+
+// Recovery audits every row in one wire result.
+priv const ACK_ROWS: u64 = 16_384
+
+priv fn check_acks(trace: [Ack], sample_ns: u64) fails { sql.Error } {
+    if trace.len() > ACK_ROWS { fail .Decode }
+    for i in 0u64..trace.len() {
+        let item = trace[i]
+        if item.id != i.to_i64() || item.utc_ns < 0 || item.start_ns > item.ack_ns ||
+            item.ack_ns > sample_ns { fail .Decode }
+        if i > 0 && (item.start_ns < trace[i-1].ack_ns || item.utc_ns < trace[i-1].utc_ns) { fail .Decode }
+    }
+}
+
+// The probe owns a fresh observer path under a stable private directory.
+// Refuse to start over an existing trace or silently reconstruct lost evidence.
+priv fn check_ack_path(path: str, trace: Vec<Ack>) needs { std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let parent = std.path.parent(path) ?? fail sql.Error.Usage
+    let dir = std.sys.Fs.lstat(parent)?
+    if dir.kind != .Dir || (dir.mode & 63) != 0 { fail sql.Error.Usage }
+    if trace.is_empty() {
+        if std.sys.Fs.exists(path)? { fail sql.Error.Usage }
+        return
+    }
+    let info = std.sys.Fs.lstat(path)?
+    if info.kind != .File || info.nlink != 1 || (info.mode & 63) != 0 { fail sql.Error.Usage }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 4_194_304)?
+    if (raw.to_str() ?? fail sql.Error.Decode) != "${std.json.encode(trace)}\n" { fail sql.Error.Decode }
+}
+
+priv fn persist_ack(path: str, mut trace: Vec<Ack>, item: Ack)
+    needs { std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    trace.push(item)
+    check_acks(trace, item.ack_ns)?
+    // SystemFs writes a private sibling, fsyncs the data, atomically replaces
+    // the trace and syncs its directory before the next request is sent.
+    std.sys.write_text(path, "${std.json.encode(trace)}\n")?
+}
+
+priv fn write_acks(port: u16, path: str, mut trace: Vec<Ack>, count: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    if trace.len() > ACK_ROWS || count > ACK_ROWS-trace.len() { fail sql.Error.Usage }
+    if count == 0 { return }
+    check_acks(trace, std.sys.Clock.now())?
+    check_ack_path(path, trace)?
+    let conn = hc_client.Connection.open(port)?
+    defer hc_client.Connection.close(move conn)
+    if trace.is_empty() { conn.exec_script("CREATE TABLE stories (id BIGINT PRIMARY KEY, score BIGINT NOT NULL)")? }
+    for _ in 0u64..count {
+        let id = trace.len().to_i64()
+        let score = 17 + 1009 * id
+        let start_ns = std.sys.Clock.now()
+        let result = conn.run(.Auto, .Exec, "INSERT INTO stories VALUES ($$1,$$2)", [.Int(id), .Int(score)])?
+        if result != (.Exec { changes: 1 }) { fail sql.Error.Decode }
+        let ack_ns = std.sys.Clock.now()
+        let utc_ns = std.sys.Clock.wall().ns
+        persist_ack(path, mut trace, Ack { id, score, start_ns, ack_ns, utc_ns })?
+    }
+}
+
+// With exactly one sequential client, only a complete prefix is possible.
+// An empty or lagging snapshot is valid. A missing middle row is corruption.
+priv fn ack_lag(trace: [Ack], out: sql.BatchOut, sample_ns: u64) -> (u64, u64) fails { sql.Error } {
+    check_acks(trace, sample_ns)?
+    let .Rows { rows } = out else { fail sql.Error.Decode }
+    let count = rows.items.len()
+    if rows.columns != ["id", "score"] || count > trace.len() { fail .Decode }
+    for i in 0u64..count {
+        if rows.items[i].vals != [.Int(trace[i].id), .Int(trace[i].score)] { fail .Decode }
+    }
+    let age = if count == trace.len() { 0u64 } else { sample_ns - trace[count].ack_ns }
+    (count, age)
+}

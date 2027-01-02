@@ -1,0 +1,249 @@
+namespace hc_maintain
+
+@derive(sql.Row, Eq)
+priv struct StudioRowTable { name: str, kind: str, policy: str, feed_epoch: i64 }
+
+@derive(sql.Row, Eq)
+priv struct StudioRowColumn { id: i64, project: i64, name: str, kind: str, exposed: i64 }
+
+@derive(sql.Row, Eq)
+priv struct StudioRowCell { project: i64, collection: i64, field_id: i64, content: str }
+
+@derive(sql.Row, Eq)
+priv struct StudioRowData { owner: i64, title: str, body: str, version: i64 }
+
+@derive(sql.Row, Copy)
+priv struct StudioRowId { id: i64 }
+
+@derive(Eq)
+priv struct StudioRowShape {
+    table: StudioRowTable
+    columns: Vec<StudioRowColumn>
+}
+
+// Keep private column names, selected values and the owner's identity out
+// of the operator's comparison, review and receipt.
+priv struct StudioSelection {
+    pick: hc_schema.StudioPick
+    shape: StudioRowShape
+    data: StudioRowData
+    owner_email: str
+    cells: Vec<StudioRowCell>
+}
+
+// The operator has pinned the standalone catalog and migration ledger on
+// both copies. Resolve every project-scoped definition again in this snapshot.
+priv fn studio_row_shape(project: i64, collection: i64) -> StudioRowShape needs { sql.Db } fails { sql.Error } {
+    if project < 2 || collection <= 0 { fail .Usage }
+    if sql"SELECT COUNT(*) FROM projects WHERE id=$project AND owner_id=11
+        AND archived=0 AND kind='backend'".scalar<i64>()? != 1 { fail .NotFound }
+    let table = sql"SELECT name,kind,policy,feed_epoch FROM api_tables WHERE project=$project
+        AND id=$collection".query_one<StudioRowTable>()?
+    if table.feed_epoch < 1 || (table.policy != "public" && table.policy != "owner" && table.policy != "closed") {
+        fail .Decode
+    }
+    // Collection and row IDs are global. Looking up all children catches a
+    // child with a matching foreign key but a different project or collection.
+    let columns = sql"SELECT id,project,name,kind,exposed FROM api_columns WHERE collection=$collection
+        ORDER BY id LIMIT 13".query_as<StudioRowColumn>()?
+    let fields: Vec<hc_schema.Column> = []
+    for column in columns {
+        if column.id <= 0 || column.project != project || (column.exposed != 0 && column.exposed != 1) {
+            fail .Decode
+        }
+        fields.push(hc_schema.Column { name: column.name.clone(), kind: column.kind.clone() })
+    }
+    // Share Studio's schema limits, reserved names and supported types.
+    let definition = hc_schema.Table { name: table.name.clone(), kind: table.kind.clone(), columns: move fields }
+    if hc_schema.encode(hc_schema.Document { format: "hemocortex-schema", version: 1, tables: [move definition] }).is_none() {
+        fail .Decode
+    }
+    StudioRowShape { table, columns }
+}
+
+priv fn studio_row_owner(project: i64, owner: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    if owner < 0 { fail .Decode }
+    if owner == 0 { return .Some("") }
+    let email = sql"SELECT email FROM api_users WHERE project=$project AND id=$owner".scalar_opt<str>()? ?? return .None
+    if email.trim().is_empty() || email.len() > 120 { fail sql.Error.Decode }
+    .Some(move email)
+}
+
+// Match backend_validate and field_content. A stored empty text cell is
+// distinct from an absent cell. Numeric bodies and cells must be canonical.
+priv fn studio_row_value(kind: str, value: str, limit: u64) -> bool {
+    if value.len() > limit { return false }
+    match kind {
+        "text" => true,
+        "number" => {
+            let number = std.num.parse_i64(value) ?? return false
+            value == "$number"
+        },
+        "boolean" => value == "true" || value == "false",
+        _ => false,
+    }
+}
+
+priv fn studio_exposed_cells(s: StudioSelection) -> u64 fails { sql.Error } {
+    if s.data.version < 1 || s.data.title.trim().is_empty() || s.data.title.len() > 160 ||
+        !studio_row_value(s.shape.table.kind, s.data.body, 4096) || s.cells.len() > s.shape.columns.len() {
+        fail .Decode
+    }
+    let exposed = 0u64
+    let previous = 0i64
+    for cell in s.cells {
+        if cell.project != s.pick.project || cell.collection != s.pick.table || cell.field_id <= previous { fail .Decode }
+        let visible = for field in s.shape.columns {
+            if field.id != cell.field_id { continue }
+            if !studio_row_value(field.kind, cell.content, 512) { fail .Decode }
+            break field.exposed == 1
+        } else { fail sql.Error.Decode }
+        if visible { exposed += 1 }
+        previous = cell.field_id
+    }
+    exposed
+}
+
+priv fn studio_row_snapshot(pick: hc_schema.StudioPick) -> StudioSelection needs { sql.Db } fails { sql.Error } {
+    read_studio_record(pick,studio_row_shape(pick.project,pick.table)?)?
+}
+
+priv fn read_studio_record(pick: hc_schema.StudioPick, shape: StudioRowShape) -> StudioSelection
+    needs { sql.Db } fails { sql.Error } {
+    if pick.row <= 0 { fail .Usage }
+    let data = sql"SELECT owner,title,body,version FROM api_rows WHERE project=${pick.project}
+        AND collection=${pick.table} AND id=${pick.row}".query_one<StudioRowData>()?
+    let owner_email = studio_row_owner(pick.project,data.owner)? ?? fail sql.Error.NotFound
+    let cells = sql"SELECT project,collection,field_id,content FROM api_cells WHERE row_id=${pick.row}
+        ORDER BY field_id LIMIT 13".query_as<StudioRowCell>()?
+    let selected = StudioSelection { pick, shape: shape.clone(), data, owner_email, cells }
+    let _ = studio_exposed_cells(selected)?
+    move selected
+}
+
+priv fn read_studio_row(pick: hc_schema.StudioPick) -> StudioSelection needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> StudioSelection {
+        provide { sql.InTx(tx.id()) } { studio_row_snapshot(pick)? }
+    })?
+}
+
+priv fn studio_row_audience(s: StudioSelection) -> Option<i64> {
+    if s.shape.table.policy == "public" { return .Some(0) }
+    if s.shape.table.policy == "owner" && s.data.owner > 0 { return .Some(s.data.owner) }
+    .None
+}
+
+priv fn studio_row_effect(s: StudioSelection, id: i64) -> hc_schema.StudioRowChange fails { sql.Error } {
+    if id <= s.pick.row { fail .Transaction }
+    hc_schema.StudioRowChange {
+        pick: s.pick, source_version: s.data.version, new_id: id, policy: s.shape.table.policy.clone(),
+        app_owned: s.data.owner > 0, columns: s.shape.columns.len(), cells: s.cells.len(),
+        exposed_cells: studio_exposed_cells(s)?, notified: studio_row_audience(s).is_some()
+    }
+}
+
+priv fn studio_row_action(pick: hc_schema.StudioPick) -> str {
+    "Recovered row ${pick.row} in table ${pick.table}"
+}
+
+priv fn studio_feed_scope(pick: hc_schema.StudioPick, audience: i64) -> sql.Query {
+    sql"WHERE project=${pick.project} AND collection=${pick.table} AND audience=$audience"
+}
+
+// Match backend_emit. No client history for closed tables or dashboard-only
+// rows in an owner table. Keep a separate 64-event window for each audience.
+priv fn emit_studio_row(s: StudioSelection, id: i64) needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT COUNT(*) FROM api_changes WHERE row_id=$id".scalar<i64>()? != 0 { fail .Transaction }
+    let audience = studio_row_audience(s) ?? return
+    let scope = studio_feed_scope(s.pick, audience)
+    let head = sql"SELECT position FROM api_changes $scope ORDER BY position DESC LIMIT 1".scalar_opt<i64>()? ?? 0
+    if head < 0 || head == std.i64.MAX { fail .Constraint }
+    let position = head + 1
+    if sql"INSERT INTO api_changes(project,collection,audience,position,row_id,version,operation)
+        VALUES (${s.pick.project},${s.pick.table},$audience,$position,$id,1,'upsert')".exec()? != 1 { fail .Transaction }
+    if position > 64 {
+        let floor = position - 64
+        let _ = sql"DELETE FROM api_changes $scope AND position <= $floor".exec()?
+    }
+}
+
+// Discovery and the final writer enforce the same rules. A missing ID must
+// be missing globally, even if it vanished from the table being compared.
+priv fn studio_row_status(selection: StudioSelection, current: StudioRowShape, count: u64)
+    -> str needs { sql.Db } fails { sql.Error } {
+    let pick = selection.pick
+    if sql"SELECT COUNT(*) FROM api_rows WHERE id=${pick.row}".scalar<i64>()? != 0 { fail .Transaction }
+    if current != selection.shape { return "schema_changed" }
+    let action = studio_row_action(pick)
+    if sql"SELECT COUNT(*) FROM activity WHERE project_id=${pick.project} AND action=$action".scalar<i64>()? != 0 {
+        return "already_recovered"
+    }
+    let owner = studio_row_owner(pick.project,selection.data.owner)? ?? return "owner_changed"
+    if owner != selection.owner_email { return "owner_changed" }
+    if count >= 100 { return "table_full" }
+    "candidate"
+}
+
+// The caller reset access on this private descendant. Never read credentials,
+// receipts or earlier activity from the source when creating the replacement.
+priv fn restore_studio_row(selection: StudioSelection) -> hc_schema.StudioRowChange needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> hc_schema.StudioRowChange {
+        provide { sql.InTx(tx.id()) } {
+            let pick = selection.pick
+            let action = studio_row_action(pick)
+            let data = selection.data
+            let shape = studio_row_shape(pick.project,pick.table)?
+            let count = sql"SELECT COUNT(*) FROM api_rows WHERE project=${pick.project}
+                AND collection=${pick.table}".scalar<i64>()?
+            let status = studio_row_status(selection,shape,count.to_u64())?
+            if status == "table_full" { fail sql.Error.Constraint }
+            if status != "candidate" { fail sql.Error.Transaction }
+            let id = sql"INSERT INTO api_rows(project,collection,owner,title,body,version)
+                VALUES (${pick.project},${pick.table},${data.owner},${data.title},${data.body},1)
+                RETURNING id".returning_one<StudioRowId>()?.id
+            let change = studio_row_effect(selection, id)?
+            for cell in selection.cells {
+                if sql"INSERT INTO api_cells(project,collection,row_id,field_id,content)
+                    VALUES (${pick.project},${pick.table},$id,${cell.field_id},${cell.content})".exec()? != 1 {
+                    fail sql.Error.Transaction
+                }
+            }
+            emit_studio_row(selection, id)?
+            if sql"INSERT INTO activity(project_id,actor,action,revision) VALUES (${pick.project},11,$action,$id)".exec()? != 1 {
+                fail sql.Error.Transaction
+            }
+            move change
+        }
+    })?
+}
+
+priv fn verify_studio_feed(s: StudioSelection, id: i64) needs { sql.Db } fails { sql.Error } {
+    let events = sql"SELECT COUNT(*) FROM api_changes WHERE row_id=$id".scalar<i64>()?
+    if studio_row_audience(s) is .Some(audience) {
+        let scope = studio_feed_scope(s.pick, audience)
+        let head = sql"SELECT position FROM api_changes $scope ORDER BY position DESC LIMIT 1".scalar<i64>()?
+        if events != 1 || head <= 0 || sql"SELECT COUNT(*) FROM api_changes $scope".scalar<i64>()? > 64 ||
+            sql"SELECT COUNT(*) FROM api_changes $scope AND position=$head AND row_id=$id
+                AND version=1 AND operation='upsert'".scalar<i64>()? != 1 { fail .Decode }
+    } else if events != 0 { fail .Decode }
+}
+
+priv fn verify_studio_row(selection: StudioSelection, change: hc_schema.StudioRowChange) needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let pick = selection.pick
+            let id = change.new_id
+            let action = studio_row_action(pick)
+            let restored = studio_row_snapshot(hc_schema.StudioPick { project: pick.project, table: pick.table, row: id })?
+            if studio_row_effect(selection, id)? != change || restored.shape != selection.shape ||
+                restored.owner_email != selection.owner_email ||
+                restored.data.owner != selection.data.owner || restored.data.title != selection.data.title ||
+                restored.data.body != selection.data.body || restored.data.version != 1 || restored.cells != selection.cells ||
+                sql"SELECT COUNT(*) FROM api_rows WHERE id=${pick.row}".scalar<i64>()? != 0 ||
+                sql"SELECT COUNT(*) FROM activity WHERE project_id=${pick.project} AND action=$action".scalar<i64>()? != 1 ||
+                sql"SELECT COUNT(*) FROM activity WHERE project_id=${pick.project} AND action=$action
+                    AND actor=11 AND revision=$id".scalar<i64>()? != 1 { fail sql.Error.Decode }
+            verify_studio_feed(selection, id)?
+        }
+    })?
+}

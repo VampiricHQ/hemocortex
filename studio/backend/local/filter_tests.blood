@@ -41,6 +41,14 @@ priv fn filter_ids(query: str, headers: str) -> str needs { http.App, std.r#test
 priv fn filter_public(headers: str) needs { http.App, std.r#test.Asserts } fails { sql.Error } {
     let rows = "/api/v1/2/tables/stations"
     let enabled = "field=featured&equals=true"
+    let counts = "/api/v1/2/counts/stations"
+    assert listener_text(counts, headers) == r#"{"count":7}"#
+    assert listener_text("$counts?$enabled&title=Station", headers) == r#"{"count":3}"#
+    assert listener_text("$counts?field=label&equals=", headers) == r#"{"count":1}"#
+    assert listener_text("$counts?title=Missing", headers) == r#"{"count":0}"#
+    for invalid in ["after=1", "order=asc", "limit=20", "title=a&title=b", "field=staff_code&equals=private"] {
+        assert http.call(.Get, "$counts?$invalid", headers).status == 422
+    }
     assert filter_ids("$enabled&limit=1&after=1", headers)? == "[4]"
     assert filter_ids("$enabled&order=desc&after=6&title=Station&limit=1", headers)? == "[4]"
     assert filter_ids("$enabled&order=desc&after=4&limit=2", headers)? == "[1]"
@@ -51,11 +59,39 @@ priv fn filter_public(headers: str) needs { http.App, std.r#test.Asserts } fails
     assert filter_ids("field=label&equals=", headers)? == "[2]"
     assert filter_ids("field=label&equals=A%20%26%20%2B", headers)? == "[3]"
     assert filter_ids("field=label&equals=%25", headers)? == "[]"
+    assert filter_ids("field=height&gte=-2&lt=10", headers)? == "[1,2,4,5]"
+    assert filter_ids("field=height&lte=2&gt=-2&order=desc", headers)? == "[5,2]"
+    assert filter_ids("field=height&gt=0&after=2&limit=1", headers)? == "[3]"
+    assert filter_ids("field=height&gte=0&order=desc&after=5&limit=1", headers)? == "[3]"
+    assert filter_ids("field=height&gte=-2&lte=-2", headers)? == "[1,4]"
+    assert filter_ids("field=height&lt=-2", headers)? == "[6]"
+    assert filter_ids("field=height&gt=20", headers)? == "[]"
+    assert filter_ids("field=label&is_null=true", headers)? == "[1,5,6]"
+    assert filter_ids("field=label&is_null=false&order=desc&after=7", headers)? == "[4,3,2]"
+    assert filter_ids("field=featured&is_null=false&title=Station", headers)? == "[1,2,4,6]"
+    assert listener_text("$counts?field=height&gte=-2&lt=10&title=Station", headers) == r#"{"count":3}"#
+    assert listener_text("$counts?field=height&is_null=true", headers) == r#"{"count":1}"#
+    assert listener_text("$counts?field=height&is_null=false", headers) == r#"{"count":6}"#
+    assert listener_text("$counts?field=height&gt=20", headers) == r#"{"count":0}"#
     let long = "title=${std.text.repeat("%26", 160)}&field=label&equals=${std.text.repeat("%26", 512)}"
     assert filter_ids(long, headers)? == "[7]"
     assert http.call(.Get, "$rows?$long${std.text.repeat("&", 300)}", headers).status == 422
     let missing = http.call(.Get, "$rows?field=unknown&equals=true", headers)
     assert missing.status == 422
+    for invalid in ["gt=0", "is_null=true", "field=featured&gt=0", "field=label&lte=2",
+                    "field=height&is_null=0", "field=height&is_null=True", "field=label&is_null=true&equals=",
+                    "field=height&gte=1&is_null=false", "field=height&equals=1&lte=2", "field=height&gt=0&gte=0",
+                    "field=height&lt=3&lte=3", "field=height&gte=4&lte=3", "field=height&gt=1&lt=2",
+                    "field=height&gte=0&lt=0", "field=height&gt=2&%67t=2", "field=height&gte=01",
+                    "field=height&gte=-0", "field=height&lte=", "field=height&gte=2.0",
+                    "field=height&gt=9223372036854775807", "field=height&lt=-9223372036854775808",
+                    "field=height&gte=-9223372036854775809", "field=height&lte=9223372036854775808",
+                    "field=staff_code&is_null=false", "field=unknown&is_null=true", "field=staff_code&gte=1"] {
+        for path in [rows.clone(), counts.clone()] {
+            let response = http.call(.Get, "$path?$invalid", headers)
+            assert response.status == 422 && (std.bytes.to_str(response.body.as_bytes()) ?? "") == (std.bytes.to_str(missing.body.as_bytes()) ?? "")
+        }
+    }
     for invalid in ["field=staff_code&equals=private", "field=title&equals=Station", "field=&equals=",
                     "field=featured", "equals=", "$enabled&field=label", "$enabled&%65quals=true",
                     "field=featured&equals=True", "field=featured&equals=0", "field=featured&equals=",
@@ -67,28 +103,156 @@ priv fn filter_public(headers: str) needs { http.App, std.r#test.Asserts } fails
     }
 }
 
+priv fn filter_explorer_pages(page: str, host: str) needs { http.App, std.r#test.Asserts } {
+    let base = "$page&send=1&limit=2&order=desc"
+    let filters = "title=Station&field=height&gte=-2&lt=10"
+    let first = "$base&$filters"
+    let next = "$base&after=2&$filters"
+    let full = listener_text(first, host)
+    assert full.count("reading") == 2 && !full.contains("staff_code")
+    assert full.contains("href=\"${next.replace("&", "&amp;")}\">Next page</a>") && !full.contains(">First page</a>")
+    let tail = listener_text(next, host)
+    assert tail.count("reading") == 1 && !tail.contains(">Next page</a>")
+    assert tail.contains("href=\"${first.replace("&", "&amp;")}\">First page</a>")
+    let exact = "$page&send=1&limit=1&order=asc&field=label&equals=A%20%26%20%2B"
+    assert listener_text(exact, host).contains("&amp;after=3&amp;field=label&amp;equals=A%20%26%20%2B\">Next page</a>")
+    let empty = listener_text("$exact&after=3", host)
+    assert empty.contains("href=\"${exact.replace("&", "&amp;")}\">First page</a>") && !empty.contains(">Next page</a>")
+    let blank = listener_text("$page&limit=1&send=1&field=label&equals=", host)
+    assert blank.contains("&amp;after=2&amp;field=label&amp;equals=\">Next page</a>")
+    let middle = listener_text("$page&limit=1&send=1&after=2&field=label&is_null=false", host)
+    assert middle.contains(">First page</a>") && middle.contains("&amp;after=3&amp;field=label&amp;is_null=false\">Next page</a>")
+    for request in ["limit=1&after=1", "count=1&limit=1&after=1", "row=1&send=1", "title=Missing&send=1"] {
+        assert !listener_text("$page&$request", host).contains("Response pages")
+    }
+}
+
+priv fn filter_intersection(app: str)
+    needs { http.App, std.r#test.Asserts } fails { sql.Error } {
+    let rows = "/api/v1/2/tables/stations"
+    let counts = "/api/v1/2/counts/stations"
+    let both = "field=featured&equals=true&field2=height&gte2=-2&lt2=10"
+    assert filter_ids("$both&limit=1&after=1", app)? == "[4]"
+    assert filter_ids("$both&limit=1&order=desc&after=5", app)? == "[4]"
+    assert filter_ids("$both&title=Station&order=desc", app)? == "[4,1]"
+    assert filter_ids("field=height&gte=-2&lt=10&field2=label&is_null2=true", app)? == "[1,5]"
+    assert filter_ids("field=featured&equals=false&field2=label&equals2=", app)? == "[2]"
+    assert filter_ids("field=featured&is_null=true&field2=height&is_null2=true", app)? == "[7]"
+    assert listener_text("$counts?$both", app) == r#"{"count":3}"#
+    let spec = listener_text("/api/v1/2/openapi.json", app)
+    for key in ["field2", "equals2", "is_null2", "gt2", "gte2", "lt2", "lte2"] {
+        assert spec.count("\"name\":\"$key\",\"in\":\"query\"") == 2
+    }
+    for invalid in ["field2=height&gte2=0", "field=featured&equals=true&field2=height",
+                    "field=featured&equals=true&is_null2=true", "$both&%67te2=4",
+                    "field=featured&equals=true&field2=featured&is_null2=false",
+                    "field=height&gt=100&field2=staff_code&equals2=private",
+                    "field=height&gt=100&field2=featured&gte2=0",
+                    "field=height&gt=100&field2=label&equals2=%FF"] {
+        assert http.call(.Get, "$rows?$invalid", app).status == 422
+        assert http.call(.Get, "$counts?$invalid", app).status == 422
+    }
+}
+
 priv fn filter_explorer(host: str) needs { http.App, std.r#test.Asserts } {
     let page = "/backends/2/explore/1?table=stations"
+    filter_explorer_pages(page, host)
     let target = "$page&field=label&equals=A%20%26%20%2B"
     let preview = listener_text(target, host)
     assert preview.contains("name=\"field\"") && preview.contains("name=\"equals\"")
     assert preview.contains("featured") && preview.contains("height") && !preview.contains("staff_code")
     assert preview.contains("field=label&amp;equals=A%20%26%20%2B") && !preview.contains("HTTP 200")
     let result = listener_text("$target&send=1", host)
+    let total = listener_text("$target&title=Station&limit=1&after=5&count=1", host)
+    assert total.contains("HTTP 200") && total.contains("/counts/stations?title=Station&amp;field=label") && !total.contains("reading")
+    assert http.call(.Get, "$page&row=1&count=1", host).status == 422
     assert result.contains("HTTP 200") && result.count("reading") == 1
     assert listener_text("$page&field=&equals=&send=1", host).count("reading") == 6
     assert listener_text("$page&field=label&equals=&send=1", host).count("reading") == 1
+    let range = listener_text("$page&field=height&gte=-2&lt=10&send=1", host)
+    assert range.contains("field=height&amp;gte=-2&amp;lt=10") && range.count("reading") == 4
+    let combined = "$page&field=featured&equals=true&field2=height&gte2=-2&lt2=10"
+    let pair = listener_text("$combined&limit=1&after=1&send=1", host)
+    assert pair.contains("name=\"field2\"") && pair.contains("Match a second field")
+    assert pair.contains("&amp;after=4&amp;field=featured&amp;equals=true&amp;field2=height&amp;gte2=-2&amp;lt2=10")
+    assert pair.contains("and: {field:") && pair.count("reading") == 1
+    let total_pair = listener_text("$combined&count=1&limit=1", host)
+    assert total_pair.contains(":3}") && !total_pair.contains("reading")
+    let form_pair = "$page&field=featured&match=equals&equals=true&field2=height&match2=range&equals2=&minimum2=-2&upper2=lt&maximum2=10"
+    assert listener_text("$form_pair&send=1", host).count("reading") == 3
+    assert http.call(.Get, "$page&field=height&gte=0&field2=height&lt2=10", host).status == 422
+    let command = "vamp db query --origin http://127.0.0.1:4121 --project 2 --client 1 --app-origin http://localhost:4711 --table stations"
+    assert range.contains("$command --query ") && range.contains("limit=20&amp;order=asc&amp;field=height&amp;gte=-2&amp;lt=10")
+    let row = listener_text("$page&row=2", host)
+    assert row.contains("$command --row 2") && !row.contains("--query ")
+    assert listener_text("$page&count=1", host).contains("$command --count")
+    let quote = listener_text("$page&field=label&equals=O%27Malley%20%26%20Co.", host)
+    assert quote.contains("field=label&amp;equals=O%27Malley%20%26%20Co.")
+    assert range.contains("name=\"minimum\" value=\"-2\"") && range.contains("name=\"maximum\" value=\"10\"")
+    let form = "match=range&equals=&lower=gt&minimum=-2&upper=lte&maximum=2"
+    let counted = listener_text("$page&field=height&$form&count=1&after=5&limit=1", host)
+    assert counted.contains("/counts/stations?field=height&amp;gt=-2&amp;lte=2") && counted.contains(":2}")
+    assert counted.contains("$command --count --query ") && !counted.contains("limit=1&amp;")
+    assert listener_text("$page&field=height&match=range&maximum=0&send=1", host).count("reading") == 4
+    assert listener_text("$page&field=height&match=range&minimum=2&send=1", host).count("reading") == 2
+    let unset = listener_text("$page&field=featured&match=unset&equals=&minimum=&maximum=&send=1", host)
+    assert unset.contains("field=featured&amp;is_null=true") && unset.count("reading") == 1 && unset.contains("extended")
+    let present = listener_text("$page&field=label&is_null=false&count=1", host)
+    assert present.contains("/counts/stations?field=label&amp;is_null=false") && present.contains(":4}")
+    assert listener_text("$page&field=label&match=present&send=1", host).count("reading") == 3
+    assert listener_text("$page&field=&match=equals&equals=&lower=gte&minimum=&upper=lte&maximum=&send=1", host).count("reading") == 6
     for invalid in ["field=height&equals=1.0", "field=unknown&equals=true", "field=staff_code&equals=",
+                    "field=staff_code&is_null=true", "field=label&gte=1", "field=height&match=range&minimum=1&maximum=0",
+                    "field=height&gte=1&equals=", "field=height&is_null=true&lte=2", "field=height&gt=2&lt=3",
+                    "field=height&match=range&lower=lt&minimum=0", "field=height&match=range&minimum=00",
+                    "field=height&match=range", "field=height&match=unset&equals=1", "field=height&match=range&minimum=0&equals=0",
+                    "field=featured&is_null=0", "field=height&match=range&minimum=1&gte=1", "field=height&maximum=1",
                     "field=label", "equals=x", "field=&equals=x", "row=1&field=label&equals=z"] {
         assert http.call(.Get, "$page&$invalid", host).status == 422
     }
     let spec = listener_text("/api/v1/2/openapi.json", host)
+    assert spec.contains("/counts/stations") && (try std.json.Value.parse(spec)) is .Ok(_)
     assert spec.contains("\"name\":\"field\"") && spec.contains("\"name\":\"equals\"")
+    for key in ["gt", "gte", "lt", "lte", "is_null"] {
+        assert spec.count("\"name\":\"$key\",\"in\":\"query\"") == 2
+    }
     assert spec.contains("[\"featured\",\"label\",\"height\"]") && !spec.contains("staff_code")
     assert spec.contains("2304 bytes") && spec.contains("\"allowEmptyValue\":true")
     let long = "title=${std.text.repeat("%26", 160)}&field=label&equals=${std.text.repeat("%26", 512)}"
     assert listener_text("$page&$long&send=1", host).contains("extended")
+    let full = "table=stations&$long&match=equals&lower=gte&minimum=&upper=lte&maximum=&limit=50&order=desc&after=9223372036854775807&send=1"
+    let route = "/backends/2/explore/1"
+    assert full.len() + 48 - "stations".len() + 48 - "label".len() <= BACKEND_LIST_QUERY_BYTES
+    assert listener_text("$route?$full", host).contains("extended")
     assert http.call(.Get, "$page&$long${std.text.repeat("&", 300)}", host).status == 422
+    let query = "$long&field2=height&is_null2=true"
+    assert listener_text("$page&$query&send=1", host).contains("extended")
+}
+
+priv fn filter_full_page(entry: BackendTable, one: str, two: str) needs { sql.Db, http.App, std.r#test.Asserts } fails { sql.Error } {
+    let first: Vec<i64> = []
+    let rest: Vec<i64> = []
+    for index in 0..52 {
+        let id = backend_insert(2, entry, 1, "Bounds", "sample")?
+        let height = if index == 0 { "-9223372036854775808" } else if index == 51 { "9223372036854775807" } else { "$index" }
+        let input = std.json.Value.parse("{\"height\":$height}") ?? fail sql.Error.Decode
+        field_write(2, entry.id, id, input)?
+        if index < 50 { first.push(id) } else { rest.push(id) }
+    }
+    let all = "title=Bounds&field=height&gte=-9223372036854775808&lte=9223372036854775807"
+    assert filter_ids("$all&limit=50", one)? == std.json.encode(first)
+    assert filter_ids("$all&limit=50&after=${first[49]}", one)? == std.json.encode(rest)
+    assert filter_ids("$all&limit=50", two)? == "[]"
+    assert listener_text("/api/v1/2/counts/stations?$all", one) == r#"{"count":52}"#
+    let combined = "$all&field2=featured&is_null2=true"
+    assert filter_ids("$combined&limit=50", one)? == std.json.encode(first)
+    assert filter_ids("$combined&after=${first[49]}", one)? == std.json.encode(rest)
+    assert listener_text("/api/v1/2/counts/stations?$combined", one) == r#"{"count":52}"#
+    assert filter_ids("field=height&lt=-9223372036854775807", one)? == "[${first[0]}]"
+    assert filter_ids("field=height&gt=9223372036854775806", one)? == "[${rest[1]}]"
+    field_write(2, entry.id, first[0], std.json.Value.parse(r#"{"height":null}"#) ?? fail sql.Error.Decode)?
+    assert filter_ids("title=Bounds&field=height&is_null=true", one)? == "[${first[0]}]"
+    assert listener_text("/api/v1/2/counts/stations?$all", one) == r#"{"count":51}"#
 }
 
 priv fn filter_contract(port: u16)
@@ -106,7 +270,9 @@ priv fn filter_contract(port: u16)
         let flag = filter_fixture()?
         filter_public(app)?
         filter_explorer(host)
+        filter_intersection(app)?
         field_expose(2, 1, flag, false)?
+        assert http.call(.Get, "$rows?field=height&gt=100&field2=featured&equals2=true", app).status == 422
         assert http.call(.Get, "$rows?$match_flag", app).status == 422
         assert http.call(.Get, "$explorer&$match_flag&send=1", host).status == 422
         assert !listener_text(explorer, host).contains("featured")
@@ -115,11 +281,26 @@ priv fn filter_contract(port: u16)
         assert !listener_text(explorer, host).contains("name=\"field\"")
         assert !listener_text("/api/v1/2/openapi.json", host).contains("\"name\":\"equals\"")
         assert http.call(.Get, "$rows?field=label&equals=", app).status == 422
+        assert http.call(.Get, "$rows?field=height&lte=2", app).status == 422
+        assert http.call(.Get, "/api/v1/2/counts/stations?field=height&is_null=false", app).status == 422
         assert filter_ids("title=Station&limit=2", app)? == "[1,2]"
         field_expose(2, 1, flag, true)?
         let only_flag = listener_text("/api/v1/2/openapi.json", host)
         assert only_flag.contains("[\"featured\"]") && !only_flag.contains("\"allowEmptyValue\"")
+        assert !only_flag.contains("\"name\":\"field2\"")
+        for spec in field_specs(2, 1)? {
+            if spec.name == "height" { field_expose(2, 1, spec.id, true)? }
+        }
         backend_policy(2, 1, "owner")?
+        let both = "field=featured&equals=true&field2=height&gte2=-2&lt2=10"
+        let combined = "/api/v1/2/counts/stations?$both"
+        assert http.call(.Get, combined, app).status == 404
+        assert listener_text(combined, one) == r#"{"count":2}"#
+        assert listener_text(combined, two) == r#"{"count":1}"#
+        let counts = "/api/v1/2/counts/stations?$match_flag"
+        assert http.call(.Get, counts, app).status == 404
+        assert listener_text(counts, one) == r#"{"count":2}"#
+        assert listener_text(counts, two) == r#"{"count":1}"#
         assert http.call(.Get, "$rows?$match_flag", app).status == 404
         assert http.call(.Get, "$rows?field=unknown&equals=oops", app).status == 404
         assert http.call(.Get, "$explorer&$match_flag", host).status == 404
@@ -127,9 +308,28 @@ priv fn filter_contract(port: u16)
         assert filter_ids("$match_flag&order=desc&limit=1", one)? == "[5]"
         assert filter_ids("$match_flag&after=4", one)? == "[5]"
         assert filter_ids(match_flag, two)? == "[1]"
+        let scores = "field=height&gte=-2&lt=10"
+        assert filter_ids(scores, one)? == "[2,4,5]"
+        assert filter_ids(scores, two)? == "[1]"
+        assert filter_ids("field=featured&is_null=true", one)? == "[3,7]"
+        assert filter_ids("field=featured&is_null=true", two)? == "[]"
+        assert http.call(.Get, "$rows?$scores", app).status == 404
+        assert listener_text("/api/v1/2/counts/stations?$scores", two) == r#"{"count":1}"#
+        let entry = backend_table(2, 1)?
+        for _ in 0..21 {
+            let _ = backend_insert(2, entry, 1, "Extra", "reading")?
+        }
+        let extra = "/api/v1/2/counts/stations?title=Extra"
+        assert listener_text(extra, one) == r#"{"count":21}"#
+        assert listener_text(extra, two) == r#"{"count":0}"#
+        filter_full_page(entry, one, two)?
         backend_signout(2, 1)?
+        assert http.call(.Get, counts, one).status == 404
         assert http.call(.Get, "$rows?$match_flag", one).status == 404
+        assert http.call(.Get, "$rows?$scores", one).status == 404
+        assert http.call(.Get, "/api/v1/2/counts/stations?field=height&is_null=true", one).status == 404
         backend_policy(2, 1, "closed")?
+        assert http.call(.Get, counts, two).status == 404
         assert http.call(.Get, "$rows?$match_flag", two).status == 404
     }
 }

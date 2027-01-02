@@ -1,0 +1,84 @@
+namespace hc_schema
+
+// The SQL used to produce these reference rows and ordered output digests
+// is included in postgresql-values.md. All values came from PostgreSQL 18.6.
+test "P02 UUID imports normalize case and preserve PostgreSQL byte order in stored text" {
+    let raw = "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11"
+    let id = PgUuid.parse(raw) ?? fail std.NotFound {}
+    assert id.text() == "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
+    assert PgUuid.from_sql(id.sql_value()) == .Some(id.clone())
+    assert PgUuid.from_sql(raw) is .None
+    let low = PgUuid.parse("7fffffff-ffff-ffff-ffff-ffffffffffff") ?? fail std.NotFound {}
+    let high = PgUuid.parse("80000000-0000-0000-0000-000000000000") ?? fail std.NotFound {}
+    assert low.compare(high) == .Less && high.compare(low) == .Greater && id.compare(id) == .Equal
+    assert PgUuid.parse("00000000-0000-0000-0000-000000000000") is .Some
+    for value in ["", raw.replace("-", ""), raw.replace("-", "+"), raw.replace("9", "g"),
+        "{$raw}", " $raw", "$raw\n", raw.replace("A0", "é")] {
+        assert PgUuid.parse(value) is .None
+    }
+}
+
+test "P02 ISO dates preserve signed days and agree with PostgreSQL across 10000 calendar samples" {
+    let names = ["0001-01-01", "1900-02-28", "1969-12-31", "1970-01-01", "2000-02-29", "2024-02-29", "9999-12-31"]
+    let days = [-719_162i64, -25_509, -1, 0, 11_016, 19_782, 2_932_896]
+    for i in 0u64..names.len() {
+        let d = PgDate.parse(names[i]) ?? fail std.NotFound {}
+        assert d.sql_value() == days[i] && d.text() == names[i]
+        assert PgDate.from_sql(days[i]) == .Some(d)
+        if i > 0 { assert (PgDate.from_sql(days[i-1]) ?? fail std.NotFound {}).compare(d) == .Less }
+    }
+    for name in ["1900-02-29", "0000-01-01", "2000-02-30", "2001-04-31", "2024-2-01",
+        "2024-12-00", "2024-13-01", "2024/01/01", "infinity", "-infinity", "2024-01-01 BC"] {
+        assert PgDate.parse(name) is .None
+    }
+    for n in [std.i64.MIN, -719_163, 2_932_897, std.i64.MAX] { assert PgDate.from_sql(n) is .None }
+    let sha = std.crypto.Sha256.new()
+    for i in 0i64..10_000 {
+        let d = PgDate.from_sql(i * 365 - 719_162) ?? fail std.NotFound {}
+        assert PgDate.parse(d.text()) == .Some(d)
+        sha.update("${d.text()}\n")
+    }
+    assert std.enc.hex_32(sha.finish()) == "6078e2ee9b4f026fe6dd982364da97b5c884ab36eb5791bbfbe6ac9f8627fdc1"
+}
+
+test "P02 timestamptz normalizes offsets and preserves microseconds before and after the epoch" {
+    let raw = ["0001-01-01T00:00:00Z", "1969-12-31T23:59:59.999999Z", "2000-03-01T00:15:00.000001+05:45",
+        "2024-11-03T01:30:00-04:00", "2024-11-03T01:30:00-05:00", "2038-01-19 03:14:08+00", "9999-12-31T23:59:59.999999Z"]
+    let micros = [-62_135_596_800_000_000i64, -1, 951_849_000_000_001, 1_730_611_800_000_000,
+        1_730_615_400_000_000, 2_147_483_648_000_000, 253_402_300_799_999_999]
+    let expected = ["0001-01-01T00:00:00.000000Z", "1969-12-31T23:59:59.999999Z", "2000-02-29T18:30:00.000001Z",
+        "2024-11-03T05:30:00.000000Z", "2024-11-03T06:30:00.000000Z", "2038-01-19T03:14:08.000000Z", "9999-12-31T23:59:59.999999Z"]
+    for i in 0u64..raw.len() {
+        let t = PgTimestamptz.parse(raw[i]) ?? fail std.NotFound {}
+        assert t.sql_value() == micros[i] && t.text() == expected[i]
+        assert PgTimestamptz.from_sql(micros[i]) == .Some(t)
+        assert PgTimestamptz.parse(t.text()) == .Some(t)
+        if i > 0 { assert (PgTimestamptz.from_sql(micros[i-1]) ?? fail std.NotFound {}).compare(t) == .Less }
+    }
+    assert PgTimestamptz.parse("1969-12-31 21:00:00.1-03") == PgTimestamptz.from_sql(100_000)
+    assert PgTimestamptz.parse("1970-01-01T14:00:00+14:00") == PgTimestamptz.from_sql(0)
+    let sha = std.crypto.Sha256.new()
+    for i in 0i64..1681 {
+        let delta = i - 840
+        let sign = if delta < 0 { "-" } else { "+" }
+        let n = if delta < 0 { -delta } else { delta }
+        let zone = "$sign${pg_pad(n / 60, 2)}:${pg_pad(n % 60, 2)}"
+        let t = PgTimestamptz.parse("2000-03-01T00:15:00.000001$zone") ?? fail std.NotFound {}
+        sha.update("${t.text()}\n")
+    }
+    assert std.enc.hex_32(sha.finish()) == "0c66c68e9d7f2842a799c33743bfe4b61952faf571f677c84cca4a99846b945e"
+}
+
+test "P02 timestamptz refuses time ambiguity, excess precision and local or UTC dates outside the import range" {
+    for value in ["", "0001-01-01T00:00:00+00:01", "9999-12-31T23:59:59-00:01",
+        "2023-02-29T00:00:00Z", "0000-12-31T23:59:59-01:00", "infinity", "2024-12-01 15:45:00.99",
+        "2024-11-03 01:30:00 EST", "2024-12-01T12:00:00+00:00Z", "2024-12-01T00:00:00.0000001Z",
+        "2024-12-01T23:59:60Z", "2024-12-01T24:00:00Z", "2024-12-01T00:60:01Z",
+        "2024-12-01T00:00:00.Z", "2024-12-01T00:00:00+14:01", "2024-12-01T00:00:00-15",
+        "2024-12-01T00:00:00+01:60", "2024-12-01 00:00:00+0015", "2024-12-0éT12:30:00Z"] {
+        assert PgTimestamptz.parse(value) is .None
+    }
+    for n in [std.i64.MIN, -62_135_596_800_000_001, 253_402_300_800_000_000, std.i64.MAX] {
+        assert PgTimestamptz.from_sql(n) is .None
+    }
+}

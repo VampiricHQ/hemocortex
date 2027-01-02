@@ -1,0 +1,98 @@
+namespace hc_maintain
+
+test "K01 explicit expiry after cancellation verifies the retained daily copy and keeps the schedule stopped" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        let root = "$base/state"
+        policy_fixture(base)?
+        std.sys.write_text("$base/policy", DAILY.replace(":2,", ":1,"))?
+        provide { PolicyEnv(base) } {
+            apply_fixture(base, review_fixture(base, 100)?, 101)?
+            let old = action(["run", root.clone()], 7200)?
+            let file = archive_path("$base/vault", old.id)
+            std.sys.Fs.rename(file, "$base/original")?
+            std.sys.write_text(file, "keep this")?
+            let now = DAY + 7200
+            assert (try action(["tick", root.clone()], now)) is .Err(.Decode)
+            let _ = policy_command(["cancel", root.clone()], now)?
+            let saved = read_state(root)?
+            let latest = saved.receipts[0]
+            let cleanup: Vec<str> = ["cleanup", root.clone(), latest.id.clone()]
+            assert (try action(["cleanup", root.clone(), old.id.clone()], now)) is .Err(.Constraint)
+            assert (try action(cleanup, now)) is .Err(.Decode)
+            assert std.sys.Fs.read_text(file)? == "keep this"
+            std.sys.Fs.rename(file, "$base/unrelated")?
+            std.sys.Fs.rename("$base/original", file)?
+            std.sys.Fs.rename("$base/live", "$base/offline")?
+            let replacement = archive_path("$base/vault", latest.id)
+            std.sys.Fs.rename(replacement, "$base/missing")?
+            assert (try action(cleanup, now)) is .Err(_)
+            assert std.sys.Fs.exists(file)?
+            std.sys.Fs.rename("$base/missing", replacement)?
+            for _ in 0..2 {
+                let result = action(cleanup, now)?
+                assert result.status == "cleanup_complete" && result.id == latest.id && result.sequence == latest.sequence
+            }
+            let finished = read_state(root)?
+            assert !finished.active && finished.retiring.is_empty() && finished.next_run == saved.next_run
+            assert !std.sys.Fs.exists(file)? && std.sys.Fs.exists(replacement)?
+            assert action(["tick", root.clone()], now + DAY)?.status == "cancelled"
+            std.sys.Fs.rename("$base/offline", "$base/live")?
+            apply_fixture(base, review_fixture(base, now+1)?, now+1)?
+            assert read_state(root)?.active
+        }
+    }
+}
+
+test "K02 interrupted expiry can finish with a missing archive after cancellation and key rotation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        let root = "$base/state"
+        policy_fixture(base)?
+        history_fixture(base)?
+        std.sys.write_text("$base/policy", FREQUENT)?
+        provide { PolicyEnv(base) } {
+            apply_live(base, review_live(base, 100)?, 100)?
+            let first = live_tick(base, 100)?
+            std.sys.write_text("$base/policy", FREQUENT.replace("backup-key", "rotated"))?
+            apply_live(base, review_live(base, 160)?, 160)?
+            let file = history_copy_path("$base/vault", first.id)
+            std.sys.Fs.rename(file, "$base/first")?
+            std.sys.write_text(file, "changed")?
+            assert (try live_tick(base, 160)) is .Err(.Decode)
+            let _ = protection_command(["cancel", root.clone()], 160)?
+            let saved = read_protection(root)?
+            assert !saved.active && saved.retiring[0].id == first.id
+            assert (try review_live(base, 160)) is .Err(.Constraint)
+            let last = saved.copies[0]
+            let cleanup: Vec<str> = ["cleanup", root.clone(), last.id.clone()]
+            assert (try protection_command(["cleanup",root.clone(),"bad"], 161)) is .Err(.Usage)
+            assert (try protection_command(["cleanup",root.clone(),first.id.clone()], 161)) is .Err(.Constraint)
+            assert (try protection_command(cleanup, 161)) is .Err(.Decode)
+            assert std.sys.Fs.read_text(file)? == "changed"
+            std.sys.Fs.rename("$base/first", file)?
+            std.sys.Fs.rename("$base/archive", "$base/offline")?
+            let replacement = history_copy_path("$base/vault", last.id)
+            std.sys.Fs.rename(replacement, "$base/good")?
+            std.sys.write_text(replacement, "damaged")?
+            assert (try protection_command(cleanup, 161)) is .Err(.Decode)
+            assert std.sys.Fs.exists(file)? && std.sys.Fs.exists(history_anchor_path(root, first.id))?
+            std.sys.Fs.rename("$base/good", replacement)?
+            for _ in 0..2 {
+                let result = std.json.decode<PolicyResult>(protection_command(cleanup, 162)?)?
+                assert result.status == "cleanup_complete" && result.id == last.id && result.sequence == first.sequence
+            }
+            let finished = read_protection(root)?
+            assert !finished.active && finished.retiring.is_empty() && finished.next_run == saved.next_run
+            assert !std.sys.Fs.exists(file)? && !std.sys.Fs.exists(history_anchor_path(root, first.id))?
+            assert live_tick(base, 300)?.status == "cancelled" && std.sys.Fs.exists(replacement)?
+            std.sys.Fs.rename("$base/offline", "$base/archive")?
+            apply_live(base, review_live(base, 301)?, 301)?
+            assert live_tick(base, 301)?.status == "rechecked"
+        }
+    }
+}

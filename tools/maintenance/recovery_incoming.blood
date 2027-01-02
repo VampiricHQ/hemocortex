@@ -1,0 +1,90 @@
+namespace hc_maintain
+
+priv enum GraphSearch {
+    Incoming(hemocortex.IncomingRequest),
+    Outgoing(hemocortex.OutgoingRequest)
+}
+
+// Key material never goes to stdout. A private export pairs it with the
+// exact report, so entry numbers cannot be confused with another search.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SearchKeys {
+    version: i64 = 1
+    keys: Vec<hemocortex.DiscoveredKey>
+    @std.Json(omit_empty) incoming: Option<hemocortex.IncomingReport> = .None
+    @std.Json(omit_empty) outgoing: Option<hemocortex.OutgoingReport> = .None
+}
+
+priv fn publish_search_keys(inputs: RecoveryInputs, work: str, data: SearchKeys)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let raw = std.json.encode(data)
+    if raw.len() > 524_288 { fail .Usage }
+    let file = "$work/keys.json"
+    let fd = sealed_output(file)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,std.bytes.of_str(raw).view_of()) ?? fail .Connection
+    sealed_sync(fd,raw.len())?
+    if sealed_hash(fd,raw.len())? != std.enc.hex_32(std.crypto.sha256(raw)) { fail .Decode }
+    let dest = inputs.destination
+    if (try std.sys.Fs.create_dir_mode(dest,448)) is .Err(e) {
+        if e.kind == .Exists { fail .Usage }
+        fail .Connection
+    }
+    std.sys.Fs.rename(file,"$dest/keys.json") ?? fail .Connection
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dest)) ?? fail .Connection
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(work)) ?? fail .Connection
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(inputs.parent)) ?? fail .Connection
+    if review_input("$dest/keys.json",524_288)? != raw { fail .Decode }
+}
+
+// Read-only searches leave no output. An explicit key export can create
+// one new private directory, never a prepared journal or an approval.
+priv fn graph_search(args: [str]) -> str needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    let export_keys = args[0].ends_with("-keys")
+    if args.len() != (if export_keys { 6u64 } else { 5u64 }) { fail .Usage }
+    let source = private_recovery_archive(args[1])?
+    let latest = private_recovery_archive(args[2])?
+    if in_tree(source,latest) || in_tree(latest,source) { fail .Usage }
+    let root = private_directory(hemocortex.backup_parent(if export_keys { args[5] } else { latest })?)?
+    if in_tree(root,source) || in_tree(root,latest) { fail .Usage }
+    let work = scratch_directory(root)?
+    errdefer discard_scratch(work)
+    let destination = if export_keys { args[5].clone() } else { "$work/search" }
+    let paths = [args[0].clone(),source,latest,destination,args[3].clone(),args[4].clone()]
+    let inputs = related_recovery_inputs(paths,false)?
+    let request = match args[0] {
+        "graph-incoming" | "graph-incoming-keys" =>
+            GraphSearch.Incoming(std.json.decode<hemocortex.IncomingRequest>(inputs.selection) ?? fail sql.Error.Usage),
+        "graph-outgoing" | "graph-outgoing-keys" =>
+            GraphSearch.Outgoing(std.json.decode<hemocortex.OutgoingRequest>(inputs.selection) ?? fail sql.Error.Usage),
+        _ => fail sql.Error.Usage,
+    }
+    let fields = std.json.Value.parse(inputs.selection) ?? fail sql.Error.Usage
+    let (version,keyed) = match request {
+        .Incoming(search) => (search.version,search.key.is_some()),
+        .Outgoing(search) => (search.version,search.key.is_some()),
+    }
+    if (export_keys && version != 2) || (!keyed && (try fields.get("key")) is .Ok(_)) { fail .Usage }
+    if keyed { check_key_tuple(fields.get("key") ?? fail sql.Error.Usage)? }
+    let (earlier,current) = restore_selection_source(inputs,work)?
+    // Both snapshots stay private. Only the current one receives the
+    // host's access decisions and can authorize discovery.
+    let (journal,access,_) = prepare_selection_target(inputs,work,current,true)?
+    let before = "$work/earlier/database.hcx"
+    let (raw,data) = match request {
+        .Incoming(search) => {
+            let (report,keys) = hemocortex.incoming_recovery_keys(before,journal,search,access.epoch)?
+            (std.json.encode(report),SearchKeys { keys, incoming: .Some(move report) })
+        },
+        .Outgoing(search) => {
+            let (report,keys) = hemocortex.outgoing_recovery_keys(before,journal,search,access.epoch)?
+            (std.json.encode(report),SearchKeys { keys, outgoing: .Some(move report) })
+        },
+    }
+    if raw.len() >= 16_384 { fail .Usage }
+    verify_selection_inputs(inputs,paths,false,earlier,current)?
+    if export_keys { publish_search_keys(inputs.current,work,data)? }
+    std.sys.Fs.remove_tree(work) ?? fail .Connection
+    move raw
+}

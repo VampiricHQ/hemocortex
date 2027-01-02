@@ -1,0 +1,209 @@
+namespace hemocortex
+
+/// Version 1 uses integer IDs. Version 2 also accepts primary keys. A
+/// keyed pick uses zero for both ID fields, with an explicit replacement
+/// tuple to restore or an empty tuple to keep an existing dependency.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GraphPick {
+    pub grant: TableGrant
+    pub row: i64 = 0
+    pub replacement: i64 = 0
+    @std.Json(omit_empty) pub key: Option<GraphKey> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GraphRequest {
+    pub version: i64
+    pub project: i64
+    pub owner: i64
+    pub role: i64
+    pub rows: Vec<GraphPick>
+}
+
+/// Parents are one-based slots in request order, one per declared foreign
+/// key. Two distinct fields may point to the same selected parent.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct GraphRowChange {
+    pub table: str
+    pub row: i64
+    pub source_revision: i64
+    pub replacement: i64
+    pub revision: i64
+    pub fields: u64
+    pub parents: Vec<u64>
+    @std.Json(omit_empty) pub key: Option<GraphKeySummary> = .None
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct GraphChange {
+    pub project: i64
+    pub rows: Vec<GraphRowChange>
+    pub receipt_table_created: bool
+    @std.Json(omit_empty) pub key_receipt_table_created: Option<bool> = .None
+}
+
+@derive(Eq)
+priv struct GraphLayout {
+    columns: Vec<RelatedColumn>
+    keys: Vec<Vec<str>>
+    primary: Vec<str>
+    links: Vec<RecoveryLink>
+}
+
+priv struct GraphSource {
+    layout: GraphLayout
+    original: sql.Record
+    revision: i64
+    parents: Vec<u64>
+}
+
+/// A selection stays in memory between two private journal restores.
+pub struct GraphSelection {
+    request: GraphRequest
+    sources: Vec<GraphSource>
+    order: Vec<u64>
+}
+
+priv fn graph_table(db: Catalog, pick: GraphPick, role: i64) -> GraphLayout fails { sql.Error } {
+    let g = pick.grant
+    let at = if pick.key is .Some(key) { natural_table(db,g,role,key)? } else { related_table(db,g,role)? }
+    graph_layout(db,at,g,pick.restoring(),pick.key.is_some())?
+}
+
+priv fn graph_layout(db: Catalog, at: u64, g: TableGrant, restoring: bool, keyed: bool)
+    -> GraphLayout fails { sql.Error } {
+    let t = db.tables[at]
+    if t.refs.len() > 16 { fail .Usage }
+    if restoring {
+        if !g.create { fail .Usage }
+        for col in t.columns {
+            if !scope_field(col.name) && (keyed || col.name != "id") &&
+                col.name != "revision" && !g.editable.contains(col.name) { fail .Usage }
+        }
+    }
+    let links = Vec.new<RecoveryLink>()
+    let used = Vec.new<str>()
+    for fk in t.refs {
+        let link = recovery_link(db,t,g,fk)?
+        for field in link.local {
+            if scope_field(field) { continue }
+            if used.contains(field) { fail .Usage }
+            used.push(field.clone())
+        }
+        links.push(move link)
+    }
+    GraphLayout { columns: related_columns(t)?, keys: t.keys.clone(), primary: t.primary.clone(), links }
+}
+
+priv fn graph_request(r: GraphRequest) fails { sql.Error } {
+    let keyed = r.rows.any(|p: GraphPick| p.key.is_some())
+    if r.version != (if keyed { 2i64 } else { 1i64 }) || r.project <= 0 || r.owner <= 0 || r.role <= 0 ||
+        r.rows.is_empty() || (!keyed && r.rows.len() < 2) || r.rows.len() > 16 || !r.rows[0].restoring() { fail .Usage }
+    for i in 0u64..r.rows.len() {
+        let p = r.rows[i]
+        if p.key is .Some(k) {
+            if p.row != 0 || p.replacement != 0 || k.source.is_empty() || k.source.len() > 4 ||
+                k.replacement == k.source { fail .Usage }
+        } else if p.row <= 0 || p.replacement < 0 || p.row == p.replacement { fail .Usage }
+        for j in 0u64..i {
+            let other = r.rows[j]
+            if other.grant.table != p.grant.table { continue }
+            if std.json.encode(other.grant) != std.json.encode(p.grant) || overlapping_picks(p,other) { fail .Usage }
+        }
+    }
+}
+
+priv fn graph_parent(r: GraphRequest, child: GraphPick, table: HcTable, at: u64) -> u64 fails { sql.Error } {
+    for i in 0u64..r.rows.len() {
+        let other = r.rows[i]
+        if other.grant.table != table.name || graph_slot(table,r,other,false)? != .Some(at) { continue }
+        if !child.restoring() && other.restoring() { fail .Constraint }
+        return i+1
+    }
+    // No implicit expansion into a table the host did not authorize.
+    fail .ForeignKeyViolation
+}
+
+// Reachability goes both ways so a selected incoming child is possible.
+// Insertions follow only outgoing dependencies, in stable parent-first order.
+priv fn graph_order(sources: [GraphSource]) -> Vec<u64> fails { sql.Error } {
+    let reached: Vec<u64> = [1]
+    let order = Vec.new<u64>()
+    for _ in 0u64..sources.len() {
+        for i in 0u64..sources.len() {
+            let ready = true
+            for parent in sources[i].parents {
+                if reached.contains(i+1) && !reached.contains(parent) { reached.push(parent) }
+                if reached.contains(parent) && !reached.contains(i+1) { reached.push(i+1) }
+                if !order.contains(parent) { ready = false }
+            }
+            if ready && !order.contains(i+1) { order.push(i+1) }
+        }
+        if reached.len() == sources.len() && order.len() == sources.len() { return move order }
+    }
+    fail .Usage
+}
+
+// Validate every table and both halves of each grant before resolving
+// even the first row. An unavailable ID cannot reveal a hidden link.
+priv fn graph_layouts(db: Catalog, r: GraphRequest) -> Vec<GraphLayout> fails { sql.Error } {
+    let layouts = Vec.new<GraphLayout>()
+    let edges = 0u64
+    for pick in r.rows {
+        let layout = graph_table(db,pick,r.role)?
+        edges += layout.links.len()
+        if edges > 64 { fail .Usage }
+        layouts.push(move layout)
+    }
+    for layout in layouts {
+        for link in layout.links {
+            // Grants are identical for all selections of the same table.
+            let allowed = for target in r.rows {
+                if target.grant.table == link.parent {
+                    check_link_grant(link,target.grant)?
+                    break true
+                }
+            } else { false }
+            if !allowed { fail .ForeignKeyViolation }
+        }
+    }
+    move layouts
+}
+
+priv fn graph_selection(db: Catalog, r: GraphRequest) -> GraphSelection fails { sql.Error } {
+    graph_request(r)?
+    let layouts = graph_layouts(db,r)?
+    let sources = Vec.new<GraphSource>()
+    let bytes = 0u64
+    for layout in move layouts {
+        let pick = r.rows[sources.len()]
+        let t = db.tables[hc_table(db,pick.grant.table)?]
+        let at = graph_slot(t,r,pick,false)? ?? fail sql.Error.NotFound
+        if pick.restoring() && graph_slot(t,r,pick,true)?.is_some() { fail .Constraint }
+        let row = t.rows[at]
+        hc_charge_row(mut bytes,row.vals)?
+        let parents = Vec.new<u64>()
+        for link in layout.links {
+            let parent = db.tables[hc_table(db,link.parent)?]
+            let at = linked_parent(t,row,link,parent)?
+            parents.push(graph_parent(r,pick,parent,at)?)
+        }
+        sources.push(GraphSource { layout, original: row.clone(), revision: related_integer(t,row,"revision")?, parents })
+    }
+    let order = graph_order(sources)?
+    GraphSelection { request: r.clone(), sources, order }
+}
+
+/// Select only from an isolated earlier backup. As for select_related_row,
+/// the operator verifies strict ancestry before accepting the selection.
+pub fn select_recovery_graph(earlier_path: str, request: GraphRequest) -> GraphSelection
+    needs { std.sys.Fs } fails { sql.Error } {
+    let store = related_store(earlier_path)?
+    defer Store.close(move store)
+    std.sync.Mutex.with<Database, Result<GraphSelection,sql.Error>>(store.state,
+        |mut db: Database| -> Result<GraphSelection,sql.Error> { try graph_selection(db.visible,request) })?
+}

@@ -1,0 +1,221 @@
+namespace studio
+
+priv fn gallery_input(session: str, selector: str, value: str)
+    needs { http.Client } fails { http.ClientError, std.sys.IoError } {
+    let field = field_element(session,selector)?
+    try {
+        let _ = field_driver("$field/value", value)?
+    } catch {
+        std.sys.IoError { path, .. } => fail std.sys.io(.Invalid, "$selector · $path"),
+        _ => fail std.sys.io(.Invalid, "Could not type in $selector"),
+    }
+}
+
+// Use Chromium's native file drag at the rendered input, without injecting
+// a script or assigning its file list. The browser chooses the multipart file.
+priv fn gallery_drop(session: str, png: str) needs { http.Client } fails { http.ClientError, std.sys.IoError } {
+    let cdp = "$session/goog/cdp/execute"
+    let error = std.sys.io(.Invalid,"Could not locate the PNG drop target")
+    let doc = field_driver(cdp,r#"{"cmd":"DOM.getDocument","params":{}}"#)?
+    let root = doc.get("root") ?? fail error
+    let id = (root.get("nodeId") ?? fail error).as_u64() ?? fail error
+    let element = field_driver(cdp,"{\"cmd\":\"DOM.querySelector\",\"params\":{\"nodeId\":$id,\"selector\":\"#gallery-png\"}}")?
+    let node = (element.get("nodeId") ?? fail error).as_u64() ?? fail error
+    if node == 0 { fail error }
+    let _ = field_driver(cdp,"{\"cmd\":\"DOM.scrollIntoViewIfNeeded\",\"params\":{\"nodeId\":$node}}")?
+    let box = field_driver(cdp,"{\"cmd\":\"DOM.getBoxModel\",\"params\":{\"nodeId\":$node}}")?
+    let model = box.get("model") ?? fail error
+    let border = model.get("border") ?? fail error
+    let points = std.json.decode<Vec<f64>>(std.json.encode(border)) ?? fail error
+    if points.len() != 8 || points[5] - points[1] < 72.0 { fail error }
+    let x = (points[0] + points[4]) / 2.0
+    let y = (points[1] + points[5]) / 2.0
+    for event in ["dragEnter","dragOver","drop"] {
+        let payload = """
+            {"cmd":"Input.dispatchDragEvent","params":{"type":"$event","x":$x,"y":$y,
+              "data":{"items":[],"files":[${std.json.encode(png)}],"dragOperationsMask":1}}}
+            """
+        let _ = field_driver(cdp,payload)?
+    }
+    let input = field_element(session,"#gallery-png")?
+    let selected = field_driver("$input/property/value","{}","GET")?
+    if !(selected.as_str() ?? "").ends_with("harbour.png") {
+        fail std.sys.io(.Invalid,"Dropping one PNG did not select a file")
+    }
+}
+
+// Send real pointer input between rendered grips. The browser must keep
+// the same signed draft until the user submits the reordered placements.
+priv fn gallery_pointer_move(session: str) needs { http.Client } fails { http.ClientError, std.sys.IoError } {
+    let _ = field_driver("$session/window/rect",r#"{"width":1440,"height":1340}"#)?
+    let source = field_element(session,"[data-placement=image_2] [data-move]:not([hidden])")?
+    let target = field_element(session,"[data-placement=image_1] [data-move]:not([hidden])")?
+    let start = source.split_once("/element/") ?? fail std.sys.io(.Invalid,"Missing drag handle")
+    let end = target.split_once("/element/") ?? fail std.sys.io(.Invalid,"Missing drop position")
+    let draft = field_element(session,"input[name=draft]")?
+    let before = field_driver("$draft/property/value","{}","GET")?
+    let actions = """
+        {"actions":[{"type":"pointer","id":"gallery-mouse","parameters":{"pointerType":"mouse"},"actions":[
+          {"type":"pointerMove","duration":60,"x":0,"y":0,"origin":{"element-6066-11e4-a52e-4f735466cecf":${std.json.encode(start.after)}}},
+          {"type":"pointerDown","button":0},
+          {"type":"pointerMove","duration":300,"x":0,"y":0,"origin":{"element-6066-11e4-a52e-4f735466cecf":${std.json.encode(end.after)}}},
+          {"type":"pointerUp","button":0}
+        ]}]}
+        """
+    let _ = field_driver("$session/actions",actions)?
+    let _ = field_element(session,"article:first-of-type[data-placement=image_1] button[value='up:image_1']:disabled")?
+    let _ = field_element(session,"article:last-of-type[data-placement=image_2] button[value='down:image_2']:disabled")?
+    let _ = field_element(session,"[name=version_image_1] option[value='1:2']:checked")?
+    let order = field_element(session,"[name=placement_order]:enabled")?
+    if field_driver("$order/property/value","{}","GET")?.as_str() != .Some("2,1") ||
+        field_driver("$draft/property/value","{}","GET")? != before {
+        fail std.sys.io(.Invalid,"Pointer move replaced the signed draft or lost the order")
+    }
+}
+
+priv layer GalleryJourney(png: str): FieldJourney needs { http.Client } {
+    fn exercise(session: str, host: str) fails { http.ClientError, std.sys.IoError } {
+        let location = "{\"url\":\"http://$host$GALLERY_PATH\"}"
+        let _ = field_driver("$session/timeouts", r#"{"implicit":3000}"#)?
+        let _ = field_driver("$session/url",location)?
+        let first = field_element(session, "#library img")?
+        if field_driver("$first/property/naturalWidth", "{}", "GET")?.as_u64() != .Some(1) {
+            fail std.sys.io(.Invalid, "Private PNG did not load")
+        }
+        for (key,label) in [("image_1","Moon over water"),("image_2","Moon detail")] {
+            gallery_input(session,"select[name=new_image]",r#"{"text":"\uE015"}"#)?
+            gallery_input(session,"[name=new_alt]","{\"text\":\"${label}\"}")?
+            let button = field_element(session,"button[value=add]")?
+            let _ = field_driver("$button/click")?
+            let _ = field_element(session,"article[data-placement=$key]")?
+        }
+        gallery_input(session,"input[name=search]",r#"{"text":"1:2"}"#)?
+        let filter = field_element(session,"button[value=search]")?
+        let _ = field_driver("$filter/click")?
+        let matches = field_element(session,"#library:has(button[value=clear_search]) #gallery-matches")?
+        if field_driver("$matches/text","{}","GET")?.as_str() != .Some("1 of 2 versions shown") {
+            fail std.sys.io(.Invalid,"Expected one exact image version")
+        }
+        let _ = field_element(session,"[name=version_image_1] option[value='1:1']:checked")?
+        let _ = field_element(session,"[name=new_image] option[value='1:2']")?
+        let clear = field_element(session,"button[value=clear_search]")?
+        let _ = field_driver("$clear/click")?
+        let _ = field_element(session,"[name=new_image] option[value='1:1']")?
+        let order = field_element(session,"button[value='up:image_2']")?
+        let _ = field_driver("$order/click")?
+        let _ = field_element(session,"article:first-of-type[data-placement=image_2]")?
+        gallery_input(session,"select[name=version_image_1]",r#"{"text":"\uE015"}"#)?
+        gallery_input(session,"[name=caption_image_2]",r#"{"text":"Moved at dusk"}"#)?
+        gallery_pointer_move(session)?
+        let _ = field_driver("$session/window/rect",r#"{"width":390,"height":844}"#)?
+        let save = field_element(session,"button[value=save]")?
+        let _ = field_driver("$save/click")?
+        let success = field_element(session,"main:has(input[name=revision][value='2']) [role=status]")?
+        if field_driver("$success/text","{}","GET")?.as_str() != .Some("Saved revision 2.") {
+            fail std.sys.io(.Invalid,"Missing gallery confirmation")
+        }
+        let _ = field_driver("$session/url",location)?
+        let _ = field_element(session,"main:not(:has([role=status])) article:first-of-type[data-placement=image_1]")?
+        for (name,value) in [("version_image_1","1:2"), ("version_image_2","1:1"),
+            ("alt_image_1","Moon over water"), ("alt_image_2","Moon detail"), ("caption_image_2","Moved at dusk")] {
+            let input = field_element(session,"[name=$name]")?
+            if field_driver("$input/property/value","{}","GET")?.as_str() != .Some(value.clone()) {
+                fail std.sys.io(.Invalid,"Incorrect gallery control $name")
+            }
+        }
+        let inspect = field_element(session,"button[value='uses:1:2']")?
+        let _ = field_driver("$inspect/click")?
+        let hit = field_element(session,"#gallery-usage li:first-child")?
+        if field_driver("$hit/text","{}","GET")?.as_str() != .Some("stories #3 · gallery · Position 1 · image_1") {
+            fail std.sys.io(.Invalid,"Incorrect saved placement for image version 2")
+        }
+        let inline = field_element(session,"#gallery-usage li.vc-inline-use:last-child")?
+        if field_driver("$inline/text","{}","GET")?.as_str() != .Some("stories #5 · body · Inline image 2 · moonrise") {
+            fail std.sys.io(.Invalid,"Incorrect inline image for version 2")
+        }
+        for width in [390u32,1440] {
+            let _ = field_driver("$session/window/rect","{\"width\":$width,\"height\":844}")?
+            for selector in ["html","main","form","article","#library","#gallery-usage"] {
+                let box = field_element(session,selector)?
+                if field_driver("$box/property/scrollWidth","{}","GET")? !=
+                    field_driver("$box/property/clientWidth","{}","GET")? {
+                    fail std.sys.io(.Invalid,"Horizontal overflow on $selector at $width")
+                }
+            }
+        }
+        let _ = field_driver("$session/window/rect",r#"{"width":390,"height":844}"#)?
+        gallery_input(session,"input[name=png]","{\"text\":${std.json.encode(png)}}")?
+        gallery_input(session,"[name=new_alt]",r#"{"text":"Harbour lights"}"#)?
+        gallery_input(session,"[name=caption_image_1]",r#"{"text":"Revised with upload"}"#)?
+        let upload = field_element(session,"button[value=upload]")?
+        let _ = field_driver("$upload/click")?
+        let _ = field_element(session,"main:has(input[name=revision][value='3']) [name=version_image_3] option[value='2:1']:checked")?
+        let added = field_element(session,"[name=alt_image_3]")?
+        if field_driver("$added/property/value","{}","GET")?.as_str() != .Some("Harbour lights") {
+            fail std.sys.io(.Invalid,"Uploaded image lost its alt text")
+        }
+        let _ = field_driver("$session/window/rect",r#"{"width":1440,"height":960}"#)?
+        let _ = field_driver("$session/url","{\"url\":\"http://$host$COVER_PATH\"}")?
+        let _ = field_element(session,"#gallery-png[type=file][accept='image/png']")?
+        gallery_drop(session,png)?
+        let _ = field_element(session,"input[name=revision][value='3']")?
+        gallery_input(session,"[name=new_alt]",r#"{"text":"Dropped cover"}"#)?
+        let confirm = field_element(session,"button[value=upload]")?
+        let _ = field_driver("$confirm/click")?
+        let _ = field_element(session,"main:has(input[name=revision][value='4']) [name=version_image_1] option[value='3:1']:checked")?
+    }
+}
+
+@timeout(ms: 120_000)
+test "C01 Chromium loads private originals, reorders repeated images and saves separate pins at phone width" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live,
+        http.DnsLookup, http.ClientFetch(.{ allow_http: true, allow_private_ips: true }), http.TlsNone,
+        std.tasks.PoolTasks } {
+        if std.sys.Env.var("HC_STUDIO_BROWSER") != .Some("1") {
+            std.r#test.skip("Set HC_STUDIO_BROWSER=1 with chromium and chromedriver on PATH")
+        }
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("gallery.hcx")?
+        let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.from_bits(0x7f00_0001), port: 0 }, .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let host = "127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let grant = gallery_grant()
+        grant.usage_fields = [gallery_target()]
+        grant.rich_usage_fields = [field_target(5)]
+        grant.upload_quota_bytes = 4096
+        let png = dir.join("harbour.png")?
+        {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(png), .ReadWriteCreateNew, 384)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, std.enc.base64_decode_vec(FIELD_MOON,.Standard)?)?
+        }
+        provide { hemocortex.Open(file), StorySession(12,true,true) } {
+            provide { PhotoSession(8,12,grant), GalleryArticleEditor(host), GalleryJourney(png) } {
+                field_seed()?
+                assert hc_assets.edit_rich(field_target(5),1,GALLERY_ARTICLE)? == 2
+                try {
+                    field_browser(host, dir.path(), listener)?
+                } catch {
+                    std.sys.IoError { path, .. } => std.r#test.fail_msg(path),
+                    _ => std.r#test.fail_msg("Gallery browser startup failed"),
+                }
+            }
+        }
+        provide { hemocortex.Open(file), PhotoSession(8,12,gallery_grant()) } {
+            let saved = hc_assets.expand(gallery_target())?
+            assert saved.revision == 4 && saved.items.len() == 3
+            assert saved.items[0].placement.key == "image_1" && saved.items[0].placement.asset.version == 2
+            assert saved.items[1].placement.key == "image_2" && saved.items[1].placement.asset.version == 1
+            assert saved.items[0].placement.caption == "Revised with upload"
+            assert saved.items[1].placement.caption == "Moved at dusk"
+            assert saved.items[2].original.name == "harbour.png" && saved.items[2].placement.asset.id == 2
+            assert std.enc.base64_str(hc_assets.download(saved.items[2].placement.asset)?,.Standard) == FIELD_MOON
+            let cover = hc_assets.expand(gallery_target("cover"))?
+            assert cover.revision == 4 && cover.items.len() == 1
+            assert cover.items[0].placement.alt == "Dropped cover" && cover.items[0].placement.asset.id == 3
+            assert std.enc.base64_str(hc_assets.download(cover.items[0].placement.asset)?,.Standard) == FIELD_MOON
+        }
+    }
+}

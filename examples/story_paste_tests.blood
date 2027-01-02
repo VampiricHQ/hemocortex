@@ -1,0 +1,66 @@
+namespace hc_example
+
+// Return a single empty read to model a Linux terminal user pressing Ctrl+D.
+// A regular pipe returns EOF on every read after it runs out of data.
+priv layer PasteInput(parts: Vec<str>): std.sys.Stdio needs { std.sys.Stdio } {
+    let cursor: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let i = cursor.fetch_add(1,.SeqCst)
+        if i >= parts.len() { return 0 }
+        for n in 0u64..parts[i].len() { into.push_byte(parts[i].byte(n)) }
+        parts[i].len()
+    }
+    fn eprintln(_s: str) {}
+    ..
+}
+
+test "C04 raw paste never executes commands, saves on EOF or splits a draft undo" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("paste")?
+        let original = provide { hemocortex.Open(path) } { create_story()?; change_cover()?; export_story()? }
+        provide { PasteInput(["paste\nsave\ncancel\nrow label harbor\n"]) } {
+            assert story_edit_session(path,4)?.is_none()
+        }
+        provide { PasteInput(["paste\nok\n\x1b[5m\nsave\n","","save\n"]) } {
+            let failed: Option<Option<i64>> = try story_edit_session(path,4)
+            assert failed.is_none()
+        }
+        provide { PasteInput(["paste\n",std.text.repeat("x",4097),"","save\n"]) } {
+            let failed: Option<Option<i64>> = try story_edit_session(path,4)
+            assert failed.is_none()
+        }
+        provide { hemocortex.Open(path) } { assert export_story()? == original }
+        provide { PasteInput(["paste\nignore\r","\nthis\n","","undo\npaste\nsave\ncancel\n",
+            "row label harbor\n \t🌕  sky\n","","save\n"]) } {
+            assert story_edit_session(path,4)? == .Some(5)
+        }
+        provide { hemocortex.Open(path) } {
+            let saved = hc_schema.import_portable_text(export_story()?,8,hc_schema.RichField {})?
+            assert saved.text == "Visit Harbor\nsave\ncancel\nrow label harbor\n🌕 sky"
+            assert saved.images.len() == 1 && saved.rows.len() == 1 && saved.rows[0].key == "story"
+        }
+    }
+}
+
+test "C04 single line paste requires exactly one JSON string and treats markup as text" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("quoted")?
+        provide { hemocortex.Open(path) } { create_story()?; change_cover()? }
+        let leaked = std.sync.Atomic.new<bool>(false)
+        for line in ["paste 7","paste {}","paste text","paste \"OK\" \"Next\"","paste \"bad\\u001b\""] {
+            let failed: Option<Option<i64>> = try typed_edit(path,"$line\nsave\n",leaked)
+            assert failed.is_none()
+        }
+        let text = " One\r\nsave\n<a>  here"
+        assert typed_edit(path,"paste ${std.json.encode(text)}\nshow\nsave\n",leaked)? == .Some(5)
+        assert !leaked.load(.SeqCst)
+        provide { hemocortex.Open(path) } {
+            let saved = hc_schema.import_portable_text(export_story()?,8,hc_schema.RichField {})?
+            assert saved.text == "Visit Harbor\nOne\nsave\n<a> here"
+        }
+    }
+}

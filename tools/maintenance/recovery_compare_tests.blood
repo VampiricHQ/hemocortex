@@ -1,0 +1,97 @@
+namespace hc_maintain
+
+priv fn fixture_comparison(before: ComparisonTable, title: str = "") -> hc_schema.RowComparison
+    needs { sql.Db } fails { sql.Error } {
+    let current = comparison_table(3,9)?
+    let r = hc_schema.RowComparison {
+        version: 1, comparison_id: std.text.repeat("fa",32), earlier_sequence: 2, sequence: 4,
+        project: 3, table: 9, policy: "", schema_changed: false, earlier_rows: 0, current_rows: 0, added: 0,
+        changed: 0, deleted: 0, filtered: !title.is_empty(), entries: []
+    }
+    compare_studio_rows(before,current,title,mut r)?
+    hc_schema.parse_row_comparison(std.json.encode(r)) ?? fail sql.Error.Decode
+}
+
+test "K04 comparison merges IDs, includes private cell changes and disambiguates duplicate titles without disclosure" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { hemocortex.Open(dir.join("copy")?) } {
+            let _ = row_fixture()?
+            sql.exec_script("UPDATE api_rows SET title='Pier 🌙' WHERE id=16 OR id=19;
+                INSERT INTO api_rows VALUES (21,3,9,0,'Stable','8',1)")?
+            let before = comparison_table(3,9)?
+            let equal = fixture_comparison(before)?
+            assert equal.changed == 0 && equal.deleted == 0 && equal.added == 0
+            sql.exec_script("UPDATE api_cells SET content='hidden' WHERE field_id=11;
+                DELETE FROM api_rows WHERE id=16 OR id=19;
+                INSERT INTO api_rows VALUES (1,3,9,0,'Before','1',1),(18,3,9,0,'Between','1',1),
+                    (30,3,9,0,'Later','1',1)")?
+            let all = fixture_comparison(before)?
+            assert all.earlier_rows == 4 && all.current_rows == 5 && all.added == 3 && all.changed == 1
+            assert all.deleted == 2 && all.entries.len() == 2 && !all.filtered
+            let both = fixture_comparison(before,"Pier 🌙")?
+            assert both.filtered && both.entries == all.entries && both.entries[0].row == 16 && both.entries[1].row == 19
+            let miss = fixture_comparison(before,"pier 🌙")?
+            assert miss.filtered && miss.entries.is_empty() && miss.deleted == 2 && miss.added == 3 && miss.changed == 1
+            let encoded = std.json.encode(both)
+            for value in ["hidden","logbook","Pier","🌙","harbor.test","memo","Stable"] { assert !encoded.contains(value) }
+            let _ = sql"UPDATE api_rows SET version=version+1 WHERE id=21".exec()?
+            assert fixture_comparison(before)?.changed == 2
+        }
+    }
+}
+
+test "K04 deleted row verdicts and the writer share policy, capacity, approval history and owner checks" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { hemocortex.Open(dir.join("copy")?) } {
+            let _ = row_fixture()?
+            let before = comparison_table(3,9)?
+            delete_fixture_rows()?
+            let candidate = fixture_comparison(before)?
+            assert candidate.entries[0].status == "candidate" && candidate.entries[0].row == 14
+            assert candidate.entries[0].cells == 3 && candidate.entries[0].exposed_cells == 2
+            sql.exec_script("DELETE FROM api_users;
+                INSERT INTO activity(project_id,actor,action,revision) VALUES (3,11,'Recovered row 19 in table 9',20)")?
+            let blocked = fixture_comparison(before)?
+            assert blocked.entries[0].status == "owner_changed" && blocked.entries[1].status == "already_recovered"
+            for i in [0u64,2u64] { assert (try restore_studio_row(before.rows[i])) is .Err(.Transaction) }
+            let _ = sql"UPDATE api_columns SET exposed=1 WHERE id=11".exec()?
+            let hidden = fixture_comparison(before)?
+            assert hidden.schema_changed && hidden.entries[0].status == "schema_changed"
+            assert hidden.entries[1].status == "schema_changed" && hidden.entries[0].exposed_cells == 2
+            sql.exec_script("UPDATE api_columns SET exposed=0 WHERE id=11;
+                INSERT INTO api_users VALUES (73,3,'reader@harbor.test')")?
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                provide { sql.InTx(tx.id()) } {
+                    for _ in 0..99 {
+                        let _ = sql"INSERT INTO api_rows(project,collection,owner,title,body,version)
+                            VALUES (3,9,0,'New','9',1)".exec()?
+                    }
+                }
+            })?
+            let full = fixture_comparison(before)?
+            assert full.entries[0].status == "table_full" && full.entries[1].status == "already_recovered"
+            assert (try restore_studio_row(before.rows[0])) is .Err(.Constraint)
+            let _ = sql"INSERT INTO api_rows(project,collection,owner,title,body,version) VALUES (3,9,0,'Extra','9',1)".exec()?
+            assert (try fixture_comparison(before)) is .Err(.Decode)
+        }
+    }
+}
+
+test "K04 losing a row to another scope or an invalid project never makes it selectable" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { hemocortex.Open(dir.join("copy")?) } {
+            let _ = row_fixture()?
+            let before = comparison_table(3,9)?
+            let _ = sql"UPDATE api_rows SET project=4 WHERE id=14".exec()?
+            assert (try fixture_comparison(before)) is .Err(.Transaction)
+            let _ = sql"UPDATE projects SET archived=1 WHERE id=3".exec()?
+            assert (try fixture_comparison(before)) is .Err(.NotFound)
+        }
+    }
+}

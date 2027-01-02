@@ -1,0 +1,115 @@
+namespace hc_maintain
+
+priv const PACKET_GRAPH: str = r#"{"version":2,"project":8,"owner":12,"role":1,"rows":[
+    {"grant":{"table":"labels","role":1,"create":true,"visible":["packet","flag","revision","title"],
+      "editable":["packet","flag","title"]},
+     "key":{"source":[{"field":"flag","boolean":false},{"field":"packet","bytes_hex":"00ff81"}],
+     "replacement":[{"field":"flag","boolean":true},{"field":"packet","bytes_hex":"0021ef"}]}},
+    {"grant":{"table":"packets","role":1,"create":true,"visible":["id","active","revision","note"],
+      "editable":["id","active","note"]},
+     "key":{"source":[{"field":"id","bytes_hex":"00ff81"},{"field":"active","boolean":false}],
+     "replacement":[{"field":"id","bytes_hex":"0021ef"},{"field":"active","boolean":true}]}}]}"#
+
+priv fn packet_archives(root: str) -> Vec<str> needs { std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let live = "$root/live"
+    recovery_fixture(live)?
+    provide { hemocortex.Open(live) } {
+        sql.exec_script("CREATE TABLE packets(project INT,owner INT,id BYTEA,active BOOLEAN,revision INT NOT NULL,
+            note TEXT,PRIMARY KEY(project,owner,id,active));
+            CREATE TABLE labels(project INT,owner INT,packet BYTEA,flag BOOLEAN,revision INT NOT NULL,
+            title TEXT,PRIMARY KEY(owner,flag,project,packet),
+            FOREIGN KEY(project,owner,packet,flag) REFERENCES packets)")?
+        let _ = sql.Db.run(.Auto,.Exec,"INSERT INTO packets VALUES (8,12,?,FALSE,4,'Payload'),
+            (8,12,?,TRUE,8,'Neighbor'),(8,23,?,FALSE,2,'Another owner')",
+            [.Bytes([0,255,129]),.Bytes([0,255,129]),.Bytes([0,255,129])],0)?
+        let _ = sql.Db.run(.Auto,.Exec,"INSERT INTO labels VALUES (8,12,?,FALSE,3,'Earlier label'),
+            (8,23,?,FALSE,2,'Another label')",[.Bytes([0,255,129]),.Bytes([0,255,129])],0)?
+    }
+    let _ = hemocortex.backup(live,"$root/earlier")?
+    provide { hemocortex.Open(live) } {
+        sql.exec_script("DELETE FROM labels WHERE owner=12; DELETE FROM packets WHERE owner=12 AND active=FALSE")?
+    }
+    let _ = hemocortex.backup(live,"$root/current")?
+    std.sys.Fs.remove(live)?
+    replica_fixture_file("$root/access",DECISIONS)?
+    replica_fixture_file("$root/picks",PACKET_GRAPH)?
+    ["graph-plan","$root/earlier","$root/current","$root/output","$root/access","$root/picks"]
+}
+
+test "K04 discover binary and Boolean keys in both directions without exposing the tuple in reports" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let root = d.path()
+        let args = packet_archives(root)?
+        let graph = graph_input(PACKET_GRAPH)?
+        let parent = graph.rows[1]
+        let child = graph.rows[0]
+        let a = (parent.key ?? fail sql.Error.Decode).source
+        let b = (child.key ?? fail sql.Error.Decode).source
+        let incoming = hemocortex.IncomingRequest { version: 2,project: 8,owner: 12,role: 1,parent: parent.grant.clone(),
+            key: .Some(a.clone()),children: [child.grant.clone()] }
+        let outgoing = hemocortex.OutgoingRequest { version: 2,project: 8,owner: 12,role: 1,child: child.grant.clone(),
+            key: .Some(b.clone()),parents: [parent.grant.clone()] }
+        for name in ["incoming","outgoing"] {
+            let raw = if name == "incoming" { std.json.encode(incoming) } else { std.json.encode(outgoing) }
+            let cmd: Vec<str> = ["graph-$name-keys",args[1].clone(),args[2].clone(),args[4].clone(),args[5].clone(),"$root/$name"]
+            std.sys.write_text(args[5],raw.replace("\"boolean\":false","\"integer\":null,\"boolean\":false"))?
+            assert (try recovery_command(cmd)) is .Err(.Usage) && !std.sys.Fs.exists(cmd[5])?
+            std.sys.write_text(args[5],raw)?
+            let report = recovery_command(cmd)?
+            for hidden in ["00ff81","bytes_hex","boolean","active","packet","flag","Earlier label"] {
+                assert !report.contains(hidden)
+            }
+            let export = std.json.decode<SearchKeys>(review_input("$root/$name/keys.json",524_288)?)?
+            assert export.keys.len() == 2
+            let p = if name == "incoming" { 0u64 } else { 1u64 }
+            assert export.keys[p].source == a && export.keys[1-p].source == b
+        }
+    }
+}
+
+test "K04 remap a shared binary and Boolean key atomically and read only the authorized restored records" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let root = d.path()
+        let args = packet_archives(root)?
+        for bad in [PACKET_GRAPH.replace("00ff81","00FF81"),
+            PACKET_GRAPH.replace("\"bytes_hex\":","\"text\":null,\"bytes_hex\":"),
+            PACKET_GRAPH.replace("\"boolean\":true","\"integer\":1")] {
+            std.sys.write_text(args[5],bad)?
+            assert (try graph_review(args)) is .Err(.Usage)
+        }
+        std.sys.write_text(args[5],PACKET_GRAPH.replace("\"packet\",\"bytes_hex\":\"0021ef\"",
+            "\"packet\",\"bytes_hex\":\"00ff81\""))?
+        assert (try graph_review(args)) is .Err(.Constraint)
+        assert !std.sys.Fs.exists(args[3])?
+        std.sys.write_text(args[5],PACKET_GRAPH)?
+        let plan = graph_review(args)?
+        assert plan.change.rows[0].parents == [2]
+        let raw = std.json.encode(plan)
+        replica_fixture_file("$root/plan",raw)?
+        let preview = recovery_command(["graph-preview","$root/plan"])?
+        for hidden in ["00ff81","0021ef","bytes_hex","boolean","Earlier label","Payload"] {
+            assert !raw.contains(hidden) && !preview.contains(hidden)
+        }
+        args[0] = "graph-apply"
+        args.push(plan.approval.clone())
+        assert graph_review(args)?.status == "prepared" && graph_review(args)?.status == "replayed"
+        assert hemocortex.backup("$root/output/database.hcx","$root/new")? == plan.output
+        assert hemocortex.restore("$root/new","$root/check")? == plan.output
+        let db = hemocortex.Store.open("$root/check/database.hcx")?
+        defer hemocortex.Store.close(move db)
+        let who = hemocortex.AppPrincipal { project: 8,principal: 12,role: 1,epoch: 17 }
+        let reader = db.key_reader(who,[hemocortex.TableGrant { table: "labels",role: 1,visible: ["packet","flag","title"] },
+            hemocortex.TableGrant { table: "packets",role: 1,visible: ["note","id","active"] }])?
+        defer hemocortex.AppSession.close(move reader)
+        let found = db.query_as(reader,"SELECT packet,flag,title,note FROM labels JOIN packets
+            ON packet=id AND flag=active",[])?
+        assert found.items.len() == 1 && found.items[0].vals == [.Bytes([0,33,239]),.Bool(true),.Text("Earlier label"),.Text("Payload")]
+        assert db.query_as(reader,"SELECT note FROM packets",[])?.items.len() == 2
+        db.exec_script("DELETE FROM hc_role_members WHERE principal=12")?
+        assert (try db.query_as(reader,"SELECT title FROM labels",[])) is .Err(.NotFound)
+    }
+}

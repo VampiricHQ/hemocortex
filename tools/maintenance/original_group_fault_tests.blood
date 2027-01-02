@@ -1,0 +1,168 @@
+namespace hc_maintain
+
+// The first schedule owns the only receipt. CollectionCut already targets
+// unlink and sync in the shared media directory.
+priv layer GroupReceiptCut(base: str, fault: str): std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        if path != "$base/state/hc-original-group-7-1.json" { return std.sys.Fs.write(path,bytes)? }
+        let raw = std.bytes.to_str(bytes) ?? fail std.sys.io(.Invalid,"group receipt")
+        let saved = std.json.decode<CollectionRecord>(raw) ?? fail std.sys.io(.Invalid,"group JSON")
+        let pending = saved.report.status == "review"
+        if (pending && fault == "before") || (!pending && fault == "completion") {
+            fail std.sys.io(.Invalid,"group receipt not written")
+        }
+        std.sys.Fs.write(path,bytes)?
+        if (pending && fault == "intent") || (!pending && fault == "done") {
+            fail std.sys.io(.Invalid,"lost group receipt reply")
+        }
+        if pending && fault == "edit" {
+            // Model a writer ignoring the directory lock. Leave a valid
+            // schedule, changing only the non-receipt owner's next run.
+            let state = read_protection("$base/second") ?? fail std.sys.io(.Invalid,"read second schedule")
+            state.next_run += 1
+            save_protection("$base/second",state) ?? fail std.sys.io(.Invalid,"edit second schedule")
+        }
+    }
+    ..
+}
+
+@timeout(ms: 120_000)
+test "K03 grouped collection retries interrupted intent, unlink, sync and completion with one receipt" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        for fault in ["before","intent","unlink","sync","completion","done"] {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let base = dir.path()
+            let receipt = "$base/state/hc-original-group-7-1.json"
+            let blob = "$base/media/p7-u1.blob"
+            provide { PolicyEnv(base) } {
+                group_collection_fixture(base)?
+                let original = std.sys.Fs.read(blob)?
+                let journal = std.sys.Fs.read("$base/db")?
+                let first = std.sys.Fs.read(protection_file("$base/state"))?
+                let second = std.sys.Fs.read(protection_file("$base/second"))?
+                let plan = group_collection_plan(base,200)?
+                let completed = plan.clone()
+                completed.status = "collected"
+                let expected = std.json.encode(completed)
+                assert plan.status == "review" && plan.schedules.len() == 2 && !std.sys.Fs.exists(receipt)?
+                provide { CollectionCut(base,fault), GroupReceiptCut(base,fault) } {
+                    assert (try group_collection_apply(base,plan,200)) is .Err(.Connection)
+                }
+                if fault == "before" || fault == "intent" { assert std.sys.Fs.read(blob)? == original }
+                else { assert !std.sys.Fs.exists(blob)? }
+                if fault == "before" {
+                    assert !std.sys.Fs.exists(receipt)?
+                } else {
+                    let report = std.json.encode(saved_collection_report(receipt)?)
+                    if fault == "done" { assert report == expected }
+                    else { assert report == std.json.encode(plan) }
+                }
+                if fault == "sync" {
+                    // Absence alone cannot acknowledge an unsynced unlink.
+                    provide { CollectionCut(base,"sync") } {
+                        assert (try group_collection_apply(base,plan,201)) is .Err(.Connection)
+                    }
+                    assert std.json.encode(saved_collection_report(receipt)?) == std.json.encode(plan)
+                }
+                if fault == "unlink" {
+                    // Even with the payload absent, a replay still needs
+                    // the second schedule before acknowledging completion.
+                    {
+                        let busy = policy_lock("$base/second")?
+                        defer std.sys.Fs.close_quiet(move busy)
+                        assert (try group_collection_apply(base,plan,201)) is .Err(.Busy)
+                    }
+                    let wrong = plan.clone()
+                    wrong.approval = std.text.repeat(if plan.approval.starts_with("a") { "b" } else { "a" },64)
+                    assert (try group_collection_apply(base,wrong,201)) is .Err(.Constraint)
+                    assert std.json.encode(saved_collection_report(receipt)?) == std.json.encode(plan)
+                }
+                assert std.json.encode(group_collection_apply(base,plan,202)?) == expected
+                assert !std.sys.Fs.exists(blob)? && std.json.encode(saved_collection_report(receipt)?) == expected
+                let final = std.sys.Fs.lstat(receipt)?
+                provide { GroupReceiptCut(base,"done") } {
+                    assert std.json.encode(group_collection_apply(base,plan,203)?) == expected
+                }
+                assert std.sys.Fs.lstat(receipt)? == final
+                assert !std.sys.Fs.exists("$base/second/hc-original-group-7-1.json")?
+                assert std.sys.Fs.read(protection_file("$base/state"))? == first
+                assert std.sys.Fs.read(protection_file("$base/second"))? == second
+                assert std.sys.Fs.read("$base/db")? == journal
+                assert std.sys.Fs.read("$base/media/p7-u2.blob")? == b"afternoon"
+                assert std.sys.Fs.read("$base/media/p7-u3.blob")? == b"evening"
+            }
+        }
+    }
+}
+
+test "K03 grouped collection checks the second schedule lock and rechecks its state after intent" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let receipt = "$base/state/hc-original-group-7-1.json"
+        let blob = "$base/media/p7-u1.blob"
+        provide { PolicyEnv(base) } {
+            group_collection_fixture(base)?
+            let original = std.sys.Fs.read(blob)?
+            let plan = group_collection_plan(base,200)?
+            {
+                let busy = policy_lock("$base/second")?
+                defer std.sys.Fs.close_quiet(move busy)
+                assert (try group_collection_plan(base,200)) is .Err(.Busy)
+                assert (try group_collection_apply(base,plan,200)) is .Err(.Busy)
+                assert !std.sys.Fs.exists(receipt)? && std.sys.Fs.read(blob)? == original
+            }
+            let expected = read_protection("$base/second")?
+            expected.next_run += 1
+            provide { GroupReceiptCut(base,"edit") } {
+                assert (try group_collection_apply(base,plan,201)) is .Err(.Constraint)
+            }
+            assert std.json.encode(read_protection("$base/second")?) == std.json.encode(expected)
+            assert std.json.encode(saved_collection_report(receipt)?) == std.json.encode(plan)
+            assert (try group_collection_apply(base,plan,202)) is .Err(.Constraint)
+            assert std.sys.Fs.read(blob)? == original
+            let revised = group_collection_plan(base,203)?
+            assert revised.approval != plan.approval
+            assert group_collection_apply(base,revised,204)?.status == "collected" && !std.sys.Fs.exists(blob)?
+        }
+    }
+}
+
+test "K03 grouped pending approval refuses changed bytes and a different file with the same bytes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let receipt = "$base/state/hc-original-group-7-1.json"
+        let blob = "$base/media/p7-u1.blob"
+        provide { PolicyEnv(base) } {
+            group_collection_fixture(base)?
+            let plan = group_collection_plan(base,200)?
+            provide { GroupReceiptCut(base,"intent") } {
+                assert (try group_collection_apply(base,plan,200)) is .Err(.Connection)
+            }
+            let pending = std.sys.Fs.read(receipt)?
+            let original = std.sys.Fs.read(blob)?
+            let changed = original.clone()
+            changed[0] = changed[0] ^ 1
+            std.sys.Fs.rename(blob,"$base/approved")?
+            std.sys.Fs.write(blob,changed)?
+            assert (try group_collection_apply(base,plan,201)) is .Err(.Constraint)
+            assert std.sys.Fs.read(blob)? == changed && std.sys.Fs.read(receipt)? == pending
+            std.sys.Fs.rename(blob,"$base/changed")?
+            std.sys.Fs.write(blob,original)?
+            assert (try group_collection_apply(base,plan,202)) is .Err(.Constraint)
+            assert std.sys.Fs.read(blob)? == original && std.sys.Fs.read(receipt)? == pending
+            let revised = group_collection_plan(base,203)?
+            assert revised.approval != plan.approval && group_collection_apply(base,revised,204)?.status == "collected"
+            assert !std.sys.Fs.exists(blob)? && std.sys.Fs.read("$base/approved")? == original
+            assert std.sys.Fs.read("$base/changed")? == changed
+            let completed = std.sys.Fs.read(receipt)?
+            std.sys.Fs.write(blob,original)?
+            assert (try group_collection_apply(base,revised,205)) is .Err(.Constraint)
+            assert std.sys.Fs.read(blob)? == original && std.sys.Fs.read(receipt)? == completed
+        }
+    }
+}

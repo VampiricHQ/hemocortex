@@ -1,0 +1,109 @@
+namespace hc_maintain
+
+// The index commits the retirement. A mismatched head blocks collection,
+// enrollment and changes to holds until the matching caller completes it.
+// Do not require another history rehearsal after that commit. Recovery
+// only publishes the missing head and acknowledges the cancelled ledger.
+priv fn acknowledge_retirement(paths: SchedulePaths, old: Protection, index: OriginalRegistry,
+    stamp: ScheduleStamp, approval: str) -> str needs { std.sys.Fs } fails { sql.Error } {
+    let archive = archived_schedule(paths.media,stamp)?
+    if old.active || old.root_id != stamp.root || approval != archive.report.approval ||
+        archive.ledger != schedule_ledger(old) ||
+        archive.group != paths.group.digest || archive.journal != fingerprint(paths.journal)? ||
+        archive.report.successor != fingerprint(paths.successor)? ||
+        (!old.retirement.is_empty() && old.retirement != stamp.digest) { fail .Constraint }
+    let head = original_head(paths.media)
+    let value = read_control(head)?
+    let current = registry_digest(index)
+    if value != "$current\n" {
+        let n = index.retired.len()-1
+        let prior = index.clone()
+        prior.retired.truncate(n)
+        if n == 0 { prior.format = 1 }
+        if index.retired[n].root != old.root_id || !old.retirement.is_empty() ||
+            registry_digest(prior) != archive.previous || value != "${archive.previous}\n" { fail .Constraint }
+        std.sys.write_text(head,"$current\n") ?? fail .Connection
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(paths.media)) ?? fail .Connection
+    if read_control(head)? != "$current\n" || registry_digest(registry_data(paths.media,old)?) != current ||
+        std.json.encode(read_protection(paths.retiring)?) != std.json.encode(old) { fail .Constraint }
+    let final = old.clone()
+    if final.retirement.is_empty() {
+        final.retirement = stamp.digest.clone()
+        save_protection(paths.retiring,final)?
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(paths.retiring)) ?? fail .Connection
+    if std.json.encode(read_protection(paths.retiring)?) != std.json.encode(final) { fail .Constraint }
+    std.json.encode(archive.report)
+}
+
+priv fn publish_schedule(paths: SchedulePaths, old: Protection, index: OriginalRegistry,
+    pin: hemocortex.RecoveryPin, archive: ScheduleArchive) -> str
+    needs { std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    let receipt = archive.clone()
+    receipt.report.status = "retired"
+    let stamp = ScheduleStamp { root: old.root_id.clone(),digest: schedule_digest(receipt) }
+    let path = schedule_archive_path(paths.media,stamp.root)
+    let body = "${std.json.encode(receipt)}\n"
+    let updated = index.clone()
+    updated.format = 2
+    updated.retired.push(stamp.clone())
+    let raw = "${std.json.encode(updated)}\n"
+    if body.len() > 262_144 || raw.len() > 65_536 { fail .Usage }
+    // A crash before the index update can leave an unreferenced receipt.
+    // Replace only a valid prior attempt for this exact root, never a
+    // different private file (for example a key) at the reserved name.
+    if replica_exists(path)? {
+        let _ = read_schedule_archive(paths.media,stamp.root)?
+    }
+    std.sys.write_text(path,body) ?? fail .Connection
+    let _ = archived_schedule(paths.media,stamp)?
+    if schedule_inputs(paths,index)?.proof != receipt.proof ||
+        registry_digest(original_registry(paths.media,old,false)?) != receipt.previous { fail .Constraint }
+    pin.check()?
+    std.sys.write_text(original_index(paths.media),raw) ?? fail .Connection
+    let saved = registry_data(paths.media,old)?
+    if registry_digest(saved) != registry_digest(updated) { fail .Constraint }
+    acknowledge_retirement(paths,old,saved,stamp,receipt.report.approval)?
+}
+
+// Use the same nonblocking schedule -> media -> journal ordering as the
+// collector. Keep every lock until after the final acknowledgement.
+priv fn lock_retirement(paths: SchedulePaths, i: u64, approval: str, now: i64)
+    -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    if i < paths.group.roots.len() {
+        let lock = policy_lock(paths.group.roots[i])?
+        defer std.sys.Fs.close_quiet(move lock)
+        return lock_retirement(paths,i+1,approval,now)?
+    }
+    let old = read_protection(paths.retiring)?
+    if old.active || old.root_id != fingerprint(paths.retiring)? || old.originals_pin.is_empty() ||
+        old.originals_id != fingerprint(paths.media)? || in_tree(paths.journal,paths.media) { fail .Constraint }
+    let lock = policy_lock(paths.media)?
+    defer std.sys.Fs.close_quiet(move lock)
+    if collection_group(paths.group.file)?.digest != paths.group.digest { fail .Constraint }
+    let index = registry_data(paths.media,old)?
+    if retired_schedule(index,old.root_id) is .Some(stamp) {
+        return acknowledge_retirement(paths,old,index,stamp,approval)?
+    }
+    schedule_review(paths,old,approval,now)?
+}
+
+priv fn schedule_command(args: [str], now: i64)
+    -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    let apply = args[0] == "schedule-retire"
+    if args.len() != (if apply { 5u64 } else { 4u64 }) || (apply && !hex_id(args[4],64)) { fail .Usage }
+    let group = collection_group(args[1])?
+    let retiring = private_directory(args[3])?
+    if !group.roots.contains(retiring) || has_replica(retiring)? { fail .Usage }
+    let successor = group.roots[if group.roots[0] == retiring { 1u64 } else { 0u64 }].clone()
+    let _ = hemocortex.backup_parent(args[2])?
+    let file = std.sys.Fs.lstat(args[2]) ?? fail sql.Error.Connection
+    if file.kind != .File || file.nlink != 1 { fail .Usage }
+    let journal = std.sys.Fs.resolve(args[2]) ?? fail sql.Error.Connection
+    let state = read_protection(retiring)?
+    if state.policy.originals.is_empty() { fail .Usage }
+    let media = private_directory(resolve_alias("ORIGINALS",state.policy.originals)?)?
+    let paths = SchedulePaths { group,journal,media,retiring,successor }
+    lock_retirement(paths,0,if apply { args[4].clone() } else { "" },now)?
+}

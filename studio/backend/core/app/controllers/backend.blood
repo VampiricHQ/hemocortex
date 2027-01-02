@@ -1,5 +1,21 @@
 namespace studio
 
+@derive(std.Json)
+priv struct BackendConnection {
+    project: i64
+    client: i64
+    origin: str
+}
+
+@derive(std.Json)
+priv struct CurrentAppUser { user: i64, email: str, expires: i64 }
+
+@derive(std.Json)
+priv struct AppSchemaResponse {
+    connection: BackendConnection
+    schema: hc_schema.Document
+}
+
 @derive(Copy)
 priv struct BackendActor {
     project: i64
@@ -34,14 +50,23 @@ priv fn backend_auth(req: http.Request, actor: BackendActor, token: str) -> http
         let ticket = backend_field(backend_json(req, ["ticket"])?, "ticket")?
         return http.Response.json(200, backend_exchange(project, client, ticket, actor.now)?)
     }
-    if actor.owner < 1 || (op != "refresh" && op != "logout") { fail .NotFound }
+    if actor.owner < 1 { fail .NotFound }
+    if op == "logout-others" || op == "logout-all" {
+        backend_no_input(req)?
+        let others = op == "logout-others"
+        let keep: Option<str> = if others { .Some(backend_digest(token)) } else { .None }
+        backend_end_sessions(project, actor.owner, keep)?
+        audit(project, if others { "App user ended other sessions" } else { "App user ended all sessions" }, actor.owner)?
+        return http.Response.empty(204)
+    }
+    if op != "refresh" && op != "logout" { fail .NotFound }
     backend_no_input(req)?
     let deadline = backend_consume_session(actor, token)?
     if op == "logout" { return http.Response.empty(204) }
     http.Response.json(200, backend_session(project, client, actor.owner, actor.now, deadline)?)
 }
 
-priv fn backend_response(req: http.Request, action: str, project: i64, now: i64, change_stream: bool)
+priv fn backend_response(req: http.Request, action: str, project: i64, now: i64, change_stream: bool, secure: bool = false)
     -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let _ = public_project(project, "backend")?
     if action.starts_with("backend_preflight_") {
@@ -53,22 +78,48 @@ priv fn backend_response(req: http.Request, action: str, project: i64, now: i64,
     // validates its parameters after the usual client and session checks.
     if !req.query().is_empty() {
         if req.query().len() > BACKEND_LIST_QUERY_BYTES || req.head.method != .Get { fail .Usage }
-        if action != "backend_list" && !host_query_allowed(action) { fail .Usage }
+        if action != "backend_list" && action != "backend_count" && !host_query_allowed(action) { fail .Usage }
     }
     if req.head.method == .Get && !req.body_bytes().is_empty() { fail .Usage }
     if action == "backend_openapi" { return backend_openapi(project, change_stream)? }
+    if action == "backend_attachment" { return file_attachment(project, req.param(1) ?? "", now)? }
     let client = vamp_web.positive_id(req.header("X-Client-Id") ?? "") ?? fail sql.Error.NotFound
     let origin = sql"SELECT origin FROM api_clients WHERE project=$project AND id=$client".scalar<str>()?
+    if !backend_origin(origin, secure) { return vamp_server.api_error(.Denied) }
     if (req.header("Origin") ?? origin) != origin { return vamp_server.api_error(.Denied) }
+    if action == "backend_connect" || action == "backend_app_schema" {
+        if req.header("Origin") is .None || req.header("Authorization") is .Some(_) { fail .Usage }
+        let connection = BackendConnection { project, client, origin }
+        if action == "backend_app_schema" {
+            return http.Response.json(200, AppSchemaResponse { connection, schema: backend_app_schema(project)? })
+                .with_header("Cache-Control", "private, no-store")
+        }
+        return http.Response.json(200, connection).with_header("Cache-Control", "no-store")
+    }
     let owner = 0i64
     let token = ""
     if req.header("Authorization") is .Some(value) {
         token = (value.strip_prefix("Bearer ") ?? fail sql.Error.NotFound).clone()
-        owner = backend_owner(project, client, token, now)?
+        let digest = backend_digest(token)
+        let grant = session_grant(project, client, digest, now)?
+        owner = grant.owner
+        if action == "backend_sessions" {
+            let sessions = backend_active_sessions(project, owner, now, digest)?
+            return http.Response.json(200, ActiveAppSessions { sessions })
+        }
+        if action == "backend_user" {
+            let email = sql"SELECT email FROM api_users WHERE project=$project AND id=$owner".scalar<str>()?
+            return http.Response.json(200, CurrentAppUser { user: owner, email, expires: grant.expires })
+        }
     }
+    if action == "backend_user" || action == "backend_sessions" { fail .NotFound }
     let actor = BackendActor { project, client, owner, now }
     if action == "backend_auth" { return backend_auth(req, actor, token)? }
+    if action == "backend_insert_batch" || action == "backend_transaction" {
+        return backend_batch(req, actor, action == "backend_transaction")?
+    }
     if action == "backend_function" { return backend_function(req, actor)? }
+    if action == "backend_share" || action == "backend_unshare" { return file_link_response(req, actor, token)? }
     if action == "backend_files" || action == "backend_upload" ||
        action == "backend_download" || action == "backend_replace" || action == "backend_remove" {
         return backend_file_response(req, action, actor)?
@@ -89,17 +140,17 @@ priv fn backend_failure(error: sql.Error) -> http.Response {
 
 // Check origin for preflight and error responses too. Browser origins are never
 // credentials. The transaction rechecks current project, client and user grants.
-priv fn backend_dispatch(req: http.Request, action: str, project: Project, change_stream: bool)
+priv fn backend_dispatch(req: http.Request, action: str, project: Project, change_stream: bool, secure: bool = false)
     -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error } {
     let label = request_label(action)
     let client = vamp_web.positive_id(req.header("X-Client-Id") ?? "") ?? 0i64
-    if label.is_empty() || client < 1 { return backend_serve(req, action, project, change_stream)? }
+    if label.is_empty() || client < 1 { return backend_serve(req, action, project, change_stream, secure)? }
     let window = request_window(project.id, project.owner_id) ?? RequestWindow {}
     if !request_recording(window, std.sys.Clock.wall().ns / 1_000_000_000) {
-        return backend_serve(req, action, project, change_stream)?
+        return backend_serve(req, action, project, change_stream, secure)?
     }
     let start = std.sys.Clock.now()
-    let response = backend_serve(req, action, project, change_stream)?
+    let response = backend_serve(req, action, project, change_stream, secure)?
     let micros = (std.sys.Clock.now() - start) / 1000
     let event = RequestEvent { ordinal: 0, client, operation: label, status: response.status.to_i64(), micros: micros.to_i64() }
     // A logging failure must never turn a committed write into an API error.
@@ -107,9 +158,10 @@ priv fn backend_dispatch(req: http.Request, action: str, project: Project, chang
     response
 }
 
-priv fn backend_serve(req: http.Request, action: str, project: Project, change_stream: bool)
+priv fn backend_serve(req: http.Request, action: str, project: Project, change_stream: bool, secure: bool = false)
     -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error } {
     let origin = req.header("Origin") ?? ""
+    if !origin.is_empty() && !backend_origin(origin, secure) { return vamp_server.api_error(.Denied) }
     if !origin.is_empty() {
         if sql"SELECT count(*) FROM api_clients WHERE project=${project.id} AND origin=$origin".scalar<i64>()? == 0 {
             return vamp_server.api_error(.Denied)
@@ -119,10 +171,13 @@ priv fn backend_serve(req: http.Request, action: str, project: Project, change_s
     let result = try sql.tx_with(mode, |mut tx: sql.Tx| -> http.Response {
         provide { sql.InTx(tx.id()) } {
             let now = std.sys.Clock.wall().ns / 1_000_000_000
-            backend_response(req, action, project.id, now, change_stream)?
+            backend_response(req, action, project.id, now, change_stream, secure)?
         }
     })
     let response = match result { .Ok(value) => value, .Err(error) => backend_failure(error) }
+    if action == "backend_user" || action == "backend_sessions" {
+        response = response.with_header("Cache-Control", "private, no-store")
+    }
     response = response.with_header("Vary", "Origin")
     if !origin.is_empty() {
         return response.with_header("Access-Control-Allow-Origin", origin)

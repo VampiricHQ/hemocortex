@@ -1,0 +1,304 @@
+namespace hc_publish
+
+priv const FIRST: str = "850c6165b3ac4522a9639f71fe9d695e"
+priv const SECOND: str = "75444758888f43468262f865ee8104ae"
+priv const THIRD: str = "8979ac0f25884d248cb1817a79b7fed2"
+priv const SIMPLE: str = r#"{"version":1,"blocks":[{"kind":"paragraph","key":"intro","spans":[{"key":"first","text":"Map"}]}]}"#
+priv const ARTICLE: str = r#"{"version":1,"blocks":[
+    {"kind":"paragraph","key":"intro","spans":[
+        {"key":"first","text":"Read ","marks":["guide"]},{"key":"second","text":"next","marks":["story"]}]},
+    {"kind":"image","key":"photo","image":{"key":"photo","asset":{"project":4,"id":3,"version":1},"alt":"Bay"}}],
+    "marks":[{"key":"story","kind":"row","target":{"project":4,"table":"stories","row":2}},
+             {"key":"guide","kind":"row","target":{"project":4,"table":"places","row":9}}]}"#
+
+priv fn story(id: i64, locale: str = "en") -> Story { Story { project: 4, id, locale: locale.clone() } }
+
+priv fn choose(id: i64, revision: i64) -> Selection {
+    Selection { key: story(id), change: .Publish { revision } }
+}
+
+priv fn remove_live(id: i64, generation: i64) -> Selection {
+    Selection { key: story(id), change: .Withdraw { generation } }
+}
+
+priv fn create_catalog() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(SCHEMA)?
+    sql.exec_script(hc_jobs.SCHEMA)?
+    sql.exec_script("CREATE TABLE admissions (story_id INTEGER PRIMARY KEY, allowed INTEGER NOT NULL);
+        INSERT INTO admissions VALUES(1,1),(2,1),(3,1);
+        CREATE TABLE places (id INTEGER PRIMARY KEY, version_no INTEGER NOT NULL);
+        INSERT INTO places VALUES(9,3);
+        CREATE TABLE images (id INTEGER PRIMARY KEY, version_no INTEGER NOT NULL, stamp TEXT NOT NULL, ready INTEGER NOT NULL);
+        INSERT INTO images VALUES(3,1,'a',1)")?
+}
+
+// A fictional local application. Only 11 may publish. 10 may also edit.
+// The anonymous reader is allowed to follow currently live stories only.
+priv layer Session(actor: i64, epoch: i64): Host needs { sql.Db } {
+    fn authorize(tx: u64, key: Story, permission: Permission) -> Authority fails { sql.Error } {
+        if key.project != 4 || (permission != .Live && actor != 10 && actor != 11) ||
+            ((permission == .Publish || permission == .Withdraw) && actor != 11) { fail .NotFound }
+        provide { sql.InTx(tx) } {
+            if sql"SELECT allowed FROM admissions WHERE story_id=${key.id}".scalar<i64>()? != 1 { fail .NotFound }
+        }
+        Authority { actor, epoch, field: hc_schema.RichField {} }
+    }
+
+    fn follow(tx: u64, key: Story, permission: Permission, row: hc_schema.RichRow, required: i64)
+        -> i64 fails { sql.Error } {
+        if row.project != key.project { fail .NotFound }
+        provide { sql.InTx(tx) } {
+            if row.table == "places" {
+                return sql"SELECT version_no FROM places WHERE id=${row.row}".scalar<i64>()?
+            }
+            if row.table != "stories" ||
+                sql"SELECT allowed FROM admissions WHERE story_id=${row.row}".scalar<i64>()? != 1 { fail .NotFound }
+            if permission == .Publish || permission == .Live {
+                if required <= 0 { fail .NotFound }
+                return sql"SELECT revision FROM hc_revisions WHERE project=${key.project} AND story_id=${row.row}
+                    AND locale=${key.locale} AND revision=$required".scalar<i64>()?
+            }
+            1i64
+        }
+    }
+
+    fn original(tx: u64, key: Story, _permission: Permission, image: hc_schema.AssetPlacement)
+        -> Original fails { sql.Error } {
+        if image.asset.project != key.project { fail .NotFound }
+        let stamp = provide { sql.InTx(tx) } {
+            sql"SELECT stamp FROM images WHERE id=${image.asset.id} AND version_no=${image.asset.version}
+                AND ready=1".scalar_opt<str>()? ?? fail sql.Error.NotFound
+        }
+        Original { digest: std.text.repeat(stamp, 64), metadata: hc_schema.AssetMetadata {
+            asset: image.asset, media_type: "image/png", size: 160, width: 32, height: 32 } }
+    }
+}
+
+priv fn first_release() needs { sql.Db, std.sys.Clock, std.r#test.Asserts } fails { sql.Error } {
+    provide { Session(10, 1) } {
+        assert save(story(2), 0, SIMPLE)? == 1
+        assert save(story(1), 0, ARTICLE)? == 1
+        assert (try review(FIRST, [choose(2, 1)])) is .Err(.NotFound)
+    }
+    provide { Session(0, 1) } {
+        assert (try preview(story(1))) is .Err(.NotFound)
+        assert (try live(story(1))) is .Err(.NotFound)
+    }
+    provide { Session(11, 1) } {
+        assert (try review(FIRST, [choose(1, 1)])) is .Err(.NotFound)
+        let plan = review(FIRST, [choose(1, 1), choose(2, 1)])?
+        let copies = plan.items()
+        assert copies.len() == 2 && copies[0].document is .Some(page) && page.text == "Read next"
+        assert copies[0].rows[0].revision == 3 && copies[0].rows[1].link.row == 2
+        assert copies[0].originals[0].metadata.asset.version == 1
+        copies[0].originals[0].digest = "tampered"
+        copies[0].choice = choose(3, 99)
+        let done = publish(plan)?
+        assert done.len() == 2 && done[0] == Publication { generation: 1, revision: 1 }
+        assert (try publish(plan)) is .Err(.Transaction)
+        assert receipt(story(1), FIRST)? == done[0]
+        assert live(story(1))?.content.text == "Read next" && live(story(2))?.content.text == "Map"
+    }
+}
+
+test "C05 readers see the prior published set while editors contend and undo creates a new revision" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { hemocortex.Open(dir.join("drafts.hcx")?) } {
+            create_catalog()?
+            first_release()?
+            provide { Session(10, 1) } {
+                assert save(story(1), 1, ARTICLE.replace("next", "secret"))? == 2
+                assert preview(story(1))?.review.text == "Read secret"
+                assert save(story(1, "fr"), 0, SIMPLE.replace("Map", "Carte"))? == 1
+            }
+            provide { Session(11, 1) } {
+                assert (try save(story(1), 1, SIMPLE)) is .Err(.Transaction)
+                assert preview(story(1), .Some(1))?.review.text == "Read next"
+                assert preview(story(1, "fr"))?.review.text == "Carte"
+                assert (try review(SECOND, [choose(1, 2), choose(1, 2)])) is .Err(.Usage)
+                let fr = Selection { key: story(1, "fr"), change: .Publish { revision: 1 } }
+                assert (try review(SECOND, [choose(1, 2), fr])) is .Err(.Usage)
+                let old = review(SECOND, [choose(1, 2)])?
+                assert undo(story(1), 2, 1)? == 3
+                assert (try publish(old)) is .Err(.Transaction)
+                assert preview(story(1))?.review.text == "Read next"
+                assert preview(story(1), .Some(2))?.review.text == "Read secret"
+            }
+            provide { Session(0, 1) } {
+                assert live(story(1))?.content.text == "Read next"
+                assert (try live(story(1, "fr"))) is .Err(.NotFound)
+                assert (try preview(story(1), .Some(2))) is .Err(.NotFound)
+                assert (try receipt(story(1), FIRST)) is .Err(.NotFound)
+            }
+        }
+    }
+}
+
+test "C05 publication rechecks every dependency, authority epoch and version before any change" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { hemocortex.Open(dir.join("review.hcx")?) } {
+            create_catalog()?
+            first_release()?
+            let proposed = provide { Session(11, 1) } {
+                let _ = save(story(1), 1, ARTICLE.replace("Read ", "Find "))?
+                let _ = save(story(2), 1, SIMPLE.replace("Map", "Chart"))?
+                assert (try review(SECOND, [choose(1, 2), remove_live(2, 1)])) is .Err(.NotFound)
+                review(SECOND, [choose(1, 2), choose(2, 2)])?
+            }
+            provide { Session(11, 2) } { assert (try publish(proposed)) is .Err(.Transaction) }
+            provide { Session(10, 1) } { assert (try publish(proposed)) is .Err(.NotFound) }
+            provide { Session(11, 1) } {
+                sql.exec_script("UPDATE places SET version_no=4 WHERE id=9")?
+                assert (try publish(proposed)) is .Err(.Transaction)
+                sql.exec_script("UPDATE places SET version_no=3 WHERE id=9;
+                    UPDATE admissions SET allowed=0 WHERE story_id=2")?
+                assert (try publish(proposed)) is .Err(.NotFound)
+                assert (try live(story(1))) is .Err(.NotFound)
+                sql.exec_script("UPDATE admissions SET allowed=1 WHERE story_id=2; UPDATE images SET ready=0")?
+                assert (try publish(proposed)) is .Err(.NotFound)
+                assert live(story(2))?.content.text == "Map"
+                sql.exec_script("UPDATE images SET ready=1,stamp='b'")?
+                assert (try publish(proposed)) is .Err(.Decode)
+                sql.exec_script("UPDATE images SET stamp='a'")?
+                assert (try receipt(story(1), SECOND)) is .Err(.NotFound)
+                assert live(story(1))?.content.text == "Read next"
+                assert hc_jobs.feed(job_scope(story(1), .Invalidate), .None, 8)?.items.len() == 2
+                assert publish(proposed)?.len() == 2
+                assert live(story(1))?.content.text == "Find next" && live(story(2))?.content.text == "Chart"
+            }
+        }
+    }
+}
+
+test "C05 a duplicate fourth event rolls back every pointer, audit and preceding job" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { hemocortex.Open(dir.join("collision.hcx")?) } {
+            create_catalog()?
+            first_release()?
+            provide { Session(11, 1) } {
+                let _ = save(story(1), 1, SIMPLE.replace("Map", "New one"))?
+                let _ = save(story(2), 1, SIMPLE.replace("Map", "New two"))?
+                let checked = review(SECOND, [choose(1, 2), choose(2, 2)])?
+                let exports = job_scope(story(2), .Export)
+                let invalidations = job_scope(story(1), .Invalidate)
+                sql.tx_with(.Immediate, |mut tx: sql.Tx| -> () {
+                    let event = hc_jobs.Event { event_id: "$SECOND-2", row_id: 2, revision: 2, created_at: 0, scheduled_at: 0 }
+                    let _ = hc_jobs.enqueue(tx, exports, event)?
+                })?
+                assert (try publish(checked)) is .Err(.UniqueViolation)
+                assert live(story(1))?.content.text == "Read next" && live(story(2))?.content.text == "Map"
+                assert (try receipt(story(2), SECOND)) is .Err(.NotFound)
+                assert sql"SELECT COUNT(*) FROM hc_releases".scalar<i64>()? == 1
+                assert hc_jobs.feed(invalidations, .None, 8)?.items.len() == 2
+                assert hc_jobs.feed(exports, .None, 8)?.items.len() == 3
+                assert (try hc_jobs.lookup(exports, "$SECOND-1")) is .Err(.NotFound)
+                assert publish(review(THIRD, [choose(1, 2), choose(2, 2)])?)?.len() == 2
+                assert live(story(1))?.content.text == "New one" && live(story(2))?.content.text == "New two"
+            }
+        }
+    }
+}
+
+priv layer Cache: hc_jobs.Receiver {
+    fn deliver(item: hc_jobs.Delivery) -> hc_jobs.Reply {
+        if item.change.event_id == "$FIRST-1" && item.change.revision == 1 { .Accepted } else { .Reject }
+    }
+}
+
+priv fn dispatch_first(path: str) needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { sql.Error } {
+    let queue = job_scope(story(1), .Invalidate)
+    let worker = hc_jobs.Worker.open(path, queue)?
+    defer hc_jobs.Worker.close(move worker)
+    provide { Cache } {
+        assert worker.run_one()? == .Disabled
+        let permit = hc_jobs.approve(path, queue)?
+        defer hc_jobs.Approval.close(move permit)
+        worker.enable(permit)?
+        assert worker.run_one()? == .Delivered
+    }
+}
+
+test "C05 committed notifications wait for explicit activation and recovery never exposes private revisions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("origin.hcx")?
+        let queue = job_scope(story(1), .Invalidate)
+        provide { hemocortex.Open(path) } {
+            create_catalog()?
+            first_release()?
+        }
+        // The database owner exits without a dispatch loop.
+        dispatch_first(path)?
+        provide { hemocortex.Open(path), Session(11, 1) } {
+            assert hc_jobs.activity(queue, "$FIRST-1")?.phase == "done"
+            assert hc_jobs.activity(job_scope(story(1), .Export), "$FIRST-1")?.phase == "pending"
+            assert save(story(1), 1, SIMPLE.replace("Map", "Private copy"))? == 2
+            sql.exec_script("UPDATE images SET ready=0")?
+            let gone = publish(review(SECOND, [remove_live(1, 1)])?)?
+            assert gone[0] == Publication { generation: 2, revision: 0 }
+            assert (try live(story(1))) is .Err(.NotFound)
+            assert (try review(THIRD, [remove_live(1, 1)])) is .Err(.Transaction)
+            assert preview(story(1))?.review.text == "Private copy"
+        }
+        let archive = dir.join("archive")?
+        let restored = dir.join("recovered")?
+        let receipt = hemocortex.backup(path, archive)?
+        assert hemocortex.restore(archive, restored)? == receipt
+        let copy = "$restored/database.hcx"
+        provide { hemocortex.Open(copy), Session(0, 2) } {
+            assert (try live(story(1))) is .Err(.NotFound)
+            assert (try preview(story(1))) is .Err(.NotFound)
+            assert live(story(2))?.content.text == "Map"
+            assert hc_jobs.lookup(queue, "$SECOND-1")?.revision == 2
+            assert hc_jobs.activity(queue, "$SECOND-1")?.phase == "pending"
+        }
+        let worker = hc_jobs.Worker.open(copy, queue)?
+        defer hc_jobs.Worker.close(move worker)
+        provide { Cache } { assert worker.run_one()? == .Disabled }
+    }
+}
+
+priv layer PublishDuringRead(plan: Review): Host needs { Host, sql.Db, std.sys.Clock } {
+    fn authorize(tx: u64, key: Story, permission: Permission) -> Authority fails { sql.Error } {
+        if permission == .Live && key.id == 2 { let _ = publish(plan)? }
+        Host.authorize(tx, key, permission)?
+    }
+    ..
+}
+
+test "C05 a live set never mixes generations when a publisher commits between two page reads" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { hemocortex.Open(dir.join("concurrent.hcx")?) } {
+            create_catalog()?
+            first_release()?
+            let keys = [story(1), story(2)]
+            provide { Session(11, 1) } {
+                let _ = save(story(1), 1, SIMPLE.replace("Map", "Day"))?
+                let _ = save(story(2), 1, SIMPLE.replace("Map", "Night"))?
+                let plan = review(SECOND, [choose(1, 2), choose(2, 2)])?
+                provide { PublishDuringRead(plan) } {
+                    let prior = live_set(keys)?
+                    assert prior[0].content.text == "Read next" && prior[1].content.text == "Map"
+                    assert prior[0].generation == 1 && prior[1].generation == 1
+                }
+            }
+            provide { Session(0, 1) } {
+                let fresh = live_set(keys)?
+                assert fresh[0].content.text == "Day" && fresh[1].content.text == "Night"
+                assert fresh[0].generation == 2 && fresh[1].generation == 2
+                assert (try live_set([story(1), story(1)])) is .Err(.Usage)
+                assert (try live_set([story(1), story(2, "fr")])) is .Err(.Usage)
+                assert (try live_set([story(1), story(3)])) is .Err(.NotFound)
+            }
+        }
+    }
+}

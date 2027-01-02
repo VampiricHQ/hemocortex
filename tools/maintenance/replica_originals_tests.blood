@@ -1,0 +1,213 @@
+namespace hc_maintain
+
+priv layer OriginalMirror(base: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if name == "HC_BACKUP_DEST_MIRROR" { return .Some("$base/mirror") }
+        std.sys.Env.var(name)
+    }
+    ..
+}
+
+// Independent recovery credentials. No aliases for the primary destination,
+// live object store, journal or policy survive the simulated loss.
+priv layer OriginalRecovery(base: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        match name {
+            "HC_BACKUP_DEST_MIRROR" => .Some("$base/mirror"),
+            "HC_BACKUP_KEY_BACKUP_KEY" => .Some("$base/keys/key"),
+            "HC_BACKUP_KEY_ROTATED" => .Some("$base/keys/new"),
+            "HC_BACKUP_KEY_THIRD" => .Some("$base/keys/third-key"),
+            _ => .None,
+        }
+    }
+    ..
+}
+
+priv fn paired_exports(primary: str) -> (PolicyResult, PolicyResult, PolicyResult)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    policy_fixture(primary)?
+    std.sys.Fs.create_dir_mode("$primary/media", 448)?
+    std.sys.Fs.write("$primary/third-key", std.bytes.of_str(std.text.repeat("t", 32)))?
+    {
+        let owner = provide { WindowClock(10_000_000_000) } {
+            hemocortex.HistoryOwner.start(hemocortex.Store.open("$primary/db")?, "$primary/archive",
+                16_777_216, 10_000_000_000)?
+        }
+        let db = hemocortex.HistoryDb.attach(move owner)
+        defer hemocortex.HistoryDb.close(move db)
+        timed_windows(primary, db)?
+    }
+    let config = FREQUENT.replace("}", ",\"originals\":\"media\",\"retainSeconds\":80}")
+    std.sys.write_text("$primary/policy", config)?
+    let first = protection_pair(primary, "$primary/state", false)?
+    std.sys.write_text("$primary/policy", config.replace("backup-key", "rotated"))?
+    let second = protection_pair(primary, "$primary/state", true)?
+    std.sys.write_text("$primary/policy", config.replace("backup-key", "third"))?
+    let third = export_third(primary, third_originals_plan(primary, 100)?, 100)?
+    (move first, move second, move third)
+}
+
+priv fn replicate_originals(base: str, now: i64) -> ReplicaResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    let raw = protection_command(["replicate", "$base/primary/state", "mirror", "$base/receipts"], now)?
+    std.json.decode<ReplicaResult>(raw) ?? fail sql.Error.Decode
+}
+
+priv fn replica_versions(root: str, selected: PolicyResult, at: i64, target: str, count: u64)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.r#test.Asserts }
+    fails { sql.Error, std.sys.IoError } {
+    let raw = sealed_history_command(["recover", root.clone(), selected.id.clone(), "$at", target.clone()])?
+    let restored = std.json.decode<hemocortex.BackupInfo>(raw) ?? fail sql.Error.Decode
+    assert restored.sequence == selected.sequence
+    assert std.sys.Fs.list("$target/objects")?.len() == count
+    provide { hemocortex.Open("$target/database.hcx"), hc_objects.Local("$target/objects", 7, 23, 1000) } {
+        let expected = ["one", "two", "three", "four"]
+        for i in 0u64..count {
+            let object = hc_objects.ObjectRef { project: 7, id: 1, version: i.to_i64()+1 }
+            let length = expected[i].len().to_i64()
+            let part = hc_objects.segment(object, 0, length)?
+            assert part.total == length && (std.bytes.to_str(part.bytes) ?? fail sql.Error.Decode) == expected[i]
+        }
+        let absent = hc_objects.ObjectRef { project: 7, id: 1, version: count.to_i64()+1 }
+        assert (try hc_objects.read_range(absent, 0, 1)) is .Err(_)
+    }
+}
+
+priv fn unavailable_replica_pair(base: str, backup: str, first: str, last: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.r#test.Asserts }
+    fails { std.sys.IoError } {
+    let mirror = "$base/mirror"
+    let missing = original_path(mirror, first)
+    let out = "$base/refused"
+    let recover = ["recover", backup.clone(), first.clone(), "50000000000", out.clone()]
+    std.sys.Fs.rename(missing, "$base/unavailable")?
+    // Even a newest-time lookup must check the earlier original archive.
+    assert (try originals_timeline(backup, "latest")) is .Err(_)
+    assert (try sealed_history_command(recover)) is .Err(_)
+    assert !std.sys.Fs.exists(out)?
+    std.sys.Fs.rename("$base/unavailable", missing)?
+
+    for path in [history_copy_path(mirror, last), original_path(mirror, last)] {
+        let valid = std.sys.Fs.read(path)?
+        let damaged = valid.clone()
+        damaged[91] = damaged[91] ^ 1
+        std.sys.Fs.write(path, damaged)?
+        assert (try originals_timeline(backup, "10000000000")) is .Err(.Decode)
+        assert (try timed_sample(backup, 200_000_000_000)) is .Err(.Decode)
+        assert (try sealed_history_command(["recover", backup.clone(), last.clone(), "latest", out.clone()])) is .Err(.Decode)
+        assert !std.sys.Fs.exists(out)?
+        std.sys.Fs.write(path, valid)?
+    }
+}
+
+test "K02 K03 independent encrypted generations keep rotated originals through scheduled expiry and primary loss" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let primary = "$base/primary"
+        let vault = "$primary/vault"
+        let root = "$primary/state"
+        let mirror = "$base/mirror"
+        for name in ["primary", "mirror", "receipts", "keys"] { std.sys.Fs.create_dir_mode("$base/$name", 448)? }
+
+        let (first, second, third, final_copy, backup, newer) = provide {
+            PolicyEnv(primary), ThirdWindowKey(primary), OriginalMirror(base)
+        } {
+            let (first, second, third) = paired_exports(primary)?
+            for name in ["key", "new", "third-key"] {
+                std.sys.Fs.write("$base/keys/$name", std.sys.Fs.read("$primary/$name")?)?
+            }
+            let state = std.sys.Fs.read(protection_file(root))?
+            let result = replicate_originals(base, 100)?
+            assert result.status == "verified" && result.destination == "mirror" && hex_id(result.generation, 64)
+            assert result.uploaded == 6 && result.reused == 0 && result.uploaded_bytes == result.timeline.bytes
+            assert result.timeline.originals && result.timeline.id == third.id && result.timeline.target_met
+            assert result.timeline.copies == 3 && result.timeline.windows == 3
+            let backup = "$base/receipts/${result.generation}"
+            for (id, alias) in [(first.id.clone(), "backup-key"), (second.id.clone(), "rotated"), (third.id.clone(), "third")] {
+                let received = history_anchor(backup, id)?
+                assert received.destination == "mirror" && received.key_ref == alias
+                for (from, to) in [(history_copy_path(vault,id), history_copy_path(mirror,id)),
+                                  (original_path(vault,id), original_path(mirror,id))] {
+                    assert std.sys.Fs.lstat(from)?.file_id() != std.sys.Fs.lstat(to)?.file_id()
+                    assert std.sys.Fs.read(from)? == std.sys.Fs.read(to)?
+                }
+            }
+            let again = replicate_originals(base, 101)?
+            assert again.generation == result.generation && again.uploaded == 0 && again.uploaded_bytes == 0
+            assert again.reused == 6 && std.sys.Fs.read(protection_file(root))? == state
+
+            // Existing replica bytes cannot stand in for a lost primary pair
+            // during a retry. They remain independently recoverable.
+            let source = original_path(vault, second.id)
+            std.sys.Fs.rename(source, "$primary/missing")?
+            assert (try replicate_originals(base, 102)) is .Err(_)
+            assert originals_timeline(backup, "latest")?.id == third.id
+            std.sys.Fs.rename("$primary/missing", source)?
+
+            // A same-sized damaged original must never be trusted as a reusable
+            // artifact, replaced in place, or allowed to mutate the primary.
+            let path = original_path(mirror, first.id)
+            let valid = std.sys.Fs.read(path)?
+            let corrupt = valid.clone()
+            corrupt[91] = corrupt[91] ^ 1
+            std.sys.Fs.write(path, corrupt)?
+            assert (try replicate_originals(base, 103)) is .Err(.Decode)
+            assert std.sys.Fs.read(path)? == corrupt && std.sys.Fs.read(original_path(vault, first.id))? == valid
+            assert std.sys.Fs.read(protection_file(root))? == state
+            std.sys.Fs.write(path, valid)?
+
+            // The next scheduled tick reaches the exact 50s cutoff. Its
+            // 130s copy also supersedes the 100s export of the third window.
+            std.sys.Fs.write("$primary/third.json", std.sys.Fs.read("$primary/final.json")?)?
+            let final_copy = live_tick(primary, 160)?
+            assert final_copy.status == "verified" && final_copy.id != third.id
+            for old in [first.id.clone(), third.id.clone()] {
+                assert !std.sys.Fs.exists(history_copy_path(vault, old))? && !std.sys.Fs.exists(original_path(vault, old))?
+                assert !std.sys.Fs.exists(history_anchor_path(root, old))?
+                assert std.sys.Fs.exists(history_copy_path(mirror, old))? && std.sys.Fs.exists(original_path(mirror, old))?
+            }
+            let fresh = replicate_originals(base, 160)?
+            assert fresh.generation != result.generation && fresh.uploaded == 2 && fresh.reused == 2
+            assert fresh.uploaded_bytes == protected_size(root, final_copy.id)?
+            assert fresh.timeline.windows == 2 && fresh.timeline.copies == 2 && fresh.timeline.id == final_copy.id
+            let newer = "$base/receipts/${fresh.generation}"
+            (move first, move second, move third, move final_copy, move backup, move newer)
+        }
+
+        // Drop every live directory, key, status, journal, policy, receipt
+        // and encrypted file belonging to the original installation.
+        std.sys.Fs.remove_tree(primary)?
+        assert !std.sys.Fs.exists(primary)?
+        provide { OriginalRecovery(base) } {
+            assert std.sys.Env.var("HC_BACKUP_DEST_OFFSITE") == .None && std.sys.Env.var("HC_BACKUP_ORIGINALS_MEDIA") == .None
+            let saved = originals_timeline(backup, "latest")?
+            assert saved.windows == 3 && saved.copies == 3 && saved.originals && saved.id == third.id
+            assert saved.oldest_ns == 10_000_000_000 && saved.through_ns == 100_000_000_000
+            assert originals_timeline(backup, "49999999999")?.id == first.id
+            assert originals_timeline(backup, "50000000000")?.id == second.id
+            assert originals_timeline(backup, "90000000000")?.id == third.id
+            assert (try originals_timeline(newer, "49999999999")) is .Err(.Usage)
+            assert originals_timeline(newer, "latest")?.through_ns == 130_000_000_000
+            let drill = timed_sample(backup, 200_000_000_000)?
+            assert drill.id == third.id && drill.sequence == third.sequence && drill.protected_ns == saved.through_ns
+            assert drill.recorded_lag == "unmeasured" && drill.observed.is_none() && drill.lag_ns().is_none()
+            assert drill.checks.contains("external_originals") && drill.original_bytes > 0
+            assert history_anchor(backup, third.id)?.object_bytes == .Some(drill.original_bytes)
+            unavailable_replica_pair(base, backup, first.id, third.id)?
+
+            // Losing the oldest key blocks that entire generation, even at
+            // latest. The overlapping newer one needs only its own aliases.
+            std.sys.Fs.rename("$base/keys/key", "$base/keys/held")?
+            assert (try originals_timeline(backup, "latest")) is .Err(_)
+            assert originals_timeline(newer, "latest")?.id == final_copy.id
+            std.sys.Fs.rename("$base/keys/held", "$base/keys/key")?
+            replica_versions(backup, first, 50_000_000_000, "$base/recovered-first", 1)?
+            replica_versions(backup, second, 90_000_000_000, "$base/recovered-second", 2)?
+            replica_versions(backup, third, 100_000_000_000, "$base/recovered-third", 3)?
+            replica_versions(newer, final_copy, 130_000_000_000, "$base/recovered-latest", 4)?
+            assert !std.sys.Fs.exists(primary)?
+        }
+    }
+}

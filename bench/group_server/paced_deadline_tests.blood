@@ -1,0 +1,105 @@
+namespace hc_group_server
+
+test "K02 deadline evidence excludes the seed and never authorizes an invalid paced report" {
+    assert paced_points("--replica-load-timer") == .Some(4096)
+    assert paced_points("--replica-rolling-load-timer") == .Some(161)
+    assert paced_points("--replica-tight-load-timer") == .Some(113)
+    assert paced_points("--replica-load-timer-extra").is_none()
+    let f = pace_fixture(972)
+    let observed = pace_deadlines(f.timing,f.trace)?
+    assert observed.kind == "diagnostic_only" && observed.bursts == 240
+    assert observed.missed == 0 && observed.failures.is_empty()
+    assert observed.largest_pause_ns == pace_eval(f)?.largest_pause_ns
+    assert observed.slowest == observed.longest_requests
+    assert observed.slowest.burst == 1 && observed.slowest.first_id == 8
+    assert observed.slowest.target_utc_ns == 200_250_000_000
+    assert observed.slowest.start_delay_ns == 100 && observed.slowest.reply_delay_ns == 1_000_000
+    assert observed.slowest.request_span_ns == 27 && observed.slowest.send_span_ns == 7
+    assert observed.slowest.estimated_send_delay_ns == 999_973
+    f.timing.overlap_acks = 0
+    assert pace_deadlines(f.timing,f.trace)? == observed
+    assert (try pace_eval(f)) is .Err(.Decode)
+}
+
+test "K02 deadline evidence distinguishes late sends from time waiting for replies on disk" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("observer")?
+        std.sys.Fs.create_dir_mode(root,448)?
+        let f = pace_fixture(972)
+        // In burst two the entire exchange shifts. In burst three the
+        // first socket replies last, long after every other reply.
+        for i in 16u64..24 {
+            f.trace[i].start_ns += 320_000_000
+            f.trace[i].ack_ns += 320_000_000
+            f.trace[i].utc_ns += 320_000_000
+        }
+        f.trace[24].ack_ns += 310_000_000
+        for i in 24u64..32 { f.trace[i].utc_ns += 310_000_000 }
+        let raw = std.json.encode(f.trace)
+        std.sys.write_text("$root/acks.json","$raw\n")?
+        save_deadlines(root,f.timing,f.trace)?
+        let path = "$root/deadlines.json"
+        let d = std.json.decode<PaceDeadlines>(std.sys.Fs.read_text(path)?)?
+        assert std.sys.Fs.lstat(path)?.mode & 511 == 384
+        assert std.sys.Fs.read_text("$root/acks.json")? == "$raw\n"
+        assert d.kind == "diagnostic_only" && d.missed == 2 && d.failures.len() == 2
+        let late = d.failures[0]
+        let slow = d.failures[1]
+        assert late == d.slowest && late.burst == 2 && late.start_missed && late.reply_missed
+        assert late.start_delay_ns == 320_000_200 && late.reply_delay_ns == 321_000_000
+        assert late.request_span_ns == 27 && late.estimated_send_delay_ns == 320_999_973
+        assert d.largest_pause_ns == late.pause_ns && late.pause_ns == 820_000_073
+        assert slow == d.longest_requests && slow.burst == 3 && !slow.start_missed && slow.reply_missed
+        assert slow.request_span_ns == 310_000_027 && slow.estimated_send_delay_ns == 999_973
+        assert slow.pause_ns == 180_000_073 && slow.reply_delay_ns == 311_000_000
+        assert (try pace_eval(f)) is .Err(.Decode)
+    }
+}
+
+test "K02 deadline diagnostics retain the exact inclusive start and exclusive reply bounds" {
+    for (start,reply,start_bad,reply_bad) in [
+        (-100_000_000i64,0i64,false,false),
+        (-100_000_001i64,0i64,true,false),
+        (250_000_000i64,249_999_999i64,false,false),
+        (250_000_001i64,249_999_999i64,true,false),
+        (0i64,-1i64,false,true),
+        (0i64,250_000_000i64,false,true),
+    ] {
+        let f = pace_fixture(972)
+        for i in 16u64..24 {
+            f.trace[i].start_ns = (1_750_000_000+start).to_u64()+i-16
+            f.trace[i].ack_ns = (1_750_000_000+start).to_u64()+27-(i-16)
+            f.trace[i].utc_ns = 200_750_000_000+reply
+        }
+        let d = pace_deadlines(f.timing,f.trace)?
+        if start_bad || reply_bad {
+            assert d.missed == 1 && d.failures.len() == 1
+            let failed = d.failures[0]
+            assert failed.start_missed == start_bad && failed.reply_missed == reply_bad
+            assert failed.start_delay_ns == start && failed.reply_delay_ns == reply
+            assert (try paced_trace(f.timing,f.trace)) is .Err(.Decode)
+        } else {
+            assert d.missed == 0 && d.failures.is_empty()
+            paced_trace(f.timing,f.trace)?
+        }
+    }
+}
+
+test "K02 deadline diagnostics reject partial, malformed and unrepresentable trace data" {
+    for fault in 0u64..5 {
+        let f = pace_fixture(972)
+        match fault {
+            0 => f.trace.truncate(1920),
+            1 => f.trace[15].utc_ns += 1,
+            2 => f.timing.first_due = std.i64.MAX,
+            3 => f.timing.pace_start_ns = std.u64.MAX,
+            _ => {
+                f.timing.stopped_ns = std.u64.MAX
+                f.trace[1920].ack_ns = std.u64.MAX
+            },
+        }
+        assert (try pace_deadlines(f.timing,f.trace)) is .Err(.Decode)
+    }
+}

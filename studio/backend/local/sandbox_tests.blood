@@ -1,0 +1,127 @@
+namespace studio
+
+priv layer SandboxBrowser(mode: Option<Sandbox>): http.App needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    fn routes(mut router: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut router, app_routes(true))?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        dispatch(req, "127.0.0.1:4121", "fixture", "Notebook", true, false, false, mode)
+            ?? http.Response.status(500)
+    }
+}
+
+priv fn sandbox_ticket(header: str, op: str = "start") -> str
+    needs { http.App, std.r#test.Asserts } fails { sql.Error } {
+    let response = http.call(.Post, "/api/v1/2/auth/$op", header, r#"{"email":"mira@garden.test"}"#)
+    assert response.status == 202
+    let result = std.json.decode<BackendTicket>(std.bytes.to_str(response.body.as_bytes()) ?? "") ?? fail sql.Error.Decode
+    let ticket = result.ticket
+    "{\"ticket\":\"$ticket\"}"
+}
+
+priv const TEST_APP_HEADERS: str = "Host: 127.0.0.1:4121\r\nOrigin: http://localhost:3000\r\nX-Client-Id: 1\r\nContent-Type: application/json"
+
+test "deployable backend example matches the default app sandbox including owner-only notes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let pair = sandbox_files("examples/backend/hemocortex.json", "examples/backend/hemocortex-access.json")?
+        let definition = hc_schema.encode(pair.0) ?? fail sql.Error.Decode
+        let access = hc_schema.encode_access(pair.1) ?? fail sql.Error.Decode
+        provide { hemocortex.Open(temp.join("example.hcx")?) } {
+            let _ = prepare_sandbox("http://localhost:3000", "", "", false)?
+            let catalog = project_schema(2, LOCAL_OWNER)?
+            assert schema_file_encode(catalog)? == definition
+            assert access_file_encode(catalog)? == access
+        }
+    }
+}
+
+test "sandbox test sign-in applies only to the original app and never to recovery or an existing database" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("local.hcx")?
+        let origin = "http://localhost:3000"
+        let first = TEST_APP_HEADERS
+        let second = first.replace("Id: 1", "Id: 2").replace("3000", "3001")
+        let auth = "/api/v1/2/auth"
+        let connect = "/api/v1/2/connect"
+        let marker = "X-Hemocortex-Sandbox"
+        provide { hemocortex.Open(path) } {
+            let mode = prepare_sandbox(origin, "", "", true)?
+            assert backend_register(2, "Other", "http://localhost:3001")? == 2
+            assert backend_named_table(2, "posts")?.policy == "public"
+            assert backend_named_table(2, "notes")?.policy == "owner"
+            assert std.json.encode(backend_app_schema(2)?).contains("\"done\"")
+            provide { SandboxBrowser(.Some(mode)) } {
+                let panel = listener_text("/backends/2/clients", "Host: 127.0.0.1:4121")
+                assert panel.contains("auto-approved .test sign-ins")
+                assert http.call(.Get, connect, first).header(marker) == .Some("approve-test-users")
+                assert http.call(.Get, connect, second).header(marker) is .None
+                let wrong = first.replace("3000", "3001")
+                assert http.call(.Get, connect, wrong).header(marker) is .None
+                assert http.call(.Post, "$auth/start", wrong, r#"{"email":"mira@garden.test"}"#).status == 403
+                assert http.call(.Post, "$auth/start", first, r#"{"email":"mira@example.org"}"#).status == 422
+                let pending = sandbox_ticket(second)?
+                let signed = sandbox_ticket(first)?
+                assert http.call(.Post, "$auth/exchange", second, pending).status == 404
+                assert http.call(.Post, "$auth/exchange", first, signed).status == 200
+                assert http.call(.Post, "$auth/exchange", first, signed).status == 404
+                let recovery = sandbox_ticket(first, "recover")?
+                assert http.call(.Post, "$auth/exchange", first, recovery).status == 404
+                assert sql"SELECT count(*) FROM activity WHERE action='Approved app sign-in request'".scalar<i64>()? == 1
+                assert sql"SELECT count(*) FROM api_requests WHERE approved=1".scalar<i64>()? == 0
+            }
+        }
+        // A journal left by an interrupted sandbox must never restore approval.
+        provide { hemocortex.Open(path), SandboxBrowser(.None) } {
+            assert (try prepare_sandbox(origin, "", "", true)) is .Err(.Usage)
+            prepare()?
+            let forged = "$first\r\nX-Hemocortex-Sandbox: approve-test-users"
+            assert http.call(.Get, connect, forged).header(marker) is .None
+            let ticket = sandbox_ticket(forged)?
+            assert http.call(.Post, "$auth/exchange", forged, ticket).status == 404
+            assert backend_users(2)?.len() == 1
+        }
+    }
+}
+
+test "sandbox loads complete reordered exports and refuses mismatches before migration" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("local.hcx")?
+        let schema = temp.join("tables.json")?
+        let access = temp.join("access.json")?
+        let origin = "http://localhost:3000"
+        let raw = r#"{"format":"hemocortex-schema","version":1,"tables":[{"name":"lakes","kind":"number","columns":[{"name":"internal","kind":"text"},{"name":"clear","kind":"boolean"}]},{"name":"staff","kind":"text","columns":[]}]}"#
+        let rules = r#"{"format":"hemocortex-access","version":1,"tables":[{"name":"staff","kind":"text","policy":"closed","columns":[]},{"name":"lakes","kind":"number","policy":"public","columns":[{"name":"clear","kind":"boolean","exposed":true},{"name":"internal","kind":"text","exposed":false}]}]}"#
+        std.sys.write_text(schema, raw)?
+        provide { hemocortex.Open(path) } {
+            assert (try prepare_sandbox(origin, schema, "", true)) is .Err(.Usage)
+            for invalid in ["{}", rules.replace("internal", "different"), rules.replace("staff", "clients"),
+                            rules.replace("number", "boolean"), std.text.repeat(" ", hc_schema.MAX_ACCESS_BYTES + 1)] {
+                std.sys.write_text(access, invalid)?
+                assert (try prepare_sandbox(origin, schema, access, true)) is .Err(.Usage)
+                assert local_catalog()? is .None
+            }
+            std.sys.write_text(access, rules)?
+            let mode = prepare_sandbox(origin, schema, access, false)?
+            let full = project_schema(2, LOCAL_OWNER)?
+            assert schema_file_encode(full)? == raw
+            assert backend_tables(2)?.len() == 2 && backend_named_table(2, "staff")?.policy == "closed"
+            let app = std.json.encode(backend_app_schema(2)?)
+            assert app.contains("clear") && !app.contains("internal") && !app.contains("staff")
+            assert backend_users(2)?.is_empty() && backend_rows(2, 1)?.is_empty()
+            provide { SandboxBrowser(.Some(mode)) } {
+                let headers = TEST_APP_HEADERS
+                assert http.call(.Get, "/api/v1/2/connect", headers).header("X-Hemocortex-Sandbox") == .Some("manual")
+                assert http.call(.Get, "/api/v1/2/tables/staff", headers).status == 404
+                assert listener_text("/api/v1/2/tables/lakes", headers) == "[]"
+                let ticket = sandbox_ticket(headers)?
+                assert http.call(.Post, "/api/v1/2/auth/exchange", headers, ticket).status == 404
+            }
+        }
+    }
+}

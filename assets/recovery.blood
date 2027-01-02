@@ -1,0 +1,162 @@
+namespace hc_assets
+
+// One inline image, one cover and a full gallery. Bound the input before
+// deduplication so neither lookup work nor the retained bytes are unbounded.
+priv const RECOVERY_REFS: u64 = 34
+
+priv struct CapturedAsset {
+    asset: hc_schema.AssetRef
+    upload: Upload
+}
+
+/// An in-memory selection from an authorized snapshot. Only the review
+/// metadata is public. Never serialize the session binding or the bytes.
+pub struct RecoveryAssets {
+    pub versions: Vec<Version>
+    who: Subject
+    originals: Vec<CapturedAsset>
+}
+
+priv fn selected_refs(who: Subject, refs: [hc_schema.AssetRef])
+    -> Vec<hc_schema.AssetRef> fails { sql.Error } {
+    if refs.is_empty() || refs.len() > RECOVERY_REFS { fail .Usage }
+    let ids: Vec<i64> = []
+    let distinct: Vec<hc_schema.AssetRef> = []
+    for asset in refs {
+        check_reference(who, asset)?
+        if asset.version > refs.len().to_i64() { fail .Usage }
+        if !ids.contains(asset.id) { ids.push(asset.id) }
+        if !distinct.contains(asset) { distinct.push(asset) }
+    }
+    let ordered: Vec<hc_schema.AssetRef> = []
+    for id in ids {
+        let last = 0i64
+        for asset in distinct {
+            if asset.id == id && asset.version > last { last = asset.version }
+        }
+        for i in 0i64..last {
+            let asset = hc_schema.AssetRef { project: who.project, id, version: i + 1 }
+            if !distinct.contains(asset) { fail .Usage }
+            ordered.push(asset)
+        }
+    }
+    move ordered
+}
+
+priv fn asset_head(who: Subject, id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT latest FROM hc_assets WHERE project=${who.project} AND owner=${who.owner} AND asset_id=$id"
+        .scalar_opt<i64>()? ?? fail sql.Error.NotFound
+}
+
+/// Capture exactly the requested versions in first-seen ID order, then
+/// ascending revision. Each ID needs its complete prefix starting at one.
+pub fn capture_assets(refs: [hc_schema.AssetRef])
+    -> RecoveryAssets needs { sql.Db, Host } fails { sql.Error } {
+    let who = subject()?
+    let ordered = selected_refs(who, refs)?
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> RecoveryAssets {
+        let result = RecoveryAssets { who, versions: [], originals: [] }
+        provide { sql.InTx(tx.id()) } {
+            let latest = 0i64
+            for asset in ordered {
+                if asset.version == 1 { latest = asset_head(who, asset.id)? }
+                if asset.version > latest { fail sql.Error.NotFound }
+                let version = lookup(who, asset)?
+                let bytes = verified_bytes(who, asset)?
+                let upload = Upload { name: version.name.clone(), media_type: version.metadata.media_type.clone(),
+                    bytes: move bytes }
+                result.originals.push(CapturedAsset { asset, upload: move upload })
+                result.versions.push(move version)
+            }
+        }
+        if subject()? != who { fail sql.Error.NotFound }
+        move result
+    })?
+}
+
+// The host explicitly pins each live original to its current head. A newer
+// revision may exist beyond the selected prefix and must remain untouched.
+priv fn existing_assets(selection: RecoveryAssets, existing: [hc_schema.AssetRef])
+    -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    if existing.len() > selection.originals.len() { fail .Usage }
+    let ids: Vec<i64> = []
+    for head in existing {
+        check_reference(selection.who, head)?
+        if ids.contains(head.id) { fail .Usage }
+        let highest = 0i64
+        for source in selection.originals {
+            if source.asset.id == head.id { highest = source.asset.version }
+        }
+        if highest == 0 { fail .Usage }
+        current(selection.who, head)?
+        if head.version < highest { fail .Constraint }
+        if head.version > highest { let _ = lookup(selection.who, head)? }
+        ids.push(head.id)
+    }
+    move ids
+}
+
+// Rebuild the public review metadata from the private references and bytes.
+// Each original needs either an explicit matching head or an owned tombstone.
+priv fn asset_mapping(selection: RecoveryAssets, existing: [hc_schema.AssetRef]) -> Vec<hc_schema.AssetRef>
+    needs { sql.Db } fails { sql.Error } {
+    let project = selection.who.project
+    if selection.originals.is_empty() || selection.originals.len() > RECOVERY_REFS ||
+        selection.versions.len() != selection.originals.len() { fail .Decode }
+    let live = existing_assets(selection, existing)?
+    let id = sql"SELECT COALESCE(MAX(asset_id),0) FROM hc_assets WHERE project=$project".scalar<i64>()?
+    let result: Vec<hc_schema.AssetRef> = []
+    for i in 0..selection.originals.len() {
+        let source = selection.originals[i]
+        let asset = source.asset
+        if (inspect(asset, source.upload) ?? fail sql.Error.Decode) != selection.versions[i] { fail .Decode }
+        if live.contains(asset.id) {
+            if lookup(selection.who, asset)? != selection.versions[i] ||
+                verified_bytes(selection.who, asset)? != source.upload.bytes { fail .Decode }
+            result.push(asset)
+            continue
+        }
+        if asset.version == 1 {
+            if asset_head(selection.who, asset.id)? != 0 { fail .Constraint }
+            if sql"SELECT COUNT(*) FROM hc_asset_versions WHERE project=$project AND asset_id=${asset.id}"
+                .scalar<i64>()? != 0 { fail .Decode }
+            if id == std.i64.MAX { fail .Constraint }
+            id += 1
+        }
+        result.push(hc_schema.AssetRef { project, id, version: asset.version })
+    }
+    move result
+}
+
+/// Review without writing. Result entries correspond to selection.versions.
+/// Bind any explicitly approved current heads to the review as well.
+pub fn plan_assets(selection: RecoveryAssets, existing: [hc_schema.AssetRef] = [])
+    -> Vec<hc_schema.AssetRef> needs { sql.Db, Host } fails { sql.Error } {
+    if subject()? != selection.who { fail .NotFound }
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> Vec<hc_schema.AssetRef> {
+        let planned = provide { sql.InTx(tx.id()) } { asset_mapping(selection, existing)? }
+        if subject()? != selection.who { fail sql.Error.NotFound }
+        move planned
+    })?
+}
+
+/// Supply the exact reviewed heads. Recheck each reused version and publish
+/// only the fresh IDs. Use sql.InTx in an enclosing immediate transaction
+/// to commit rewritten story uses with them.
+pub fn restore_assets(selection: RecoveryAssets, planned: [hc_schema.AssetRef], existing: [hc_schema.AssetRef] = [])
+    needs { sql.Db, Host } fails { sql.Error } {
+    if subject()? != selection.who { fail .NotFound }
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            if asset_mapping(selection, existing)?.view_of() != planned { fail sql.Error.Transaction }
+            for i in 0..planned.len() {
+                if planned[i] == selection.originals[i].asset { continue }
+                let prior: Option<hc_schema.AssetRef> = if planned[i].version == 1 { .None } else { .Some(planned[i-1]) }
+                let expected = selection.versions[i].clone()
+                expected.metadata.asset = planned[i]
+                if store(selection.who, prior, selection.originals[i].upload)? != expected { fail sql.Error.Transaction }
+            }
+        }
+        if subject()? != selection.who { fail sql.Error.NotFound }
+    })?
+}

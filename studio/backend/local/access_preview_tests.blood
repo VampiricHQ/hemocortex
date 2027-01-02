@@ -1,0 +1,298 @@
+namespace studio
+
+priv fn access_preview_post(raw: str) -> http.Response needs { http.App } {
+    import_post("/local/backup/access", [("intent","review"),("preview",raw.clone())])
+}
+
+priv fn access_preview_fixture() -> hc_schema.AccessPreview {
+    hc_schema.AccessPreview {
+        version: 1, review_id: std.text.repeat("ba",32), sequence: 47, prepared_sequence: 48, records: 200,
+        cancelled_uploads: 0,
+        studio: .Some(hc_schema.StudioAccess {
+            projects: 3, users: 10, rows: 19, files: 12, receipts: 31, clients: 6, sessions: 5, requests: 9,
+            file_links: 4, cleanup_schedules: 1, enabled_functions: 2, recording_windows: 3
+        }),
+        checks: ["sql_reopen","show_columns","studio_catalog","sessions_invalidated","requests_invalidated",
+            "file_links_invalidated","studio_files","clients_invalidated","automations_paused"]
+    }
+}
+
+test "K04 Studio previews access revocation, paused work and saved data without a database or operator authority" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let path = "/local/backup/access"
+        let host = "Host: 127.0.0.1:4121"
+        assert listener_text("/local/backup/history", host).contains("href=\"$path\"")
+        let initial = http.call(.Get, path, host)
+        assert initial.status == 200 && initial.header("Cache-Control") == .Some("private, no-store")
+        let form = edit_response(initial)
+        assert form.contains("hc_maintain recovery preview PLAN_FILE") && import_header(form,"token")? == "fixture"
+        assert form.contains("hc_maintain recovery row-preview PLAN_FILE") && form.contains("vamp db recovery row-preview PLAN_FILE")
+        assert form.contains("hc_maintain recovery related-preview PLAN_FILE") && form.contains("vamp db recovery related-preview PLAN_FILE")
+        assert form.contains("hc_maintain recovery graph-preview PRIVATE_PLAN_FILE")
+        assert form.contains("maxlength=\"8192\"") && form.contains("autocomplete=\"off\"")
+        let preview = access_preview_fixture()
+        let response = access_preview_post(std.json.encode(preview))
+        assert response.status == 200 && response.header("Cache-Control") == .Some("private, no-store")
+        let page = edit_response(response)
+        for text in ["Studio access changes","all projects, including staging","Projects reviewed · 3",
+            "Client registrations</dt><dd>6","Sessions</dt><dd>5","Sign-in requests</dt><dd>9","Download links</dt><dd>4",
+            "Cleanup schedules</dt><dd>1","Automated functions</dt><dd>2","Recording windows</dt><dd>3",
+            "Users</dt><dd>10","App rows</dt><dd>19","Files</dt><dd>12","Receipts</dt><dd>31",
+            "Archive sequence 47","Rehearsal sequence 48","Records 200","clients invalidated","automations paused",
+            "Studio has not applied these changes.","separate operator approval","cannot verify who supplied this preview"] {
+            assert page.contains(text)
+        }
+        assert page.contains(preview.review_id) && !page.contains("<form") && !page.contains("recovery apply")
+        assert !page.contains("Row to recover") && !page.contains("row-preview PLAN_FILE")
+        assert !page.contains("Embedded access") && !page.contains("External originals") && !page.contains("fixture")
+        assert !listener_text(path, host).contains(preview.review_id)
+    }
+}
+
+test "K04 Studio row preview distinguishes public exposure, owner reads and unannounced private rows" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let preview = access_preview_fixture()
+        preview.version = 2
+        preview.prepared_sequence = 49
+        preview.earlier_sequence = .Some(24)
+        for check in ["journal_ancestor", "studio_row", "output_backup"] { preview.checks.push(check.clone()) }
+        let row = hc_schema.StudioRowChange {
+            pick: hc_schema.StudioPick { project: 2, table: 7, row: 12 },
+            source_version: 5, new_id: 18, policy: "public", app_owned: false,
+            columns: 8, cells: 6, exposed_cells: 4, notified: true
+        }
+        preview.change = .Some(row.clone())
+        let raw = std.json.encode(preview)
+        let response = access_preview_post(raw)
+        assert response.status == 200 && response.header("Cache-Control") == .Some("private, no-store")
+        let page = edit_response(response)
+        for text in ["Studio access changes", "Row to recover", "Earlier sequence</dt><dd>24",
+            "Project ID</dt><dd>2", "Table ID</dt><dd>7", "Deleted row</dt><dd>12 · version 5",
+            "New row</dt><dd>18 · version 1", "Owner</dt><dd>Studio", "Read policy</dt><dd>public",
+            "Optional columns</dt><dd>8", "Values to copy</dt><dd>6", "API-enabled values</dt><dd>4",
+            "Public read access.", "without signing in", "public change feed would receive one upsert",
+            "App rows</dt><dd>19", "Archive sequence 47", "Rehearsal sequence 49", "journal ancestor",
+            "studio row", "output backup", "hc_maintain recovery row-preview PLAN_FILE"] {
+            assert page.contains(text)
+        }
+        assert page.contains("role=\"alert\"") && !page.contains("<form") && !page.contains("row-apply")
+        row.app_owned = true
+        row.policy = "owner"
+        preview.change = .Some(row.clone())
+        let restricted = edit_response(access_preview_post(std.json.encode(preview)))
+        assert restricted.contains("Owner</dt><dd>App user") && restricted.contains("Only the signed-in row owner")
+        assert restricted.contains("row owner’s change feed") && !restricted.contains("Public read access.")
+        row.notified = false
+        for closed in [true, false] {
+            row.policy = if closed { "closed" } else { "owner" }
+            row.app_owned = closed
+            preview.change = .Some(row.clone())
+            let hidden = edit_response(access_preview_post(std.json.encode(preview)))
+            assert hidden.contains("No app user could read this row") && hidden.contains("No change notification would be sent.")
+            assert !hidden.contains("Public read access.") && !hidden.contains("one upsert")
+        }
+        for invalid in [raw.replace("\"version\":2","\"version\":1"),
+            raw.replace("\"notified\":true","\"notified\":false"),
+            raw.replace("\"source_version\":5","\"source_version\":5,\"body\":\"private-sample\"")] {
+            let rejected = access_preview_post(invalid)
+            assert rejected.status == 422 && !edit_response(rejected).contains("private-sample")
+        }
+    }
+}
+
+test "K04 embedded preview compares the archive to proposed grants and flags empty membership and upload loss" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let p = hc_schema.AccessPreview {
+            version: 1, review_id: std.text.repeat("cd",32), sequence: 18, prepared_sequence: 20, records: 69,
+            access: .Some(hc_schema.AccessCounts {
+                current_members: 9, current_shares: 5, current_epoch: 3, members: 0, shares: 0, epoch: 17
+            }),
+            originals: .Some(7), cancelled_uploads: 4,
+            checks: ["sql_reopen","show_columns","external_originals","outbox_dispatch_disabled","access_reconciled"]
+        }
+        let response = access_preview_post(std.json.encode(p))
+        assert response.status == 200 && response.header("Cache-Control") == .Some("private, no-store")
+        let page = edit_response(response)
+        assert page.contains("Embedded access changes") && page.contains("No members would have access.")
+        assert page.contains("application must retain the proposed epoch")
+        assert page.contains("Memberships</th><td>9</td><td>0") && page.contains("Read shares</th><td>5</td><td>0")
+        assert page.contains("Access epoch</th><td>3</td><td>17") && page.contains("outbox dispatch disabled")
+        assert page.contains("Committed versions to copy</dt><dd>7") && page.contains("Unfinished uploads to cancel</dt><dd>4")
+        assert page.contains(p.review_id) && !page.contains("Access to revoke") && !page.contains("<form")
+        p.originals = .Some(0)
+        let empty_store = edit_response(access_preview_post(std.json.encode(p)))
+        assert empty_store.contains("Committed versions to copy</dt><dd>0") && empty_store.contains("Unfinished uploads to cancel</dt><dd>4")
+        p.access = .Some(hc_schema.AccessCounts {
+            current_members: 5, current_shares: 2, current_epoch: 2, members: 5, shares: 3, epoch: 13
+        })
+        p.originals = .None
+        p.cancelled_uploads = 0
+        p.prepared_sequence = 19
+        p.checks = ["sql_reopen","show_columns","access_reconciled"]
+        let restored = edit_response(access_preview_post(std.json.encode(p)))
+        assert restored.contains("Memberships</th><td>5</td><td>5") && restored.contains("Read shares</th><td>2</td><td>3")
+        assert restored.contains("Equal counts can represent different people")
+        assert !restored.contains("access-denied") && !restored.contains("External originals")
+    }
+}
+
+priv fn related_preview_fixture() -> hc_schema.AccessPreview {
+    hc_schema.AccessPreview {
+        version: 3, review_id: std.text.repeat("ed",32), earlier_sequence: .Some(28),
+        sequence: 44, prepared_sequence: 46, records: 300, cancelled_uploads: 0,
+        access: .Some(hc_schema.AccessCounts {
+            current_members: 4, current_shares: 2, current_epoch: 8, members: 3, shares: 1, epoch: 9
+        }),
+        checks: ["sql_reopen","show_columns","access_reconciled","journal_ancestor","related_row","output_backup"],
+        related: .Some(hc_schema.RelatedRowPreview {
+            project: 8, row: 41, source_revision: 6, replacement: 73, fields: 8, parent_id: 7,
+            earlier_parent_revision: 3, parent_revision: 4, receipt_table_created: true
+        })
+    }
+}
+
+test "K04 related preview shows the retained parent, new child, receipt and complete access change" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let p = related_preview_fixture()
+        let response = access_preview_post(std.json.encode(p))
+        assert response.status == 200 && response.header("Cache-Control") == .Some("private, no-store")
+        let page = edit_response(response)
+        for text in ["Embedded access changes", "Recover a linked row", "Earlier sequence</dt><dd>28",
+            "Project ID</dt><dd>8", "Deleted child</dt><dd>41 · revision 6", "New child</dt><dd>73 · revision 1",
+            "Fields to copy</dt><dd>8", "Parent ID</dt><dd>7", "Earlier parent revision</dt><dd>3",
+            "Parent revision to keep</dt><dd>4", "Recovery receipts</dt><dd>Create a new table",
+            "receipt would be saved together", "Memberships</th><td>4</td><td>3", "Read shares</th><td>2</td><td>1",
+            "Access epoch</th><td>8</td><td>9", "Archive sequence 44", "Rehearsal sequence 46",
+            "journal ancestor", "related row", "output backup", "hc_maintain recovery related-preview PLAN_FILE"] {
+            assert page.contains(text)
+        }
+        assert page.contains(p.review_id) && !page.contains("External originals") && !page.contains("Access to revoke")
+        assert !page.contains("related-apply") && !page.contains("<form") && !page.contains("fixture")
+        let row = p.related ?? fail sql.Error.Decode
+        row.parent_revision = row.earlier_parent_revision
+        row.receipt_table_created = false
+        p.related = .Some(row)
+        let existing = edit_response(access_preview_post(std.json.encode(p)))
+        assert existing.contains("Parent revision to keep</dt><dd>3") && existing.contains("Use the existing table")
+        assert !existing.contains("Create a new table")
+    }
+}
+
+test "K04 related preview refuses regressed parents, unsupported proofs and private operator fields" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let p = related_preview_fixture()
+        let raw = std.json.encode(p)
+        for invalid in [raw.replace("\"parent_revision\":4","\"parent_revision\":2"),
+            raw.replace("\"replacement\":73","\"replacement\":41"), raw.replace("\"version\":3","\"version\":1"),
+            raw.replace("\"prepared_sequence\":46","\"prepared_sequence\":45"),
+            raw.replace("\"related_row\",",""), raw.replace("\"related\":","\"approval\":\"private-sample\",\"related\":"),
+            raw.replace("\"fields\":8","\"fields\":8,\"owner\":17,\"parent\":\"private-sample\"")] {
+            let rejected = access_preview_post(invalid)
+            assert rejected.status == 422 && rejected.header("Cache-Control") == .Some("private, no-store")
+            let page = edit_response(rejected)
+            assert page.contains("role=\"alert\"") && !page.contains("private-sample") && !page.contains(p.review_id)
+            assert !page.contains("Recover a linked row")
+        }
+    }
+}
+
+priv fn linked_graph_fixture() -> hc_schema.AccessPreview {
+    let preview = related_preview_fixture()
+    preview.version = 4
+    preview.related = .None
+    preview.checks[4] = "related_graph"
+    preview.graph = .Some(hc_schema.GraphPreview { project: 8, receipt_table_created: false, rows: [
+        hc_schema.GraphRowPreview { table: 1, row: 9_007_199_254_740_993, source_revision: 6,
+            replacement: 73, revision: 1, fields: 4, parents: [3,3,2] },
+        hc_schema.GraphRowPreview { table: 2, row: 7, source_revision: 3,
+            replacement: 0, revision: 4, fields: 0, parents: [] },
+        hc_schema.GraphRowPreview { table: 3, row: 42, source_revision: 5,
+            replacement: 74, revision: 1, fields: 2, parents: [2] }
+    ] })
+    move preview
+}
+
+test "K04 owner can review linked entries, repeated links and kept revisions together with current access" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let p = linked_graph_fixture()
+        let raw = std.json.encode(p)
+        let full = "$raw${std.text.repeat(" ",hc_schema.GRAPH_PREVIEW_BYTES-raw.len())}"
+        let response = access_preview_post(full)
+        assert response.status == 200 && response.header("Cache-Control") == .Some("private, no-store")
+        let body = edit_response(response)
+        for text in ["Embedded access changes","Recover linked rows","Earlier sequence</dt><dd>28","Project ID</dt><dd>8",
+            "Rows to restore</dt><dd>2","Rows to keep</dt><dd>1","Recovery receipts</dt><dd>Use the existing table",
+            "Memberships</th><td>4</td><td>3","Access epoch</th><td>8</td><td>9","journal ancestor","related graph",
+            "hc_maintain recovery graph-preview PRIVATE_PLAN_FILE",p.review_id.clone()] { assert body.contains(text) }
+        let entries = body.split("<tr>")
+        assert entries[2].contains("Entry 1 · Table 1") && entries[2].contains("Earlier row 9007199254740993 · revision 6")
+        assert entries[2].contains("Parent entries 3, 3, 2") && entries[2].contains("Restore as row 73 · revision 1")
+        assert entries[2].contains("4 fields to copy")
+        assert entries[3].contains("Entry 2 · Table 2") && entries[3].contains("Keep row 7 · revision 4")
+        assert entries[3].contains("No parents") && !entries[3].contains("fields to copy")
+        assert entries[4].contains("Entry 3 · Table 3") && entries[4].contains("Parent entry 2")
+        assert entries[4].contains("Restore as row 74 · revision 1") && entries[4].contains("2 fields to copy")
+        assert !body.contains("<form") && !body.contains("graph-apply") && !body.contains("External originals")
+        assert access_preview_post("$full ").status == 413
+        let prior = std.json.encode(related_preview_fixture())
+        assert access_preview_post("$prior${std.text.repeat(" ",4097-prior.len())}").status == 413
+    }
+}
+
+test "K04 owner rejects private graph inputs, cycles and unrelated entries without echo" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let p = linked_graph_fixture()
+        let raw = std.json.encode(p)
+        for invalid in [raw.replace("\"graph\":","\"approval\":\"private-plan\",\"graph\":"),
+            raw.replace("\"rows\":","\"grants\":[\"private-plan\"],\"rows\":"),
+            raw.replace("\"fields\":4","\"fields\":4,\"values\":[\"private-plan\"]"),
+            raw.replace("\"table\":2","\"table\":\"private-plan\""),
+            raw.replace("\"fields\":4","\"fields\":2"),raw.replace("\"table\":3","\"table\":1"),
+            raw.replace("[3,3,2]","[1]"),raw.replace("[3,3,2]","[]"),raw.replace("[2]","[1]")] {
+            let response = access_preview_post(invalid)
+            assert response.status == 422 && response.header("Cache-Control") == .Some("private, no-store")
+            let body = edit_response(response)
+            assert body.contains("role=\"alert\"") && !body.contains("private-plan") && !body.contains(p.review_id)
+            assert !body.contains("9007199254740993") && !body.contains("graph-rows")
+        }
+    }
+}
+
+test "K04 Studio rejects private plans, malformed access previews and mutation attempts without echo" {
+    let path = "/local/backup/access"
+    let host = "Host: 127.0.0.1:4121"
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let p = access_preview_fixture()
+        let raw = std.json.encode(p)
+        for invalid in [r#"{"status":"review","approval":"private-sample"}"#,
+            raw.replace("\"version\":1","\"version\":1,\"approval\":\"private-sample\""),
+            raw.replace("clients_invalidated","private-sample"), raw.replace("\"clients\":6","\"clients\":-1"),
+            raw.replace(p.review_id,"<script>private-sample</script>")] {
+            let response = access_preview_post(invalid)
+            assert response.status == 422 && response.header("Cache-Control") == .Some("private, no-store")
+            let page = edit_response(response)
+            assert page.contains("role=\"alert\"") && !page.contains("private-sample") && !page.contains(p.review_id)
+        }
+        assert access_preview_post(std.text.repeat("x",4097)).status == 413
+        assert import_post(path,[("intent","apply"),("preview",raw.clone())]).status == 422
+        assert import_post(path,[("intent","review"),("preview",raw.clone()),("preview",raw.clone())]).status == 422
+        assert import_post(path,[("intent","review"),("preview",raw.clone()),("approval","private-sample")]).status == 422
+        assert http.call(.Get, "$path?path=private-sample", host).status == 422
+        assert http.call(.Post, path, "$host\r\nOrigin: https://other.test", "token=fixture").status == 403
+        let headers = "$host\r\nOrigin: http://127.0.0.1:4121\r\nContent-Type: application/x-www-form-urlencoded"
+        assert http.call(.Post, path, headers, "token=wrong&intent=review").status == 403
+    }
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "" }) } {
+        assert http.call(.Get, path, host).status == 303
+        assert access_preview_post(std.json.encode(access_preview_fixture())).status == 403
+    }
+}

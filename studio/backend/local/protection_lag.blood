@@ -1,0 +1,136 @@
+namespace studio
+
+priv fn lag_input(project: Project, token: str, status: u16 = 200) -> http.Response {
+    let notice = if status == 200 { html.Html.empty() } else {
+        html"""
+          <p role="alert">Paste the complete protection lag report. Check its format and the 4 KiB limit.</p>
+        """
+    }
+    let body = html"""
+      <main class="vc-wrap vc-recovery">
+        <a href="/local/backup/history">Encrypted history copies</a>
+        <h1>Review protection lag</h1>
+        <p>On the operator host run <code>hc_maintain protection lag STATE 300</code>.
+          This example checks whether the oldest recorded publication awaiting protection
+          has waited more than five minutes.</p>
+        <form class="vc-panel" method="post" action="/local/backup/lag" autocomplete="off">
+          ${cms_token(token)}
+          $notice
+          <label for="lag-report">Protection lag JSON</label>
+          <p id="lag-help">Paste only the operator’s JSON report, up to 4 KiB. Keep paths, keys and receipts
+            private. Studio checks the figures without opening a database or saving the report.</p>
+          <textarea id="lag-report" name="report" rows="8" maxlength="4096" spellcheck="false"
+            aria-describedby="lag-help" required></textarea>
+          <button class="primary" name="intent" value="review">Review lag</button>
+        </form>
+      </main>
+    """
+    let response = studio_page(project, "database", body)
+    response.status = status
+    response.with_header("Cache-Control", "private, no-store")
+}
+
+priv fn lag_notice(r: hc_schema.ProtectionLag) -> html.Html {
+    if !r.alert { return html.Html.empty() }
+    let reasons = Vec.new<html.Html>()
+    if !r.active {
+        reasons.push(html"<li>The schedule is inactive. Check whether future copies are still required.</li>")
+    }
+    if r.replica_pending {
+        reasons.push(html"<li>Replica transfer pending. Check the destination and the last completed transfer.</li>")
+    }
+    if r.status == "missed" {
+        reasons.push(html"<li>The oldest pending publication exceeded the goal. Check recent exports for delays.</li>")
+    }
+    if r.status == "unmeasured" {
+        let detail = match r.reason {
+            "no_copy" => "No protected copy was recorded. Check the first successful export for this target.",
+            "receipt_unavailable" => "The protection receipt was unavailable. Verify the trusted receipts on the operator host.",
+            "source_unavailable" => "The source history was unavailable. Check the recorder, archive and latest status.",
+            _ => "The clock moved backwards. Check UTC time on the writer and operator hosts before sampling again.",
+        }
+        reasons.push(html"<li>$detail</li>")
+    }
+    html"""
+      <section id="lag-alert" role="alert">
+        <h2>Needs attention</h2>
+        <ul>${html.Html.concat(reasons)}</ul>
+      </section>
+    """
+}
+
+// Compare directly with the goal in seconds. Even one nanosecond over
+// the goal must remain visible when the status reads "Missed goal".
+priv fn lag_seconds(ns: u64) -> str {
+    let seconds = ns / 1_000_000_000
+    if ns % 1_000_000_000 == 0 { return "$seconds s" }
+    let fraction = "${1_000_000_000 + ns % 1_000_000_000}"
+    "${seconds}.${fraction[1..]} s"
+}
+
+priv fn lag_observation(s: hc_schema.LagSample) -> html.Html {
+    let pending = if s.first_pending_ns is .Some(first) {
+        html"""
+          <p>Pending sequences <strong>${s.pending_sequences}</strong>.
+            The oldest pending publication was recorded at ${replica_utc(first)} (<code>$first ns</code>).</p>
+        """
+    } else {
+        html"<p>No recorded sequences were waiting for protection at the sample time.</p>"
+    }
+    html"""
+      <section class="vc-panel" id="lag-observation">
+        <h2>Recorded lag</h2>
+        <p><strong>${lag_seconds(s.lag_ns)}</strong> · <code>${s.lag_ns} ns</code></p>
+        $pending
+        <p>History windows checked <strong>${s.windows}</strong>.</p>
+        <div class="vc-review-table" role="region" aria-label="Journal positions" tabindex="0">
+          <table>
+            <thead><tr><th scope="col">Position</th><th scope="col">Sequence</th><th scope="col">Recorded time</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">Protected through</th><td>Sequence ${s.protected_sequence}</td>
+                <td>${replica_utc(s.protected_ns)}<small><code>${s.protected_ns} ns</code></small></td></tr>
+              <tr><th scope="row">Latest recorded</th><td>Sequence ${s.latest_sequence}</td>
+                <td>${replica_utc(s.latest_ns)}<small><code>${s.latest_ns} ns</code></small></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    """
+}
+
+priv fn lag_summary(r: hc_schema.ProtectionLag) -> html.Html {
+    let target = if r.target == "replica" { "Replica" } else { "Primary" }
+    let schedule = if r.active { "Active schedule" } else { "Inactive schedule" }
+    let detail = if r.observation is .Some(s) { lag_observation(s) }
+        else { html"<p>Lag is unknown. A new sample is needed to assess the goal.</p>" }
+    html"""
+      <main class="vc-wrap vc-recovery">
+        <a href="/local/backup/lag">Review another sample</a>
+        <h1>$target protection lag</h1>
+        <p><strong data-goal="${r.status}">${goal_label(r.status)}</strong> · Goal ${r.goal_seconds} s · $schedule</p>
+        <p>Sampled at ${replica_utc(r.sampled_ns)} (<code>${r.sampled_ns} ns</code>).</p>
+        ${lag_notice(r)}
+        $detail
+        <h2>Verify coverage</h2>
+        <p>This sample relies on trusted receipts and recorded history. It cannot confirm that the writer is
+          running, identify writes acknowledged to clients or verify the current contents of a replica.
+          Check the writer and destination separately. <a href="/local/backup/drill">Review a restore drill</a>
+          to see what was actually restored.</p>
+      </main>
+    """
+}
+
+priv fn local_protection_lag(req: http.Request, name: str, token: str) -> http.Response {
+    let title = if name.is_empty() { "Local database" } else { name.clone() }
+    let project = Project { id: 2, name: move title, kind: "backend" }
+    if !req.query().is_empty() { return lag_input(project, token, 422) }
+    if req.head.method == .Get {
+        if !req.body_bytes().is_empty() { return lag_input(project, token, 422) }
+        return lag_input(project, token)
+    }
+    let fields = form_fields(req, ["report","intent"]) ?? return lag_input(project, token, 422)
+    if fields[1] != "review" { return lag_input(project, token, 422) }
+    if fields[0].len() > 4096 { return lag_input(project, token, 413) }
+    let report = hc_schema.parse_protection_lag(fields[0]) ?? return lag_input(project, token, 422)
+    studio_page(project, "database", lag_summary(report)).with_header("Cache-Control", "private, no-store")
+}

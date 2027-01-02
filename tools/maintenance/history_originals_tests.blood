@@ -1,0 +1,167 @@
+namespace hc_maintain
+
+priv fn upload_version(data: [u8], previous: Option<hc_objects.ObjectRef> = .None) -> hc_objects.ObjectRef
+    needs { sql.Db, hc_objects.Host, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    let length = data.len().to_i64()
+    let digest = std.enc.hex_str(std.crypto.sha256(data))
+    let id = hc_objects.start(length, digest, "application/octet-stream", 300, previous)?
+    if hc_objects.append(id, 0, data)? != length { fail .Decode }
+    hc_objects.finish(id)?.object
+}
+
+priv fn protect_documents(base: str) -> (SealedHistory, hc_objects.ObjectRef, hc_objects.ObjectRef)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    let media = "$base/media"
+    std.sys.Fs.create_dir_mode(media, 448)?
+    let owner = provide { WindowClock(100) } {
+        hemocortex.HistoryOwner.start(hemocortex.Store.open("$base/docs")?, "$base/archive", 16_777_216, 10_000_000_000)?
+    }
+    let db = hemocortex.HistoryDb.attach(move owner)
+    defer hemocortex.HistoryDb.close(move db)
+    record_documents(base, media, db)?
+}
+
+priv fn record_documents(base: str, media: str, db: hemocortex.HistoryDb)
+    -> (SealedHistory, hc_objects.ObjectRef, hc_objects.ObjectRef)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    let root = "$base/state"
+    let first = provide { WindowClock(200), hemocortex.Recording(db), hc_objects.Local(media, 7, 23, 1_000_000) } {
+        sql.exec_script(hc_objects.SCHEMA)?
+        sql.exec_script("CREATE TABLE documents(id INTEGER PRIMARY KEY, revision INTEGER NOT NULL)")?
+        let old = upload_version(b"first edition")?
+        let _ = sql"INSERT INTO documents VALUES (3,1)".exec()?
+        old
+    }
+    std.sys.write_text("$base/status.json", std.json.encode(db.status()))?
+    let config = FREQUENT.replace("}",",\"originals\":\"media\"}")
+    std.sys.write_text("$base/policy", config)?
+    let plan = review_live(base, 10)?
+    assert !plan.originals_id.is_empty() && plan.projects == [7i64]
+    apply_live(base, plan, 10)?
+    let saved = live_tick(base, 10)?
+    assert saved.checks.contains("external_originals") && !saved.checks.contains("database_only_external_objects_excluded")
+    assert review_live(base, 10)?.expires_bytes == 0
+    let second = provide { WindowClock(300), hemocortex.Recording(db), hc_objects.Local(media, 7, 23, 1_000_000) } {
+        let new = upload_version(b"second version", .Some(first))?
+        let _ = sql"UPDATE documents SET revision=2 WHERE id=3".exec()?
+        new
+    }
+    provide { WindowClock(400), hemocortex.Recording(db) } {
+        let _ = sql"DELETE FROM documents WHERE id=3".exec()?
+    }
+    std.sys.write_text("$base/status.json", std.json.encode(db.status()))?
+    std.sys.write_text("$base/policy", FREQUENT)?
+    assert (try review_live(base, 70)) is .Err(.Constraint)
+    std.sys.write_text("$base/policy", config)?
+    let review = review_live(base, 70)?
+    let prior = history_anchor(root, saved.id)?
+    assert review.expires_after_export == [saved.id.clone()]
+    assert review.expires_bytes == prior.bytes + (prior.object_bytes ?? 0)
+    std.sys.Fs.rename("$media/p7-u1.blob", "$base/missing")?
+    assert (try live_tick(base, 70)) is .Err(_)
+    assert read_protection(root)?.copies[0].id == saved.id
+    assert std.sys.Fs.exists(original_path("$base/vault", saved.id))?
+    std.sys.Fs.rename("$base/missing", "$media/p7-u1.blob")?
+    let fresh = live_tick(base, 71)?
+    assert !std.sys.Fs.exists(original_path("$base/vault", saved.id))?
+    assert !std.sys.Fs.exists(history_copy_path("$base/vault", saved.id))?
+    let item = history_anchor(root, fresh.id)?
+    assert item.object_count == .Some(2)
+    // A raw catalog edit outside the append-only API could remove an
+    // earlier dependency. Do not expire the verified pair in that case.
+    provide { WindowClock(500), hemocortex.Recording(db) } {
+        let _ = sql"UPDATE hc_object_versions SET owner=23 WHERE project=7 AND revision=1".exec()?
+    }
+    std.sys.write_text("$base/status.json", std.json.encode(db.status()))?
+    assert (try live_tick(base, 130)) is .Err(.Constraint)
+    assert read_protection(root)?.copies[0].id == fresh.id
+    (move item, first, second)
+}
+
+test "K03 a scheduled encrypted window restores only the external versions visible at each publication" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        let state = "$base/state"
+        policy_fixture(base)?
+        provide { PolicyEnv(base) } {
+            let (item, first, second) = protect_documents(base)?
+            std.sys.Fs.remove_tree("$base/media")?
+            std.sys.Fs.remove_tree("$base/archive")?
+            std.sys.Fs.remove("$base/docs")?
+            let file = original_path("$base/vault", item.id)
+            let bytes = std.sys.Fs.read(file)?
+            let damaged = bytes.clone()
+            damaged[91] = damaged[91] ^ 1
+            std.sys.Fs.write(file, damaged)?
+            let args = ["recover",state.clone(),item.id.clone(),"200","$base/morning"]
+            assert (try sealed_history_command(args)) is .Err(.Decode)
+            assert (try sealed_history_command(["inspect",state.clone(),item.id.clone()])) is .Err(.Decode)
+            assert !std.sys.Fs.exists("$base/morning")?
+            std.sys.Fs.write(file, bytes)?
+            let _ = sealed_history_command(args)?
+            assert std.sys.Fs.list("$base/morning/objects")?.len() == 1
+            provide { hemocortex.Open("$base/morning/database.hcx"), hc_objects.Local("$base/morning/objects",7,23,1000) } {
+                assert sql"SELECT revision FROM documents WHERE id=3".scalar<i64>()? == 1
+                assert hc_objects.read_range(first, 0, 13)? == b"first edition"
+                assert (try hc_objects.read_range(second, 0, 14)) is .Err(_)
+            }
+            let _ = sealed_history_command(["recover",state.clone(),item.id.clone(),"300","$base/later"])?
+            provide { hemocortex.Open("$base/later/database.hcx"), hc_objects.Local("$base/later/objects",7,23,1000) } {
+                assert sql"SELECT revision FROM documents WHERE id=3".scalar<i64>()? == 2
+                assert hc_objects.read_range(second, 0, 14)? == b"second version"
+                assert hc_objects.read_range(first, 0, 13)? == b"first edition"
+                provide { hc_objects.Local("$base/later/objects",7,24,1000) } {
+                    assert (try hc_objects.read_range(second, 0, 14)) is .Err(_)
+                }
+            }
+            let _ = sealed_history_command(["recover",state.clone(),item.id.clone(),"latest","$base/latest"])?
+            provide { hemocortex.Open("$base/latest/database.hcx") } {
+                assert sql"SELECT COUNT(*) FROM documents".scalar<i64>()? == 0
+            }
+        }
+    }
+}
+
+priv fn restored_events(worker: hc_jobs.Worker, scope: hc_jobs.Scope) -> u64 needs { std.sys.Fs } fails { sql.Error } {
+    provide { hc_jobs.Local(worker) } { hc_jobs.feed(scope, .None, 10)?.items.len() }
+}
+
+test "K01 L03 project scope includes external originals and pending jobs, restore cannot inherit dispatch" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        let db = "$base/live"
+        let root = "$base/state"
+        let scope = hc_jobs.Scope { project: 17, handler: "publish", version: 1 }
+        policy_fixture(base)?
+        std.sys.Fs.create_dir_mode("$base/media", 448)?
+        provide { hemocortex.Open(db), hc_objects.Local("$base/media",7,23,1000) } {
+            sql.exec_script(hc_objects.SCHEMA)?
+            sql.exec_script(hc_jobs.SCHEMA)?
+            let _ = upload_version(b"private file")?
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                let _ = hc_jobs.enqueue(tx, scope, hc_jobs.Event {
+                    event_id: "published", row_id: 1, revision: 1, created_at: 100, scheduled_at: 110 })?
+            })?
+        }
+        let approval = hc_jobs.approve(db, scope)?
+        defer hc_jobs.Approval.close(move approval)
+        provide { PolicyEnv(base) } {
+            let plan = review_fixture(base, 100)?
+            assert plan.projects == [7i64,17]
+            apply_fixture(base, plan, 100)?
+            let saved = action(["run",root.clone()], 7200)?
+            assert saved.checks.contains("outbox_dispatch_disabled")
+            assert saved.checks.contains("database_only_external_objects_excluded")
+            let _ = action(["restore",root.clone(),saved.id.clone(),"$base/isolated"],7201)?
+        }
+        let worker = hc_jobs.Worker.open("$base/isolated/database.hcx", scope)?
+        defer hc_jobs.Worker.close(move worker)
+        assert !worker.active()?
+        assert (try worker.enable(approval)) is .Err(.Usage)
+        assert restored_events(worker, scope)? == 1
+    }
+}

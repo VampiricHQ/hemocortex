@@ -1,0 +1,108 @@
+namespace hemocortex
+
+// Derive a new, distinct lineage from the exact terminal receipt. A new
+// recorder on the same journal must never be treated as a continuation.
+priv fn rotation_id(prior: HistoryStatus, base: BackupInfo) -> str {
+    let identity: Vec<str> = ["hc-history-rotation-1", prior.database.clone(), prior.lineage.clone(),
+        std.json.encode(prior.receipt), std.json.encode(base)]
+    std.enc.hex_32(std.crypto.sha256(std.json.encode(identity)))
+}
+
+priv fn healthy_window(root: str, state: HistoryStatus)
+    -> (HistoryIndex, HistoryPlan) needs { std.sys.Fs } fails { sql.Error } {
+    if !state.gap.is_empty() { fail .Constraint }
+    let (index, window) = verified_history(root, state.receipt, state.receipt.utc_ns)?
+    if window.database != state.database || window.lineage != state.lineage ||
+        index.points.len() != state.points { fail .Decode }
+    (move index, move window)
+}
+
+// The successor's complete base must reproduce every authenticated range of
+// the earlier archive, including every group boundary and terminal checksum.
+priv fn rotation_bytes(root: str, earlier: HistoryIndex, boundary: HistoryPoint, journal: u64)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let first = earlier.points[0]
+    let last = earlier.points[earlier.points.len()-1]
+    if earlier.base.journal != journal || last.offset != boundary.offset ||
+        last.sequence != boundary.sequence || last.utc_ns != boundary.utc_ns ||
+        last.previous != boundary.previous { fail .Constraint }
+    let wal = backup_input("$root/base/committed.wal")?
+    defer close_file(move wal)
+    let start = Position { version: if journal == 1 { .Legacy } else { .Marker },
+        offset: first.offset, sequence: first.sequence, previous: first.previous }
+    let end = check_history_wal(wal, start, earlier.points)?
+    if end.offset != boundary.offset || end.sequence != boundary.sequence || end.previous != boundary.previous {
+        fail .Decode
+    }
+}
+
+@derive(std.Json)
+pub struct HistoryRotation {
+    pub previous: HistoryStatus
+    pub current: HistoryStatus
+}
+
+/// Explicit maintenance operation under the owner lock. The new base is a
+/// second representation of the last committed publication, at its original
+/// time. No new timestamp, write or promise of coverage after a gap is made.
+pub fn HistoryOwner.rotate(mut owner: HistoryOwner, root: str, max_bytes: u64, pin_ns: u64)
+    -> HistoryRotation needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if max_bytes <= HISTORY_ENTRY_LIMIT || pin_ns == 0 { fail .Usage }
+    let before = owner.status()
+    if !before.gap.is_empty() || std.sys.Clock.wall().ns < before.receipt.utc_ns { fail .Constraint }
+    let current = std.sys.Fs.lstat(owner.root) ?? fail sql.Error.Connection
+    if current.kind != .Dir || current.file_id() != .Some(owner.anchor) || (current.mode & 63) != 0 { fail .Constraint }
+    let parent = maintenance_parent(root)?
+    let from = std.sys.Fs.resolve(owner.root) ?? fail sql.Error.Connection
+    let into = std.sys.Fs.resolve(parent) ?? fail sql.Error.Connection
+    if into == from || into.starts_with("$from/") { fail .Usage }
+    let (path, tip) = history_source(owner.live)?
+    let source = std.sys.Fs.lstat(path) ?? fail sql.Error.Connection
+    if source.kind != .File || before.database != std.enc.hex_32(std.crypto.sha256(
+        "${source.dev}/${source.inode}/${source.inode_hi}")) || tip.sequence != before.receipt.sequence ||
+        tip.offset != owner.end { fail .Constraint }
+    let (old, _) = healthy_window(owner.root, before)?
+    let _ = backup_reserve(root, "$path.head")?
+    let dir = std.sys.Fs.lstat(root) ?? fail sql.Error.Connection
+    let anchor = dir.file_id() ?? fail sql.Error.Connection
+    let base = owner.live.backup_live("$root/base", max_bytes - HISTORY_ENTRY_LIMIT, pin_ns)?
+    if base.sequence != tip.sequence || base.journal_bytes != tip.offset || base.journal != owner.journal { fail .Decode }
+    let point = HistoryPoint { sequence: tip.sequence, offset: tip.offset, previous: tip.previous,
+        utc_ns: before.receipt.utc_ns, digest: base.journal_sha256.clone() }
+    rotation_bytes(root, old, point, base.journal)?
+    let lineage = rotation_id(before, base)
+    let entry = HistoryEntry { database: before.database.clone(), lineage: lineage.clone(), engine: version(),
+        journal: base.journal, point, base: .Some(base.clone()) }
+    let (receipt, size) = history_publish(root, entry)?
+    copy_sync_dir(parent)?
+    let bytes = base.journal_bytes + base.checkpoint_bytes + std.json.encode(base).len() + 1 + size
+    let after = HistoryStatus { database: before.database.clone(), lineage, receipt, points: 1, bytes }
+    // No fallible work after the switch. On any earlier error the old owner
+    // remains authoritative and may continue recording to the old directory.
+    owner.root = root.clone()
+    owner.anchor = anchor
+    owner.limit = max_bytes
+    owner.report = after.clone()
+    HistoryRotation { previous: move before, current: move after }
+}
+
+pub fn HistoryDb.rotate(db: HistoryDb, root: str, max_bytes: u64, pin_ns: u64)
+    -> HistoryRotation needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    std.sync.Mutex.with<HistoryOwner, Result<HistoryRotation, sql.Error>>(db.owner,
+        |mut owner: HistoryOwner| -> Result<HistoryRotation, sql.Error> {
+            try owner.rotate(root, max_bytes, pin_ns)
+        })?
+}
+
+/// Verify both independently supplied tips before selecting the correct
+/// archive. Ties at the boundary must resolve on the newer side.
+pub fn plan_rotated_history(earlier: str, previous: HistoryStatus, later: str, current: HistoryStatus, at: i64)
+    -> HistoryPlan needs { std.sys.Fs } fails { sql.Error } {
+    if previous.database != current.database || previous.lineage == current.lineage { fail .Constraint }
+    let (old, _) = healthy_window(earlier, previous)?
+    let (next, _) = healthy_window(later, current)?
+    if rotation_id(previous, next.base) != current.lineage { fail .Constraint }
+    rotation_bytes(later, old, next.points[0], next.base.journal)?
+    if at < previous.receipt.utc_ns { return plan_history(earlier, previous.receipt, at)? }
+    plan_history(later, current.receipt, at)?
+}

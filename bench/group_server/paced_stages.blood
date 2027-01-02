@@ -1,0 +1,81 @@
+namespace hc_group_server
+
+// Raw monotonic marks are the only additional evidence retained in memory
+// while pacing. Each complete burst contributes exactly one fixed-size item.
+@derive(std.Json, Eq, Copy)
+priv struct BurstClocks {
+    began_ns: u64
+    prepared_ns: u64
+    verified_ns: u64
+    connected_ns: u64
+    greeted_ns: u64
+    first_send_ns: u64
+    last_ack_ns: u64
+    published_ns: u64
+}
+
+@derive(std.Json)
+priv struct BurstStages {
+    burst: u64
+    first_id: i64
+    clocks: BurstClocks
+    start_missed: bool
+    reply_missed: bool
+    begin_delay_ns: i64
+    start_delay_ns: i64
+    pause_ns: u64
+    previous_publish_ns: u64
+    gap_ns: u64
+    prepare_ns: u64
+    verify_ns: u64
+    connect_ns: u64
+    hello_ns: u64
+    dispatch_ns: u64
+    request_span_ns: u64
+    publish_ns: u64
+}
+
+@derive(std.Json)
+priv struct PaceStages {
+    kind: str = "diagnostic_only"
+    seed: BurstClocks
+    bursts: Vec<BurstStages>
+}
+
+// Diagnose missed deadlines as well as ordinary slots. Cross-check the
+// first send and maximum reply with the independent per-socket trace.
+// All stage boundaries must be ordered before any subtraction.
+priv fn paced_stages(t: PaceTiming, trace: [Ack], clocks: [BurstClocks]) -> PaceStages fails { sql.Error } {
+    check_pace_observations(t,trace)?
+    if clocks.len() != trace.len()/WIDTH || clocks[0].published_ns > t.pace_start_ns ||
+        clocks[1].began_ns < t.pace_start_ns || clocks[PACE_HALF].published_ns > t.spawned_ns ||
+        clocks[PACE_HALF+1].began_ns < t.spawned_ns { fail .Decode }
+    let bursts = Vec.with_capacity<BurstStages>(clocks.len()-1)
+    for i in 0u64..clocks.len() {
+        let c = clocks[i]
+        let first = trace[i*WIDTH]
+        if c.began_ns > c.prepared_ns || c.prepared_ns > c.verified_ns ||
+            c.verified_ns > c.connected_ns || c.connected_ns > c.greeted_ns ||
+            c.greeted_ns > c.first_send_ns || c.first_send_ns != first.start_ns ||
+            c.last_ack_ns != last_reply(trace,i*WIDTH) || c.last_ack_ns > c.published_ns ||
+            c.published_ns > t.stopped_ns { fail .Decode }
+        if i == 0 { continue }
+        let prev = clocks[i-1]
+        if prev.published_ns > c.began_ns { fail .Decode }
+        let (target,_,start_missed,reply_missed) = burst_deadline(t,i-1,first)
+        bursts.push(BurstStages { burst: i, first_id: first.id, clocks: c, start_missed, reply_missed,
+            begin_delay_ns: start_delay(c.began_ns,target)?, start_delay_ns: start_delay(c.first_send_ns,target)?,
+            pause_ns: c.first_send_ns-prev.last_ack_ns, previous_publish_ns: prev.published_ns-prev.last_ack_ns,
+            gap_ns: c.began_ns-prev.published_ns, prepare_ns: c.prepared_ns-c.began_ns,
+            verify_ns: c.verified_ns-c.prepared_ns, connect_ns: c.connected_ns-c.verified_ns,
+            hello_ns: c.greeted_ns-c.connected_ns, dispatch_ns: c.first_send_ns-c.greeted_ns,
+            request_span_ns: c.last_ack_ns-c.first_send_ns, publish_ns: c.published_ns-c.last_ack_ns })
+    }
+    PaceStages { seed: clocks[0], bursts: move bursts }
+}
+
+priv fn save_paced_stages(observer: str, t: PaceTiming, trace: [Ack], clocks: [BurstClocks])
+    needs { std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let raw = std.json.encode(paced_stages(t,trace,clocks)?)
+    std.sys.write_text("$observer/stages.json","$raw\n")?
+}

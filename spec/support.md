@@ -12,6 +12,8 @@ Use fictional, disposable data on a trusted Linux development machine. The [prev
 
 ## Durability and switching modes
 
+The [PostgreSQL preflight](../docs/postgresql-preflight.md) and [optional live history](../docs/operations.md#recover-a-live-journal-at-a-recorded-time) are source-tree experiments. They are absent from the published 0.0.1 binaries.
+
 For the current source tree see the [write and recovery results](write-reliability.md). They cover a development build and leave the support boundaries of the downloadable preview unchanged.
 
 The [development candidate review](../releases/candidates/bc7a0a4/decision.md) checks the newer application builds against their benchmark inputs. It keeps Hemocortex opt-in. The supported paths and limits above describe the original 0.0.1 download.

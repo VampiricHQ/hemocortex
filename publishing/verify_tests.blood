@@ -1,0 +1,64 @@
+namespace hc_publish
+
+test "C05 restore-only catalog verification needs no host and rejects broken history, pins, batches and events" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let directory = std.r#test.TempDir.new()?
+        defer directory.close_quiet()
+        let journal = directory.join("revisions.hcx")?
+        provide { hemocortex.Open(journal) } {
+            create_catalog()?
+            verify_catalog()?
+            first_release()?
+            provide { Session(11, 1) } {
+                let _ = save(story(1), 1, SIMPLE)?
+                let _ = publish(review(SECOND, [remove_live(1, 1)])?)?
+            }
+            // Remove the host's availability fact. Structural verification
+            // cannot claim that the corresponding object is still present.
+            sql.exec_script("DELETE FROM images")?
+            verify_catalog()?
+        }
+        let archive = directory.join("backup")?
+        let restored = directory.join("restore")?
+        let expected = hemocortex.backup(journal, archive)?
+        assert hemocortex.restore(archive, restored)? == expected
+        provide { hemocortex.Open("$restored/database.hcx") } {
+            verify_catalog()?
+            let body = record(story(1), 1)?
+            sql.exec_script("UPDATE hc_revisions SET images='[]' WHERE story_id=1 AND revision=1")?
+            assert (try verify_catalog()) is .Err(.Decode)
+            let _ = sql"UPDATE hc_revisions SET images=${body.images} WHERE story_id=1 AND revision=1".exec()?
+            sql.exec_script("UPDATE hc_revisions SET document='{}' WHERE story_id=1 AND revision=1")?
+            assert (try verify_catalog()) is .Err(.Decode)
+            let _ = sql"UPDATE hc_revisions SET document=${body.document} WHERE story_id=1 AND revision=1".exec()?
+            sql.exec_script("UPDATE hc_story_heads SET published=1 WHERE story_id=1")?
+            assert (try verify_catalog()) is .Err(.Decode)
+            sql.exec_script("UPDATE hc_story_heads SET published=0 WHERE story_id=1;
+                UPDATE hc_releases SET story_count=3 WHERE story_count=2")?
+            assert (try verify_catalog()) is .Err(.Decode)
+            sql.exec_script("UPDATE hc_releases SET story_count=2 WHERE story_count=3;
+                UPDATE hc_publications SET revision=99 WHERE story_id=2")?
+            assert (try verify_catalog()) is .Err(.Decode)
+            sql.exec_script("UPDATE hc_publications SET revision=1 WHERE story_id=2;
+                UPDATE hc_outbox SET revision=8 WHERE row_id=2 AND handler='content_export_en'")?
+            assert (try verify_catalog()) is .Err(.Decode)
+            sql.exec_script("UPDATE hc_outbox SET revision=1 WHERE row_id=2")?
+            verify_catalog()?
+            sql.exec_script("DELETE FROM hc_revisions WHERE story_id=1 AND revision=1")?
+            assert (try verify_catalog()) is .Err(.Decode)
+        }
+    }
+}
+
+test "C05 an empty publication catalog still requires the transactional outbox" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let directory = std.r#test.TempDir.new()?
+        defer directory.close_quiet()
+        provide { hemocortex.Open(directory.join("empty.hcx")?) } {
+            sql.exec_script(SCHEMA)?
+            assert (try verify_catalog()) is .Err(.NotFound)
+            sql.exec_script(hc_jobs.SCHEMA)?
+            verify_catalog()?
+        }
+    }
+}

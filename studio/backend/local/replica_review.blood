@@ -1,0 +1,168 @@
+namespace studio
+
+priv fn replica_form(project: Project, token: str, message: str = "", status: u16 = 200) -> http.Response {
+    let notice = if message.is_empty() { html.Html.empty() } else { html"<p role=\"alert\">$message</p>" }
+    let body = html"""
+      <main class="vc-wrap vc-recovery">
+        <a href="/local/backup/history">Encrypted history copies</a>
+        <h1>Review replica retention</h1>
+        <p>Compare the recovery times and storage that would remain if you retired a replica generation.
+          Studio only reads the preview you paste. It cannot open, change or delete a backup.</p>
+        <form class="vc-panel" method="post" action="/local/backup/replica" autocomplete="off">
+          ${cms_token(token)}
+          $notice
+          <label for="replica-report">Replica preview JSON</label>
+          <p id="replica-help">Paste the replica preview (up to 4 KiB) or the complete disk allocation report
+            (up to 20 KiB). Keep plans, approval codes, paths and keys private.</p>
+          <textarea id="replica-report" name="report" rows="7" spellcheck="false" maxlength="${hc_schema.SPACE_PREVIEW_BYTES}"
+            aria-describedby="replica-help" required></textarea>
+          <div class="vc-row">
+            <label for="replica-point">Recovery point in UTC nanoseconds (optional)
+              <input id="replica-point" name="point" type="text" inputmode="numeric" pattern="[0-9]+"
+                spellcheck="false" aria-describedby="replica-point-help" placeholder="1798789580912621683">
+            </label>
+            <button class="primary" name="intent" value="review">Review coverage</button>
+          </div>
+          <p id="replica-point-help">Enter an exact Unix timestamp in nanoseconds using digits only.
+            Both endpoints of each reported interval count.</p>
+        </form>
+        <h2>Prepare a preview</h2>
+        <p>On the operator host run <code>hc_maintain protection replica-preview STATE DESTINATION RECEIPTS GENERATION</code>.
+          To include disk allocation, use <code>replica-space</code> with the same arguments.
+          Copy only the plain JSON output.</p>
+      </main>
+    """
+    let response = studio_page(project, "database", body)
+    response.status = status
+    response.with_header("Cache-Control", "private, no-store")
+}
+
+// The shared display helper returns UTC to six decimal places. Keep the
+// final three digits so adjacent nanosecond endpoints remain distinct.
+priv fn replica_utc(ns: i64) -> str {
+    let stamp = drill_time(ns)
+    let prefix = stamp.strip_suffix("Z") ?? return stamp
+    let tail = "${1000 + ns % 1000}"
+    "${prefix.replace("T", " ")}${tail[1..]} UTC"
+}
+
+priv fn replica_interval(label: str, start: i64, end: i64) -> html.Html {
+    html"""
+      <tr>
+        <th scope="row">$label</th>
+        <td>From ${replica_utc(start)}<small><code>$start ns</code></small></td>
+        <td>Through ${replica_utc(end)}<small><code>$end ns</code></small></td>
+      </tr>
+    """
+}
+
+priv fn replica_coverage(p: hc_schema.ReplicaPreview, point: Option<i64>) -> html.Html {
+    let ns = point ?? return html.Html.empty()
+    let earlier = p.oldest_ns <= ns && ns <= p.through_ns
+    let later = p.replacement_oldest_ns <= ns && ns <= p.replacement_through_ns
+    let (result, message) = if earlier && later { ("both", "Both intervals include this point.") }
+        else if earlier { ("selected", "Only the selected generation includes this point.") }
+        else if later { ("replacement", "Only the replacement includes this point.") }
+        else { ("neither", "Neither interval includes this point.") }
+    let answer = if later {
+        html"<p data-goal=\"within_goal\">$message</p>"
+    } else {
+        html"""
+          <p role="alert">$message Verify a separate recovery source before retiring this generation.</p>
+        """
+    }
+    html"""
+      <section class="vc-panel" id="replica-coverage" data-coverage="$result">
+        <h2>Chosen recovery point</h2>
+        <p>${replica_utc(ns)} · <code>$ns ns</code></p>
+        $answer
+      </section>
+    """
+}
+
+priv fn replica_summary(p: hc_schema.ReplicaPreview, point: Option<i64>, allocation: html.Html) -> html.Html {
+    let warning = if p.replacement_oldest_ns > p.oldest_ns {
+        html"""
+          <p id="replica-warning" role="alert">The replacement starts later.
+            Check whether you still need recovery times before ${replica_utc(p.replacement_oldest_ns)}.</p>
+        """
+    } else { html"<p>The replacement includes the full selected interval.</p>" }
+    let retained = if p.retained_generations == 1 { "One generation would remain." }
+        else { "${p.retained_generations} generations would remain." }
+    let exclusive = if p.files == 1 { "1 file" } else { "${p.files} files" }
+    let shared = if p.shared_files == 1 { "1 file" } else { "${p.shared_files} files" }
+    html"""
+      <main class="vc-wrap vc-recovery">
+        <a href="/local/backup/replica">Review another preview</a>
+        <h1>Replica retirement preview</h1>
+        <p>Destination <code>${p.destination}</code> · $retained Studio has made no changes.</p>
+        $warning
+        ${replica_coverage(p, point)}
+        <h2>Recovery intervals</h2>
+        <div class="vc-review-table" id="replica-intervals" role="region" aria-label="Recovery intervals" tabindex="0">
+          <table>
+            <thead><tr><th scope="col">Generation</th><th scope="col">Start</th><th scope="col">End</th></tr></thead>
+            <tbody>
+              ${replica_interval("Selected for retirement", p.oldest_ns, p.through_ns)}
+              ${replica_interval("Newest replacement", p.replacement_oldest_ns, p.replacement_through_ns)}
+            </tbody>
+          </table>
+        </div>
+        <p>Selected ID <code>${p.generation}</code></p>
+        <p>Replacement ID <code>${p.replacement}</code></p>
+        <section class="vc-panel" id="replica-storage">
+          <h2>Encrypted storage</h2>
+          <p><strong>To remove</strong> · $exclusive · ${p.bytes} bytes,
+            including ${p.original_bytes} bytes of original assets.</p>
+          <p><strong>Still shared</strong> · $shared · ${p.shared_bytes} bytes.
+            Shared files remain available to other generations.</p>
+        </section>
+        $allocation
+        <p>This preview compares only the two reported intervals. It cannot verify current storage health
+          or continuous coverage across other generations. Check the trusted receipts and rehearse recovery
+          on the operator host before retiring a generation.</p>
+      </main>
+    """
+}
+
+priv fn replica_timestamp(raw: str) -> Option<i64> {
+    if raw.is_empty() || raw.len() > 19 { return .None }
+    for i in 0..raw.len() {
+        if raw.byte(i) < '0' || raw.byte(i) > '9' { return .None }
+    }
+    let value = std.num.parse_i64(raw) ?? return .None
+    .Some(value)
+}
+
+priv fn local_replica_review(req: http.Request, name: str, token: str) -> http.Response {
+    let title = if name.is_empty() { "Local database" } else { name.clone() }
+    let project = Project { id: 2, name: move title, kind: "backend" }
+    let invalid = "Paste the complete replica preview JSON without any approval code."
+    if !req.query().is_empty() { return replica_form(project, token, invalid, 422) }
+    if req.head.method == .Get {
+        if !req.body_bytes().is_empty() { return replica_form(project, token, invalid, 422) }
+        return replica_form(project, token)
+    }
+    let pairs = editor_pairs(req) ?? return replica_form(project, token, invalid, 422)
+    if pairs.len() == 2 { pairs.push(("point", "")) }
+    let fields = vamp_web.checked_fields(pairs, ["report", "point", "intent"]) ?? return replica_form(project, token, invalid, 422)
+    if fields[2] != "review" { return replica_form(project, token, invalid, 422) }
+    let (preview, allocation) = if hc_schema.parse_space_preview(fields[0]) is .Some(report) {
+        let item = report.replica ?? return replica_form(project, token, invalid, 422)
+        (item.clone(), space_allocation(report))
+    } else {
+        if fields[0].len() > 4096 {
+            return replica_form(project, token, "Use up to 4 KiB for a preview or 20 KiB for a disk allocation report.", 413)
+        }
+        let item = hc_schema.parse_replica_preview(fields[0]) ?? return replica_form(project, token, invalid, 422)
+        (item, html.Html.empty())
+    }
+    let point: Option<i64> = .None
+    if !fields[1].is_empty() {
+        point = replica_timestamp(fields[1])
+        if point.is_none() {
+            return replica_form(project, token, "Use digits only, from 0 through 9223372036854775807 nanoseconds.", 422)
+        }
+    }
+    studio_page(project, "database", replica_summary(preview, point, allocation)).with_header("Cache-Control", "private, no-store")
+}

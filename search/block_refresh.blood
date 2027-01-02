@@ -1,0 +1,164 @@
+namespace hc_search
+
+/// Supply an explicitly selected, trusted, in-process encoder. This package
+/// has no network capability. Names identify immutable provider versions.
+pub service LocalEmbedder {
+    fn provider() -> str
+    fn embed(model: str, dimensions: u64, text: str) -> Vec<f32> fails { sql.Error }
+}
+
+/// A worker is a host capability for one owner and one physical journal.
+/// A sharing grant never allows refreshing another owner's stories.
+pub linear struct BlockWorker {
+    session: hemocortex.AppSession
+    who: hemocortex.AppPrincipal
+    space: BlockSpace
+}
+
+pub fn block_worker(db: hemocortex.HistoryDb, who: hemocortex.AppPrincipal, grants: [hemocortex.TableGrant],
+    space: BlockSpace) -> BlockWorker needs { std.sys.Fs } fails { sql.Error } {
+    let session = db.app_session(who,grants)?
+    BlockWorker { session: move session, who, space: space.clone() }
+}
+
+pub fn BlockWorker.close(move worker: BlockWorker) needs { std.sys.Fs } {
+    let BlockWorker { session, .. } = move worker
+    hemocortex.AppSession.close(move session)
+}
+
+/// Each committed story revision is a single publication unit. No source
+/// text is copied to a persistent queue or returned to the dispatcher.
+@derive(Eq)
+pub struct BlockJob {
+    pub source: Source
+    pub changed: u64
+    pub reused: u64
+    who: hemocortex.AppPrincipal
+    stamp: Vec<u8>
+}
+
+priv const REFRESH_SCAN: str = "SELECT s.owner,s.id,s.revision,s.title,s.body,s.project,v.revision,v.embedding
+    FROM stories s LEFT JOIN story_vectors v ON s.project=v.project AND s.owner=v.owner
+    AND s.id=v.id AND v.model=? AND v.dimensions=? WHERE s.published=TRUE AND s.owner=?"
+
+priv fn refresh_rows(db: hemocortex.HistoryDb, worker: BlockWorker, id: i64)
+    -> Vec<BlockRow> needs { std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [.Text(worker.space.storage.model.clone()),
+        .Int(worker.space.space.dimensions.to_i64()),.Int(worker.who.principal)]
+    let statement = if id == 0 { "$REFRESH_SCAN ORDER BY s.id LIMIT 1025" } else {
+        params.push(.Int(id))
+        "$REFRESH_SCAN AND s.id=? LIMIT 2"
+    }
+    let rows = db.query_as(worker.session,statement,params)?
+    block_rows(worker.space,rows)?
+}
+
+priv fn planned_job(worker: BlockWorker, row: BlockRow) -> BlockJob fails { sql.Error } {
+    if row.source.project != worker.who.project || row.source.owner != worker.who.principal ||
+        row.previous > row.source.revision { fail .Constraint }
+    let seen = Vec.new<Vec<u8>>()
+    let changed = 0u64
+    for block in row.passages {
+        if seen.contains(block.digest) { continue }
+        seen.push(block.digest.clone())
+        if vector_at(row.vectors,block.digest).is_none() { changed += 1 }
+    }
+    BlockJob { source: row.source, changed, reused: row.passages.len()-changed,
+        who: worker.who, stamp: row.stamp.clone() }
+}
+
+/// Derive pending jobs from committed stories and completed bundles. A
+/// failed attempt leaves the same work visible after a restart or restore.
+pub fn block_jobs(db: hemocortex.HistoryDb, worker: BlockWorker)
+    -> Vec<BlockJob> needs { std.sys.Fs } fails { sql.Error } {
+    let jobs = Vec.new<BlockJob>()
+    for row in refresh_rows(db,worker,0)? {
+        if !row.current { jobs.push(planned_job(worker,row)?) }
+    }
+    jobs
+}
+
+/// After withdrawal or deletion, remove just this owner's derived passages
+/// in this space. The writer reservation protects against republication.
+/// Earlier backups retain their own bundles until their normal expiry.
+pub fn retire_blocks(db: hemocortex.HistoryDb, worker: BlockWorker, id: i64)
+    -> bool needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if id <= 0 { fail .Usage }
+    provide { hemocortex.Recording(db) } {
+        sql.tx_with(.Immediate, |mut tx: sql.Tx| -> bool {
+            // Recheck both read grants, the physical database, membership
+            // and publication through the same owner session as refresh.
+            if !refresh_rows(db,worker,id)?.is_empty() { fail sql.Error.Transaction }
+            let params: Vec<sql.Val> = [.Int(worker.who.project),.Int(worker.who.principal),.Int(id),
+                .Text(worker.space.storage.model.clone()),.Int(worker.space.space.dimensions.to_i64())]
+            let result = sql.Db.run(.In(tx.id()),.Exec,
+                "DELETE FROM story_vectors WHERE project=? AND owner=? AND id=? AND model=? AND dimensions=?",
+                params,0)?
+            if result == (.Exec { changes: 0 }) { return false }
+            if result != (.Exec { changes: 1 }) { fail sql.Error.Transaction }
+            true
+        })?
+    }
+}
+
+priv fn pending_block(db: hemocortex.HistoryDb, worker: BlockWorker, job: BlockJob)
+    -> Option<BlockRow> needs { std.sys.Fs } fails { sql.Error } {
+    if job.who != worker.who || job.source.id <= 0 { fail .Constraint }
+    let rows = refresh_rows(db,worker,job.source.id)?
+    if rows.len() != 1 { fail .NotFound }
+    let row = rows.pop() ?? fail sql.Error.NotFound
+    if row.source != job.source || row.stamp != job.stamp { fail .Transaction }
+    if row.current { return .None }
+    if planned_job(worker,row)? != job { fail .Transaction }
+    .Some(move row)
+}
+
+priv fn write_bundle(tx: sql.Tx, space: BlockSpace, row: BlockRow, data: [u8])
+    needs { sql.Db } fails { sql.Error } {
+    let key = row.source
+    let params: Vec<sql.Val> = [.Int(key.revision),.Bytes(data.to_vec()),.Int(key.project),
+        .Int(key.owner),.Int(key.id),.Text(space.storage.model.clone()),.Int(space.space.dimensions.to_i64())]
+    let statement = if row.previous == 0 {
+        "INSERT INTO story_vectors(revision,embedding,project,owner,id,model,dimensions) VALUES (?,?,?,?,?,?,?)"
+    } else {
+        params.push(.Int(row.previous))
+        "UPDATE story_vectors SET revision=?,embedding=? WHERE project=? AND owner=? AND id=?
+            AND model=? AND dimensions=? AND revision=?"
+    }
+    let result = sql.Db.run(.In(tx.id()),.Exec,statement,params,0)?
+    if result != (.Exec { changes: 1 }) { fail .Transaction }
+}
+
+/// Compute outside the transaction, then recheck the committed source,
+/// membership and epoch while holding the immediate writer reservation.
+/// Return false on an already complete revision, including a lost reply.
+pub fn refresh_blocks(db: hemocortex.HistoryDb, worker: BlockWorker, job: BlockJob)
+    -> bool needs { LocalEmbedder, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if LocalEmbedder.provider() != worker.space.provider { fail .Constraint }
+    let row = pending_block(db,worker,job)? ?? return false
+    let vectors = Vec.new<BlockVector>()
+    for block in row.passages {
+        if vector_at(vectors,block.digest).is_some() { continue }
+        if vector_at(row.vectors,block.digest) is .Some(i) {
+            vectors.push(row.vectors[i].clone())
+            continue
+        }
+        // Even the provider lookup can outlast our authority. Recheck
+        // after that callback, just before handing the encoder any text.
+        if LocalEmbedder.provider() != worker.space.provider { fail .Constraint }
+        if pending_block(db,worker,job)?.is_none() { return false }
+        let width = worker.space.space.dimensions
+        let values = LocalEmbedder.embed(worker.space.space.model,width,block.text)?
+        if values.len() != width { fail .Constraint }
+        let _ = finite(values)?
+        vectors.push(BlockVector { digest: block.digest.clone(), values: move values })
+    }
+    let data = pack_blocks(worker.space,row,vectors)
+    provide { hemocortex.Recording(db) } {
+        sql.tx_with(.Immediate, |mut tx: sql.Tx| -> bool {
+            let checked = pending_block(db,worker,job)? ?? return false
+            write_bundle(tx,worker.space,checked,data)?
+            true
+        })?
+    }
+}

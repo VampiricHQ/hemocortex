@@ -8,7 +8,7 @@ pub struct CatalogBinding {
     pub types: Vec<CatalogType>
     identity: u64
     definitions: Vec<str>
-    query: HcQuery
+    query: HcBoundRead
 }
 
 priv fn catalog_literal(value: sql.Val) -> CatalogType fails { sql.Error } {
@@ -99,6 +99,7 @@ priv fn expression_type(expr: HcExpr, fields: [CatalogType]) -> CatalogType fail
 }
 
 priv fn catalog_item_type(item: HcItem, fields: [CatalogType]) -> CatalogType fails { sql.Error } {
+    if item.window.kind != .Plain { return .Integer }
     let value = expression_type(item.expr, fields)?
     let result: CatalogType = match item.aggregate {
         "count" => .Integer,
@@ -108,26 +109,38 @@ priv fn catalog_item_type(item: HcItem, fields: [CatalogType]) -> CatalogType fa
     binary_catalog_type(result, "coalesce", catalog_literal(item.fallback)?)?
 }
 
-priv fn bind_catalog_tree(tx: PageCatalog, move tree: HcStatement) -> CatalogBinding fails { sql.Error } {
-    let .Select(raw) = move tree else { fail sql.Error.Usage }
-    let query = hc_bind_select(tx.db, move raw)?
+priv fn catalog_query_types(db: Catalog, query: HcQuery, scope: [HcTable] = [])
+    -> Vec<CatalogType> fails { sql.Error } {
     let fields = Vec.new<CatalogType>()
     for source in query.sources {
-        for col in tx.db.tables[source.table].columns { fields.push(catalog_kind(col)) }
+        let width = fields.len()
+        for col in hc_source_tables(db,scope,source.named)[source.table].columns { fields.push(catalog_kind(col)) }
         require_catalog_type(expression_type(source.predicate, fields)?, .Bool)?
+        if source.kind is .Semi | .Anti { fields.truncate(width) }
     }
     require_catalog_type(expression_type(query.predicate, fields)?, .Bool)?
     for expr in query.by { let _ = expression_type(expr, fields)? }
     for sort in query.sorts { let _ = catalog_item_type(sort.item, fields)? }
     let types = Vec.new<CatalogType>()
     for item in query.items { types.push(catalog_item_type(item, fields)?) }
-    CatalogBinding { version: tx.version(), columns: hc_columns(query.items), types,
+    types
+}
+
+priv fn bind_catalog_tree(tx: PageCatalog, move tree: HcStatement) -> CatalogBinding fails { sql.Error } {
+    let query = bind_owner_read(tx.db, move tree)?
+    let (columns, types) = match query {
+        .Single(q) => (hc_columns(q.items), catalog_query_types(tx.db, q)?),
+        .UnionAll(set) => (hc_columns(set.arms[0].items), set.types.clone()),
+        .With(cte) => (hc_columns(cte.outer.items), cte.types.clone()),
+        .ForeignKeys => (foreign_key_columns(), foreign_key_types()),
+    }
+    CatalogBinding { version: tx.version(), columns, types,
         identity: tx.identity, definitions: tx.definitions.clone(), query: move query }
 }
 
 pub fn PageCatalog.bind(tx: PageCatalog, statement: str, params: [sql.Val])
     -> CatalogBinding fails { sql.Error } {
-    bind_catalog_tree(tx, hc_parse(.Query, statement, params)?)?
+    bind_catalog_tree(tx, hc_parse(.Query, statement, params, true)?)?
 }
 
 priv fn validate_binding(tx: PageCatalog, binding: CatalogBinding) fails { sql.Error } {
@@ -137,5 +150,5 @@ priv fn validate_binding(tx: PageCatalog, binding: CatalogBinding) fails { sql.E
 
 pub fn PageCatalog.query(tx: PageCatalog, binding: CatalogBinding) -> sql.BatchOut fails { sql.Error } {
     validate_binding(tx, binding)?
-    hc_select(tx.db, binding.query.clone())?
+    hc_bound_query(tx.db, binding.query.clone())?
 }

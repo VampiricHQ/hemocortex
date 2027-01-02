@@ -1,0 +1,37 @@
+namespace hc_maintain
+
+test "K01 L03 a restored schedule is verified without ticking or dispatching and inconsistent counters block rotation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        let root = "$base/state"
+        policy_fixture(base)?
+        std.sys.write_text("$base/policy", DAILY.replace(":2,",":1,"))?
+        provide { hemocortex.Open("$base/live") } {
+            sql.exec_script(hc_jobs.SCHEMA)?
+            sql.exec_script(hc_jobs.SCHEDULE_SCHEMA)?
+            sql.exec_script(hc_jobs.DEPLOYMENT_SCHEMA)?
+            assert sql"INSERT INTO hc_deployments VALUES
+                (16,'summary',1,1,5,2,2,1,1,500,0,4,1)".exec()? == 1
+            assert sql"INSERT INTO hc_schedules VALUES
+                (15,'report',1,'daily',1,1,90,86400,-1,90,-1,0,0,4,1,0,0)".exec()? == 1
+        }
+        provide { PolicyEnv(base) } {
+            let plan = review_fixture(base, 100)?
+            assert plan.projects == [15i64,16]
+            apply_fixture(base, plan, 101)?
+            let saved = action(["run",root.clone()], 7200)?
+            assert saved.checks.contains("schedules_disabled") && saved.checks.contains("outbox_dispatch_disabled")
+            assert saved.checks.contains("deployments_disabled")
+            provide { hemocortex.Open("$base/live") } {
+                assert sql"SELECT COUNT(*) FROM hc_outbox".scalar<i64>()? == 0
+                assert sql"UPDATE hc_schedules SET enqueued=1,last_due=90,next_at=86490".exec()? == 1
+            }
+            assert (try action(["tick",root.clone()], DAY+7200)) is .Err(.Decode)
+            let state = read_state(root)?
+            assert state.receipts.len() == 1 && state.receipts[0].id == saved.id
+            assert action(["drill",root.clone(),saved.id.clone()],DAY+7201)?.checks.contains("schedules_disabled")
+        }
+    }
+}

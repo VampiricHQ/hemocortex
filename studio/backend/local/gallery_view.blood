@@ -1,0 +1,352 @@
+namespace studio
+
+priv const GALLERY_STYLE: str = r###"
+.vc-gallery { max-width:1120px; margin:3vh auto; overflow-wrap:anywhere }
+.vc-gallery h1 { line-height:1.2 }
+.vc-gallery h2 { margin:0 }
+.vc-gallery .vc-panel { min-width:0; margin:0 0 16px; padding:18px }
+.vc-gallery form,.vc-gallery-grid>*,.vc-gallery article,.vc-gallery label,.vc-gallery aside { min-width:0 }
+.vc-gallery label { display:grid; gap:4px }
+.vc-gallery :is(input,select) { width:100% }
+.vc-gallery .vc-tools { display:flex; flex-wrap:wrap; gap:8px }
+.vc-gallery [data-move]:not([hidden]) { display:inline-flex; align-items:center; gap:6px; min-height:44px;
+  padding:0 12px; border:1px dashed var(--line); border-radius:8px; color:var(--accent);
+  cursor:grab; touch-action:none; user-select:none }
+.vc-gallery [data-moving] { opacity:.65; cursor:grabbing }
+.vc-gallery [data-drop=before] { box-shadow:0 -4px var(--accent) }
+.vc-gallery [data-drop=after] { box-shadow:0 4px var(--accent) }
+.vc-gallery [data-order-status]:not(:empty) { margin:0 0 12px; color:var(--accent) }
+.vc-gallery-grid { display:grid; grid-template-columns:minmax(0,1.5fr) minmax(0,1fr); gap:22px; margin-top:20px }
+.vc-gallery-open { border-top:1px solid var(--line); padding-top:12px; margin-top:16px }
+.vc-gallery-open summary { color:var(--accent); cursor:pointer }
+.vc-gallery-coords { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px }
+.vc-gallery-info { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr)); gap:12px; margin-top:14px }
+.vc-gallery-library { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,142px),1fr)); gap:16px }
+.vc-gallery-library figure { margin:0; min-width:0 }
+.vc-gallery-library button { margin-top:8px }
+#gallery-usage ul { max-height:16rem; overflow:auto; padding-left:1.5rem }
+.vc-gallery-search { display:grid; gap:10px }
+.vc-gallery-file { margin:14px 0 }
+.vc-gallery .vc-gallery-file input { box-sizing:border-box; min-width:0; min-height:82px; padding:22px 12px;
+  border:2px dashed var(--line); border-radius:8px; background:var(--bg); cursor:pointer }
+.vc-gallery-file input::file-selector-button { padding:6px 10px; margin-right:10px; cursor:pointer }
+.vc-gallery .vc-gallery-file input:is(:hover,:focus-visible) { border-color:var(--accent) }
+.vc-gallery .vc-gallery-file input:focus-visible { outline:2px solid var(--accent); outline-offset:3px }
+.vc-gallery-library img { display:block; width:100%; height:116px; margin-bottom:8px; object-fit:contain;
+  background:var(--bg); border:1px solid var(--line); border-radius:8px }
+.vc-gallery small { display:block; color:var(--muted); margin-top:3px }
+.vc-gallery [role=status] { color:#7ce2b9 }
+.vc-gallery [role=alert] { color:#ffd788 }
+@media(max-width:760px) {
+  .vc-gallery { margin:0 auto; padding:16px }
+  .vc-gallery-grid { grid-template-columns:minmax(0,1fr); gap:0 }
+  .vc-gallery .vc-panel { padding:14px }
+}
+"###
+
+priv fn gallery_filter(raw: str) -> Option<str> {
+    if raw.len() > 96 { return .None }
+    for i in 0u64..raw.len() { if raw.byte(i) < 32 || raw.byte(i) == 127 { return .None } }
+    .Some(raw.trim().clone())
+}
+
+// Filtering is presentation only. Use the full current grant when checking
+// every pin, and always retain the selection on an existing placement.
+priv fn gallery_match(version: hc_assets.Version, filter: str) -> bool {
+    if filter.is_empty() { return true }
+    let ref = version.metadata.asset
+    filter == "#${ref.id}" || filter == image_option(ref) ||
+        std.text.ascii_lower_str(version.name).contains(std.text.ascii_lower_str(filter))
+}
+
+priv fn gallery_usage(asset: hc_schema.AssetRef, hits: [hc_assets.Usage], inline: [hc_assets.Usage]) -> html.Html {
+    let items = Vec.new<html.Html>()
+    for hit in hits {
+        let target = hit.target
+        items.push(html"""
+          <li><strong>${target.table} #${target.row} · ${target.field}</strong> · Position ${hit.ordinal + 1} · ${hit.key}</li>
+        """)
+    }
+    for hit in inline {
+        let target = hit.target
+        items.push(html"""
+          <li class="vc-inline-use"><strong>${target.table} #${target.row} · ${target.field}</strong> · Inline image ${hit.ordinal + 1} · ${hit.key}</li>
+        """)
+    }
+    let list = if items.is_empty() { html"<p>No visible saved uses in these fields.</p>" }
+        else { html"<ul tabindex=\"0\">${html.Html.concat(items)}</ul>" }
+    html"""
+      <section class="vc-panel" id="gallery-usage">
+        <h2>Used by · Image #${asset.id} · Version ${asset.version}</h2>
+        <p>Saved placements in fields shared by this app. Draft changes are excluded. Other uses may exist.</p>
+        $list
+      </section>
+    """
+}
+
+priv fn gallery_library(config: GalleryEditor, scope: Gallery) -> html.Html {
+    let figures = Vec.new<html.Html>()
+    for version in scope.versions {
+        if !gallery_match(version, scope.filter) { continue }
+        let m = version.metadata
+        let image = if scope.originals {
+            let src = "?preview=${gallery_preview_id(config, scope, version)}"
+            let loading = if figures.is_empty() { "eager" } else { "lazy" }
+            html"""
+              <img src="$src" alt="" width="180" height="116" loading="$loading">
+            """
+        } else { html.Html.empty() }
+        let check = if !gallery_has_usage(scope) { html.Html.empty() } else {
+            html"""
+              <button name="intent" value="uses:${image_option(m.asset)}"
+                aria-label="Used by for image #${m.asset.id} version ${m.asset.version}">Used by</button>
+            """
+        }
+        figures.push(html"""
+          <figure>
+            $image
+            <figcaption>
+              <strong>${version.name}</strong>
+              <small>Image #${m.asset.id} · Version ${m.asset.version}</small>
+              <small>${m.width} × ${m.height} px · ${m.size} bytes</small>
+              $check
+            </figcaption>
+          </figure>
+        """)
+    }
+    let help = if scope.versions.is_empty() { "No images are available for this field." }
+        else if figures.is_empty() { "No matching images. Clear the search to see all available versions." }
+        else if scope.originals { "These previews show complete originals before cropping." }
+        else { "The application allows metadata only. Original pixels are hidden." }
+    let clear = if scope.filter.is_empty() { html.Html.empty() } else {
+        html"<button name=\"intent\" value=\"clear_search\">Clear search</button>"
+    }
+    html"""
+      <aside id="library" class="vc-panel">
+        <h2>Private images</h2>
+        <div class="vc-gallery-search">
+          <label>Filter by filename, #ID or ID:version
+            <input type="search" name="search" value="${scope.filter}" maxlength="96" placeholder="Filename, #1 or 1:2">
+          </label>
+          <div class="vc-tools">
+            <button name="intent" value="search">Find images</button>
+            $clear
+          </div>
+        </div>
+        <small id="gallery-matches">${figures.len()} of ${scope.versions.len()} versions shown</small>
+        <p>$help</p>
+        <div class="vc-gallery-library">${html.Html.concat(figures)}</div>
+      </aside>
+    """
+}
+
+priv fn gallery_pick(scope: Gallery, name: str, selected: str) -> html.Html {
+    let buffer = html.Buffer.new()
+    buffer.element_with("select", |mut tag: html.Tag| -> () { tag.attr("name", name) },
+        |mut menu: html.Buffer| -> () {
+            if selected.is_empty() { draft_option(mut menu, "", "Choose an image", "") }
+            for version in scope.versions {
+                let ref = version.metadata.asset
+                if selected != image_option(ref) && !gallery_match(version, scope.filter) { continue }
+                let label = "#${ref.id} · Version ${ref.version} · ${version.name}"
+                draft_option(mut menu, image_option(ref), label, selected)
+            }
+        })
+    let input = html.Buffer.finish(move buffer)
+    html"<label>Image version$input</label>"
+}
+
+priv fn gallery_words(field: hc_schema.AssetField, key: str, alt: str, caption: str, decorative: bool) -> html.Html {
+    let alt_name = if key.is_empty() { "new_alt" } else { "alt_$key" }
+    let caption_name = if key.is_empty() { "new_caption" } else { "caption_$key" }
+    let meaning_name = if key.is_empty() { "new_meaning" } else { "meaning_$key" }
+    let label = if field.alt_required { "Alt text (required)" } else { "Alt text" }
+    let meaning = if field.alt_required {
+        html"<input type=\"hidden\" name=\"$meaning_name\" value=\"described\">"
+    } else {
+        let selected = html.Attrs.new().flag("selected", decorative)
+        html"""
+          <label>Accessibility
+            <select name="$meaning_name">
+              <option value="described">Use alt text</option>
+              <option value="decorative" $selected>Decorative · leave alt text blank</option>
+            </select>
+          </label>
+        """
+    }
+    html"""
+      <div class="vc-gallery-info">
+        <label>$label<input name="$alt_name" maxlength="512" value="$alt"></label>
+        $meaning
+      </div>
+      <div class="vc-gallery-info">
+        <label>Caption<input name="$caption_name" maxlength="1024" value="$caption"></label>
+      </div>
+    """
+}
+
+priv fn gallery_framing(p: hc_schema.AssetPlacement) -> html.Html {
+    let left = if p.crop is .Some(box) { "${box.x}" } else { "" }
+    let top = if p.crop is .Some(box) { "${box.y}" } else { "" }
+    let width = if p.crop is .Some(box) { "${box.width}" } else { "" }
+    let height = if p.crop is .Some(box) { "${box.height}" } else { "" }
+    let x = if p.focal is .Some(focus) { "${focus.x}" } else { "" }
+    let y = if p.focal is .Some(focus) { "${focus.y}" } else { "" }
+    let box = if p.crop.is_some() { "Custom crop" } else { "Full image" }
+    let focus = if p.focal.is_some() { "Focal point set" } else { "No focal point" }
+    html"""
+      <details class="vc-gallery-open">
+        <summary>$box · $focus</summary>
+        <p>Use whole numbers from 0 to 10,000. For example, 5,000 means halfway across or down.
+          Set all four crop values or leave them blank. The focal point must be inside the crop.</p>
+        <div class="vc-gallery-coords">
+          <label>Left<input name="left_${p.key}" value="$left" type="number" min="0" max="9999"></label>
+          <label>Top<input name="top_${p.key}" value="$top" type="number" min="0" max="9999"></label>
+          <label>Width<input name="width_${p.key}" value="$width" type="number" min="1" max="10000"></label>
+          <label>Height<input name="height_${p.key}" value="$height" type="number" min="1" max="10000"></label>
+          <label>Focus X<input name="focus_x_${p.key}" value="$x" type="number" min="0" max="10000"></label>
+          <label>Focus Y<input name="focus_y_${p.key}" value="$y" type="number" min="0" max="10000"></label>
+        </div>
+      </details>
+    """
+}
+
+priv fn gallery_card(scope: Gallery, p: hc_schema.AssetPlacement, i: u64, count: u64) -> html.Html {
+    let up = html.Attrs.new().flag("disabled", i == 0)
+    let down = html.Attrs.new().flag("disabled", i+1 == count)
+    let grip = if count > 1 {
+        html"<span data-move hidden aria-hidden=\"true\">⠿ Drag</span>"
+    } else { html.Html.empty() }
+    let order = if scope.field.many {
+        html"""
+          <button name="intent" value="up:${p.key}" aria-label="Move image ${i+1} up" $up>Up</button>
+          <button name="intent" value="down:${p.key}" aria-label="Move image ${i+1} down" $down>Down</button>
+        """
+    } else { html.Html.empty() }
+    html"""
+      <article class="vc-panel" data-placement="${p.key}" data-slot="${i+1}">
+        <div class="vc-heading">
+          <h2>${i+1} · ${p.key}</h2>
+          <div class="vc-tools">
+            $grip
+            $order
+            <button class="danger" name="intent" value="remove:${p.key}" aria-label="Detach image ${i+1}">Detach</button>
+          </div>
+        </div>
+        <div class="vc-gallery-info">${gallery_pick(scope, "version_${p.key}", image_option(p.asset))}</div>
+        ${gallery_words(scope.field, p.key, p.alt, p.caption, p.decorative)}
+        ${gallery_framing(p)}
+      </article>
+    """
+}
+
+priv fn gallery_page(config: GalleryEditor, scope: Gallery, items: [hc_schema.AssetPlacement], draft: str,
+    status: str = "open", usage: Option<html.Html> = .None) -> http.Response {
+    let token = gallery_proof(config, scope.who, "${scope.revision}", "form/${scope.baseline}/$draft")
+    let cards = Vec.new<html.Html>()
+    for i in 0u64..items.len() { cards.push(gallery_card(scope, items[i], i, items.len())) }
+    let add = if gallery_can_add(scope, items) {
+        let select = if scope.versions.is_empty() {
+            html"<input type=\"hidden\" name=\"new_image\" value=\"\">"
+        } else { gallery_pick(scope, "new_image", "") }
+        let attach = if scope.versions.is_empty() { html.Html.empty() }
+            else { html"<button name=\"intent\" value=\"add\">Add image</button>" }
+        let file = if gallery_can_upload(scope, items) {
+            html"""
+              <div class="vc-gallery-file">
+                <label for="gallery-png">New PNG</label>
+                <small id="gallery-drop">Drop a PNG inside the dashed box or choose a file.</small>
+                <input id="gallery-png" type="file" name="png" accept="image/png"
+                  aria-describedby="gallery-drop gallery-format gallery-confirm">
+                <small id="gallery-format">Choose one PNG up to 32 KiB. Use 8-bit grayscale or RGB with optional alpha,
+                  no interlacing or metadata, up to 4,096 px per side and 262,144 pixels total.</small>
+                <small id="gallery-confirm">Leave the existing image selection empty. Upload and save adds the PNG with the
+                  description below and saves all edits to this field.</small>
+              </div>
+            """
+        } else { html.Html.empty() }
+        let upload = if gallery_can_upload(scope, items) {
+            html"""
+              <button class="primary" name="intent" value="upload" formenctype="multipart/form-data">Upload and save</button>
+            """
+        } else { html.Html.empty() }
+        html"""
+          <section class="vc-panel">
+            <h2>Add an image</h2>
+            $select
+            $file
+            ${gallery_words(scope.field, "", "", "", false)}
+            <div class="vc-tools">$attach$upload</div>
+          </section>
+        """
+    } else { html.Html.empty() }
+    let notice = match status {
+        "saved" => html"<p role=\"status\">Saved revision ${scope.revision}.</p>",
+        "bad_filter" => html"<p role=\"alert\">Use up to 96 bytes on one line for the image search.</p>",
+        "pending_file" => html"""
+          <p role="alert">Nothing was saved. Select the PNG again and choose Upload and save.
+            Other actions keep only the last accepted draft.</p>
+        """,
+        "invalid" => html"""
+          <p role="alert">Kept the last accepted draft. Check the selected image, descriptions, crop and focal point.
+            The ordered list must fit 8 KiB.</p>
+        """,
+        "draft" => html"<p role=\"status\">Draft updated. Save changes to keep this version.</p>",
+        _ => html.Html.empty(),
+    }
+    let target = config.target
+    let reorder = items.len() > 1
+    let order = if reorder {
+        html"""
+          <input type="hidden" name="placement_order" disabled>
+          <small data-order-status aria-live="polite"></small>
+        """
+    } else { html.Html.empty() }
+    let script = if reorder { html.Html.raw_trusted("<script>$GALLERY_ORDER_SCRIPT</script>") }
+        else { html.Html.empty() }
+    let style = html.Html.raw_trusted("<style>$LOCAL_STYLE$GALLERY_STYLE</style>")
+    let page = html"""
+      <!doctype html><html lang="en">
+        <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>Edit ${target.field} · Hemocortex Studio</title>
+          $style
+        </head>
+        <body>
+          <main class="vc-wrap vc-gallery">
+            <div class="vc-heading">
+              <h1>Edit ${target.field}</h1>
+              <strong>${target.table} #${target.row} · Revision ${scope.revision}</strong>
+            </div>
+            <p>Each change applies typed edits and any selected new image. Switching or detaching affects only its use here.
+              Original files stay intact. <a href="#library">View private images</a></p>
+            $notice
+            ${usage ?? html.Html.empty()}
+            <form class="vc-gallery-grid" method="post" autocomplete="off">
+              <div>
+                ${cms_token(token)}
+                <input type="hidden" name="baseline" value="${scope.baseline}">
+                <input type="hidden" name="revision" value="${scope.revision}">
+                <input type="hidden" name="draft" value="$draft">
+                <div class="vc-heading vc-panel">
+                  <strong>${items.len()} of ${scope.field.max} positions used</strong>
+                  <div class="vc-tools">
+                    <button name="intent" value="preview">Update draft</button>
+                    <button class="primary" name="intent" value="save">Save changes</button>
+                  </div>
+                </div>
+                $order
+                ${html.Html.concat(cards)}
+                $add
+              </div>
+              ${gallery_library(config, scope)}
+            </form>
+          </main>
+          $script
+        </body>
+      </html>
+    """
+    let code: u16 = if status == "invalid" || status == "bad_filter" || status == "pending_file" { 422 } else { 200 }
+    http.Response.html(code, move page).with_header("Content-Security-Policy",gallery_policy(reorder))
+}

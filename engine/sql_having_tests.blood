@@ -1,0 +1,122 @@
+namespace hemocortex
+
+priv const HAVING_RANKED: str = "SELECT a.id AS author, COUNT(DISTINCT p.id) AS stories, SUM(p.score) AS total
+    FROM authors a LEFT JOIN posts p ON a.id=p.author WHERE a.id >= $$1
+    GROUP BY a.id HAVING COUNT(DISTINCT p.id) >= $$2 AND SUM(p.score) >= $$3
+    ORDER BY total DESC, author LIMIT $$4 OFFSET $$5"
+
+// Ordered rows and empty result labels checked against PostgreSQL 18.6.
+priv fn having_provider(seed: bool) needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    if seed {
+        sql.exec_script("CREATE TABLE authors(id INTEGER PRIMARY KEY);
+            CREATE TABLE posts(id INTEGER PRIMARY KEY, author INTEGER, score INTEGER);
+            INSERT INTO authors VALUES (1),(2),(3),(4),(5),(6),(7);
+            INSERT INTO posts VALUES (1,1,30),(2,1,50),(3,2,20),(4,2,10),(5,3,15),
+                (6,3,15),(7,4,NULL),(8,6,90),(9,7,5),(10,7,7)")?
+    }
+    let args: Vec<sql.Val> = [.Int(2), .Int(2), .Int(30), .Int(1), .Int(1)]
+    let page = sql.Db.run(.Auto, .Query, HAVING_RANKED, args, 0)?
+    assert page == (.Rows { rows: .{ columns: ["author","stories","total"],
+        items: [.{ vals: [.Int(3),.Int(2),.Int(30)] }] } })
+    args[3] = .Int(5)
+    args[4] = .Int(0)
+    let ranked = sql.Db.run(.Auto, .Query, HAVING_RANKED, args, 0)?
+    assert ranked == (.Rows { rows: .{ columns: ["author","stories","total"],
+        items: [.{ vals: [.Int(2),.Int(2),.Int(30)] }, .{ vals: [.Int(3),.Int(2),.Int(30)] }] } })
+    args[2] = .Int(80)
+    let empty = sql.Db.run(.Auto, .Query, HAVING_RANKED, args, 0)?
+    assert empty == (.Rows { rows: .{ columns: ["author","stories","total"], items: [] } })
+
+    let missing = "SELECT a.id AS author, COUNT(p.id) AS stories, SUM(p.score) AS total
+        FROM authors a LEFT JOIN posts p ON a.id=p.author
+        GROUP BY a.id HAVING COUNT(*) = 1 AND SUM(p.score) IS NULL ORDER BY author"
+    let nulls = sql.Db.run(.Auto, .Query, missing, [], 0)?
+    assert nulls == (.Rows { rows: .{ columns: ["author","stories","total"],
+        items: [.{ vals: [.Int(4),.Int(1),.Null] }, .{ vals: [.Int(5),.Int(0),.Null] }] } })
+    let scores = "SELECT author FROM posts GROUP BY author HAVING MIN(score) IS NOT NULL AND
+        MAX(score) <= ? AND author > ? AND COUNT(DISTINCT score) = ? ORDER BY author"
+    let found = sql.Db.run(.Auto, .Query, scores, [.Int(20),.Int(1),.Int(1)], 0)?
+    assert found == (.Rows { rows: .{ columns: ["author"], items: [.{ vals: [.Int(3)] }] } })
+    let fallback = "SELECT a.id AS author FROM authors a LEFT JOIN posts p ON a.id=p.author
+        GROUP BY a.id HAVING COALESCE(SUM(p.score),$$1)=$$1 ORDER BY author"
+    let zero = sql.Db.run(.Auto, .Query, fallback, [.Int(0)], 0)?
+    assert zero == (.Rows { rows: .{ columns: ["author"], items: [.{ vals: [.Int(4)] }, .{ vals: [.Int(5)] }] } })
+    let unknown = "SELECT author FROM posts GROUP BY author HAVING MAX(score) = NULL ORDER BY author"
+    assert sql.Db.run(.Auto, .Query, unknown, [], 0)? == (.Rows { rows: .{ columns: ["author"], items: [] } })
+    let bad = "SELECT author FROM posts WHERE FALSE GROUP BY author HAVING COUNT(*) > ? LIMIT 0"
+    assert (try sql.Db.run(.Auto, .Query, bad, [.Text("x")], 0)) is .Err(.Constraint)
+}
+
+test "P03 HAVING filters grouped left joins before paging across journal and page reopen" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("rank.hcx")?
+        let pages = dir.join("rank-pages")?
+        for seed in [true, false] {
+            provide { Open(file) } { having_provider(seed)? }
+            provide { Paged(pages, 192, seed) } { having_provider(seed)? }
+        }
+    }
+}
+
+test "P03 HAVING binds empty inputs and rejects unsupported clauses before execution" {
+    let tx = PageCatalog.from_entries([], 1, 214)?
+    let _ = tx.run(.Exec, "CREATE TABLE posts(id INTEGER PRIMARY KEY, author INTEGER, title TEXT)", [])?
+    let base = "SELECT author,COUNT(*) AS stories FROM posts GROUP BY author HAVING"
+    assert (try tx.bind("$base MAX(missing) IS NULL", [])) is .Err(.NotFound)
+    assert (try tx.bind("$base stories > 1", [])) is .Err(.NotFound)
+    assert (try tx.bind("$base title = 'test'", [])) is .Err(.Usage)
+    assert (try tx.bind("$base SUM(title) > 1", [])) is .Err(.Constraint)
+    assert (try tx.bind("$base MAX(title) = 1 LIMIT 0", [])) is .Err(.Constraint)
+    assert (try tx.bind("$base author = ? AND COUNT(*) > $$1", [.Int(1)])) is .Err(.Usage)
+    for bad in [
+        "SELECT COUNT(*) FROM posts HAVING COUNT(*) > 1",
+        "SELECT author FROM posts HAVING author = 1 GROUP BY author",
+        "$base COUNT(*) > 0 OR author = 2", "$base COUNT(*) > 1+1",
+        "$base COUNT(*) > MAX(author)", "$base author > id", "$base SUM(COUNT(*)) > 0",
+        "$base COUNT(*) IS TRUE", "$base author+1 = 2", "$base * = 1", "$base COUNT(*)",
+        "$base COUNT(*) > 0 UNION ALL SELECT 1, 2", "SELECT 1, 2 UNION ALL $base COUNT(*) > 0",
+        "$base COUNT(*) > 0; DELETE FROM posts"
+    ] { assert (try tx.read(bad, [])) is .Err(_) }
+    let good = "$base COUNT(*) > 0"
+    assert tx.bind(good, [])?.types == [.Integer,.Integer]
+    assert tx.read(good, [])?.items.is_empty()
+    assert (try hc_parse(.Query, good, [])) is .Err(_)
+    assert pg_preflight("CREATE TABLE posts(id INTEGER PRIMARY KEY, author INTEGER); $good").blocked > 0
+}
+
+test "P03 HAVING charges each aggregate operand and caps the number of terms" {
+    let tx = PageCatalog.from_entries([], 1, 215)?
+    let _ = tx.run(.Exec, "CREATE TABLE posts(id INTEGER PRIMARY KEY)", [])?
+    let _ = tx.run(.Exec, "INSERT INTO posts VALUES (1)", [])?
+    let eight = "SELECT id FROM posts GROUP BY id HAVING COUNT(*) = 1${std.text.repeat(" AND COUNT(*) <> 0", 7)}"
+    assert (try tx.bind("$eight AND COUNT(*) < 2", [])) is .Err(.Usage)
+    let binding = tx.bind(eight, [])?
+    for path in [ReadPath.Automatic, .Reference] {
+        let result = tx.inspect(binding, path, ReadLimits { workspace_bytes: 1024 })?
+        assert result.rows == (sql.Rows { columns: ["id"], items: [.{ vals: [.Int(1)] }] })
+        assert (try tx.read(eight, [], path, ReadLimits { workspace_bytes: 1023 })) is .Err(.Usage)
+    }
+}
+
+test "P03 HAVING on a join sees only granted columns and rows in the current project" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let store = Store.open(d.join("app")?)?
+        defer Store.close(move store)
+        app_seed(store)?
+        let session = store.app_session(app_user(8,2), grants_for_test())?
+        defer AppSession.close(move session)
+        let base = "SELECT n.id FROM notes n LEFT JOIN tags t ON n.id=t.id GROUP BY n.id HAVING"
+        let query = "$base COUNT(t.id)=1 AND MAX(n.title)='Moon'"
+        assert store.query_as(session, query, [])?.items == [.{ vals: [.Int(1)] }]
+        assert store.query_as(session, "$base COUNT(t.id)=0", [])?.items == [.{ vals: [.Int(2)] }]
+        assert (try store.query_as(session, "$base MAX(n.secret) IS NULL", [])) is .Err(.NotFound)
+        assert (try store.query_as(session, "$base COUNT(t.owner)>0", [])) is .Err(.NotFound)
+        assert (try store.query_as(session, "$base COUNT(id)>0", [])) is .Err(.Usage)
+        store.exec_script("DELETE FROM hc_read_shares WHERE project=8 AND owner=1 AND reader=2")?
+        assert store.query_as(session, query, [])?.items.is_empty()
+    }
+}

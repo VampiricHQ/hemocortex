@@ -1,0 +1,170 @@
+namespace hc_objects
+
+/// Install after SCHEMA to enable owner retirement. The host appends one
+/// record in the same transaction that removes the exact published version.
+/// Keep this ledger through physical cleanup and quota release.
+pub const RETIREMENT_SCHEMA: str = "
+    CREATE TABLE hc_object_retirements (
+        project INTEGER NOT NULL, object_id INTEGER NOT NULL, owner INTEGER NOT NULL,
+        revision INTEGER NOT NULL, upload_id INTEGER NOT NULL, size INTEGER NOT NULL,
+        digest TEXT NOT NULL, media_type TEXT NOT NULL, blocks TEXT NOT NULL,
+        retired_at INTEGER NOT NULL, eligible_at INTEGER NOT NULL,
+        PRIMARY KEY(project,object_id,owner,revision), UNIQUE(project,object_id,revision),
+        UNIQUE(project,upload_id),
+        FOREIGN KEY(project,upload_id,owner) REFERENCES hc_object_uploads(project,upload_id,owner),
+        CHECK(object_id>0 AND revision>0 AND size>0 AND size<=67108864),
+        CHECK(retired_at>=0 AND retired_at<=9223372036 AND eligible_at>=retired_at AND eligible_at<=retired_at+31536000))"
+
+@derive(sql.Row, Eq)
+priv struct Retired {
+    project: i64, object_id: i64, owner: i64, revision: i64, upload_id: i64,
+    size: i64, digest: str, media_type: str, blocks: str, retired_at: i64, eligible_at: i64
+}
+
+priv fn retired_row(project: i64, owner: i64, upload: i64) -> Retired needs { sql.Db } fails { sql.Error } {
+    sql"SELECT project,object_id,owner,revision,upload_id,size,digest,media_type,blocks,retired_at,eligible_at
+        FROM hc_object_retirements WHERE project=$project AND owner=$owner AND upload_id=$upload".query_one<Retired>()?
+}
+
+priv fn check_retired(row: Retired, item: Stage) fails { sql.Error } {
+    if row.project <= 0 || row.owner <= 0 || row.object_id <= 0 || row.upload_id <= 0 || row.revision <= 0 ||
+        (row.revision == 1 && row.object_id != row.upload_id) || (row.revision > 1 && row.object_id >= row.upload_id) ||
+        !valid(row.size, row.digest, row.media_type) || row.retired_at < 0 ||
+        row.retired_at > std.i64.MAX / 1_000_000_000 || row.eligible_at < row.retired_at ||
+        row.eligible_at - row.retired_at > 31_536_000 { fail .Decode }
+    if (item.phase != 1 && item.phase != 2) || item.received != row.size || item.expires <= 0 ||
+        row.project != item.project || row.owner != item.owner || row.upload_id != item.upload_id ||
+        row.object_id != item.object_id || row.revision != item.revision || row.size != item.size ||
+        row.digest != item.digest || row.media_type != item.media_type { fail .Decode }
+    let count = (row.size.to_u64() + CHUNK_BYTES - 1) / CHUNK_BYTES
+    if row.blocks.len() != 4 * ((count * 32 + 2) / 3) { fail .Decode }
+    let hashes = std.enc.base64_decode_vec(row.blocks, .Standard) ?? fail sql.Error.Decode
+    if hashes.len() != count * 32 || std.enc.base64_str(hashes, .Standard) != row.blocks ||
+        (count == 1 && std.enc.hex_str(hashes) != row.digest) { fail .Decode }
+}
+
+priv fn retired_only(who: Access, upload: i64) -> Retired needs { sql.Db } fails { sql.Error } {
+    let row = retired_row(who.project, who.owner, upload)?
+    if sql"SELECT COUNT(*) FROM hc_object_versions WHERE project=${who.project} AND
+        (upload_id=$upload OR (object_id=${row.object_id} AND revision=${row.revision}))".scalar<i64>()? != 0 {
+        fail .Decode
+    }
+    move row
+}
+
+priv fn recheck_retirement(tx: u64, who: Access, directory: std.sys.FileId)
+    needs { Host, std.sys.Fs } fails { sql.Error } {
+    let after = actor(tx)?
+    if after.project != who.project || after.owner != who.owner || after.root != who.root { fail .NotFound }
+    if expiry_root(who.root)? != directory { fail .Transaction }
+}
+
+// A cascading child would silently remove an application row on DELETE.
+// Reject the declaration even if empty. SHOW COLUMNS omits composite keys.
+priv fn require_restrict(tx: u64) needs { sql.Db } fails { sql.Error } {
+    let .Rows { rows } = sql.Db.run(.In(tx), .Query, "SHOW FOREIGN KEYS", [], 0)? else { fail .Decode }
+    if rows.columns != ["table_name","key_number","position","column_name",
+        "reference_table","reference_column","delete_cascade"] { fail .Decode }
+    for key in rows.items {
+        if key.vals.len() != 7 { fail .Decode }
+        let .Text(parent) = key.vals[4] else { fail .Decode }
+        let .Bool(cascade) = key.vals[6] else { fail .Decode }
+        if parent == "hc_object_versions" && cascade { fail .ForeignKeyViolation }
+    }
+}
+
+priv fn can_retire(row: Published) needs { sql.Db } fails { sql.Error } {
+    let project = row.project
+    let id = row.object_id
+    // Even a stale unfinished replacement can be retried until cancelled.
+    if sql"SELECT COUNT(*) FROM hc_object_uploads WHERE project=$project AND object_id=$id
+        AND (phase=0 OR owner<>${row.owner})".scalar<i64>()? != 0 { fail .Constraint }
+    // start() uses max(live revision) + 1. Never lower that maximum while
+    // the object can still be replaced, or a retired ID could be reused.
+    if sql"SELECT MAX(revision) FROM hc_object_versions WHERE project=$project AND object_id=$id".scalar<i64>()? ==
+        row.revision && sql"SELECT COUNT(*) FROM hc_object_versions WHERE project=$project AND object_id=$id
+            AND revision<${row.revision}".scalar<i64>()? != 0 { fail .Constraint }
+}
+
+/// Retire an unlinked version without removing its file or reducing quota.
+/// An existing reference blocks the deletion and rolls the ledger insert back.
+/// The delay is in seconds, from zero to one year. A retry must use the same delay.
+pub fn retire(object: ObjectRef, grace_seconds: i64)
+    -> i64 needs { sql.Db, Host, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> i64 {
+        let who = actor(tx.id())?
+        if object.project != who.project || object.id <= 0 || object.version <= 0 { fail sql.Error.NotFound }
+        let directory = expiry_root(who.root)?
+        let started = expiry_clock(grace_seconds)?
+        provide { sql.InTx(tx.id()) } {
+            let prior = sql"SELECT COALESCE(MAX(upload_id),0) FROM hc_object_retirements WHERE
+                project=${who.project} AND owner=${who.owner} AND object_id=${object.id}
+                AND revision=${object.version}".scalar<i64>()?
+            if prior != 0 {
+                let saved = retired_only(who, prior)?
+                check_retired(saved, stage(who.project, who.owner, prior)?)?
+                if saved.eligible_at - saved.retired_at != grace_seconds { fail sql.Error.Constraint }
+                return prior
+            }
+            let row = version(who, object)?
+            let item = stage(who.project, who.owner, row.upload_id)?
+            check_link(row, item)?
+            require_restrict(tx.id())?
+            can_retire(row)?
+            let file = pathname(who.root, item, true)
+            let original = observed_stage(file)? ?? fail sql.Error.Connection
+            original_file(who.root, .None, item, row.blocks)?
+            recheck_retirement(tx.id(), who, directory)?
+            if observed_stage(file)? != .Some(original) ||
+                observed_stage(pathname(who.root, item, false))?.is_some() { fail sql.Error.Transaction }
+            let retired_at = expiry_clock(grace_seconds)?
+            if retired_at < started { fail sql.Error.Transaction }
+            let eligible_at = retired_at + grace_seconds
+            let saved = Retired { project: row.project, object_id: row.object_id, owner: row.owner,
+                revision: row.revision, upload_id: row.upload_id, size: row.size, digest: row.digest.clone(),
+                media_type: row.media_type.clone(), blocks: row.blocks.clone(), retired_at, eligible_at }
+            check_retired(saved, item)?
+            if sql"INSERT INTO hc_object_retirements VALUES
+                (${row.project},${row.object_id},${row.owner},${row.revision},${row.upload_id},${row.size},
+                 ${row.digest},${row.media_type},${row.blocks},$retired_at,$eligible_at)".exec()? != 1 {
+                fail sql.Error.Transaction
+            }
+            if sql"DELETE FROM hc_object_versions WHERE project=${row.project} AND object_id=${row.object_id}
+                AND owner=${row.owner} AND revision=${row.revision} AND upload_id=${row.upload_id}".exec()? != 1 {
+                fail sql.Error.Transaction
+            }
+            row.upload_id
+        }
+    })?
+}
+
+priv fn check_reclaimed(root: str, item: Stage) needs { std.sys.Fs } fails { sql.Error } {
+    for sealed in [false, true] {
+        if observed_stage(pathname(root, item, sealed))?.is_some() { fail .Constraint }
+    }
+}
+
+/// Release a retired upload's charge only after the operator has reclaimed
+/// its bytes. Never unlinks a file. The permanent record makes retries safe.
+pub fn release_retired(upload: i64)
+    -> bool needs { sql.Db, Host, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> bool {
+        let who = actor(tx.id())?
+        let directory = expiry_root(who.root)?
+        provide { sql.InTx(tx.id()) } {
+            let row = retired_only(who, upload)?
+            let item = stage(who.project, who.owner, upload)?
+            check_retired(row, item)?
+            check_reclaimed(who.root, item)?
+            if item.phase == 2 { return false }
+            if expiry_clock(0)? < row.eligible_at { fail sql.Error.Constraint }
+            sync_root(who.root)?
+            recheck_retirement(tx.id(), who, directory)?
+            check_reclaimed(who.root, item)?
+            if expiry_clock(0)? < row.eligible_at { fail sql.Error.Constraint }
+            if sql"UPDATE hc_object_uploads SET phase=2 WHERE project=${who.project} AND owner=${who.owner}
+                AND upload_id=$upload AND phase=1 AND received=size".exec()? != 1 { fail sql.Error.Transaction }
+            true
+        }
+    })?
+}

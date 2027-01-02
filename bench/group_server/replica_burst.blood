@@ -1,0 +1,96 @@
+namespace hc_group_server
+
+priv fn burst_insert_row(ordinal: u64) -> (i64, i64) {
+    let id = ordinal.to_i64()
+    (id, 17 + 1009 * id)
+}
+
+priv fn burst_inserts(first: u64) -> Vec<Request> fails { sql.Error } {
+    if first % WIDTH != 0 || first > ACK_ROWS - WIDTH { fail .Usage }
+    let batch = Vec.with_capacity<Request>(WIDTH)
+    for slot in 0u64..WIDTH {
+        let (id, score) = burst_insert_row(first + slot)
+        let frame = hc_client.wire.run_frame(2, .Auto, .Exec,
+            "INSERT INTO stories VALUES ($$1,$$2)", [.Int(id), .Int(score)])?
+        batch.push(request(2, move frame))
+    }
+    move batch
+}
+
+// The poller sends in slot order but can observe replies in any order.
+// A zero completion time marks a request still waiting for a reply.
+priv fn burst_exchange_times(batch: [Request], times: (u64, u64, u64), since: u64) fails { sql.Error } {
+    let (start, flushed, finish) = times
+    if batch.len() != WIDTH || start < since || flushed < start || finish < flushed { fail .Decode }
+    let sent = start
+    let latest = 0u64
+    for item in batch {
+        if item.sent < sent || item.sent > flushed || item.done == 0 ||
+            item.done < flushed || item.done > finish { fail .Decode }
+        sent = item.sent
+        latest = std.num.max(latest, item.done)
+    }
+    if latest != finish { fail .Decode }
+}
+
+// Never expose a partial burst. If publication or read-back fails the
+// caller must abort the trial, even if the server committed every insert.
+priv fn publish_burst(path: str, mut trace: Vec<Ack>, batch: [Request], finish: u64, utc_ns: i64)
+    needs { std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    if batch.len() != WIDTH { fail sql.Error.Decode }
+    let candidate = trace.clone()
+    for item in batch {
+        let (id, score) = burst_insert_row(candidate.len())
+        candidate.push(Ack { id, score, start_ns: item.sent, ack_ns: item.done, utc_ns })
+    }
+    check_burst_acks(candidate, finish)?
+    check_ack_path(path, trace)?
+    std.sys.write_text(path, "${std.json.encode(candidate)}\n")?
+    check_ack_path(path, candidate)?
+    trace = move candidate
+}
+
+priv fn write_burst(port: u16, pid: u32, path: str, mut trace: Vec<Ack>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let _ = run_burst(port,pid,path,mut trace,false)?
+}
+
+// Only paced trials sample the three additional client clock boundaries.
+// The two exchange calls already record greeting start, last hello reply,
+// first insert send and last insert reply in the same monotonic clock.
+priv fn run_burst(port: u16, pid: u32, path: str, mut trace: Vec<Ack>, paced: bool) -> Option<BurstClocks>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let began = if paced { std.sys.Clock.now() } else { 0u64 }
+    let batch = burst_inserts(trace.len())?
+    let before = std.sys.Clock.now()
+    let wall = std.sys.Clock.wall().ns
+    if !trace.is_empty() { check_burst_acks(trace, before)? }
+    if wall < 0 || (!trace.is_empty() && wall < trace[trace.len()-1].utc_ns) { fail sql.Error.Decode }
+    check_ack_path(path, trace)?
+    let verified = if paced { std.sys.Clock.now() } else { 0u64 }
+
+    let fds = Vec.new_linear<std.os.Fd>()
+    defer { for fd in move fds { std.sys.Net.close_quiet(move fd) } }
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    let hello = Vec.with_capacity<Request>(WIDTH)
+    for slot in 0u64..WIDTH {
+        let fd = std.sys.Net.connect(hc_client.wire.loopback(port), .Some(.{sec: 3, nsec: 0}))?
+        fds.push_linear(move fd)
+        std.sys.Net.set_nonblocking(fds[slot], true)?
+        std.sys.Poll.register_fd(mut poll, fds[slot].borrow(), .{raw: slot}, std.sys.Interest.of(.Readable))?
+        hello.push(request(1, hc_client.wire.request(1, .Hello)?))
+    }
+    let greeting = exchange(fds, mut poll, mut hello, pid)?
+    burst_exchange_times(hello, greeting, before)?
+    let times = exchange(fds, mut poll, mut batch, pid)?
+    let utc_ns = std.sys.Clock.wall().ns
+    if utc_ns < wall { fail sql.Error.Decode }
+    burst_exchange_times(batch, times, greeting.2)?
+    publish_burst(path, mut trace, batch, times.2, utc_ns)?
+    if !paced { return .None }
+    let published = std.sys.Clock.now()
+    .Some(BurstClocks { began_ns: began, prepared_ns: before, verified_ns: verified,
+        connected_ns: greeting.0, greeted_ns: greeting.2, first_send_ns: batch[0].sent,
+        last_ack_ns: times.2, published_ns: published })
+}

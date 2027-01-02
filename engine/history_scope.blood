@@ -1,0 +1,47 @@
+namespace hemocortex
+
+/// Replay the authenticated history in memory without opening the live
+/// database or reserving scratch. The shared backup collector sees projects
+/// before replacements as well as at the tip, including hidden search rows.
+/// Check the exact segment boundaries and the last trusted publication.
+/// With originals enabled, package both the live versions at the tip and the
+/// descriptors returned by history_retired for the same trusted receipt.
+pub fn history_scope(root: str, trusted: HistoryReceipt, anchor: HistoryReceipt, originals: bool)
+    -> (HistoryPlan, Vec<i64>) needs { std.sys.Fs } fails { sql.Error } {
+    let (plan, projects, _) = replay_history_scope(root, trusted, anchor, originals)?
+    (move plan, move projects)
+}
+
+priv fn replay_history_scope(root: str, trusted: HistoryReceipt, anchor: HistoryReceipt, originals: bool)
+    -> (HistoryPlan, Vec<i64>, Vec<HistoryOriginal>) needs { std.sys.Fs } fails { sql.Error } {
+    let (index, plan) = verified_history(root, trusted, trusted.utc_ns, .Some(anchor.clone()))?
+    let db = empty_catalog()
+    let ddl = Vec.new<str>()
+    let ids = Map.new<i64, bool>()
+    let retired = RetiredReplay {}
+    let pos = Position { version: if index.base.journal == 1 { .Legacy } else { .Marker } }
+    let start = 0u64
+    for i in 0u64..index.points.len() {
+        let point = index.points[i]
+        let path = if i == 0 { "$root/base/committed.wal" } else { history_segment(root, point.sequence) }
+        let input = backup_input(path)?
+        defer close_file(move input)
+        let length = point.offset - start
+        if (std.sys.Fs.size(input) ?? fail sql.Error.Connection) != length ||
+            backup_digest(input, length)? != point.digest { fail .Decode }
+        // Only the base contains the journal header. A segment starts at
+        // local byte zero, retaining the sequence and CRC of its predecessor.
+        if i != 0 { pos.offset = 0 }
+        let first = retired.entries.len()
+        replay_part(input, mut pos, length, mut db, mut ddl, mut ids, true, originals && i != 0, mut retired)?
+        for j in first..retired.entries.len() { retired.entries[j].retirement_ns = point.utc_ns }
+        if originals && i == 0 { check_retired_reuse(db, 0)? }
+        if pos.offset != length || pos.sequence != point.sequence || pos.previous != point.previous { fail .Decode }
+        start = point.offset
+    }
+    if originals { check_original_tables(db, mut ids)? }
+    collect_projects(db, mut ids)?
+    let projects = ids.keys()
+    projects.sort()
+    (move plan, move projects, move retired.entries)
+}

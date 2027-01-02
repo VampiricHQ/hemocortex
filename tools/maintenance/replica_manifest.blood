@@ -1,0 +1,126 @@
+namespace hc_maintain
+
+// Published separately from the ciphertext. Keep the generation name as
+// an independent receipt. The digest alone cannot authenticate its owner.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RecoverySet {
+    format: u64 = 1
+    @std.Json(omit_empty) publication: Option<u64> = .None
+    retained_seconds: i64
+    copies: Vec<SealedHistory>
+}
+
+@derive(std.Json)
+priv struct ReplicaResult {
+    status: str = "verified"
+    generation: str
+    destination: str
+    uploaded: u64
+    reused: u64
+    uploaded_bytes: u64
+    timeline: ProtectionTimeline
+}
+
+priv fn replica_manifest(root: str) -> str { "$root/hc-recovery.json" }
+
+priv fn has_replica(root: str) -> bool needs { std.sys.Fs } fails { sql.Error } {
+    match try std.sys.Fs.lstat(replica_manifest(root)) {
+        .Ok(info) => {
+            if info.kind != .File || info.nlink != 1 || (info.mode & 63) != 0 { fail .Decode }
+            true
+        },
+        .Err(e) => if e.kind == .NotFound { false } else { fail .Connection },
+    }
+}
+
+priv fn generation_text(set: RecoverySet) -> str { "${std.json.encode(set)}\n" }
+
+priv fn validate_generation(set: RecoverySet) fails { sql.Error } {
+    if !((set.format == 1 && set.publication.is_none()) || (set.format == 2 && (set.publication ?? 0) > 0)) ||
+        set.copies.is_empty() || set.copies.len() > 64 ||
+        (set.retained_seconds != 0 && (set.retained_seconds < 60 || set.retained_seconds > 31_536_000)) { fail .Decode }
+    let first = set.copies[0]
+    let ids = Vec.new<str>()
+    for item in set.copies {
+        if item.format != 1 || !hex_id(item.id,32) || ids.contains(item.id) || !hex_id(item.digest,64) ||
+            item.bytes <= SEALED_HEADER || item.destination != first.destination ||
+            !hc_schema.policy_alias(item.destination) || !hc_schema.policy_alias(item.key_ref) ||
+            !hex_id(item.status.database,64) || !hex_id(item.status.lineage,64) ||
+            item.status.database != first.status.database || !item.status.gap.is_empty() ||
+            !item.checks.contains("sql_reopen") || !valid_originals(item) ||
+            item.object_digest.is_empty() != first.object_digest.is_empty() ||
+            (set.retained_seconds == 0 && item.status.lineage != first.status.lineage) { fail .Decode }
+        ids.push(item.id.clone())
+    }
+}
+
+priv fn read_replica(root: str) -> RecoverySet needs { std.sys.Fs } fails { sql.Error } {
+    read_generation(root,std.path.file_name(root) ?? fail sql.Error.Decode)?
+}
+
+// After an approved rename only the retirement worker may inspect the
+// preserved receipt by its original generation ID. Normal readers always
+// authenticate the actual directory name.
+priv fn read_generation(root: str, generation: str) -> RecoverySet needs { std.sys.Fs } fails { sql.Error } {
+    if !has_replica(root)? || (std.sys.Fs.exists(protection_file(root)) ?? fail sql.Error.Connection) { fail .Decode }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(replica_manifest(root), 1_048_576) ?? fail sql.Error.Decode
+    if std.enc.hex_32(std.crypto.sha256(bytes)) != generation { fail .Decode }
+    let raw = bytes.to_str() ?? fail sql.Error.Decode
+    let set = std.json.decode<RecoverySet>(raw) ?? fail sql.Error.Decode
+    if raw != generation_text(set) { fail .Decode }
+    validate_generation(set)?
+    move set
+}
+
+// A crash before publication can leave a private staging file. A later
+// publisher or retirement preserves it and never claims ownership of it.
+priv fn check_generation_files(dir: str, require_manifest: bool) needs { std.sys.Fs } fails { sql.Error } {
+    let listing = std.sys.Fs.list_lossless(dir) ?? fail sql.Error.Connection
+    if !listing.invalid.is_empty() { fail .Usage }
+    let manifest = false
+    for entry in listing.entries {
+        if entry.name == "hc-recovery.json" {
+            if !has_replica(dir)? { fail .Constraint }
+            manifest = true
+            continue
+        }
+        let token = entry.name.strip_prefix(".hc-replica-") ?? fail sql.Error.Usage
+        let suffix = token.strip_suffix(".pending") ?? fail sql.Error.Usage
+        if !hex_id(suffix,32) { fail .Usage }
+        let orphan = std.sys.Fs.lstat("$dir/${entry.name}") ?? fail sql.Error.Connection
+        if orphan.kind != .File || orphan.nlink != 1 || (orphan.mode & 4095) != 384 { fail .Usage }
+    }
+    if require_manifest && !manifest { fail .Constraint }
+}
+
+// Return the generation ID only after publishing the single manifest.
+// A retry can complete an interrupted empty generation. Never replace or
+// clean up files found at an existing destination.
+priv fn publish_generation(root: str, receipts: str, raw: str) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    let generation = std.enc.hex_32(std.crypto.sha256(raw))
+    let dir = "$receipts/$generation"
+    match try std.sys.Fs.lstat(dir) {
+        .Err(e) => {
+            if e.kind != .NotFound { fail .Connection }
+            std.sys.Fs.create_dir_mode(dir,448) ?? fail .Connection
+        },
+        .Ok(_) => if private_directory(dir)? != dir { fail .Usage },
+    }
+    let lock = policy_lock(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    check_generation_files(dir,false)?
+    let work = scratch_directory(root)?
+    errdefer discard_scratch(work)
+    let input = "$work/manifest"
+    let fd = sealed_output(input)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(raw).view_of()) ?? fail .Connection
+    sealed_sync(fd,raw.len())?
+    let _ = replicate_file(input,replica_manifest(dir),raw.len(),generation)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(receipts)) ?? fail .Connection
+    if generation_text(read_replica(dir)?) != raw { fail .Decode }
+    std.sys.Fs.remove_tree(work) ?? fail .Connection
+    move generation
+}

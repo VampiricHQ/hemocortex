@@ -1,0 +1,153 @@
+namespace hc_schema
+
+/// Inspect this result before collapsing it to the nullable SQL projection.
+@derive(Eq)
+pub enum PgProjection {
+    SqlNull,
+    Missing,
+    JsonNull,
+    Value { json: str, text: str },
+}
+
+/// -> or #>. A present JSON null retains its JSON spelling.
+pub fn PgProjection.json_value(hit: PgProjection) -> Option<str> {
+    match hit {
+        .JsonNull => .Some("null"),
+        .Value { json, text } => .Some(json.clone()),
+        _ => .None,
+    }
+}
+
+/// ->> or #>>. SQL NULL also represents a missing value or JSON null.
+pub fn PgProjection.text_value(hit: PgProjection) -> Option<str> {
+    match hit {
+        .Value { json, text } => .Some(text.clone()),
+        _ => .None,
+    }
+}
+
+priv fn pg_hit(node: PgNode) -> PgProjection {
+    if node.kind == .Null { return .JsonNull }
+    let text = if node.kind == .Str { node.decoded.clone() } else { node.json.clone() }
+    .Value { json: node.json.clone(), text }
+}
+
+priv fn pg_subscript(node: PgNode, index: i64) -> Option<u64> {
+    if node.kind != .Array { return .None }
+    let count = node.children.len().to_i64()
+    let i = if index < 0 { count + index } else { index }
+    if i < 0 || i >= count { return .None }
+    .Some(node.children[i.to_u64()].index)
+}
+
+// A text[] path parses a subscript only at an array. The entire suffix
+// after initial whitespace and the optional sign must be decimal digits.
+// A path subscript outside int32 can't match an element of this subset.
+priv fn pg_path_index(key: str) -> Option<i64> {
+    let at = 0u64
+    while at < key.len() && std.text.is_ascii_space(key.byte(at)) { at += 1 }
+    if at == key.len() { return .None }
+    let negative = key.byte(at) == '-'
+    if negative || key.byte(at) == '+' { at += 1 }
+    if at == key.len() { return .None }
+    let n = 0i64
+    while at < key.len() {
+        let c = key.byte(at)
+        if !std.text.is_ascii_digit(c) { return .None }
+        n = n * 10 + (c - '0').to_i64()
+        if n > 2_147_483_647 { return .None }
+        at += 1
+    }
+    .Some(if negative { -n } else { n })
+}
+
+priv fn pg_follow(nodes: [PgNode], index: u64, path: [str], depth: u64) -> Option<u64> {
+    if depth == path.len() { return .Some(index) }
+    let node = nodes[index]
+    let part = path[depth]
+    if node.kind == .Array {
+        let position = pg_path_index(part) ?? return .None
+        let child = pg_subscript(node, position) ?? return .None
+        return pg_follow(nodes, child, path, depth + 1)
+    }
+    if node.kind == .Object {
+        // PostgreSQL json keeps the last complete path match. An earlier
+        // duplicate can match even when the last object lacks a nested key.
+        let n = node.children.len()
+        while n > 0 {
+            n -= 1
+            let edge = node.children[n]
+            if edge.key == part {
+                let found = pg_follow(nodes, edge.index, path, depth + 1)
+                if found is .Some { return found }
+            }
+        }
+    }
+    .None
+}
+
+/// Object-key form of ->. Numeric text is still a key, never an index.
+pub fn PgJson.key(doc: PgJson, name: str) -> PgProjection fails { PgJsonError } {
+    pg_key(name)?
+    if doc.nodes.is_empty() { return .SqlNull }
+    let root = doc.nodes.len() - 1
+    if doc.nodes[root].kind != .Object { return .Missing }
+    let hit = pg_follow(doc.nodes, root, [name.clone()], 0) ?? return .Missing
+    pg_hit(doc.nodes[hit])
+}
+
+/// Integer form of ->. Negative positions count from the end. PostgreSQL
+/// also exposes a scalar JSONB root at 0 and -1 for this operator only.
+pub fn PgJson.index(doc: PgJson, i: i64) -> PgProjection fails { PgJsonError } {
+    if i < -2_147_483_648 || i > 2_147_483_647 { fail .Bounds }
+    if doc.nodes.is_empty() { return .SqlNull }
+    let root = doc.nodes[doc.nodes.len()-1]
+    if doc.mode == .Jsonb && root.kind != .Object && root.kind != .Array && (i == 0 || i == -1) {
+        return pg_hit(root)
+    }
+    let child = pg_subscript(root, i) ?? return .Missing
+    pg_hit(doc.nodes[child])
+}
+
+/// #> with non-null text path segments. An empty path projects the root.
+pub fn PgJson.path(doc: PgJson, parts: [str]) -> PgProjection fails { PgJsonError } {
+    if parts.len() > PG_JSON_DEPTH { fail .Bounds }
+    for part in parts { pg_key(part)? }
+    if doc.nodes.is_empty() { return .SqlNull }
+    let hit = pg_follow(doc.nodes, doc.nodes.len()-1, parts, 0) ?? return .Missing
+    pg_hit(doc.nodes[hit])
+}
+
+priv fn pg_includes(a: [PgNode], x: u64, b: [PgNode], y: u64, top: bool) -> bool {
+    let left = a[x]
+    let right = b[y]
+    // Only the top-level array @> primitive case crosses a kind boundary.
+    if top && left.kind == .Array && right.kind != .Array && right.kind != .Object {
+        for member in left.children {
+            if pg_includes(a, member.index, b, y, false) { return true }
+        }
+        return false
+    }
+    if left.kind != right.kind { return false }
+    if left.kind == .Number { return left.number == right.number }
+    if left.kind != .Array && left.kind != .Object { return left.json == right.json }
+    // Each requested element needs a single containing peer at this level.
+    // One peer can satisfy duplicates, but cannot borrow another's fields.
+    for want in right.children {
+        let found = for have in left.children {
+            if have.key == want.key && pg_includes(a, have.index, b, want.index, false) {
+                break true
+            }
+        } else { false }
+        if !found { return false }
+    }
+    true
+}
+
+/// JSONB @>. None means SQL NULL. Array order and duplicate counts affect
+/// projection but do not constrain containment at a particular array level.
+pub fn PgJson.contains(doc: PgJson, other: PgJson) -> Option<bool> fails { PgJsonError } {
+    if doc.mode != .Jsonb || other.mode != .Jsonb { fail .RequiresJsonb }
+    if doc.nodes.is_empty() || other.nodes.is_empty() { return .None }
+    .Some(pg_includes(doc.nodes, doc.nodes.len()-1, other.nodes, other.nodes.len()-1, true))
+}

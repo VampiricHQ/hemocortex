@@ -1,0 +1,163 @@
+namespace hc_maintain
+
+priv fn example_key() -> Vec<u8> {
+    std.bytes.of_str("0123456789abcdef0123456789abcdef")
+}
+
+test "K01 sealed logical archives round trip a multi-chunk commit and reject destination reuse" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let db = dir.join("live")?
+        let archive = dir.join("archive")?
+        let file = dir.join("vault")?
+        let copy = dir.join("copy")?
+        let key = example_key()
+        let message = std.text.repeat("Fictional article 🌙", 8000)
+        provide { hemocortex.Open(db) } {
+            sql.exec_script("CREATE TABLE articles(id INT PRIMARY KEY, message TEXT)")?
+            assert sql"INSERT INTO articles VALUES(1,$message)".exec()? == 1
+        }
+        let receipt = hemocortex.backup(db, archive)?
+        assert receipt.checkpoint_bytes > 131072 && receipt.journal_bytes > 131072
+        let digest = seal_archive(archive, file, key, "one", false)?
+        assert std.sys.Fs.lstat(file)?.mode & 511 == 384
+        assert digest == std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(file)?))
+        assert (try seal_archive(archive, file, key, "two", false)) is .Err(_)
+        assert seal_archive(archive, dir.join("second")?, key, "one", false)? != digest
+        unseal_archive(file, copy, key, "one", false, digest)?
+        assert std.sys.Fs.lstat(copy)?.mode & 511 == 448
+        for name in ["checkpoint.bin", "committed.wal", "manifest.json"] {
+            assert std.sys.Fs.lstat("$copy/$name")?.mode & 511 == 384
+            assert std.sys.Fs.read("$copy/$name")? == std.sys.Fs.read("$archive/$name")?
+        }
+        assert (try unseal_archive(file, copy, key, "one", false, digest)) is .Err(_)
+        assert hemocortex.verify_backup(copy)? == receipt
+    }
+}
+
+test "K01 a sealed page image authenticates the recovery context and original receipt" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let db = dir.join("live")?
+        let archive = dir.join("archive")?
+        let file = dir.join("vault")?
+        let copy = dir.join("copy")?
+        let restored = dir.join("restored")?
+        let key = example_key()
+        provide { hemocortex.Paged(db, 41, true) } {
+            sql.exec_script("CREATE TABLE articles(id INT PRIMARY KEY, message TEXT);
+                INSERT INTO articles VALUES(1,'Moonrise')")?
+        }
+        let sequence = hemocortex.backup_paged(db, 41, archive)?
+        let digest = seal_archive(archive, file, key, "one", true)?
+        let wrong = example_key()
+        wrong[0] ^= 1
+        assert (try unseal_archive(file, copy, wrong, "one", true, digest)) is .Err(.Decode)
+        assert (try unseal_archive(file, copy, key, "two", true, digest)) is .Err(.Decode)
+        assert (try unseal_archive(file, copy, key, "one", false, digest)) is .Err(.Decode)
+        assert (try unseal_archive(file, copy, key, "one", true, std.text.repeat("0",64))) is .Err(.Decode)
+        assert !std.sys.Fs.exists(copy)?
+        unseal_archive(file, copy, key, "one", true, digest)?
+        assert hemocortex.restore_paged(copy, 41, restored)? == sequence
+        provide { hemocortex.Paged(restored, 41, false) } {
+            assert sql"SELECT message FROM articles WHERE id=1".scalar<str>()? == "Moonrise"
+        }
+    }
+}
+
+test "K01 broken sealed archives fail even if the object digest is recomputed" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let archive = dir.join("archive")?
+        let file = dir.join("vault")?
+        let copy = dir.join("copy")?
+        let key = example_key()
+        std.sys.Fs.create_dir(archive)?
+        for name in ["checkpoint.bin", "committed.wal", "manifest.json"] {
+            std.sys.write_text("$archive/$name", std.text.repeat("byte", 64))?
+        }
+        let _ = seal_archive(archive, file, key, "one", false)?
+        let original = std.sys.Fs.read(file)?
+        for edit in 0u64..7 {
+            let bytes = original.clone()
+            let last = bytes.len() - 1
+            if edit == 0 { bytes[0] ^= 1 }
+            if edit == 1 { bytes[64] ^= 1 }
+            if edit == 2 { bytes[129] ^= 1 }
+            if edit == 3 { bytes[last] ^= 1 }
+            if edit == 4 { bytes.truncate(last) }
+            if edit == 5 { bytes.push(0) }
+            // Replaying the first intact record in the second position must
+            // fail authentication even though their payloads are identical.
+            if edit == 6 {
+                for i in 0u64..272 { bytes[SEALED_HEADER + 272 + i] = original[SEALED_HEADER + i] }
+            }
+            std.sys.Fs.write(file, bytes)?
+            let digest = std.enc.hex_str(std.crypto.sha256(bytes))
+            assert (try unseal_archive(file, copy, key, "one", false, digest)) is .Err(.Decode)
+            assert !std.sys.Fs.exists(copy)?
+        }
+    }
+}
+
+test "K01 archive inputs refuse linked files and an invalid key cannot create a destination" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let archive = dir.join("archive")?
+        let file = dir.join("vault")?
+        let copy = dir.join("copy")?
+        let key = example_key()
+        std.sys.Fs.create_dir(archive)?
+        std.sys.write_text("$archive/checkpoint.bin", "checkpoint")?
+        std.sys.write_text("$archive/committed.wal", "data")?
+        std.sys.Fs.symlink("committed.wal", "$archive/manifest.json")?
+        assert (try seal_archive(archive, file, key, "one", false)) is .Err(.Usage)
+        std.sys.Fs.remove("$archive/manifest.json")?
+        std.sys.write_text("$archive/manifest.json", "receipt")?
+        assert (try seal_archive(archive, file, key[0..16], "one", false)) is .Err(.Usage)
+        assert !std.sys.Fs.exists(file)?
+        let digest = seal_archive(archive, file, key, "one", false)?
+        let link = dir.join("link")?
+        std.sys.Fs.symlink(file, link)?
+        assert (try unseal_archive(link, copy, key, "one", false, digest)) is .Err(.Usage)
+        assert !std.sys.Fs.exists(copy)?
+    }
+}
+
+priv layer InterruptSeal: std.sys.Fs needs { std.sys.Fs } {
+    let writes: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if writes.fetch_add(1, .SeqCst) == 4 {
+            std.sys.Fs.write_all(fd, bytes[0..bytes.len() / 2])?
+            fail std.sys.io(.Invalid, "interrupted")
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+test "K01 an interrupted upload or full destination retains the prior sealed copy" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Random.Live } {
+        let _ = std.sim.Disk.run(.Reset)?
+        let key = example_key()
+        std.sys.Fs.create_dir("archive")?
+        for name in ["checkpoint.bin", "committed.wal", "manifest.json"] {
+            std.sys.write_text("archive/$name", std.text.repeat("byte", 128))?
+        }
+        let first = seal_archive("archive", "first", key, "one", false)?
+        let cut = provide { InterruptSeal } { try seal_archive("archive", "cut", key, "two", false) }
+        assert cut is .Err(.Connection)
+        assert (try unseal_archive("cut", "rejected", key, "two", false, first)) is .Err(.Decode)
+        assert !std.sys.Fs.exists("rejected")?
+        std.sim.Disk.faults(.{ space: 1, eio_at: 0 })
+        let full = try seal_archive("archive", "full", key, "three", false)
+        std.sim.Disk.faults(.{ space: 0, eio_at: 0 })
+        assert full is .Err(.Connection)
+        unseal_archive("first", "copy", key, "one", false, first)?
+        assert std.sys.Fs.read("copy/manifest.json")? == std.sys.Fs.read("archive/manifest.json")?
+    }
+}

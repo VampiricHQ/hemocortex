@@ -1,0 +1,138 @@
+namespace hc_maintain
+
+// Interrupt real operations only on the selected receipt and object. The
+// operator still verifies the backups and writes its normal durable files.
+priv layer CollectionCut(base: str, fault: str): std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        if path != "$base/state/hc-original-7-1.json" { return std.sys.Fs.write(path, bytes)? }
+        let raw = std.bytes.to_str(bytes) ?? fail std.sys.io(.Invalid, "collection receipt")
+        let item = std.json.decode<CollectionRecord>(raw) ?? fail std.sys.io(.Invalid, "collection JSON")
+        if (fault == "before" && item.report.status == "review") || (fault == "completion" && item.report.status == "collected") {
+            fail std.sys.io(.Invalid, "receipt not written")
+        }
+        std.sys.Fs.write(path, bytes)?
+        if (fault == "intent" && item.report.status == "review") || (fault == "done" && item.report.status == "collected") {
+            fail std.sys.io(.Invalid, "lost receipt reply")
+        }
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        std.sys.Fs.remove(path)?
+        if fault == "unlink" && path == "$base/media/p7-u1.blob" { fail std.sys.io(.Invalid, "lost unlink reply") }
+    }
+    fn sync_dir_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        if fault == "sync" && (path.to_str() ?? "") == "$base/media" && !std.sys.Fs.exists("$base/media/p7-u1.blob")? {
+            fail std.sys.io(.Invalid, "media directory sync")
+        }
+        std.sys.Fs.sync_dir_os(path)?
+    }
+    ..
+}
+
+priv fn saved_collection_report(path: str) -> OriginalCollection
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, sql.Error } {
+    let info = std.sys.Fs.lstat(path)?
+    assert info.kind == .File && info.nlink == 1 && info.mode & 4095 == 384
+    let raw = std.sys.Fs.read_text(path) ?? fail sql.Error.Decode
+    let saved = std.json.decode<CollectionRecord>(raw) ?? fail sql.Error.Decode
+    assert raw == "${std.json.encode(saved)}\n" && saved.report.approval == collection_approval(saved)
+    move saved.report
+}
+
+test "K03 original collection retries interrupted intent, unlink, directory sync and completion exactly once" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        for fault in ["before", "intent", "unlink", "sync", "completion", "done"] {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let base = dir.path()
+            let receipt = "$base/state/hc-original-7-1.json"
+            let blob = "$base/media/p7-u1.blob"
+            let other = "$base/media/p8-u1.blob"
+            let part = "$base/media/p7-u99.part"
+            provide { PolicyEnv(base) } {
+                collection_fixture(base)?
+                std.sys.Fs.write(other, b"other project")?
+                std.sys.Fs.write(part, b"other reservation")?
+                let schedule = std.sys.Fs.read(protection_file("$base/state"))?
+                let journal = std.sys.Fs.read("$base/db")?
+                let original = std.sys.Fs.read(blob)?
+                let plan = collection_plan(base, 200)?
+                assert plan.status == "review" && !std.sys.Fs.exists(receipt)?
+                provide { CollectionCut(base, fault) } {
+                    assert (try collection_apply(base, plan, 200)) is .Err(.Connection)
+                }
+                let untouched = fault == "before" || fault == "intent"
+                assert std.sys.Fs.exists(blob)? == untouched
+                if untouched { assert std.sys.Fs.read(blob)? == original }
+                if fault == "before" {
+                    assert !std.sys.Fs.exists(receipt)?
+                } else {
+                    let saved = saved_collection_report(receipt)?
+                    if fault == "done" { assert saved.status == "collected" }
+                    else { assert std.json.encode(saved) == std.json.encode(plan) }
+                }
+                if fault == "sync" {
+                    // An absent name after a failed directory sync does not
+                    // prove its durable removal. Retry must sync it again.
+                    provide { CollectionCut(base, fault) } {
+                        assert (try collection_apply(base, plan, 201)) is .Err(.Connection)
+                    }
+                    assert std.json.encode(saved_collection_report(receipt)?) == std.json.encode(plan)
+                }
+                assert std.sys.Fs.read(other)? == b"other project" && std.sys.Fs.read(part)? == b"other reservation"
+                if fault != "done" { assert std.json.encode(collection_plan(base, 201)?) == std.json.encode(plan) }
+                let completed = collection_apply(base, plan, 202)?
+                assert completed.status == "collected" && !std.sys.Fs.exists(blob)?
+                let expected = std.json.encode(completed)
+                assert std.json.encode(saved_collection_report(receipt)?) == expected
+                let final = std.sys.Fs.lstat(receipt)?
+                // No second remove or rewritten completion on a lost reply.
+                provide { CollectionCut(base, "done") } {
+                    assert std.json.encode(collection_apply(base, plan, 203)?) == expected
+                }
+                assert std.sys.Fs.lstat(receipt)? == final
+                assert std.sys.Fs.read(other)? == b"other project" && std.sys.Fs.read(part)? == b"other reservation"
+                assert std.sys.Fs.read(protection_file("$base/state"))? == schedule
+                assert std.sys.Fs.read("$base/db")? == journal
+                assert std.sys.Fs.read("$base/media/p7-u2.blob")? == b"afternoon"
+                assert std.sys.Fs.read("$base/media/p7-u3.blob")? == b"evening"
+            }
+        }
+    }
+}
+
+test "K03 a pending collection cannot delete a different file occupying the approved name" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let blob = "$base/media/p7-u1.blob"
+        let receipt = "$base/state/hc-original-7-1.json"
+        provide { PolicyEnv(base) } {
+            collection_fixture(base)?
+            let plan = collection_plan(base, 200)?
+            provide { CollectionCut(base, "intent") } {
+                assert (try collection_apply(base, plan, 200)) is .Err(.Connection)
+            }
+            let pending = std.sys.Fs.read(receipt)?
+            let original = std.sys.Fs.read(blob)?
+            let changed = original.clone()
+            changed[0] = changed[0] ^ 1
+            std.sys.Fs.rename(blob, "$base/saved")?
+            std.sys.Fs.write(blob, changed)?
+            assert (try collection_apply(base, plan, 201)) is .Err(_)
+            assert std.sys.Fs.read(blob)? == changed && std.sys.Fs.read("$base/saved")? == original
+            assert std.sys.Fs.read(receipt)? == pending && saved_collection_report(receipt)?.status == "review"
+            std.sys.Fs.rename(blob, "$base/unrelated")?
+            // Copying the original bytes back under a different file ID still
+            // requires an explicit new review. The old approval cannot apply.
+            std.sys.Fs.write(blob, original)?
+            assert (try collection_apply(base, plan, 202)) is .Err(.Constraint)
+            assert std.sys.Fs.read(receipt)? == pending && std.sys.Fs.read(blob)? == original
+            let replacement = collection_plan(base, 203)?
+            assert replacement.approval != plan.approval
+            assert collection_apply(base, replacement, 204)?.status == "collected"
+            assert std.sys.Fs.read("$base/saved")? == original
+            assert !std.sys.Fs.exists(blob)? && std.sys.Fs.read("$base/unrelated")? == changed
+        }
+    }
+}

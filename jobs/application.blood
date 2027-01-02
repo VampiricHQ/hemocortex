@@ -1,0 +1,71 @@
+namespace hc_jobs
+
+/// Only a bound host implementation can inspect a change or apply an
+/// effect. The deadline uses the local monotonic clock in nanoseconds.
+pub struct Invocation {
+    pub deployment: Deployment
+    pub delivery: Delivery
+    pub deadline_ns: u64
+}
+
+pub service Application {
+    fn authorize(call: Invocation) -> bool
+    fn deliver(call: Invocation) -> Reply
+}
+
+@derive(Copy, Eq)
+pub enum Access { Deliver, DeliverAndReplay }
+
+/// Separate host approval for one reviewed generation and file. Never
+/// serialize this approval or derive it from the journal at startup.
+pub linear struct AppApproval { permit: Approval, release: Deployment, access: Access }
+
+pub fn AppApproval.open(path: str, reviewed: Deployment, access: Access)
+    -> AppApproval needs { std.sys.Fs } fails { sql.Error } {
+    if !valid_build(reviewed.build) || reviewed.generation <= 0 || reviewed.generation > MAX_DEPLOYMENTS {
+        fail .Usage
+    }
+    AppApproval { permit: approve(path, reviewed.scope)?, release: reviewed.clone(), access }
+}
+
+pub fn AppApproval.close(move app: AppApproval) needs { std.sys.Fs } {
+    let AppApproval { permit, .. } = move app
+    Approval.close(move permit)
+}
+
+pub fn AppApproval.replay(app: AppApproval, worker: Worker, id: str, generation: i64, actor: i64, reason: Reason)
+    -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if app.permit.identity != worker.approval || app.access != .DeliverAndReplay { fail .Usage }
+    replay_allowed(worker, id, generation, actor, reason, .Some(app.release.clone()))?
+}
+
+priv fn within_budget(start: u64, call: Invocation) -> bool needs { std.sys.Clock } fails { sql.Error } {
+    let wall = clock_seconds()?
+    let now = std.sys.Clock.now()
+    now >= start && now < call.deadline_ns &&
+        wall >= call.delivery.expires_at-LEASE_SECONDS && wall < call.delivery.expires_at
+}
+
+/// A late permission check cannot initiate delivery. A late reply cannot
+/// acknowledge a lease. The host must enforce the actual execution cutoff.
+pub fn AppApproval.run_one(app: AppApproval, worker: Worker)
+    -> Step needs { std.sys.Fs, std.sys.Clock, Application } fails { sql.Error } {
+    if !worker.active()? { return .Disabled }
+    if app.permit.identity != worker.approval { fail .Usage }
+    let item = claim(worker, clock_seconds()?, .Some(app.release.clone()))? ?? return .Idle
+    let start = std.sys.Clock.now()
+    let budget = app.release.build.timeout_ms.to_u64() * 1_000_000
+    if start > std.u64.MAX-budget { return .Expired }
+    let call = Invocation { deployment: app.release.clone(), delivery: move item, deadline_ns: start+budget }
+    if !worker.active()? { return .Disabled }
+    if !within_budget(start, call)? { return .Expired }
+    let allowed = Application.authorize(call)
+    if !worker.active()? { return .Disabled }
+    if !within_budget(start, call)? { return .Expired }
+    let reply = if allowed { Application.deliver(call) } else { Reply.Reject }
+    if !within_budget(start, call)? { return .Expired }
+    let result = if reply == .Retry && call.delivery.attempt >= app.release.build.max_attempts {
+        Reply.Reject
+    } else { reply }
+    complete(worker, call.delivery, result, clock_seconds()?)?
+}

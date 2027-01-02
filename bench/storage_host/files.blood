@@ -1,0 +1,134 @@
+namespace hc_storage_host
+
+// All paths are absolute, under stable operator-owned directories. No
+// counterpart is permitted to choose an output name or send a path.
+priv fn private_dir(path: str) needs { std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    if !path.starts_with("/") || path.ends_with("/") || path.contains("//") || path.contains("/./") {
+        fail sql.Error.Usage
+    }
+    let _ = hemocortex.backup_parent("$path/probe")?
+    let info = std.sys.Fs.lstat(path)?
+    if info.kind != .Dir || (info.mode & 4095) != 448 || std.sys.Fs.resolve(path)? != path {
+        fail sql.Error.Usage
+    }
+}
+
+priv fn isolated(paths: [str]) fails { sql.Error } {
+    for i in 0u64..paths.len() {
+        let path = paths[i]
+        if !path.starts_with("/") || path.contains("//") || path.ends_with("/") { fail .Usage }
+        for j in 0u64..i {
+            let other = paths[j]
+            if path == other || path.starts_with("$other/") || other.starts_with("$path/") { fail .Usage }
+        }
+    }
+}
+
+priv fn check_new(path: str) needs { std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let parent = hemocortex.backup_parent(path)?
+    let leaf = std.path.file_name(path) ?? fail sql.Error.Usage
+    private_dir(parent)?
+    if "$parent/$leaf" != path || leaf.ends_with(".head") { fail sql.Error.Usage }
+    match try std.sys.Fs.lstat(path) {
+        .Ok(_) => fail sql.Error.Usage,
+        .Err(e) => if e.kind != .NotFound { fail sql.Error.Connection },
+    }
+}
+
+priv fn create_dir(path: str) needs { std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    check_new(path)?
+    std.sys.Fs.create_dir_mode(path,448)?
+    private_dir(path)?
+    let parent = std.path.parent(path) ?? fail sql.Error.Usage
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+}
+
+priv fn file_size(path: str, max: u64) -> u64 needs { std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let parent = hemocortex.backup_parent(path)?
+    private_dir(parent)?
+    let info = std.sys.Fs.lstat(path)?
+    if info.kind != .File || info.nlink != 1 || info.len == 0 || info.len > max ||
+        (info.mode & 4095) != 384 || std.sys.Fs.resolve(path)? != path { fail sql.Error.Usage }
+    info.len
+}
+
+priv fn read_file(path: str, max: u64) -> Vec<u8> needs { std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let length = file_size(path,max)?
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,max)?
+    if bytes.len() != length { fail sql.Error.Decode }
+    bytes.into_vec()
+}
+
+priv fn read_text(path: str, max: u64) -> str needs { std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    (std.bytes.to_str(read_file(path,max)?) ?? fail sql.Error.Decode).clone()
+}
+
+priv fn hex(value: str, width: u64) -> bool { value.len() == width && std.enc.is_lower_hex(value) }
+
+priv fn hash(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes)) }
+
+// Projection for file routing only. The operator independently verifies
+// the full, canonical generation and authenticates each encrypted history.
+@derive(std.Json, Eq)
+priv struct Sealed {
+    id: str
+    destination: str
+    key_ref: str
+    digest: str
+    bytes: u64
+    object_digest: str = ""
+}
+
+@derive(std.Json)
+priv struct Manifest {
+    retained_seconds: i64
+    copies: Vec<Sealed>
+}
+
+priv fn collect_files(raw: str, generation: str, mut files: Vec<Sealed>, max: u64 = 16) fails { sql.Error } {
+    if std.enc.hex_32(std.crypto.sha256(raw)) != generation { fail .Decode }
+    let manifest = std.json.decode<Manifest>(raw) ?? fail sql.Error.Decode
+    if manifest.retained_seconds != 300 || manifest.copies.is_empty() || manifest.copies.len() > max {
+        fail .Decode
+    }
+    let seen = Vec.new<str>()
+    for file in manifest.copies {
+        if file.destination != "mirror" || file.key_ref != "backup-key" || !file.object_digest.is_empty() ||
+            !hex(file.id,32) || !hex(file.digest,64) || file.bytes < 81 || file.bytes > 4_194_304 ||
+            seen.contains(file.id) { fail .Decode }
+        seen.push(file.id.clone())
+        if files.contains(file) { continue }
+        if files.any(|other: Sealed| other.id == file.id) { fail .Decode }
+        files.push(file.clone())
+    }
+}
+
+priv fn read_sealed(root: str, item: Sealed) -> Vec<u8> needs { std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let bytes = read_file("$root/hc-history-${item.id}.hcb",item.bytes)?
+    if bytes.len() != item.bytes || hash(bytes) != item.digest { fail sql.Error.Decode }
+    move bytes
+}
+
+priv struct Route { trust: str, data: str }
+
+@derive(std.Json, Copy)
+priv struct Shipment {
+    files: u64
+    bytes: u64
+}
+
+// The only names ever emitted into the data transport are encrypted
+// replica files from the independently pinned generation manifests.
+priv fn transfer(source: str, destination: str, files: [Sealed]) -> Shipment
+    needs { std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    private_dir(source)?
+    create_dir(destination)?
+    let total = 0u64
+    for file in files {
+        let bytes = read_sealed(source,file)?
+        std.sys.Fs.write("$destination/hc-history-${file.id}.hcb",bytes)?
+        let _ = read_sealed(destination,file)?
+        total += file.bytes
+    }
+    Shipment { files: files.len(), bytes: total }
+}

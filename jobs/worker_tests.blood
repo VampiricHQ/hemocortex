@@ -1,0 +1,290 @@
+namespace hc_jobs
+
+priv layer At(second: i64): std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: second * 1_000_000_000 } }
+    ..
+}
+
+priv fn seed_worker(journal: str, webhook: str) needs { std.sys.Fs } fails { sql.Error } {
+    provide { hemocortex.Open(journal) } {
+        setup()?
+        sql.exec_script("CREATE TABLE delivery_probes (event_id TEXT NOT NULL, attempt INTEGER NOT NULL)")?
+        let _ = publish(stories(), change("intro", 7, 110))?
+        let _ = publish(Scope { project: 9, handler: "story_published", version: 1 }, change("other", 8))?
+    }
+    provide { hemocortex.Open(webhook) } {
+        sql.exec_script("CREATE TABLE effects (
+            project INTEGER NOT NULL, handler TEXT NOT NULL, handler_version INTEGER NOT NULL,
+            event_id TEXT NOT NULL, row_id INTEGER NOT NULL, revision INTEGER NOT NULL,
+            PRIMARY KEY(project,handler,handler_version,event_id))")?
+    }
+}
+
+// Starting an independent immediate transaction on the same owner proves
+// delivery can see a committed lease and no claim transaction remains open.
+priv fn before_delivery(item: Delivery) needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let lease = activity(item.scope, item.change.event_id)?
+            if lease.phase != "leased" || lease.attempts != item.attempt ||
+                lease.expires_at != item.expires_at || lease.replays != item.generation { fail sql.Error.Transaction }
+            let _ = sql"INSERT INTO delivery_probes VALUES (${item.change.event_id},${item.attempt})".exec()?
+        }
+    })?
+}
+
+// Fictional webhook. The unique row IS the effect in this separate journal.
+// A duplicate with different content is never acknowledged as a success.
+priv fn receive(item: Delivery) -> Reply needs { sql.Db } fails { sql.Error } {
+    let scope = item.scope
+    let e = item.change
+    match try sql"INSERT INTO effects VALUES (${scope.project},${scope.handler},${scope.version},
+        ${e.event_id},${e.row_id},${e.revision})".exec() {
+        .Ok(_) => return .Accepted,
+        .Err(.UniqueViolation) => {},
+        .Err(reason) => fail reason,
+    }
+    let matched = sql"SELECT row_id FROM effects WHERE project=${scope.project} AND handler=${scope.handler}
+        AND handler_version=${scope.version} AND event_id=${e.event_id} AND revision=${e.revision}".scalar_opt<i64>()?
+    if matched == .Some(e.row_id) { .Accepted } else { .Reject }
+}
+
+priv fn send(webhook: str, item: Delivery) -> Reply needs { std.sys.Fs, sql.Db } fails { sql.Error } {
+    before_delivery(item)?
+    provide { hemocortex.Open(webhook) } { receive(item)? }
+}
+
+priv layer Webhook(path: str): Receiver needs { std.sys.Fs, sql.Db } {
+    fn deliver(item: Delivery) -> Reply { send(path, item) ?? return .Retry }
+}
+
+priv fn poll(worker: Worker, webhook: str, now: i64) -> Step
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { Local(worker), At(now), Webhook(webhook) } { worker.run_one()? }
+}
+
+priv fn crash_before(journal: str, permit: Approval, webhook: str) -> Delivery
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { sql.Error } {
+    let worker = Worker.open(journal, stories())?
+    defer Worker.close(move worker)
+    assert poll(worker, webhook, 110)? == .Disabled
+    worker.enable(permit)?
+    assert poll(worker, webhook, 109)? == .Idle
+    let first = claim(worker, 110)? ?? fail sql.Error.NotFound
+    assert first.attempt == 1 && first.expires_at == 140
+    move first
+}
+
+priv fn crash_after(journal: str, permit: Approval, webhook: str, first: Delivery)
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { sql.Error } {
+    let worker = Worker.open(journal, stories())?
+    defer Worker.close(move worker)
+    assert !worker.active()?
+    worker.enable(permit)?
+    assert poll(worker, webhook, 139)? == .Idle && poll(worker, webhook, 144)? == .Idle
+    lose_ack(worker, webhook, first)?
+}
+
+priv fn lose_ack(worker: Worker, webhook: str, first: Delivery)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { sql.Error } {
+    let second = claim(worker, 145)? ?? fail sql.Error.NotFound
+    assert second.attempt == 2 && second.expires_at == 175
+    assert complete(worker, first, .Accepted, 145)? == .Expired
+    assert complete(worker, first, .Accepted, 130)? == .Expired
+    provide { Local(worker) } {
+        assert send(webhook, second)? == .Accepted
+        assert activity(stories(), "intro")?.phase == "leased"
+    }
+}
+
+priv fn verify_done(worker: Worker) needs { std.sys.Fs, std.r#test.Asserts } fails { sql.Error } {
+    provide { Local(worker) } {
+        let item = activity(stories(), "intro")?
+        assert item.phase == "done" && item.attempts == 3 && item.next_at == 0 && item.expires_at == 0
+        assert sql"SELECT COUNT(*) FROM delivery_probes".scalar<i64>()? == 2
+        let other = activity(Scope { project: 9, handler: "story_published", version: 1 }, "other")?
+        assert other.phase == "pending" && other.attempts == 0
+    }
+}
+
+test "L03 expired leases before delivery and after a lost reply yield one durable receiver effect" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let journal = dir.join("origin.hcx")?
+        let webhook = dir.join("receiver.hcx")?
+        seed_worker(journal, webhook)?
+        let permit = approve(journal, stories())?
+        defer Approval.close(move permit)
+        let first = crash_before(journal, permit, webhook)?
+        crash_after(journal, permit, webhook, first)?
+        let worker = Worker.open(journal, stories())?
+        defer Worker.close(move worker)
+        worker.enable(permit)?
+        assert poll(worker, webhook, 184)? == .Idle
+        assert poll(worker, webhook, 185)? == .Delivered
+        assert poll(worker, webhook, 186)? == .Idle
+        verify_done(worker)?
+        provide { hemocortex.Open(webhook) } {
+            assert sql"SELECT COUNT(*) FROM effects".scalar<i64>()? == 1
+            assert sql"SELECT row_id FROM effects".scalar<i64>()? == 7
+        }
+    }
+}
+
+test "L03 same-path restore stays disabled with a copied expired lease and the original approval" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("current")?
+        std.sys.Fs.create_dir_mode(root, 448)?
+        let journal = "$root/database.hcx"
+        let archive = dir.join("archive")?
+        let webhook = dir.join("receiver.hcx")?
+        seed_worker(journal, webhook)?
+        let permit = approve(journal, stories())?
+        defer Approval.close(move permit)
+        let _ = crash_before(journal, permit, webhook)?
+        let info = hemocortex.backup(journal, archive)?
+        std.sys.Fs.rename(root, dir.join("prior")?)?
+        assert hemocortex.restore(archive, root)? == info
+        for _ in 0..2 {
+            let worker = Worker.open(journal, stories())?
+            defer Worker.close(move worker)
+            assert poll(worker, webhook, 300)? == .Disabled
+            assert (try worker.enable(permit)) is .Err(.Usage)
+            assert poll(worker, webhook, 301)? == .Disabled
+            assert (try worker.replay("intro", 0, 1, .OperatorRetry)) is .Err(.Usage)
+        }
+        provide { hemocortex.Open(journal) } {
+            let item = activity(stories(), "intro")?
+            assert item.phase == "leased" && item.attempts == 1 && item.expires_at == 140
+            assert sql"SELECT COUNT(*) FROM delivery_probes".scalar<i64>()? == 0
+        }
+        provide { hemocortex.Open(webhook) } {
+            assert sql"SELECT COUNT(*) FROM effects".scalar<i64>()? == 0
+        }
+    }
+}
+
+priv layer Respond(reply: Reply): Receiver {
+    fn deliver(_item: Delivery) -> Reply { reply }
+}
+
+priv fn answer(worker: Worker, now: i64, reply: Reply) -> Step
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { At(now), Respond(reply) } { worker.run_one()? }
+}
+
+priv fn exercise_replay(worker: Worker) needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { sql.Error } {
+    let scope = stories()
+    assert answer(worker, 110, .Retry)? == .Retrying
+    assert answer(worker, 114, .Retry)? == .Idle
+    assert answer(worker, 115, .Retry)? == .Retrying
+    assert answer(worker, 124, .Retry)? == .Idle
+    assert answer(worker, 125, .Retry)? == .Retrying
+    assert answer(worker, 144, .Retry)? == .Idle
+    assert answer(worker, 145, .Retry)? == .Dead
+    assert answer(worker, 146, .Accepted)? == .Idle
+    provide { Local(worker) } {
+        let dead = dead_letters(scope, 0, 1)?
+        assert dead.len() == 1 && dead[0].attempts == 4 && dead[0].replays == 0
+        assert dead[0].event_id == "intro" && dead[0].age(145) == 45 && dead[0].next_at == 0
+        assert dead_letters(scope, dead[0].seq, 1)?.is_empty()
+        assert audit(scope, "intro")?.is_empty()
+    }
+    // The audit insert must roll back with a refused reschedule.
+    provide { At(105) } {
+        assert (try worker.replay("intro", 0, 72, .OperatorRetry)) is .Err(.Transaction)
+    }
+    provide { Local(worker) } { assert audit(scope, "intro")?.is_empty() }
+    for i in 0i64..MAX_REPLAYS {
+        let now = 150 + i
+        provide { At(now) } {
+            assert worker.replay("intro", i, 72, .ReceiverFixed)? == i+1
+            assert (try worker.replay("intro", i, 72, .ReceiverFixed)) is .Err(.Transaction)
+        }
+        assert answer(worker, now, .Reject)? == .Dead
+        provide { At(now) } {
+            assert (try worker.replay("intro", i, 72, .ReceiverFixed)) is .Err(.Transaction)
+        }
+    }
+    assert (try worker.replay("intro", MAX_REPLAYS, 72, .ReceiverFixed)) is .Err(.Usage)
+}
+
+priv fn replay_and_close(journal: str, permit: Approval)
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { sql.Error } {
+    let worker = Worker.open(journal, stories())?
+    defer Worker.close(move worker)
+    worker.enable(permit)?
+    exercise_replay(worker)?
+}
+
+test "L03 retry budget and replay approvals survive reopen and preserve the same change" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let journal = dir.join("local.hcx")?
+        seed_worker(journal, dir.join("receiver.hcx")?)?
+        let scope = stories()
+        let permit = approve(journal, scope)?
+        defer Approval.close(move permit)
+        replay_and_close(journal, permit)?
+        provide { hemocortex.Open(journal) } {
+            let entries = audit(scope, "intro")?
+            assert entries.len() == 3 && entries[0].prior_attempts == 4 && entries[2].prior_attempts == 1
+            assert entries[0].operator_id == 72 && entries[2].requested_at == 152
+            assert entries[2].reason == "receiver_fixed" && entries[2].generation == 3
+            assert feed(scope, .None, 5)?.items.len() == 1
+            assert activity(scope, "intro")?.phase == "dead"
+            assert audit(Scope { project: 9, handler: "story_published", version: 1 }, "intro")?.is_empty()
+        }
+    }
+}
+
+test "L03 two active leases cap concurrency and the last abandoned lease dies at expiry" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let journal = dir.join("local.hcx")?
+        let scope = stories()
+        provide { hemocortex.Open(journal) } {
+            setup()?
+            for i in 1i64..4 { let _ = publish(scope, change("event$i", i))? }
+        }
+        let permit = approve(journal, scope)?
+        defer Approval.close(move permit)
+        let wrong = approve(journal, Scope { project: 9, handler: "story_published", version: 1 })?
+        defer Approval.close(move wrong)
+        let worker = Worker.open(journal, scope)?
+        defer Worker.close(move worker)
+        worker.enable(permit)?
+        assert (try worker.enable(wrong)) is .Err(.Usage)
+        assert !worker.active()?
+        worker.enable(permit)?
+        let a = claim(worker, 100)? ?? fail std.NotFound {}
+        let b = claim(worker, 100)? ?? fail std.NotFound {}
+        assert a.change.seq == 1 && b.change.seq == 2 && claim(worker, 100)? is .None
+        assert complete(worker, a, .Accepted, 101)? == .Delivered
+        assert complete(worker, a, .Accepted, 101)? == .Expired
+        let c = claim(worker, 101)? ?? fail std.NotFound {}
+        assert c.change.seq == 3 && complete(worker, c, .Accepted, 102)? == .Delivered
+        for due in [135i64, 175i64, 225i64] {
+            let redelivery = claim(worker, due)? ?? fail std.NotFound {}
+            assert redelivery.change == b.change
+        }
+        worker.pause()
+        assert answer(worker, 255, .Accepted)? == .Disabled
+        worker.enable(permit)?
+        assert answer(worker, 255, .Accepted)? == .Idle
+        assert answer(worker, 300, .Accepted)? == .Idle
+        check_abandoned(worker)?
+    }
+}
+
+priv fn check_abandoned(worker: Worker) needs { std.sys.Fs, std.r#test.Asserts } fails { sql.Error } {
+    provide { Local(worker) } {
+        let item = activity(stories(), "event2")?
+        assert item.phase == "dead" && item.attempts == MAX_ATTEMPTS && item.expires_at == 0
+    }
+}

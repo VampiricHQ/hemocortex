@@ -1,0 +1,157 @@
+namespace hc_maintain
+
+priv layer MirrorEnv(base: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        match name {
+            "HC_BACKUP_DEST_MIRROR" => .Some("$base/mirror"),
+            "HC_BACKUP_RECEIPTS_SAFE" => .Some("$base/safe"),
+            "HC_BACKUP_RECEIPTS_VAULT" => .Some("$base/vault"),
+            "HC_BACKUP_DEST_ARCHIVE" => .Some("$base/archive"),
+            "HC_BACKUP_DEST_STATE" => .Some("$base/state"),
+            _ => std.sys.Env.var(name),
+        }
+    }
+    ..
+}
+
+priv fn mirrored_policy() -> str {
+    FREQUENT.replace("}",r#","replicaDestination":"mirror","replicaReceipts":"safe"}"#)
+}
+
+priv fn mirror_fixture(base: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    policy_fixture(base)?
+    history_fixture(base)?
+    for name in ["mirror","safe"] { std.sys.Fs.create_dir_mode("$base/$name",448)? }
+    std.sys.write_text("$base/policy",mirrored_policy())?
+}
+
+test "K02 an unavailable replica leaves the latest capture retryable and holds older primary files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        let root = "$base/state"
+        mirror_fixture(base)?
+        provide { PolicyEnv(base), MirrorEnv(base) } {
+            let plan = review_live(base,100)?
+            assert plan.replica_vault_id == fingerprint("$base/mirror")?
+            assert plan.replica_receipts_id == fingerprint("$base/safe")?
+            std.sys.Fs.rename("$base/safe","$base/old")?
+            std.sys.Fs.create_dir_mode("$base/safe",448)?
+            assert (try apply_live(base,plan,100)) is .Err(.Constraint)
+            assert std.sys.Fs.list(root)?.is_empty() && std.sys.Fs.list("$base/mirror")?.is_empty()
+            apply_live(base,review_live(base,100)?,100)?
+            let first = live_tick(base,100)?
+            let initial = read_protection(root)?
+            assert hex_id(initial.last_replica,64) && initial.replica_pending.is_none()
+            let first_dir = "$base/safe/${initial.last_replica}"
+            assert timed_sample(first_dir,101_000_000_000)?.recorded_lag == "unmeasured"
+            let original = history_copy_path("$base/vault",first.id)
+            let rotated = mirrored_policy().replace("backup-key","rotated")
+            std.sys.write_text("$base/policy",rotated)?
+            apply_live(base,review_live(base,160)?,160)?
+            std.sys.Fs.rename("$base/mirror","$base/absent")?
+            std.sys.Fs.create_dir_mode("$base/mirror",448)?
+            assert (try live_tick(base,160)) is .Err(.Constraint)
+            let failed = read_protection(root)?
+            let id = failed.copies[0].id
+            assert failed.replica_pending == .Some(true) && failed.last_replica == initial.last_replica
+            assert timed_sample(root,160_000_000_000)?.recorded_lag == "unmeasured"
+            assert failed.retiring[0].id == first.id && failed.next_run == 160 && failed.verified == 100
+            assert std.sys.Fs.exists(original)? && std.sys.Fs.list("$base/mirror")?.is_empty()
+            assert (try live_tick(base,161)) is .Err(.Constraint)
+            assert read_protection(root)?.copies[0].id == id && std.sys.Fs.list("$base/vault")?.len() == 2
+            std.sys.write_text("$base/policy",FREQUENT.replace("backup-key","rotated"))?
+            assert (try review_live(base,161)) is .Err(.Constraint)
+            std.sys.write_text("$base/policy",rotated)?
+            let _ = protection_command(["cancel",root.clone()],162)?
+            assert live_tick(base,163)?.status == "cancelled"
+            assert (try cleanup_mirror(root,id,163)) is .Err(.Constraint)
+            std.sys.Fs.remove_tree("$base/mirror")?
+            std.sys.Fs.rename("$base/absent","$base/mirror")?
+            std.sys.Fs.rename("$base/archive","$base/no-recorder")?
+            assert (try cleanup_mirror(root,first.id,165)) is .Err(.Constraint)
+            let _ = cleanup_mirror(root,id,165)?
+            let final = read_protection(root)?
+            assert final.replica_pending.is_none() && !final.active && final.retiring.is_empty()
+            assert final.next_run == 160 && !std.sys.Fs.exists(original)? && final.copies[0].id == id
+            assert final.last_replica != initial.last_replica
+            for dir in [first_dir.clone(),"$base/safe/${final.last_replica}"] {
+                assert timed_sample(dir,165_000_000_000)?.sequence == first.sequence
+            }
+        }
+    }
+}
+
+priv fn cleanup_mirror(root: str, id: str, now: i64) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    protection_command(["cleanup",root.clone(),id.clone()],now)?
+}
+
+test "K02 interrupted expiry requires another verified replica after an approved mount replacement" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        mirror_fixture(base)?
+        provide { PolicyEnv(base), MirrorEnv(base) } {
+            apply_live(base,review_live(base,100)?,100)?
+            let first = live_tick(base,100)?
+            let path = history_copy_path("$base/vault",first.id)
+            std.sys.write_text("$base/policy",mirrored_policy().replace("backup-key","rotated"))?
+            apply_live(base,review_live(base,160)?,160)?
+            std.sys.Fs.rename(path,"$base/kept")?
+            std.sys.write_text(path,"changed")?
+            assert (try live_tick(base,160)) is .Err(.Decode)
+            let interrupted = read_protection(root)?
+            assert interrupted.replica_pending.is_none() && interrupted.retiring[0].id == first.id
+            let id = interrupted.copies[0].id
+            std.sys.Fs.rename("$base/kept",path)?
+            std.sys.Fs.rename("$base/mirror","$base/failed-device")?
+            std.sys.Fs.create_dir_mode("$base/mirror",448)?
+            assert (try cleanup_mirror(root,id,161)) is .Err(.Constraint)
+            let review = review_live(base,162)?
+            assert review.expires_after_export == [first.id.clone()]
+            assert review.expires_bytes == interrupted.retiring[0].bytes
+            apply_live(base,review,162)?
+            assert read_protection(root)?.replica_pending == .Some(true) && std.sys.Fs.exists(path)?
+            let current = live_tick(base,162)?
+            assert current.id == id && current.status == "rechecked"
+            let saved = read_protection(root)?
+            assert saved.replica_pending.is_none() && saved.retiring.is_empty() && !std.sys.Fs.exists(path)?
+            assert std.sys.Fs.exists(history_copy_path("$base/mirror",id))?
+            assert timed_sample("$base/safe/${saved.last_replica}",163_000_000_000)?.id == id
+        }
+    }
+}
+
+test "K02 one rolling tick verifies each replica before advancing and retries after an interrupted mount" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        let root = "$base/state"
+        policy_fixture(base)?
+        follow_fixture(base,false)?
+        for name in ["mirror","safe"] { std.sys.Fs.create_dir_mode("$base/$name",448)? }
+        std.sys.write_text("$base/policy",mirrored_policy().replace("}",",\"retainSeconds\":80,\"followWindows\":4}"))?
+        provide { PolicyEnv(base), MirrorEnv(base) } {
+            follow_approve(base,1,follow_review(base,1,100)?,100)?
+            std.sys.Fs.rename("$base/safe","$base/missing")?
+            assert (try live_tick(base,223)) is .Err(_)
+            let stopped = read_protection(root)?
+            assert stopped.replica_pending == .Some(true) && stopped.next_run == 100 && stopped.missed == 0
+            assert stopped.current_window == .Some(1) && stopped.copies.len() == 1
+            std.sys.Fs.rename("$base/missing","$base/safe")?
+            let last = live_tick(base,224)?
+            let saved = read_protection(root)?
+            assert saved.current_window == .Some(3) && saved.missed == 2 && saved.next_run == 280
+            assert std.sys.Fs.list("$base/safe")?.len() == 3 && std.sys.Fs.list("$base/mirror")?.len() == 3
+            assert std.sys.Fs.exists(history_copy_path("$base/mirror",stopped.copies[0].id))?
+            assert saved.copies.len() == 2 && saved.copies[1].id == last.id
+            let recovery = "$base/safe/${saved.last_replica}"
+            assert protection_command(["timeline",recovery,"latest"],224)? == protection_command(["timeline",root.clone(),"latest"],224)?
+        }
+    }
+}

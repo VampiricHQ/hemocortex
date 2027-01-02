@@ -1,0 +1,179 @@
+namespace hc_maintain
+
+// Publish exactly between the two status reads bracketing the sample.
+priv layer LagRace(base: str): std.sys.Clock needs { std.sys.Clock, std.sys.Fs } {
+    fn wall() -> std.time.Timestamp {
+        let _ = try std.sys.Fs.rename("$base/new","$base/trusted/1.json")
+        std.time.Timestamp { ns: 20_000_000_000 }
+    }
+    ..
+}
+
+priv fn read_lag(base: str, ns: i64) -> hc_schema.ProtectionLag
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    let raw = provide { WindowClock(ns) } {
+        protection_command(["lag","$base/state","60"],ns / 1_000_000_000)?
+    }
+    hc_schema.parse_protection_lag(raw) ?? fail sql.Error.Decode
+}
+
+test "K02 lag observes a tied publication and alerts on the first nanosecond beyond the goal" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        policy_fixture(base)?
+        std.sys.write_text("$base/policy",FREQUENT)?
+        let owner = provide { WindowClock(1_000_000_000) } {
+            hemocortex.HistoryOwner.start(hemocortex.Store.open("$base/db")?, "$base/archive", 1_048_576, 10_000_000_000)?
+        }
+        defer hemocortex.HistoryOwner.close(move owner)
+        let file = "$base/status.json"
+        std.sys.write_text(file,std.json.encode(owner.status()))?
+        provide { PolicyEnv(base) } {
+            apply_live(base,review_live(base,1)?,1)?
+            let empty = read_lag(base,1_000_000_000)?
+            assert empty.reason == "no_copy" && empty.alert && empty.target == "primary"
+            let _ = live_tick(base,1)?
+            let current = read_lag(base,1_000_000_000)?
+            assert !current.alert && current.observation is .Some(clear) && clear.pending_sequences == 0
+            provide { WindowClock(1_000_000_000) } { owner.exec_script("CREATE TABLE notes(id INTEGER PRIMARY KEY)")? }
+            provide { WindowClock(5_000_000_000) } { owner.exec_script("INSERT INTO notes VALUES(1)")? }
+            std.sys.write_text(file,std.json.encode(owner.status()))?
+            assert read_lag(base,4_999_999_999)?.reason == "clock_regression"
+            let exact = read_lag(base,61_000_000_000)?
+            assert !exact.alert && exact.observation is .Some(s) && s.pending_sequences == 2 &&
+                s.first_pending_ns == .Some(s.protected_ns) && s.lag_ns == 60_000_000_000
+            let overdue = read_lag(base,61_000_000_001)?
+            assert overdue.alert && overdue.status == "missed" && overdue.active
+            for bad in ["", "0", "01", "-2", "31536001"] {
+                assert (try protection_lag(["lag","$base/state",bad.clone()])) is .Err(.Usage)
+            }
+            let _ = live_tick(base,62)?
+            let _ = protection_command(["cancel","$base/state"],63)?
+            let ended = read_lag(base,63_000_000_000)?
+            assert !ended.active && ended.alert && ended.status == "within_goal"
+            std.sys.Fs.remove(file)?
+            assert read_lag(base,65_000_000_000)?.reason == "source_unavailable"
+        }
+    }
+}
+
+test "K02 the last independent receipt bounds lag through a failed transfer and two rotations" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        policy_fixture(base)?
+        follow_fixture(base,false)?
+        for name in ["mirror","safe"] { std.sys.Fs.create_dir_mode("$base/$name",448)? }
+        std.sys.write_text("$base/policy",mirrored_policy().replace("}",r#","retainSeconds":80,"followWindows":4}"#))?
+        provide { PolicyEnv(base), MirrorEnv(base) } {
+            follow_approve(base,1,follow_review(base,1,100)?,100)?
+            let state = read_protection(root)?
+            state.last_attempt = 100
+            let _ = provide { WindowClock(100_000_000_000) } { capture_window(root,mut state,100)? }
+            let before = read_lag(base,100_000_000_000)?
+            assert before.target == "replica" && !before.replica_pending && before.alert
+            assert before.observation is .Some(t) && t.windows == 3 && t.protected_sequence == 1 &&
+                t.latest_sequence == 3 && t.first_pending_ns == .Some(30_000_000_000)
+            std.sys.Fs.rename("$base/trusted/2.json","$base/two")?
+            assert read_lag(base,100_000_000_000)?.reason == "source_unavailable"
+            std.sys.Fs.rename("$base/archives/2","$base/missing")?
+            assert read_lag(base,100_000_000_000)?.reason == "source_unavailable"
+            std.sys.Fs.rename("$base/missing","$base/archives/2")?
+            std.sys.Fs.rename("$base/two","$base/trusted/2.json")?
+            assert follow_next(mut state)?
+            std.sys.Fs.rename("$base/mirror","$base/offline")?
+            provide { WindowClock(100_000_000_000) } {
+                assert (try capture_window(root,mut state,100)) is .Err(_)
+            }
+            let ledger = std.sys.Fs.read(protection_file(root))?
+            std.sys.Fs.rename("$base/vault","$base/away")?
+            std.sys.Fs.rename("$base/key","$base/away-key")?
+            let failed = read_lag(base,101_000_000_000)?
+            assert failed.replica_pending && failed.alert && failed.status == "missed"
+            assert failed.observation is .Some(t) && t.lag_ns == 71_000_000_000 &&
+                t.protected_sequence == 1 && t.windows == 3 && t.pending_sequences == 2
+            std.sys.Fs.rename("$base/trusted/1.json","$base/one")?
+            assert read_lag(base,101_000_000_000)?.reason == "source_unavailable"
+            std.sys.Fs.rename("$base/one","$base/trusted/1.json")?
+            std.sys.Fs.rename("$base/safe","$base/original")?
+            std.sys.Fs.create_dir_mode("$base/safe",448)?
+            assert read_lag(base,101_000_000_000)?.reason == "receipt_unavailable"
+            std.sys.Fs.remove_tree("$base/safe")?
+            std.sys.Fs.rename("$base/original","$base/safe")?
+            let manifest = replica_manifest("$base/safe/${state.last_replica}")
+            std.sys.Fs.rename(manifest,"$base/saved")?
+            replica_fixture_file(manifest,"{}")?
+            assert read_lag(base,101_000_000_000)?.reason == "receipt_unavailable"
+            std.sys.Fs.rename("$base/saved",manifest)?
+            assert std.sys.Fs.read(protection_file(root))? == ledger
+            std.sys.Fs.rename("$base/away","$base/vault")?
+            std.sys.Fs.rename("$base/away-key","$base/key")?
+            std.sys.Fs.rename("$base/offline","$base/mirror")?
+            let _ = live_tick(base,102)?
+            let caught = read_lag(base,102_000_000_000)?
+            assert !caught.replica_pending && !caught.alert && caught.observation is .Some(t) &&
+                t.windows == 1 && t.protected_sequence == 3 && t.lag_ns == 0
+        }
+    }
+}
+
+test "K02 lag rejects a racing status and counts no extra sequence for a rotation base" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        policy_fixture(base)?
+        for name in ["archives","trusted"] { std.sys.Fs.create_dir_mode("$base/$name",448)? }
+        std.sys.write_text("$base/policy",FREQUENT.replace("}",r#","retainSeconds":80,"followWindows":2}"#))?
+        let owner = provide { WindowClock(1_000_000_000) } {
+            hemocortex.HistoryOwner.start(hemocortex.Store.open("$base/db")?, "$base/archives/1", 1_048_576, 10_000_000_000)?
+        }
+        defer hemocortex.HistoryOwner.close(move owner)
+        std.sys.write_text("$base/trusted/1.json",std.json.encode(owner.status()))?
+        provide { PolicyEnv(base), WindowClock(20_000_000_000) } {
+            follow_approve(base,1,follow_review(base,1,1)?,1)?
+            let _ = live_tick(base,1)?
+            owner.exec_script("CREATE TABLE stories(id INTEGER PRIMARY KEY)")?
+            std.sys.write_text("$base/new",std.json.encode(owner.status()))?
+            let state = read_protection("$base/state")?
+            provide { LagRace(base) } { assert (try lag_tip(state)) is .Err(.Constraint) }
+            assert read_lag(base,20_000_000_000)?.observation is .Some(t) && t.pending_sequences == 1
+            let _ = live_tick(base,61)?
+            let rotation = owner.rotate("$base/archives/2",1_048_576,10_000_000_000)?
+            std.sys.write_text("$base/trusted/2.json",std.json.encode(rotation.current))?
+            let result = read_lag(base,62_000_000_000)?
+            assert !result.alert && result.observation is .Some(t) && t.windows == 2 &&
+                t.pending_sequences == 0 && t.first_pending_ns.is_none()
+            let extra = owner.rotate("$base/archives/3",1_048_576,10_000_000_000)?
+            std.sys.write_text("$base/trusted/3.json",std.json.encode(extra.current))?
+            assert read_lag(base,62_000_000_000)?.reason == "source_unavailable"
+        }
+    }
+}
+
+test "K02 an export can cross a wall second without changing its slot or accepting a future publication" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        policy_fixture(base)?
+        follow_fixture(base,false)?
+        provide { PolicyEnv(base) } {
+            follow_approve(base,1,follow_review(base,1,90)?,90)?
+            provide { WindowClock(99_999_999_999) } {
+                assert (try protection_command(["tick","$base/state"],90)) is .Err(.Constraint)
+            }
+            let blocked = read_protection("$base/state")?
+            assert blocked.current_window == .Some(2) && blocked.next_run == 90 && blocked.last_attempt == 90
+            provide { WindowClock(100_000_000_000) } {
+                let _ = protection_command(["tick","$base/state"],91)?
+            }
+            let done = read_protection("$base/state")?
+            assert done.current_window == .Some(3) && done.last_attempt == 91 && done.next_run == 150 && done.missed == 0
+        }
+    }
+}

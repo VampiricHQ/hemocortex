@@ -17,7 +17,52 @@ priv fn like(actor: i64, target: i64) needs { sql.Db } fails { sql.Error } {
     })?
 }
 
+priv fn example_action(action: str) -> bool {
+    action == "init" || action == "reply" || action == "read" || action == "story-init" ||
+        action == "story-replace" || action == "story-delete" || action == "story-read" ||
+        action == "story-rename" || action == "story-export" || action == "story-native" ||
+        action == "invoice-init" || action == "invoice-read"
+}
+
+priv fn rename_harbor() needs { sql.Db } fails { sql.Error } {
+    if sql"UPDATE stories SET title='Harbor at dusk',revision=revision+1
+        WHERE project=8 AND id=4 AND owner=12 AND revision=1".exec()? != 1 { fail .Transaction }
+}
+
 priv fn run(action: str) needs { sql.Db, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    if action == "invoice-init" || action == "invoice-read" {
+        if action == "invoice-init" { seed_invoices()? }
+        let report = read_invoice()?
+        std.sys.Stdio.write_out("$report\n")?
+        return
+    }
+    if action == "story-native" {
+        let view = native_story()?
+        std.sys.Stdio.write_out("${std.json.encode(view)}\n")?
+        return
+    }
+    if action == "story-export" {
+        let portable = export_story()?
+        std.sys.Stdio.write_out("$portable\n")?
+        return
+    }
+    if action == "story-rename" {
+        rename_harbor()?
+        std.sys.Stdio.write_out("story=4 revision=2\n")?
+        return
+    }
+    if action == "story-delete" {
+        delete_story()?
+        std.sys.Stdio.write_out("story=3 deleted\n")?
+        return
+    }
+    if action == "story-init" || action == "story-read" || action == "story-replace" {
+        if action == "story-init" { create_story()? }
+        if action == "story-replace" { change_cover()? }
+        let edition = read_edition()?
+        std.sys.Stdio.write_out("story=3 revision=${edition.revision} cover_version=${edition.cover.asset.version} inline_version=1 row_link=4\n")?
+        return
+    }
     if action == "init" {
         let _ = sql.migrate([sql.Migration { version: 1, name: "matches", up: "
             CREATE TABLE likes (actor INTEGER, target INTEGER, PRIMARY KEY(actor,target), CHECK(actor <> target));
@@ -69,10 +114,89 @@ priv fn page_example(path: str, identity: u64, action: str)
     std.sys.Stdio.write_out("sequence=2 likes=2 matches=1\n")?
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError, sql.Error } {
     let args = std.os.args()
     if args == ["--version"] {
         std.sys.Stdio.write_out("hemocortex ${hemocortex.version()}\n")?
+        return 0
+    }
+    if args.len() == 2 && args[0] == "--job-activity" {
+        queue_example(args[1])?
+        std.sys.Stdio.write_out("project=8 handler=publish version=1 jobs=2\n")?
+        return 0
+    }
+    if args.len() == 2 && args[0] == "recover-graph" {
+        graph_fixture(args[1])?
+        std.sys.Stdio.write_out("{\"project\":8,\"rows\":3}\n")?
+        return 0
+    }
+    if args.len() == 2 && args[0] == "recover-key" {
+        natural_fixture(args[1])?
+        std.sys.Stdio.write_out("{\"project\":8,\"rows\":2,\"key_fields\":2}\n")?
+        return 0
+    }
+    if args.len() == 2 && args[0] == "check-key" {
+        check_natural(args[1])?
+        std.sys.Stdio.write_out("{\"comment\":73,\"story_revision\":1,\"other_revision\":6,\"former_reader_rows\":0}\n")?
+        return 0
+    }
+    if args.len() == 2 && args[0] == "recover-edition" {
+        edition_fixture(args[1])?
+        std.sys.Stdio.write_out("{\"project\":8,\"rows\":2}\n")?
+        return 0
+    }
+    if args.len() == 2 && args[0] == "check-edition" {
+        check_edition_fixture(args[1])?
+        std.sys.Stdio.write_out("{\"comment\":73,\"story\":18,\"other_revision\":6,\"former_reader_rows\":0}\n")?
+        return 0
+    }
+    if args.len() == 2 && args[0] == "check-graph" {
+        check_graph_fixture(args[1])?
+        std.sys.Stdio.write_out("{\"comment\":73,\"story\":18,\"section\":5,\"revision\":6,\"former_reader_rows\":0}\n")?
+        return 0
+    }
+    if args.len() == 2 && args[0] == "retire-download" {
+        let times = retire_download(args[1])?
+        std.sys.Stdio.write_out("${std.json.encode(times)}\n")?
+        return 0
+    }
+    if args.len() == 5 && args[0] == "preview-download" {
+        provide { std.sys.Random.Live } {
+            let lease = DownloadLease { state: args[2].clone(), branch: args[3].clone(), id: args[4].clone() }
+            preview_download(args[1],lease)?
+        }
+        std.sys.Stdio.write_out("story=3 version=1 bytes=14 verified=true\n")?
+        return 0
+    }
+    if args.len() == 2 && args[0] == "release-download" {
+        let released = release_download(args[1])?
+        std.sys.Stdio.write_out("{\"project\":7,\"upload\":1,\"version\":2,\"released\":$released}\n")?
+        return 0
+    }
+    if args.len() == 2 {
+        let mode: Option<StoryArchive> = match args[0] {
+            "--object-story" => .Some(.Retained),
+            "--rotated-story" => .Some(.Rotated),
+            "--retired-story" => .Some(.Retired),
+            "--gallery-story" => .Some(.Gallery),
+            "--shared-gallery-story" => .Some(.SharedGallery),
+            _ => .None,
+        }
+        if mode is .Some(archive) {
+            object_story(args[1],archive)?
+            return 0
+        }
+    }
+    if args.len() == 2 && args[0] == "--read-object-story" {
+        read_object_story(args[1])?
+        return 0
+    }
+    if (args.len() == 2 || args.len() == 3) && args[0] == "--check-story-reader" {
+        let epoch = if args.len() == 3 { std.num.parse_i64(args[2]) ?? return 2 } else { 1i64 }
+        if epoch <= 0 || (args.len() == 3 && "$epoch" != args[2]) { return 2 }
+        let visible = story_shared(args[1],epoch)?
+        std.sys.Stdio.write_out("reader=23 story=3 visible=$visible\n")?
         return 0
     }
     if args.len() == 3 && args[0] == "--copy-v1" {
@@ -93,9 +217,45 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         std.sys.Clock.sleep(std.time.seconds(60))
         return 0
     }
-    if args.len() != 2 || !(args[1] == "init" || args[1] == "reply" || args[1] == "read") {
-        std.sys.Stdio.eprintln("usage: hc_example PATH init|reply|read")
+    if (args.len() == 3 && (args[1] == "story-plan" || args[1] == "story-preview")) ||
+        (args.len() == 4 && args[1] == "story-apply") {
+        let approval: Option<str> = if args.len() == 4 { .Some(args[3].clone()) } else { .None }
+        let result = story_recovery(args[0], args[2], approval, args[1] == "story-preview")?
+        std.sys.Stdio.write_out("$result\n")?
+        return 0
+    }
+    if args.len() == 3 && args[1] == "story-edit" {
+        return story_edit(args[0],std.num.parse_i64(args[2]) ?? return 2)?
+    }
+    if args.len() == 4 && args[1] == "story-follow" {
+        let revision = std.num.parse_i64(args[2]) ?? return 2
+        let title = provide { hemocortex.Open(args[0]) } { follow_story(revision,args[3])? }
+        std.sys.Stdio.write_out("${std.json.encode(title)}\n")?
+        return 0
+    }
+    if args.len() == 3 && args[0] == "--server" && example_action(args[2]) {
+        let port = std.num.parse_u16(args[1]) ?? return 2
+        if port == 0 { return 2 }
+        provide { hc_client.Open(port) } { run(args[2])? }
+        return 0
+    }
+    if args.len() != 2 || !example_action(args[1]) {
+        std.sys.Stdio.eprintln("usage: hc_example PATH ACTION | hc_example --server PORT ACTION")
+        std.sys.Stdio.eprintln("       ACTION: init|reply|read|story-init|story-read|story-replace|story-delete|story-rename|story-export")
+        std.sys.Stdio.eprintln("       hc_example PATH story-native | story-follow REVISION MARK | story-edit REVISION")
+        std.sys.Stdio.eprintln("       hc_example PATH story-preview RESTORED | story-plan RESTORED | story-apply RESTORED APPROVAL")
         std.sys.Stdio.eprintln("       hc_example --copy-v1 SOURCE.hcx NEW_DIRECTORY")
+        std.sys.Stdio.eprintln("       hc_example --object-story NEW_DIRECTORY | --rotated-story NEW_DIRECTORY")
+        std.sys.Stdio.eprintln("       hc_example preview-download ROOT STATE BRANCH LEASE_ID")
+        std.sys.Stdio.eprintln("       hc_example --retired-story NEW_DIRECTORY | --gallery-story NEW_DIRECTORY")
+        std.sys.Stdio.eprintln("       hc_example --shared-gallery-story NEW_DIRECTORY")
+        std.sys.Stdio.eprintln("       hc_example --job-activity NEW_DIRECTORY")
+        std.sys.Stdio.eprintln("       hc_example retire-download NEW_ABSOLUTE_ROOT | release-download FIXTURE_ROOT")
+        std.sys.Stdio.eprintln("       hc_example recover-graph NEW_ABSOLUTE_ROOT | check-graph PREPARED_DIRECTORY")
+        std.sys.Stdio.eprintln("       hc_example recover-edition NEW_ABSOLUTE_ROOT | check-edition PREPARED_DIRECTORY")
+        std.sys.Stdio.eprintln("       hc_example recover-key NEW_ABSOLUTE_ROOT | check-key PREPARED_DIRECTORY")
+        std.sys.Stdio.eprintln("       hc_example --read-object-story RESTORED | --check-story-reader RESTORED [EPOCH]")
+        std.sys.Stdio.eprintln("       hc_example PATH invoice-init|invoice-read")
         std.sys.Stdio.eprintln("       hc_example --create-pages|--hold-pages|--reply-pages|--read-pages|--checkpoint-pages DIR ID")
         return 2
     }

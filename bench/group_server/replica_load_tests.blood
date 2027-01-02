@@ -1,0 +1,46 @@
+namespace hc_group_server
+
+@timeout(ms: 900_000)
+test "K02 eight clients write during replica outage and retry before a final restore without the primary" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let trial = ReplicaTrial { server: dir.join("hc_server")?, maint: dir.join("hc_maintain")?, root: dir.join("trial")? }
+        trial_executable("hc_server",trial.server,"burst")?
+        trial_executable("hc_maintain",trial.maint,"burst")?
+        prepare_trial(trial)?
+        let report = burst_run(trial,false)?
+        let root = trial.root
+        let trace = std.json.decode<Vec<Ack>>(std.sys.Fs.read_text("$root/observer/acks.json")?)?
+        assert trace.len() == 128 && report.clients == 8 && report.bursts == 16
+        assert !report.waited_for_slots && report.windows >= 1 && report.windows <= 5
+        assert report.retry_ns > 0 && report.final_tick_ns > 0
+        assert burst_latency(trace)? == (report.write_p95_ns,report.write_max_ns)
+        assert report.write_p95_ns > 0 && report.write_max_ns >= report.write_p95_ns
+        let first = report.outage
+        let retry = report.resumed
+        let final = report.caught_up
+        assert first.acknowledged == 72 && first.recovered == 8 && first.sequence == 9
+        let oldest = trace[8].ack_ns
+        for i in 9u64..16 { oldest = std.num.min(oldest,trace[i].ack_ns) }
+        assert first.lag_ns == first.sample_ns - oldest && first.sample_ns <= trace[72].start_ns
+        assert retry.generation != first.generation && retry.acknowledged == 88
+        assert retry.sample_ns > first.sample_ns && retry.sample_ns <= trace[88].start_ns
+        assert retry.recovered >= 72 && retry.recovered <= 80 && retry.sequence == retry.recovered + 1
+        assert retry.lag_ns >= retry.sample_ns - trace[80].ack_ns
+        assert final.generation != retry.generation && final.sample_ns > retry.sample_ns
+        assert final.acknowledged == 128 && final.recovered == 128 && final.sequence == 129 && final.lag_ns == 0
+        assert !std.sys.Fs.exists("$root/primary")? && std.sys.Fs.list("$root/refused")?.is_empty()
+        let bytes = 0u64
+        let count = 0u64
+        let entries = std.sys.Fs.list_lossless("$root/mirror")?
+        for file in entries.entries {
+            if file.name == "hc-replica-owner" { continue }
+            assert file.name.starts_with("hc-history-") && file.name.ends_with(".hcb")
+            count += 1
+            bytes += std.sys.Fs.lstat("$root/mirror/${file.name}")?.len
+        }
+        assert count == report.replica_files && bytes == report.replica_bytes
+    }
+}

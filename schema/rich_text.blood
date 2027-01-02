@@ -1,0 +1,300 @@
+namespace hc_schema
+
+// This is a value codec. It does not change the versioned schema importer.
+pub const MAX_RICH_BLOCKS: u64 = 128
+pub const MAX_RICH_SPANS: u64 = 512
+pub const MAX_RICH_MARKS: u64 = 128
+pub const MAX_RICH_ROWS: u64 = 32
+
+@derive(Eq)
+pub struct RichField {
+    pub blocks: Vec<str> = ["paragraph", "heading", "quote", "list_item", "image"]
+    pub marks: Vec<str> = ["bold", "italic", "code", "link", "row"]
+    pub max_depth: u64 = 4
+    pub max_bytes: u64 = MAX_BYTES
+    pub image_alt_required: bool = true
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RichTarget { pub project: i64, pub table: str, pub row: i64 }
+
+@derive(Eq)
+pub struct RichMark {
+    pub key: str
+    pub kind: str
+    pub href: str = ""
+    pub target: Option<RichTarget> = .None
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RichSpan {
+    pub key: str
+    pub text: str
+    @std.Json(omit_empty) pub marks: Vec<str> = []
+}
+
+@derive(Eq)
+pub struct RichBlock {
+    pub key: str
+    pub kind: str
+    pub level: u64 = 0
+    pub spans: Vec<RichSpan> = []
+    pub image: Option<AssetPlacement> = .None
+}
+
+@derive(Eq)
+pub struct RichText {
+    pub version: i64 = 1
+    pub blocks: Vec<RichBlock>
+    pub marks: Vec<RichMark> = []
+}
+
+@derive(Eq)
+pub struct RichRow { pub key: str, pub project: i64, pub table: str, pub row: i64 }
+
+/// References are unresolved. Check permissions and existence in the same
+/// transaction as the row edit. Plain text contains visible span text only.
+@derive(Eq)
+pub struct RichReview {
+    pub canonical: str
+    pub text: str
+    pub images: Vec<AssetPlacement>
+    pub rows: Vec<RichRow>
+}
+
+pub fn rich_image_field(field: RichField) -> AssetField {
+    AssetField { name: "inline_images", kind: .Image, many: true, max: MAX_PLACEMENTS,
+        alt_required: field.image_alt_required }
+}
+
+priv fn rich_subset(actual: [str], supported: Vec<str>) -> bool {
+    if actual.len() > supported.len() { return false }
+    let seen: Vec<str> = []
+    for item in actual {
+        if !supported.contains(item) || seen.contains(item) { return false }
+        seen.push(item.clone())
+    }
+    true
+}
+
+pub fn valid_rich_field(field: RichField) -> bool {
+    let defaults = RichField {}
+    field.max_bytes > 0 && field.max_bytes <= MAX_BYTES && field.max_depth > 0 &&
+        field.max_depth <= defaults.max_depth && !field.blocks.is_empty() &&
+        rich_subset(field.blocks, defaults.blocks) && rich_subset(field.marks, defaults.marks)
+}
+
+// The wire distinguishes absent fields from null or an empty value on an
+// incompatible kind. Never erase a key while converting an unknown block.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RichMarkInput {
+    key: str
+    kind: str
+    @std.Json(omit_empty) href: std.FieldPatch<str> = .Unchanged
+    @std.Json(omit_empty) target: std.FieldPatch<RichTarget> = .Unchanged
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RichBlockInput {
+    key: str
+    kind: str
+    @std.Json(omit_empty) level: std.FieldPatch<u64> = .Unchanged
+    @std.Json(omit_empty) spans: std.FieldPatch<Vec<RichSpan>> = .Unchanged
+    @std.Json(omit_empty) image: std.FieldPatch<PlacementInput> = .Unchanged
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RichInput {
+    version: i64
+    blocks: Vec<RichBlockInput>
+    @std.Json(omit_empty) marks: Vec<RichMarkInput> = []
+}
+
+priv fn read_rich(raw: str, field: RichField) -> Option<RichText> {
+    if raw.len() > field.max_bytes || !valid_rich_field(field) { return .None }
+    let input = std.json.decode<RichInput>(raw) ?? return .None
+    if input.version != 1 || input.blocks.len() > MAX_RICH_BLOCKS || input.marks.len() > MAX_RICH_MARKS {
+        return .None
+    }
+    let doc = RichText { blocks: [] }
+    for item in input.marks {
+        if item.href.is_clear() || item.target.is_clear() ||
+            item.href.is_set() != (item.kind == "link") || item.target.is_set() != (item.kind == "row") {
+            return .None
+        }
+        let mark = RichMark { key: item.key.clone(), kind: item.kind.clone() }
+        if item.href is .Set { value } { mark.href = value.clone() }
+        if item.target is .Set { value } { mark.target = .Some(value.clone()) }
+        doc.marks.push(move mark)
+    }
+    for item in input.blocks {
+        let image = item.kind == "image"
+        let level = item.kind == "heading" || item.kind == "list_item"
+        if item.spans.is_clear() || item.image.is_clear() || item.level.is_clear() ||
+            item.image.is_set() != image || item.spans.is_set() == image || item.level.is_set() != level {
+            return .None
+        }
+        let block = RichBlock { key: item.key.clone(), kind: item.kind.clone() }
+        if item.level is .Set { value } { block.level = value }
+        if item.spans is .Set { value } { block.spans = value.clone() }
+        if item.image is .Set { value } { block.image = .Some(read_placement(value, .Image) ?? return .None) }
+        doc.blocks.push(move block)
+    }
+    .Some(move doc)
+}
+
+// A deliberately small HTTPS subset. Require an explicit ASCII DNS host
+// without credentials, port overrides, ambiguous slashes or control bytes.
+priv fn rich_link(href: str) -> bool {
+    if href.len() > 2048 || !href.starts_with("https://") { return false }
+    for i in 0..href.len() {
+        let b = href.byte(i)
+        if b < 33 || b > 126 || b == 92 || b == 34 || b == 60 || b == 62 { return false }
+    }
+    let url = std.url.parse(href) ?? return false
+    if url.host.len() > 253 || !url.host.contains(".") || !url.userinfo.is_empty() || url.port is .Some {
+        return false
+    }
+    let end = 8u64
+    while end < href.len() && href.byte(end) != '/' && href.byte(end) != '?' && href.byte(end) != '#' { end += 1 }
+    if href[8..end] != url.host { return false }
+    for part in url.host.split(".") {
+        if part.is_empty() || part.len() > 63 || part.starts_with("-") || part.ends_with("-") { return false }
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            if !std.text.is_ascii_lower(c) && !std.text.is_ascii_digit(c) && c != '-' { return false }
+        }
+    }
+    let decoded = ""
+    std.url.decode_component(href, mut decoded) ?? return false
+    for i in 0..decoded.len() {
+        let c = decoded.byte(i)
+        if c < 32 || c == 127 || c == 92 { return false }
+    }
+    true
+}
+
+priv struct RichScan {
+    keys: std.Set<str> = std.Set.new<str>()
+    index: Map<str, u64> = Map.new<str, u64>()
+    used: std.Set<str> = std.Set.new<str>()
+    rows: Vec<RichRow> = []
+    text: str = ""
+    spans: u64 = 0
+    depth: u64 = 0
+}
+
+priv fn rich_span(mut scan: RichScan, span: RichSpan, doc: RichText, max_bytes: u64) -> bool {
+    if !identifier(span.key) || !scan.keys.insert(span.key.clone()) || span.text.is_empty() ||
+        span.text.len() > 4096 || span.marks.len() > 5 || scan.text.len() + span.text.len() > max_bytes {
+        return false
+    }
+    for i in 0..span.text.len() {
+        if span.text.byte(i) < 32 || span.text.byte(i) == 127 { return false }
+    }
+    let kinds: Vec<str> = []
+    for key in span.marks {
+        if !identifier(key) { return false }
+        let i = scan.index.get_cloned(key) ?? return false
+        let mark = doc.marks[i]
+        let kind = if mark.kind == "row" { "link" } else { mark.kind.clone() }
+        if kinds.contains(kind) { return false }
+        kinds.push(move kind)
+        if scan.used.insert(key.clone()) && mark.target is .Some(target) {
+            if scan.rows.len() >= MAX_RICH_ROWS { return false }
+            scan.rows.push(RichRow { key: key.clone(), project: target.project,
+                table: target.table.clone(), row: target.row })
+        }
+    }
+    scan.text.push(span.text)
+    true
+}
+
+priv fn rich_level(mut scan: RichScan, block: RichBlock, limit: u64) -> bool {
+    let prior = scan.depth
+    scan.depth = 0
+    if block.kind == "list_item" {
+        if block.level == 0 || block.level > limit || block.level > prior+1 { return false }
+        scan.depth = block.level
+        return true
+    }
+    if block.kind == "heading" { return block.level > 0 && block.level <= 6 }
+    block.level == 0
+}
+
+/// Validate a constructed or edited document as strictly as pasted JSON.
+/// A mark has one definition, at least one use and at most one link per span.
+pub fn project_rich_text(project: i64, field: RichField, doc: RichText) -> Option<RichReview> {
+    if project <= 0 || !valid_rich_field(field) || doc.version != 1 || doc.blocks.len() > MAX_RICH_BLOCKS ||
+        doc.marks.len() > MAX_RICH_MARKS { return .None }
+    let scan = RichScan {}
+    let input = RichInput { version: 1, blocks: [] }
+    let images: Vec<AssetPlacement> = []
+    let image_field = rich_image_field(field)
+    for i in 0u64..doc.marks.len() {
+        let mark = doc.marks[i]
+        if !field.marks.contains(mark.kind) || !identifier(mark.key) || !scan.keys.insert(mark.key.clone()) ||
+            (mark.kind == "row") != (mark.target is .Some(_)) || (mark.kind == "link") != !mark.href.is_empty() {
+            return .None
+        }
+        let wire = RichMarkInput { key: mark.key.clone(), kind: mark.kind.clone() }
+        if mark.kind == "link" {
+            if !rich_link(mark.href) { return .None }
+            wire.href = .Set { value: mark.href.clone() }
+        }
+        if mark.target is .Some(target) {
+            if target.project != project || target.row <= 0 || !identifier(target.table) { return .None }
+            wire.target = .Set { value: target.clone() }
+        }
+        input.marks.push(move wire)
+        scan.index.insert(mark.key.clone(), i)
+    }
+    for block in doc.blocks {
+        if !field.blocks.contains(block.kind) || !identifier(block.key) || !scan.keys.insert(block.key.clone()) ||
+            !rich_level(mut scan, block, field.max_depth) { return .None }
+        let wire = RichBlockInput { key: block.key.clone(), kind: block.kind.clone() }
+        if block.image is .Some(p) {
+            if block.kind != "image" || !block.spans.is_empty() || p.key != block.key ||
+                images.len() >= MAX_PLACEMENTS || !valid_placement(project, image_field, p) { return .None }
+            images.push(p.clone())
+            wire.image = .Set { value: placement_input(p) }
+        } else {
+            if block.kind == "image" || block.spans.is_empty() || block.spans.len() > MAX_RICH_SPANS - scan.spans {
+                return .None
+            }
+            if !scan.text.is_empty() { scan.text.push("\n") }
+            for span in block.spans {
+                if !rich_span(mut scan, span, doc, field.max_bytes) { return .None }
+            }
+            scan.spans += block.spans.len()
+            if block.level != 0 { wire.level = .Set { value: block.level } }
+            wire.spans = .Set { value: block.spans.clone() }
+        }
+        input.blocks.push(move wire)
+    }
+    if scan.used.len() != doc.marks.len() { return .None }
+    let canonical = std.json.encode(input)
+    if canonical.len() > field.max_bytes { return .None }
+    .Some(RichReview { canonical, text: move scan.text, images, rows: move scan.rows })
+}
+
+pub fn review_rich_text(raw: str, project: i64, field: RichField) -> Option<RichReview> {
+    let doc = read_rich(raw, field) ?? return .None
+    project_rich_text(project, field, doc)
+}
+
+pub fn parse_rich_text(raw: str, project: i64, field: RichField) -> Option<RichText> {
+    let doc = read_rich(raw, field) ?? return .None
+    let _ = project_rich_text(project, field, doc) ?? return .None
+    .Some(move doc)
+}
+
+pub fn encode_rich_text(project: i64, field: RichField, doc: RichText) -> Option<str> {
+    let result = project_rich_text(project, field, doc) ?? return .None
+    .Some(move result.canonical)
+}

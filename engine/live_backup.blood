@@ -1,0 +1,145 @@
+namespace hemocortex
+
+priv linear struct LiveOwner {
+    store: Store
+    backing_up: bool = false
+}
+
+/// Share the linear journal owner across a scope of worker tasks. The
+/// original Store stays inside the handle until every borrower has returned.
+pub struct LiveStore {
+    owner: std.sync.Mutex<LiveOwner>
+}
+
+pub fn LiveStore.attach(move store: Store) -> LiveStore {
+    LiveStore { owner: std.sync.Mutex.new<LiveOwner>(LiveOwner { store: move store }) }
+}
+
+pub fn LiveStore.close(move live: LiveStore) needs { std.sys.Fs } {
+    let LiveStore { owner } = move live
+    let LiveOwner { store, .. } = std.sync.Mutex.into_inner<LiveOwner>(move owner)
+    Store.close(move store)
+}
+
+// Keep the linear descriptor private. Each ordinary Store operation is
+// borrowed for one call and transaction ownership remains task-local.
+pub fn LiveStore.run(live: LiveStore, tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val])
+    -> sql.BatchOut needs { std.sys.Fs } fails { sql.Error } {
+    std.sync.Mutex.with<LiveOwner, Result<sql.BatchOut, sql.Error>>(live.owner,
+        |mut owner: LiveOwner| -> Result<sql.BatchOut, sql.Error> { try owner.store.run(tx, kind, s, params) })?
+}
+
+pub fn LiveStore.run_batch(live: LiveStore, tx: sql.TxScope, ops: [sql.BatchOp])
+    -> Vec<sql.BatchOut> needs { std.sys.Fs } fails { sql.Error } {
+    std.sync.Mutex.with<LiveOwner, Result<Vec<sql.BatchOut>, sql.Error>>(live.owner,
+        |mut owner: LiveOwner| -> Result<Vec<sql.BatchOut>, sql.Error> { try owner.store.run_batch(tx, ops) })?
+}
+
+pub fn LiveStore.try_commit_group(live: LiveStore, ops: [sql.BatchOp])
+    -> Option<Vec<sql.BatchOut>> needs { std.sys.Fs } fails { sql.Error } {
+    std.sync.Mutex.with<LiveOwner, Result<Option<Vec<sql.BatchOut>>, sql.Error>>(live.owner,
+        |mut owner: LiveOwner| -> Result<Option<Vec<sql.BatchOut>>, sql.Error> { try owner.store.try_commit_group(ops) })?
+}
+
+pub fn LiveStore.exec_script(live: LiveStore, s: str) needs { std.sys.Fs } fails { sql.Error } {
+    std.sync.Mutex.with<LiveOwner, Result<(), sql.Error>>(live.owner,
+        |mut owner: LiveOwner| -> Result<(), sql.Error> { try owner.store.exec_script(s) })?
+}
+
+pub fn LiveStore.begin(live: LiveStore, mode: sql.TxMode) -> u64 fails { sql.Error } {
+    std.sync.Mutex.with<LiveOwner, Result<u64, sql.Error>>(live.owner,
+        |mut owner: LiveOwner| -> Result<u64, sql.Error> { try owner.store.begin(mode) })?
+}
+
+pub fn LiveStore.commit(live: LiveStore, id: u64) needs { std.sys.Fs } fails { sql.Error } {
+    std.sync.Mutex.with<LiveOwner, Result<(), sql.Error>>(live.owner,
+        |mut owner: LiveOwner| -> Result<(), sql.Error> { try owner.store.commit(id) })?
+}
+
+pub fn LiveStore.rollback(live: LiveStore, id: u64) needs { std.sys.Fs } fails { sql.Error } {
+    std.sync.Mutex.with<LiveOwner, Result<(), sql.Error>>(live.owner,
+        |mut owner: LiveOwner| -> Result<(), sql.Error> { try owner.store.rollback(id) })?
+}
+
+pub fn LiveStore.save(live: LiveStore, id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+    std.sync.Mutex.with<LiveOwner, Result<(), sql.Error>>(live.owner,
+        |mut owner: LiveOwner| -> Result<(), sql.Error> { try owner.store.save(id, op, seq) })?
+}
+
+// Reopen is the only operation which trims a logical journal. The borrowed
+// LiveStore keeps the descriptor alive, so a published Position is a pin on
+// immutable bytes. It does not need a SQL snapshot or reader slot.
+priv fn pin_backup(mut owner: LiveOwner, max_bytes: u64) -> (str, Position) fails { sql.Error } {
+    if owner.backing_up { fail .Busy }
+    let result = std.sync.Mutex.with<Database, Result<(str, Position), sql.Error>>(
+        owner.store.state, |mut db: Database| -> Result<(str, Position), sql.Error> {
+            if db.poisoned { return .Err(.Connection) }
+            if db.active.any(|tx: Working| tx.mode == .Exclusive) { return .Err(.Busy) }
+            if db.position.offset >= max_bytes { return .Err(.Usage) }
+            .Ok((db.path.clone(), db.position))
+        })
+    if result is .Ok(_) { owner.backing_up = true }
+    result?
+}
+
+priv fn finish_backup(live: LiveStore) {
+    std.sync.Mutex.with<LiveOwner, ()>(live.owner, |mut owner: LiveOwner| -> () { owner.backing_up = false })
+}
+
+priv fn check_pin_time(start: u64, pin_ns: u64) needs { std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.now()
+    if now < start || now - start >= pin_ns { fail .Timeout }
+}
+
+// No head reads, seeks or EOF probes here. The owner may publish its next
+// group between any two positional reads. Never hold it for output I/O.
+priv fn stream_prefix(live: LiveStore, wal: std.os.Fd, end: u64, start: u64, pin_ns: u64)
+    -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let hash = std.crypto.Sha256.new()
+    let at = 0u64
+    while at < end {
+        check_pin_time(start, pin_ns)?
+        let bytes = std.sync.Mutex.with<LiveOwner, Result<std.bytes.Bytes, sql.Error>>(
+            live.owner, |mut owner: LiveOwner| -> Result<std.bytes.Bytes, sql.Error> {
+                if (try check_pin_time(start, pin_ns)) is .Err(e) { return .Err(e) }
+                try read_block(owner.store.fd, at, std.num.min(65_536u64, end - at))
+            })?
+        hash.update(bytes.view_of())
+        check_pin_time(start, pin_ns)?
+        write_exact_at(wal, at, bytes.view_of())?
+        at += bytes.len()
+    }
+    check_pin_time(start, pin_ns)?
+    std.enc.hex_str(hash.finish())
+}
+
+/// Copy one complete published prefix through the owning logical Store.
+/// max_bytes caps the combined lengths of the three output files. pin_ns
+/// is a monotonic budget checked between I/O calls while reading the owner.
+/// Subsequent replay uses normal catalog memory and only the detached copy.
+/// One capture per owner. Failures can leave an incomplete private directory.
+pub fn LiveStore.backup_live(live: LiveStore, directory: str, max_bytes: u64, pin_ns: u64)
+    -> BackupInfo needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if pin_ns == 0 { fail .Usage }
+    let start = std.sys.Clock.now()
+    let (source, tip) = std.sync.Mutex.with<LiveOwner, Result<(str, Position), sql.Error>>(
+        live.owner, |mut owner: LiveOwner| -> Result<(str, Position), sql.Error> { try pin_backup(mut owner, max_bytes) })?
+    defer finish_backup(live)
+    check_pin_time(start, pin_ns)?
+    let _ = copy_parent(source)?
+    let parent = backup_reserve(directory, "$source.head")?
+    let image = backup_output("$directory/checkpoint.bin")?
+    defer close_file(move image)
+    lock_owner(image)?
+    let wal = backup_output("$directory/committed.wal")?
+    defer close_file(move wal)
+    let digest = stream_prefix(live, wal, tip.offset, start, pin_ns)?
+    std.sys.Fs.sync(wal, .Stable) ?? fail .Connection
+    if (std.sys.Fs.size(wal) ?? fail sql.Error.Connection) != tip.offset ||
+        backup_header(wal)? != tip.version { fail .Decode }
+    let room = max_bytes - tip.offset
+    let info = checkpoint_snapshot(wal, tip, image, true, backup_replay(wal, tip, false)?, room)?
+    if info.journal_sha256 != digest { fail .Decode }
+    publish_backup(directory, parent, wal, image, tip, info, room - info.checkpoint_bytes)?
+    move info
+}

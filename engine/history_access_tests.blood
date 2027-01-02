@@ -1,0 +1,43 @@
+namespace hemocortex
+
+test "P04 K02 only authorized changes advance the recorded history and old sessions cannot read a recovered branch" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let path = d.join("work")?
+        let root = d.join("protected")?
+        let store = Store.open(path)?
+        if (try app_seed(store)) is .Err(reason) {
+            Store.close(move store)
+            fail reason
+        }
+        let history = provide { PublicationClock(100) } { HistoryOwner.start(move store, root, 1_048_576, 10_000_000_000)? }
+        let db = HistoryDb.attach(move history)
+        defer HistoryDb.close(move db)
+        let grants = grants_for_test()
+        let author = db.app_session(app_user(8,1), grants)?
+        defer AppSession.close(move author)
+        let shared = db.app_session(app_user(8,2), grants)?
+        defer AppSession.close(move shared)
+        let start = db.status()
+        let update = AppChange { operation: .Update, table: "notes", id: 1, expected: 1, fields: [("title",.Text("New moon"))] }
+        assert (try db.change_as(shared, update)) is .Err(.NotFound)
+        assert db.status().receipt == start.receipt
+        provide { PublicationClock(200) } {
+            assert db.change_as(author, update)?.items[0].vals == [.Int(1),.Text("New moon"),.Int(2)]
+        }
+        let current = db.status()
+        assert current.points == 2 && current.gap.is_empty() && current.receipt.sequence == start.receipt.sequence + 1
+        let query = "SELECT title FROM notes WHERE id=1"
+        assert db.query_as(shared, query, [])?.items[0].vals == [.Text("New moon")]
+        let (window, scope) = history_scope(root, current.receipt, start.receipt, false)?
+        assert scope == [8i64,9] && window.sequence == current.receipt.sequence
+        let _ = restore_history(root, current.receipt, 100, "$path-recovered")?
+        let prior = Store.open("$path-recovered/database.hcx")?
+        defer Store.close(move prior)
+        assert (try prior.query_as(shared, query, [])) is .Err(.Constraint)
+        let renewed = prior.app_session(app_user(8,1), grants)?
+        defer AppSession.close(move renewed)
+        assert prior.query_as(renewed, query, [])?.items[0].vals == [.Text("Moon")]
+    }
+}

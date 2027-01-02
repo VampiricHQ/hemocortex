@@ -1,0 +1,175 @@
+namespace hc_jobs
+
+/// Export only queue metadata. Sequence numbers are scoped to one project,
+/// handler and event version. The report conveys no delivery authority.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct JobEntry {
+    pub seq: i64
+    pub phase: str
+    pub attempts: i64
+    pub replays: i64
+    pub age_seconds: i64
+    pub next_run: Option<i64>
+    pub expires_at: Option<i64>
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct JobReport {
+    pub version: i64
+    pub project: i64
+    pub handler: str
+    pub handler_version: i64
+    pub sampled_at: i64
+    pub total: i64
+    pub pending: i64
+    pub scheduled: i64
+    pub leased: i64
+    pub expired: i64
+    pub dead: i64
+    pub done: i64
+    pub attempts: i64
+    pub replays: i64
+    pub oldest_age: i64
+    pub next_run: Option<i64>
+    pub schedules: i64
+    pub next_tick: Option<i64>
+    pub generation: i64
+    pub max_attempts: i64
+    pub max_replays: i64
+    pub max_in_flight: i64
+    pub timeout_ms: i64
+    pub entries: Vec<JobEntry>
+}
+
+pub const JOB_REPORT_BYTES: u64 = 4096
+priv const REPORT_ENTRIES: i64 = 16
+// These v1 wire bounds remain fixed if a newer worker gains capabilities.
+// Keep this file self-contained for clients without a database dependency.
+priv const REPORT_LAST_TIME: i64 = 253_402_300_799
+priv const REPORT_LAST_TICK: i64 = 9_223_372_036 + 31_536_000
+priv const REPORT_ATTEMPTS: i64 = 4
+priv const REPORT_REPLAYS: i64 = 3
+
+priv fn report_scope(r: JobReport) -> bool {
+    if r.project < 1 || r.handler_version < 1 || r.handler_version > 65535 ||
+        r.handler.is_empty() || r.handler.len() > 64 { return false }
+    for i in 0..r.handler.len() {
+        let c = r.handler.byte(i)
+        if !std.text.is_ascii_lower(c) && !std.text.is_ascii_digit(c) && c != '_' && c != '-' { return false }
+    }
+    true
+}
+
+priv struct JobTotals {
+    total: i64 = 0, pending: i64 = 0, scheduled: i64 = 0, leased: i64 = 0, expired: i64 = 0,
+    dead: i64 = 0, done: i64 = 0, attempts: i64 = 0, replays: i64 = 0, oldest_age: i64 = 0,
+    next_run: Option<i64> = .None
+}
+
+priv fn earlier(previous: Option<i64>, due: i64) -> Option<i64> {
+    .Some(std.num.min(previous ?? due,due))
+}
+
+priv fn valid_job_limits(r: JobReport) -> bool {
+    if r.generation == 0 {
+        return r.max_attempts == REPORT_ATTEMPTS && r.max_replays == REPORT_REPLAYS &&
+            r.max_in_flight == 2 && r.timeout_ms == 0
+    }
+    r.generation > 0 && r.generation <= 64 && r.max_attempts > 0 && r.max_attempts <= REPORT_ATTEMPTS &&
+        r.max_replays >= 0 && r.max_replays <= REPORT_REPLAYS && r.max_in_flight > 0 &&
+        r.max_in_flight <= 2 && r.timeout_ms > 0 && r.timeout_ms <= 29_000
+}
+
+priv fn valid_job_entry(e: JobEntry, now: i64, attempts: i64, replays: i64) -> bool {
+    if e.seq < 1 || e.seq > 4096 || e.attempts < 0 || e.attempts > REPORT_ATTEMPTS ||
+        e.replays < 0 || e.replays > REPORT_REPLAYS || e.age_seconds < 0 || e.age_seconds > now { return false }
+    let ready = e.attempts < attempts && e.replays <= replays
+    if e.next_run is .Some(t) && (t < 0 || t > REPORT_LAST_TIME) { return false }
+    match e.phase {
+        "pending" | "scheduled" => {
+            if e.expires_at.is_some() || e.attempts >= REPORT_ATTEMPTS || ready != e.next_run.is_some() { return false }
+            if e.next_run is .Some(t) { return (t > now) == (e.phase == "scheduled") }
+            true
+        },
+        "leased" | "expired" => {
+            let expiry = e.expires_at ?? return false
+            if expiry < 30 || expiry > REPORT_LAST_TIME || e.attempts == 0 ||
+                (expiry > now) != (e.phase == "leased") { return false }
+            let delay = match e.attempts { 1 => 5i64, 2 => 10, 3 => 20, _ => 0 }
+            if ready { e.next_run == .Some(expiry + delay) } else { e.next_run.is_none() }
+        },
+        "done" | "dead" => e.attempts > 0 && e.expires_at.is_none() && e.next_run.is_none(),
+        _ => false,
+    }
+}
+
+priv fn add_job(mut totals: JobTotals, entry: JobEntry) {
+    totals.total += 1
+    match entry.phase {
+        "pending" => totals.pending += 1,
+        "scheduled" => totals.scheduled += 1,
+        "leased" => totals.leased += 1,
+        "expired" => totals.expired += 1,
+        "dead" => totals.dead += 1,
+        "done" => totals.done += 1,
+        _ => {},
+    }
+    totals.attempts += entry.attempts
+    totals.replays += entry.replays
+    if entry.phase != "done" { totals.oldest_age = std.num.max(totals.oldest_age,entry.age_seconds) }
+    if entry.next_run is .Some(t) { totals.next_run = earlier(totals.next_run,t) }
+}
+
+// Recompute totals where all rows fit, and check the possible range of
+// unseen counts and times for larger reports. No aggregate can be trusted
+// as proof of the originating journal or its current state.
+priv fn consistent_jobs(r: JobReport) -> bool {
+    if r.version != 1 || !report_scope(r) ||
+        r.sampled_at < 0 || r.sampled_at > REPORT_LAST_TIME || !valid_job_limits(r) ||
+        r.total < 0 || r.total > 4096 || r.entries.len().to_i64() != std.num.min(r.total,REPORT_ENTRIES) ||
+        r.schedules < 0 || r.schedules > 64 || r.oldest_age < 0 || r.oldest_age > r.sampled_at { return false }
+    if r.next_tick is .Some(t) && (r.schedules == 0 || t < 0 || t > REPORT_LAST_TICK) { return false }
+    if r.next_run is .Some(t) && (t < 0 || t > REPORT_LAST_TIME) { return false }
+    let sum = 0i64
+    for count in [r.pending,r.scheduled,r.leased,r.expired,r.dead,r.done] {
+        if count < 0 || count > r.total { return false }
+        sum += count
+    }
+    if sum != r.total { return false }
+    let seen = JobTotals {}
+    for entry in r.entries {
+        if entry.seq != r.total-seen.total || !valid_job_entry(entry,r.sampled_at,r.max_attempts,r.max_replays) {
+            return false
+        }
+        add_job(mut seen,entry)
+    }
+    if seen.pending > r.pending || seen.scheduled > r.scheduled || seen.leased > r.leased ||
+        seen.expired > r.expired || seen.dead > r.dead || seen.done > r.done { return false }
+    let remaining = r.total-seen.total
+    let pending = r.pending-seen.pending
+    let scheduled = r.scheduled-seen.scheduled
+    let unfinished = remaining - (r.done-seen.done)
+    let leased = r.leased-seen.leased
+    let expired = r.expired-seen.expired
+    if r.attempts < seen.attempts + remaining-pending-scheduled ||
+        r.attempts > seen.attempts + remaining*REPORT_ATTEMPTS-pending-scheduled ||
+        r.replays < seen.replays || r.replays > seen.replays + remaining*REPORT_REPLAYS ||
+        r.oldest_age < seen.oldest_age || (unfinished == 0 && r.oldest_age != seen.oldest_age) { return false }
+    if seen.next_run is .Some(t) && (r.next_run ?? std.i64.MAX) > t { return false }
+    if r.next_run != seen.next_run {
+        let t = r.next_run ?? return false
+        if t <= r.sampled_at && pending + expired == 0 { return false }
+        if t > r.sampled_at && scheduled + leased + expired == 0 { return false }
+    }
+    true
+}
+
+/// Parse an untrusted, bounded owner report before display.
+pub fn parse_job_report(raw: str) -> Option<JobReport> {
+    if raw.len() > JOB_REPORT_BYTES { return .None }
+    let report = std.json.decode<JobReport>(raw) ?? return .None
+    if !consistent_jobs(report) { return .None }
+    .Some(move report)
+}

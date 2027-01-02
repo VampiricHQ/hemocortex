@@ -1,0 +1,85 @@
+namespace hc_publish
+
+priv const OUTLINE: str = r#"{"version":1,"blocks":[
+    {"key":"a","kind":"paragraph","spans":[{"key":"alpha","text":"Map"}]},
+    {"key":"b","kind":"paragraph","spans":[{"key":"beta","text":"Boat"}]}]}"#
+
+priv fn annotated(i: u64, destination: str) -> str fails { sql.Error } {
+    let field = hc_schema.RichField {}
+    let doc = hc_schema.parse_rich_text(OUTLINE, 4, field) ?? fail sql.Error.Decode
+    doc.marks.push(hc_schema.RichMark { key: "manual", kind: "link", href: destination.clone() })
+    doc.blocks[i].spans[0].marks.push("manual")
+    hc_schema.encode_rich_text(4, field, doc) ?? fail sql.Error.Decode
+}
+
+test "C05 independent block edits produce an authorized proposal requiring a fresh version check to save" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let key = story(1)
+        provide { hemocortex.Open(dir.join("merge.hcx")?) } {
+            create_catalog()?
+            provide { Session(10, 1) } {
+                assert save(key, 0, OUTLINE)? == 1
+                assert save(key, 1, OUTLINE.replace("Map", "Route"))? == 2
+                let delta = diff(key, 1, 2)?
+                assert delta == [BlockDiff { key: "a", before: .Some(0), after: .Some(0), changed: true }]
+            }
+            provide { Session(11, 1) } {
+                let proposed = merge(key, 1, OUTLINE.replace("Boat", "Kayak"))?
+                assert proposed.current == 2 && proposed.conflicts.is_empty()
+                let body = proposed.candidate ?? fail std.NotFound {}
+                assert body.text == "Route\nKayak"
+                assert preview(key)?.review.text == "Route\nBoat"
+                let same = merge(key, 1, OUTLINE.replace("Map", "Route"))?
+                assert same.conflicts.is_empty() && same.candidate is .Some
+                let clash = merge(key, 1, OUTLINE.replace("Map", "Chart"))?
+                assert clash.candidate is .None && clash.conflicts == [Conflict.Block { key: "a" }]
+                let moved = merge(key, 1, SIMPLE)?
+                assert moved.candidate is .None && moved.conflicts == [Conflict.Structure]
+                assert save(key, proposed.current, body.canonical)? == 3
+                assert (try save(key, proposed.current, body.canonical)) is .Err(.Transaction)
+                assert preview(key)?.review.text == "Route\nKayak"
+                assert (try live(key)) is .Err(.NotFound)
+            }
+            provide { Session(0, 1) } {
+                assert (try merge(key, 1, OUTLINE)) is .Err(.NotFound)
+                assert (try diff(key, 1, 2)) is .Err(.NotFound)
+            }
+        }
+    }
+}
+
+test "C05 diffs include moves and changed annotation targets while merges reject colliding keys and revoked access" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let key = story(1)
+        provide { hemocortex.Open(dir.join("annotations.hcx")?), Session(10, 1) } {
+            create_catalog()?
+            let old = annotated(0, "https://docs.example.test/one")?
+            let new = annotated(0, "https://docs.example.test/two")?
+            assert save(key, 0, OUTLINE)? == 1 && save(key, 1, old)? == 2
+            let other = annotated(1, "https://docs.example.test/other")?
+            let clash = merge(key, 1, other)?
+            assert clash.candidate is .None && clash.conflicts == [Conflict.Annotation { key: "manual" }]
+            assert save(key, 2, new)? == 3
+            let delta = diff(key, 2, 3)?
+            assert delta.len() == 1 && delta[0].changed && delta[0].key == "a"
+            let field = hc_schema.RichField {}
+            let reordered = hc_schema.parse_rich_text(new, 4, field) ?? fail std.NotFound {}
+            reordered.blocks.swap(0, 1)
+            assert save(key, 3, hc_schema.encode_rich_text(4, field, reordered) ?? fail std.NotFound {})? == 4
+            let positions = diff(key, 3, 4)?
+            assert positions.len() == 2 && positions[0].key == "b" && !positions[0].changed
+            assert positions[0].before == .Some(1) && positions[0].after == .Some(0)
+            assert save(key, 4, ARTICLE)? == 5
+            let replaced = diff(key, 4, 5)?
+            assert replaced.len() == 4 && replaced[0].before is .None && replaced[3].after is .None
+            sql.exec_script("UPDATE images SET ready=0")?
+            assert (try diff(key, 4, 5)) is .Err(.NotFound)
+            assert (try merge(key, 4, new)) is .Err(.NotFound)
+            assert preview(key, .Some(3))?.review.text == "Map\nBoat"
+        }
+    }
+}

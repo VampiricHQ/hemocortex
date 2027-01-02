@@ -1,0 +1,212 @@
+namespace hc_maintain
+
+priv fn seed_reclaim(db: hemocortex.HistoryDb, media: str, originals: bool)
+    needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    provide { WindowClock(200), hemocortex.Recording(db), hc_objects.Local(media, 7, 23, 1024) } {
+        sql.exec_script("CREATE TABLE newspapers (id INTEGER PRIMARY KEY)")?
+        if originals {
+            sql.exec_script(hc_objects.SCHEMA)?
+            let _ = upload_version(b"morning edition")?
+        }
+    }
+}
+
+// Create two independently sealed copies. A matching name outside the
+// selected set or in the receipts directory is never a cleanup target.
+priv fn reclaim_fixture(base: str, originals: bool) -> (SealedHistory, SealedHistory)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    let state = "$base/receipts"
+    let vault = "$base/mirror"
+    let source = "$base/archive"
+    let media = "$base/media"
+    for path in [state.clone(),vault.clone(),media.clone()] { std.sys.Fs.create_dir_mode(path,448)? }
+    let owner = provide { WindowClock(100) } {
+        hemocortex.HistoryOwner.start(hemocortex.Store.open("$base/live")?, source, 16_777_216, 10_000_000_000)?
+    }
+    let db = hemocortex.HistoryDb.attach(move owner)
+    defer hemocortex.HistoryDb.close(move db)
+    seed_reclaim(db,media,originals)?
+    let objects = if originals { media.clone() } else { "" }
+    let one = seal_selected(state,source,db.status(),vault,"mirror","backup-key",example_key(),std.text.repeat("a",32),objects)?
+    let two = seal_selected(state,source,db.status(),vault,"mirror","backup-key",example_key(),std.text.repeat("b",32),objects)?
+    (move one, move two)
+}
+
+test "K03 replica cleanup checks every encrypted pair before unlinking and leaves unselected bytes alone" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let vault = "$base/mirror"
+        let (first, second) = reclaim_fixture(base,true)?
+        let journal = history_copy_path(vault,first.id)
+        let objects = original_path(vault,first.id)
+        let other = original_path(vault,second.id)
+        let extra = history_copy_path(vault,std.text.repeat("c",32))
+        replica_fixture_file(extra,"unrelated")?
+        let batch = [first.clone(),second.clone()]
+        check_reclaim(vault,batch,false)?
+        let valid = std.sys.Fs.read(other)?
+        let damaged = valid.clone()
+        damaged[damaged.len()-1] ^= 1
+        std.sys.Fs.write(other,damaged)?
+        assert (try check_reclaim(vault,batch,false)) is .Err(.Decode)
+        assert (try reclaim_files(vault,batch)) is .Err(.Decode)
+        assert std.sys.Fs.exists(journal)? && std.sys.Fs.exists(objects)?
+        assert std.sys.Fs.exists(history_copy_path(vault,second.id))? && std.sys.Fs.read(other)? == damaged
+        std.sys.Fs.write(other,valid)?
+        reclaim_files(vault,[first.clone()])?
+        assert !std.sys.Fs.exists(journal)? && !std.sys.Fs.exists(objects)?
+        assert std.sys.Fs.read(extra)? == b"unrelated"
+        assert std.sys.Fs.exists(history_anchor_path("$base/receipts",first.id))?
+        check_reclaim(vault,[second.clone()],false)?
+        assert (try check_reclaim(vault,batch,false)) is .Err(.Decode)
+        check_reclaim(vault,batch,true)?
+    }
+}
+
+test "K03 duplicate IDs, unsafe names and inconsistent original receipts cannot authorize replica cleanup" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let vault = "$base/mirror"
+        let (first, second) = reclaim_fixture(base,true)?
+        assert (try reclaim_files(vault,[first.clone(),first.clone()])) is .Err(.Decode)
+        for change in ["id","case","size","digest","pair","length"] {
+            let invalid = second.clone()
+            if change == "id" { invalid.id = "../outside" }
+            if change == "case" { invalid.id = invalid.id.upper() }
+            if change == "size" { invalid.bytes += 1 }
+            if change == "digest" { invalid.digest = std.text.repeat("f",64) }
+            if change == "pair" { invalid.object_digest = "" }
+            if change == "length" { invalid.object_bytes = .Some(std.u64.MAX) }
+            assert (try reclaim_files(vault,[first.clone(),invalid.clone()])) is .Err(.Decode)
+            check_reclaim(vault,[first.clone(),second.clone()],false)?
+        }
+    }
+}
+
+test "K03 replica cleanup refuses links, special entries, incompatible modes and unsealed replacements" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let vault = "$base/mirror"
+        let (first, second) = reclaim_fixture(base,false)?
+        let batch = [first.clone(),second.clone()]
+        let file = history_copy_path(vault,second.id)
+        let saved = "$base/saved"
+        std.sys.Fs.rename(file,saved)?
+        std.sys.Fs.symlink(saved,file)?
+        assert (try reclaim_files(vault,batch)) is .Err(.Usage)
+        assert std.sys.Fs.read_link(file)? == saved
+        std.sys.Fs.remove(file)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(saved),std.path.OsPath.from_str(file))?
+        assert (try reclaim_files(vault,batch)) is .Err(.Usage)
+        assert std.sys.Fs.lstat(saved)?.nlink == 2
+        std.sys.Fs.remove(file)?
+        std.sys.Fs.create_dir_mode(file,448)?
+        assert (try reclaim_files(vault,batch)) is .Err(.Usage)
+        std.sys.Fs.remove(file)?
+        {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file),.ReadWriteCreateNew,448)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd,std.sys.Fs.read(saved)?)?
+        }
+        assert (try reclaim_files(vault,batch)) is .Err(.Usage)
+        std.sys.Fs.remove(file)?
+        let plain = std.text.repeat("x",second.bytes)
+        replica_fixture_file(file,plain)?
+        let altered = second.clone()
+        altered.digest = std.enc.hex_str(std.crypto.sha256(plain))
+        assert (try reclaim_files(vault,[first.clone(),altered])) is .Err(.Decode)
+        assert std.sys.Fs.read_text(file)? == plain
+        std.sys.Fs.remove(file)?
+        std.sys.Fs.rename(saved,file)?
+        std.sys.Fs.symlink(vault,"$base/link")?
+        assert (try reclaim_files("$base/link",batch)) is .Err(.Usage)
+        check_reclaim(vault,batch,false)?
+    }
+}
+
+// Introduce a real filesystem change between the two unlinks, after all
+// checks in the first pass have succeeded.
+priv layer ReclaimCut(base: str, first: str, journal: str, fault: str): std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        std.sys.Fs.remove(path)?
+        if path != first { return }
+        if fault == "unlink" { fail std.sys.io(.Invalid, "lost unlink reply") }
+        if fault == "directory" {
+            std.sys.Fs.rename("$base/mirror","$base/old-mirror")?
+            std.sys.Fs.create_dir_mode("$base/mirror",448)?
+        }
+        if fault == "file" {
+            std.sys.Fs.rename(journal,"$base/old-file")?
+            let _ = std.sys.Fs.copy_file_with("$base/old-file",journal,.{ overwrite: .FailIfExists })?
+        }
+    }
+    fn sync_dir_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        if fault == "sync" { fail std.sys.io(.Invalid,"directory sync") }
+        std.sys.Fs.sync_dir_os(path)?
+    }
+    ..
+}
+
+test "K03 a different vault or same-byte replacement after preflight stops further removal" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        for fault in ["directory","file"] {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let base = dir.path()
+            let vault = "$base/mirror"
+            let (first, second) = reclaim_fixture(base,true)?
+            let journal = history_copy_path(vault, first.id)
+            let objects = original_path(vault, first.id)
+            let original = std.sys.Fs.lstat(journal)?
+            let result = provide { ReclaimCut(base,objects,journal,fault) } {
+                try reclaim_files(vault,[first.clone()])
+            }
+            assert result is .Err(.Constraint)
+            if fault == "directory" {
+                let moved = "$base/old-mirror"
+                assert std.sys.Fs.lstat(history_copy_path(moved,first.id))? == original
+                check_reclaim(moved,[second.clone()],false)?
+            } else {
+                assert std.sys.Fs.lstat(journal)?.file_id() != original.file_id()
+                assert std.sys.Fs.read(journal)? == std.sys.Fs.read("$base/old-file")?
+                check_reclaim(vault,[second.clone()],false)?
+            }
+        }
+    }
+}
+
+test "K03 durable replica cleanup retries an interrupted pair and syncs even if every target is absent" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let vault = "$base/mirror"
+        let (first, second) = reclaim_fixture(base,true)?
+        let journal = history_copy_path(vault, first.id)
+        let objects = original_path(vault, first.id)
+        let selected = [first.clone()]
+        check_reclaim(vault,selected,false)?
+        provide { ReclaimCut(base,objects,journal,"unlink") } {
+            assert (try reclaim_files(vault,selected)) is .Err(.Connection)
+        }
+        assert !std.sys.Fs.exists(objects)? && std.sys.Fs.exists(journal)?
+        assert (try check_reclaim(vault,selected,false)) is .Err(.Decode)
+        check_reclaim(vault,selected,true)?
+        for _ in 0..2 {
+            provide { ReclaimCut(base,objects,journal,"sync") } {
+                assert (try reclaim_files(vault,selected)) is .Err(.Connection)
+            }
+            assert !std.sys.Fs.exists(objects)? && !std.sys.Fs.exists(journal)?
+        }
+        reclaim_files(vault,selected)?
+        check_reclaim(vault,selected,true)?
+        check_reclaim(vault,[second.clone()],false)?
+        assert std.sys.Fs.list(vault)?.len() == 2
+    }
+}

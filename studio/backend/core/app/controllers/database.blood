@@ -139,14 +139,15 @@ priv fn studio_file_selection(req: http.Request, deleting: bool) -> (Vec<StudioF
 }
 
 priv fn studio_file_request(req: http.Request, current: Project, item: str, token: str)
-    -> http.Response needs { sql.Db } fails { sql.Error } {
+    -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if !req.query().is_empty() { fail .Usage }
     let project = current.id
     let scope = studio_file_scope(current)?
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
     let content = html.Html.empty()
     if req.head.method == .Get {
         if !item.is_empty() { fail .NotFound }
-        content = cms_files(project, studio_file_list(current, scope)?, token)
+        content = cms_files(project, studio_file_list(current, scope, [], now)?, token)
     } else if req.head.method != .Post {
         fail .NotFound
     } else if item == "review" || item == "delete" {
@@ -160,6 +161,13 @@ priv fn studio_file_request(req: http.Request, current: Project, item: str, toke
         content = studio_file_review(current, files, studio_file_approval(scope, picks), token)
     } else {
         let id = cms_id(item)?
+        if (try form_fields(req, ["operation", "link_$id"])) is .Ok(fields) {
+            if fields[0] != "revoke" || !file_digest_valid(fields[1]) { fail .Usage }
+            if fields[1] != studio_link_proof(project, scope, id, schema_transfer(project)?, now)? { fail .Transaction }
+            if sql"DELETE FROM api_file_links WHERE project=$project AND file=$id".exec()? != 1 { fail .Transaction }
+            audit(project, "Revoked file link", id, current.actor)?
+            return go("/backends/$project/files")
+        }
         let fields = form_fields(req, ["operation", "version"])?
         if fields[0] != "download" || !file_digest_valid(fields[1]) { fail .Usage }
         return studio_file_download(current, scope, id, fields[1])?
@@ -169,7 +177,7 @@ priv fn studio_file_request(req: http.Request, current: Project, item: str, toke
 }
 
 // The dashboard holds the write reservation across the access check and mutation.
-priv fn database_save(req: http.Request, context: Project, section: str, item: str, token: str) -> http.Response
+priv fn database_save(req: http.Request, context: Project, section: str, item: str, token: str, secure: bool) -> http.Response
     needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let project = context.id
     let current = accessible_project(project, "backend", context.actor)?
@@ -208,6 +216,11 @@ priv fn database_save(req: http.Request, context: Project, section: str, item: s
     }
     if section == "cleanup" && item.is_empty() {
         return cleanup_post(req, current, job_now())?
+    }
+    if section == "functions" && item == "backfill" {
+        if !req.query().is_empty() { fail .Usage }
+        process_pending_metadata(current, form_fields(req, ["backfill"])?[0])?
+        return go("$root/functions")
     }
     if section == "functions" && item.is_empty() {
         let fields = form_fields(req, ["generation", "target"])?
@@ -251,7 +264,7 @@ priv fn database_save(req: http.Request, context: Project, section: str, item: s
     }
     if section == "clients" && item.is_empty() {
         let fields = form_fields(req, ["name", "origin"])?
-        let _ = backend_register(project, fields[0].trim(), fields[1])?
+        let _ = backend_register(project, fields[0].trim(), fields[1], secure)?
         return go("$root/clients")
     }
     if section == "delete-user" {
@@ -285,14 +298,23 @@ priv fn database_dispatch(req: http.Request, project: Project, token: str, chang
     if section == "schema" && item == "import" && req.head.method == .Post {
         return schema_file_request(req, project, token)?
     }
+    if section == "schema" && item == "access" && req.head.method == .Post {
+        return access_file_request(req, project, token)?
+    }
     if section == "files" { return studio_file_request(req, project, item, token)? }
     if section == "import" { return cms_import(req, project, cms_id(item)?, token)? }
     if section == "batch" { return row_batch_request(req, project, cms_id(item)?, token)? }
     if section == "sheet" { return sheet_request(req, project, cms_id(item)?, token)? }
-    if req.head.method == .Post { return database_save(req, project, section, item, token)? }
+    if req.head.method == .Post { return database_save(req, project, section, item, token, secure)? }
     if req.head.method != .Get { fail .NotFound }
     if section == "export" {
+        if item == "access" { return access_file_download(id, project.actor)? }
         if item == "schema" { return schema_file_download(id, project.actor)? }
+        if item == "app-schema" {
+            return http.Response.json(200, backend_app_schema(id)?)
+                .with_header("Content-Disposition", "attachment; filename=hemocortex-app-$id.json")
+                .with_header("Cache-Control", "private, no-store")
+        }
         if item == "database" { return database_export(id, project.actor)? }
         let table = cms_id(item)?
         return cms_export_rows(id, table)?
@@ -319,14 +341,21 @@ priv fn database_dispatch(req: http.Request, project: Project, token: str, chang
     else if section == "requests" { request_log_page(project, token, std.sys.Clock.wall().ns / 1_000_000_000)? }
     else if section == "schema" {
         let source = cms_zero_or_id(query_value(req, "source", "0")?)?
-        schema_console(project, tables, source, token)?
+        let origin = database_origin(req.header("Host") ?? "", secure)
+        schema_console(project, tables, source, token, origin)?
     }
     else if section == "clients" {
         cms_clients(id, backend_clients(id)?, token, req.header("Host") ?? fail sql.Error.NotFound, tables, change_stream, secure)
     }
-    else if section == "users" { cms_users(id, backend_users(id)?, backend_requests(id, std.sys.Clock.wall().ns / 1_000_000_000)?, token) }
+    else if section == "users" {
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        cms_users(id, backend_users(id)?, backend_requests(id, now)?, project_active_sessions(id, now)?, token)
+    }
     else if section == "functions" {
-        html.Html.concat([cms_functions(id, function_config(id)?, function_runs(id)?, token), cleanup_page(project, token, job_now())?])
+        let config = function_config(id)?
+        let runs = function_runs(id)?
+        let missing = pending_metadata(project, config, runs)?
+        html.Html.concat([cms_functions(id, config, runs, missing, token), cleanup_page(project, token, job_now())?])
     }
     else if section == "usage" { cms_usage_page(id, cms_usage(id, tables)?) }
     else { fail sql.Error.NotFound }

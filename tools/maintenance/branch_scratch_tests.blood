@@ -1,0 +1,82 @@
+namespace hc_maintain
+
+priv fn abandon_preview(root: str, name: str) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.r#test.Asserts } fails { sql.Error } {
+    let plan = lease_for(root,name,120)?
+    let _ = lease_for(root,name,120,plan.approval)?
+    let term = plan.lease ?? fail sql.Error.Decode
+    provide { WindowClock(105_000_000_000) } {
+        let job = start_preview(root,name,term.id)?
+        defer close_preview(move job)
+        match try start_preview(root,name,term.id) {
+            .Ok(other) => { close_preview(move other)
+                fail sql.Error.Constraint },
+            .Err(reason) => assert reason == .Busy,
+        }
+        assert (try expire_leases(root,120)) is .Err(.Busy)
+    }
+    term.id.clone()
+}
+
+test "K03 an unrecognized preview blocks release but never suppresses a due backup" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        provide { PolicyEnv(base) } {
+            collection_fixture(base)?
+            let id = abandon_preview(root,"story")?
+            let path = preview_path(root,id)
+            let ticket = read_control("$path.json")?
+            let pins = held_branches(root)?
+            std.sys.Fs.rename(path,"$base/displaced")?
+            std.sys.Fs.create_dir_mode(path,448)?
+            std.sys.write_text("$path/keep","foreign")?
+            let review = release_for(root,"story")?
+            assert (try release_for(root,"story",review.approval)) is .Err(.Constraint)
+            assert (try test_tick(root,200)) is .Err(.Constraint)
+            let status = read_protection(root)?
+            assert status.last_attempt == 200 && status.verified == 200 && status.next_run > 200
+            assert held_branches(root)? == pins
+            assert std.sys.Fs.read("$path/keep")? == b"foreign"
+            std.sys.Fs.rename(path,"$base/unrelated")?
+            std.sys.Fs.rename("$base/displaced",path)?
+            std.sys.Fs.remove("$path.json")?
+            assert (try expire_leases(root,201)) is .Err(.Constraint)
+            std.sys.write_text("$path.json",ticket.replace(id,"invalid"))?
+            assert (try expire_leases(root,201)) is .Err(.Constraint)
+            assert held_branches(root)? == pins
+            std.sys.write_text("$path.json",ticket)?
+            assert expire_leases(root,201)?.expired.len() == 1
+            assert !replica_exists(path)? && !replica_exists("$path.json")?
+            assert std.sys.Fs.read("$base/unrelated/keep")? == b"foreign"
+            assert std.sys.Fs.read("$base/media/p7-u1.blob")? == b"morning"
+        }
+    }
+}
+
+test "K03 approved early release resumes after interrupted scratch removal" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        provide { PolicyEnv(base) } {
+            collection_fixture(base)?
+            let id = abandon_preview(root,"preview")?
+            let path = preview_path(root,id)
+            let release = release_for(root,"preview")?
+            provide { BranchCut(root,"sync") } {
+                assert (try release_for(root,"preview",release.approval)) is .Err(.Connection)
+            }
+            assert !replica_exists(path)? && replica_exists("$path.json")?
+            assert held_branches(root)?.contains(id)
+            assert release_for(root,"preview",release.approval)?.status == "released"
+            assert !replica_exists("$path.json")?
+            assert held_branches(root)? == r#"{"branches":[]}"#
+            assert release_for(root,"preview",release.approval)?.status == "released"
+            assert collection_plan(base,110)?.bytes == 7
+        }
+    }
+}

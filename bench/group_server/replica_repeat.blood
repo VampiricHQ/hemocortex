@@ -1,0 +1,221 @@
+namespace hc_group_server
+
+@derive(std.Json)
+priv struct RepeatOutage {
+    due: i64
+    next_run: i64
+    outage: ReplicaSample
+    resumed: ReplicaSample
+    retry_ns: u64
+    retry_in_flight_after_burst: bool
+    @std.Json(omit_empty) unavailable_ns: Option<u64> = .None
+    @std.Json(omit_empty) failed_attempts: Option<u64> = .None
+    @std.Json(omit_empty) missed_slots: Option<i64> = .None
+    @std.Json(omit_empty) lag_offline: Option<hc_schema.ProtectionLag> = .None
+    @std.Json(omit_empty) lag_resumed: Option<hc_schema.ProtectionLag> = .None
+}
+
+@derive(std.Json)
+priv struct RepeatRun {
+    waited_for_slots: bool
+    clients: u64
+    bursts: u64
+    windows: u64
+    write_p95_ns: u64
+    write_max_ns: u64
+    elapsed_ns: u64
+    largest_pause_ns: u64
+    replica_files: u64
+    replica_bytes: u64
+    outages: Vec<RepeatOutage>
+    caught_up: ReplicaSample
+    @std.Json(omit_empty) lag_caught_up: Option<hc_schema.ProtectionLag> = .None
+}
+
+// End-to-start gaps include the cost of storing the trace, opening new
+// connections, scheduled waits and the time spent checking restores.
+priv fn repeat_times(trace: [Ack]) -> (u64,u64) fails { sql.Error } {
+    check_burst_acks(trace,std.u64.MAX)?
+    let latest = trace[0].start_ns
+    let pause = 0u64
+    for i in 0u64..trace.len() {
+        if i % WIDTH == 0 { pause = std.num.max(pause,trace[i].start_ns-latest) }
+        latest = std.num.max(latest,trace[i].ack_ns)
+    }
+    (latest-trace[0].start_ns,pause)
+}
+
+priv struct RepeatClient {
+    port: u16
+    pid: u32
+    path: str
+    timed: bool
+}
+
+// Place one burst every three seconds before each scheduled invocation,
+// leaving the start of the interval free for the previous retry and drill.
+priv fn before_slot(trial: ReplicaTrial, client: RepeatClient, status: TrialStatus, mut trace: Vec<Ack>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { sql.Error, std.sys.IoError } {
+    if !client.timed { approve_trial(trial,status.current_window)? }
+    for i in 0i64..16 {
+        if client.timed { wait_trial_second(status.next_run - 48 + i*3)? }
+        write_burst(client.port,client.pid,client.path,mut trace)?
+    }
+    if client.timed { wait_trial_second(status.next_run)? }
+}
+
+// Both the catch-up and primary-loss trials stop here with the real mirror
+// still offline and the refused replacement directory still empty.
+priv fn disconnect_slot(trial: ReplicaTrial, client: RepeatClient, status: TrialStatus,
+    mut trace: Vec<Ack>, prolonged: bool) -> (i64,u64,u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { sql.Error, std.sys.IoError } {
+    let root = trial.root
+    before_slot(trial,client,status,mut trace)?
+    std.sys.Fs.rename("$root/mirror","$root/held")?
+    let lost_at = std.sys.Clock.now()
+    std.sys.Fs.create_dir_mode("$root/mirror",448)?
+    let failed = tick_trial(trial,true)?
+    if failed.last_replica != status.last_replica || failed.current_window != status.current_window ||
+        (client.timed && failed.next_run != status.next_run) { fail sql.Error.Decode }
+    // Keep the same failed destination in place for six actual attempts.
+    // The original due slot stays open while further writes rotate windows.
+    let attempts = 1u64
+    let bursts = if prolonged { 62i64 } else { 2i64 }
+    let period = if prolonged { 5i64 } else { 3i64 }
+    for i in 1i64..(bursts+1) {
+        if client.timed { wait_trial_second(failed.next_run + period*i)? }
+        write_burst(client.port,client.pid,client.path,mut trace)?
+        if prolonged && i % 12 == 0 {
+            let pending = tick_trial(trial,true)?
+            if pending.next_run != failed.next_run || pending.last_replica != status.last_replica ||
+                pending.last_attempt < failed.next_run + period*i || pending.missed != status.missed ||
+                pending.current_window != status.current_window { fail sql.Error.Decode }
+            attempts += 1
+        }
+    }
+    if !std.sys.Fs.list("$root/mirror")?.is_empty() { fail sql.Error.Decode }
+    (failed.next_run,lost_at,attempts)
+}
+
+priv fn interrupt_slot(trial: ReplicaTrial, client: RepeatClient, status: TrialStatus, index: u64,
+    mut trace: Vec<Ack>, prolonged: bool)
+    -> (TrialStatus,RepeatOutage)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { sql.Error, std.sys.IoError } {
+    let root = trial.root
+    let (due,lost_at,attempts) = disconnect_slot(trial,client,status,mut trace,prolonged)?
+    let lag_offline: Option<hc_schema.ProtectionLag> = .None
+    if prolonged {
+        lag_offline = .Some(trial_lag(trial,trace,status.current_window,true,true)?)
+    }
+    let before_reconnect = std.sys.Clock.now()
+    if before_reconnect <= lost_at || !std.sys.Fs.list("$root/mirror")?.is_empty() { fail sql.Error.Decode }
+    std.sys.Fs.rename("$root/mirror","$root/refused-$index")?
+    std.sys.Fs.rename("$root/held","$root/mirror")?
+    let outage = sample_replica(trial,status.last_replica,"$root/before-$index",trace,true)?
+    if lag_offline is .Some(report) {
+        lag_restored(report,outage,trial_window(trial,status.last_replica,"latest")?.through_ns)?
+    }
+    if index > 0 {
+        // Counts alone cannot distinguish two subsets of the same burst.
+        // The previous generation must still restore the identical journal.
+        let before = std.sys.Fs.read_regular_bounded_nofollow("$root/before-$index/database.hcx",16_777_216)?
+        let prior = std.sys.Fs.read_regular_bounded_nofollow("$root/resumed-${index-1}/database.hcx",16_777_216)?
+        if before.view_of() != prior.view_of() { fail sql.Error.Decode }
+    }
+    wait_trial_second(std.sys.Clock.wall().ns / 1_000_000_000 + 1)?
+    let start = std.sys.Clock.now()
+    let (retry,running) = retry_with_writers(trial,client.port,client.pid,mut trace)?
+    let end = std.sys.Clock.now()
+    if end <= start || retry.current_window < status.current_window { fail sql.Error.Decode }
+    write_burst(client.port,client.pid,client.path,mut trace)?
+    let lag_resumed: Option<hc_schema.ProtectionLag> = .None
+    if prolonged { lag_resumed = .Some(trial_lag(trial,trace,retry.current_window,false,false)?) }
+    let resumed = sample_replica(trial,retry.last_replica,"$root/resumed-$index",trace,true)?
+    if lag_resumed is .Some(report) {
+        lag_restored(report,resumed,trial_window(trial,retry.last_replica,"latest")?.through_ns)?
+    }
+    let round = RepeatOutage { due, next_run: retry.next_run,
+        outage: move outage, resumed: move resumed, retry_ns: end-start, retry_in_flight_after_burst: running,
+        lag_offline, lag_resumed }
+    if prolonged {
+        if status.missed != 0 { fail sql.Error.Decode }
+        round.unavailable_ns = .Some(before_reconnect-lost_at)
+        round.failed_attempts = .Some(attempts)
+        round.missed_slots = .Some(retry.missed)
+    }
+    (move retry,move round)
+}
+
+priv fn repeat_owner(trial: ReplicaTrial) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let root = trial.root
+    let cmd = std.sys.command(trial.server)
+    cmd.args = ["--rolling-history","$root/primary/journal","$root/primary/windows","$root/primary/live",
+        "16777216","129","8","0"]
+    cmd.env = .Some([])
+    std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped())?
+}
+
+priv fn seed_repeat(trial: ReplicaTrial, client: RepeatClient, mut trace: Vec<Ack>) -> TrialStatus
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs }
+    fails { sql.Error, std.sys.IoError } {
+    {
+        let conn = hc_client.Connection.open(client.port)?
+        defer hc_client.Connection.close(move conn)
+        conn.exec_script("CREATE TABLE stories (id BIGINT PRIMARY KEY, score BIGINT NOT NULL)")?
+    }
+    write_burst(client.port,client.pid,client.path,mut trace)?
+    approve_trial(trial)?
+    let _ = burst_inventory(trial,true)?
+    let status = tick_trial(trial,false)?
+    if status.current_window != 1 { fail sql.Error.Decode }
+    move status
+}
+
+priv fn take_primary_offline(root: str, mut child: std.sys.IoChild)
+    needs { std.sys.Process, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    std.sys.Process.kill(child.pid().to_u64(),std.sys.SIGKILL) ?? fail sql.Error.Connection
+    if child.wait_within(5_000_000_000)? != .Some(.Signal { number: 9 }) { fail sql.Error.Connection }
+    std.sys.Fs.rename("$root/primary","$root/offline")?
+}
+
+priv fn repeat_run(trial: ReplicaTrial, timed: bool, rounds: u64 = 3) -> RepeatRun
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs }
+    fails { sql.Error, std.sys.IoError } {
+    if rounds != 3 && ((rounds != 5 && rounds != 1) || !timed) { fail sql.Error.Usage }
+    let root = trial.root
+    let child = repeat_owner(trial)?
+    defer child.abort()
+    let port = ready(mut child)?
+    let client = RepeatClient { port, pid: child.pid(), path: "$root/observer/acks.json", timed }
+    let trace = Vec.new<Ack>()
+    let status = seed_repeat(trial,client,mut trace)?
+    let outages = Vec.new<RepeatOutage>()
+    for index in 0u64..rounds {
+        let (retry,round) = interrupt_slot(trial,client,status,index,mut trace,rounds == 1)?
+        outages.push(move round)
+        status = move retry
+    }
+    before_slot(trial,client,status,mut trace)?
+    let last = tick_trial(trial,false)?
+    if last.current_window < status.current_window || (timed && last.next_run != status.next_run + 60) {
+        fail sql.Error.Decode
+    }
+    let lag_caught_up: Option<hc_schema.ProtectionLag> = .None
+    if rounds == 1 { lag_caught_up = .Some(trial_lag(trial,trace,last.current_window,false,false)?) }
+    let inventory = burst_inventory(trial,false)?
+    take_primary_offline(root,mut child)?
+    let caught_up = sample_replica(trial,last.last_replica,"$root/after",trace,true)?
+    if lag_caught_up is .Some(report) {
+        lag_restored(report,caught_up,trial_window(trial,last.last_replica,"latest")?.through_ns)?
+    }
+    let (write_p95_ns,write_max_ns) = burst_latency(trace)?
+    let (elapsed_ns,largest_pause_ns) = repeat_times(trace)?
+    let run = RepeatRun { waited_for_slots: timed, clients: WIDTH, bursts: trace.len()/WIDTH,
+        windows: last.current_window, write_p95_ns, write_max_ns, elapsed_ns, largest_pause_ns,
+        replica_files: inventory.unique_files, replica_bytes: inventory.unique_bytes, outages, caught_up, lag_caught_up }
+    check_repeat(run,rounds)?
+    move run
+}

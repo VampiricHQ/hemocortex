@@ -1,0 +1,179 @@
+namespace hemocortex
+
+// The three plaintext files are a transport for an existing history, never
+// a new owner. Only publication metadata varies in count. At most 4096
+// canonical points, even with full-width integers, fit in one MiB.
+priv const TIMELINE_LIMIT: u64 = 1_048_576
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct HistoryTimeline {
+    format: u64 = 1
+    engine: str
+    database: str
+    lineage: str
+    base: BackupInfo
+    points: Vec<HistoryPoint>
+}
+
+priv fn timeline_entry(t: HistoryTimeline, i: u64, prior: Option<HistoryReceipt>) -> HistoryEntry {
+    HistoryEntry { engine: t.engine.clone(), database: t.database.clone(), lineage: t.lineage.clone(),
+        journal: t.base.journal, point: t.points[i].clone(), prior: prior.clone(),
+        base: if i == 0 { .Some(t.base.clone()) } else { .None } }
+}
+
+// Recreate every canonical record in order, including ties and whole groups.
+// Do this before using offsets from the timeline or reserving an output.
+priv fn check_timeline(t: HistoryTimeline, trusted: HistoryReceipt) fails { sql.Error } {
+    let base = t.base
+    if t.format != 1 || t.engine != version() || t.database.len() != 64 || t.lineage.len() != 64 ||
+        !std.enc.is_lower_hex(t.database) || !std.enc.is_lower_hex(t.lineage) ||
+        base.format != 1 || (base.journal != 1 && base.journal != 2) ||
+        base.checkpoint_bytes < 32 || base.checkpoint_bytes > std.sys.MAX_FILE_LEN ||
+        base.checkpoint_sha256.len() != 64 || base.journal_sha256.len() != 64 ||
+        t.points.is_empty() || t.points.len() > HISTORY_LIMIT { fail .Decode }
+    let prior: Option<HistoryReceipt> = .None
+    for i in 0u64..t.points.len() {
+        let p = t.points[i]
+        if p.offset < 16 || p.offset > std.sys.MAX_FILE_LEN - base.checkpoint_bytes ||
+            p.utc_ns < 0 || p.digest.len() != 64 || !std.enc.is_lower_hex(p.digest) { fail .Decode }
+        if i == 0 {
+            if p.offset != base.journal_bytes || p.sequence != base.sequence ||
+                p.digest != base.journal_sha256 { fail .Decode }
+        } else {
+            let prev = t.points[i-1]
+            if p.sequence <= prev.sequence || p.sequence - prev.sequence > MAX_GROUP ||
+                p.utc_ns < prev.utc_ns || p.offset <= prev.offset { fail .Decode }
+        }
+        let entry = timeline_entry(t, i, prior)
+        let text = "${std.json.encode(entry)}\n"
+        if text.len() > HISTORY_ENTRY_LIMIT { fail .Decode }
+        prior = .Some(HistoryReceipt { sequence: p.sequence, utc_ns: p.utc_ns,
+            digest: std.enc.hex_32(std.crypto.sha256(text)) })
+    }
+    if prior != .Some(trusted.clone()) { fail .Decode }
+}
+
+priv fn check_bundle_data(t: HistoryTimeline, image: std.os.Fd, wal: std.os.Fd)
+    -> Position needs { std.sys.Fs } fails { sql.Error } {
+    if (std.sys.Fs.size(image) ?? fail sql.Error.Connection) != t.base.checkpoint_bytes ||
+        (std.sys.Fs.size(wal) ?? fail sql.Error.Connection) != t.points[t.points.len()-1].offset { fail .Decode }
+    let first = decode_tip(read_block(image, 0, 32)?.view_of(), t.base.journal_bytes, backup_header(wal)?)?
+    if first.offset != t.base.journal_bytes || journal_checkpoint(wal, first, image, false)? != t.base { fail .Decode }
+    let latest = check_history_wal(wal, first, t.points)?
+    if latest != first { let _ = backup_replay(wal, latest, false)? }
+    first
+}
+
+priv fn bundle_reserve(source: str, target: str) -> str needs { std.sys.Fs } fails { sql.Error } {
+    let src = std.sys.Fs.resolve(source) ?? fail sql.Error.Connection
+    let parent = copy_parent(target)?
+    let dst = std.sys.Fs.resolve(parent) ?? fail sql.Error.Connection
+    if dst == src || dst.starts_with("$src/") { fail .Usage }
+    backup_reserve(target, source)?
+}
+
+/// Export exactly the archived prefix named by an independently trusted
+/// receipt. The private target is plaintext and must be new.
+pub fn pack_history(root: str, trusted: HistoryReceipt, target: str) needs { std.sys.Fs } fails { sql.Error } {
+    let (index, plan) = verified_history(root, trusted, trusted.utc_ns)?
+    let timeline = HistoryTimeline { engine: version(), database: plan.database.clone(),
+        lineage: plan.lineage.clone(), base: move index.base, points: move index.points }
+    check_timeline(timeline, trusted)?
+    let text = "${std.json.encode(timeline)}\n"
+    if text.len() > TIMELINE_LIMIT { fail .Usage }
+    let witness = backup_input("$root/base/checkpoint.bin")?
+    defer close_file(move witness)
+    lock_owner(witness)?
+    let source = backup_input("$root/base/committed.wal")?
+    defer close_file(move source)
+    let parent = bundle_reserve(root, target)?
+    let image = backup_output("$target/base.bin")?
+    defer close_file(move image)
+    lock_owner(image)?
+    backup_copy(witness, image, timeline.base.checkpoint_bytes)?
+    let wal = backup_output("$target/journal.wal")?
+    defer close_file(move wal)
+    let base = timeline.base
+    if history_copy(source, 0, wal, 0, base.journal_bytes)? != base.journal_sha256 { fail .Decode }
+    for i in 1u64..timeline.points.len() {
+        append_history_segment(root, wal, timeline.points[i-1].offset, timeline.points[i])?
+    }
+    std.sys.Fs.sync(wal, .Stable) ?? fail .Connection
+    let _ = check_bundle_data(timeline, image, wal)?
+    copy_sync_dir(target)?
+    // The descriptor is published only after checking the durable payloads.
+    page_copy_record("$target/timeline.json", std.bytes.of_str(text).view_of())?
+    copy_sync_dir(target)?
+    copy_sync_dir(parent)?
+}
+
+priv fn read_timeline(bundle: str, trusted: HistoryReceipt) -> HistoryTimeline
+    needs { std.sys.Fs } fails { sql.Error } {
+    let _ = copy_parent("$bundle/timeline.json")?
+    if bundle.is_empty() { fail .Usage }
+    let files = std.sys.Fs.list_lossless(bundle) ?? fail sql.Error.Connection
+    if !files.invalid.is_empty() || files.entries.len() != 3 { fail .Decode }
+    for name in ["base.bin", "journal.wal", "timeline.json"] {
+        let meta = std.sys.Fs.lstat("$bundle/$name") ?? fail sql.Error.Connection
+        if meta.kind != .File || meta.nlink > 1 || meta.len == 0 { fail .Decode }
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("$bundle/timeline.json", TIMELINE_LIMIT) ?? fail sql.Error.Decode
+    let text = raw.to_str() ?? fail sql.Error.Decode
+    let t = std.json.decode<HistoryTimeline>(text) ?? fail sql.Error.Decode
+    if text != "${std.json.encode(t)}\n" { fail .Decode }
+    check_timeline(t, trusted)?
+    move t
+}
+
+priv fn unpack_base(root: str, bundle: str, first: Position, info: BackupInfo, image: std.os.Fd, wal: std.os.Fd)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let directory = "$root/base"
+    let parent = backup_reserve(directory, bundle)?
+    let checkpoint = backup_output("$directory/checkpoint.bin")?
+    defer close_file(move checkpoint)
+    lock_owner(checkpoint)?
+    let log = backup_output("$directory/committed.wal")?
+    defer close_file(move log)
+    backup_copy(image, checkpoint, info.checkpoint_bytes)?
+    backup_copy(wal, log, info.journal_bytes)?
+    publish_backup(directory, parent, log, checkpoint, first, info)?
+}
+
+priv fn unpack_segment(root: str, wal: std.os.Fd, start: u64, point: HistoryPoint)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let size = point.offset - start
+    let output = backup_output(history_segment(root, point.sequence))?
+    defer close_file(move output)
+    if history_copy(wal, start, output, 0, size)? != point.digest { fail .Decode }
+    std.sys.Fs.sync(output, .Stable) ?? fail .Connection
+    if (std.sys.Fs.size(output) ?? fail sql.Error.Connection) != size ||
+        backup_digest(output, size)? != point.digest { fail .Decode }
+}
+
+/// Rebuild the original history in a fresh private directory. No archive
+/// supplied name or live database path is used. Retain the external receipt.
+pub fn unpack_history(bundle: str, trusted: HistoryReceipt, root: str) needs { std.sys.Fs } fails { sql.Error } {
+    let timeline = read_timeline(bundle, trusted)?
+    let image = backup_input("$bundle/base.bin")?
+    defer close_file(move image)
+    lock_owner(image)?
+    let wal = backup_input("$bundle/journal.wal")?
+    defer close_file(move wal)
+    let first = check_bundle_data(timeline, image, wal)?
+    let parent = bundle_reserve(bundle, root)?
+    unpack_base(root, bundle, first, timeline.base, image, wal)?
+    for i in 1u64..timeline.points.len() {
+        unpack_segment(root, wal, timeline.points[i-1].offset, timeline.points[i])?
+    }
+    copy_sync_dir(root)?
+    // A published receipt must never precede any segment it requires.
+    let prior: Option<HistoryReceipt> = .None
+    for i in 0u64..timeline.points.len() {
+        let (receipt, _) = history_publish(root, timeline_entry(timeline, i, prior))?
+        prior = .Some(move receipt)
+    }
+    if prior != .Some(trusted.clone()) { fail .Decode }
+    copy_sync_dir(parent)?
+    let _ = verified_history(root, trusted, trusted.utc_ns)?
+}

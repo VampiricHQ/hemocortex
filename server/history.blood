@@ -1,0 +1,137 @@
+namespace hc_server
+
+// Resolve only checked parents. A missing journal may be created, but neither
+// history directory may already exist, even as a dangling link.
+priv fn history_target(path: str, journal: bool) -> str needs { std.sys.Fs } fails { sql.Error } {
+    let parent = hemocortex.backup_parent(path)?
+    let name = std.path.file_name(path) ?? fail sql.Error.Usage
+    // Do not turn an otherwise ordinary parent into a reserved archive or
+    // marker location by creating one of its sentinel names.
+    if name.ends_with(".head") || name == "commit.hch" || name == "manifest.hcb" || name == "checkpoint.bin" {
+        fail .Usage
+    }
+    match try std.sys.Fs.lstat(path) {
+        .Ok(info) => if !journal || info.kind != .File || info.nlink != 1 { fail .Usage },
+        .Err(reason) => if reason.kind != .NotFound { fail .Connection },
+    }
+    std.path.join(std.sys.Fs.resolve(parent) ?? fail sql.Error.Connection, name)
+}
+
+priv fn check_history_root(root: str, anchor: std.sys.FileId, path: str)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let _ = hemocortex.backup_parent(path)?
+    let dir = std.sys.Fs.lstat(root) ?? fail sql.Error.Connection
+    if dir.kind != .Dir || dir.file_id() != .Some(anchor) || (dir.mode & 63) != 0 { fail .Usage }
+}
+
+// A new slot must appear complete and must not replace even an ordinary
+// private file. Linking the flushed sibling fails if the name was taken
+// between validation and publication. A failed start may leave staging data.
+priv fn start_history_status(root: str, anchor: std.sys.FileId, path: str, text: str)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let staging = std.path.OsPath.from_str("$path.pending")
+    let fd = std.sys.Fs.open_mode_os(staging, .ReadWriteCreateNew, 384) ?? fail .Connection
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of()) ?? fail .Connection
+    std.sys.Fs.sync(fd, .Stable) ?? fail .Connection
+    check_history_root(root, anchor, path)?
+    let saved = std.sys.Fs.stat_os(staging) ?? fail sql.Error.Connection
+    let opened = std.sys.Fs.stat_fd(fd) ?? fail sql.Error.Connection
+    if saved.kind != .File || saved.nlink != 1 || (saved.mode & 63) != 0 ||
+        saved.file_id().is_none() || saved.file_id() != opened.file_id() { fail .Usage }
+    std.sys.Fs.link_os(staging, std.path.OsPath.from_str(path)) ?? fail .Connection
+    std.sys.Fs.remove_os(staging) ?? fail .Connection
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root)) ?? fail .Connection
+}
+
+priv fn write_history_status(root: str, anchor: std.sys.FileId, status: hemocortex.HistoryStatus,
+    slot: u64 = 0, first: bool = false) needs { std.sys.Fs } fails { sql.Error } {
+    let path = if slot == 0 { "$root/status.json" } else { "$root/$slot.json" }
+    check_history_root(root, anchor, path)?
+    match try std.sys.Fs.lstat(path) {
+        .Ok(info) => if first || info.kind != .File || info.nlink != 1 || (info.mode & 63) != 0 { fail .Usage },
+        .Err(reason) => if reason.kind != .NotFound { fail .Connection },
+    }
+    let text = "${std.json.encode(status)}\n"
+    if first { return start_history_status(root, anchor, path, text)? }
+    std.sys.write_text(path, text) ?? fail .Connection
+}
+
+// The engine owns coverage and SQL results. An unavailable status location
+// can outlast many requests. Alert once rather than filling a pipe on retries.
+priv fn history_alert(result: Result<(), sql.Error>, alerted: std.sync.Atomic<bool>, status: hemocortex.HistoryStatus)
+    needs { std.sys.Stdio } fails { sql.Error } {
+    if result is .Err(reason) {
+        if !alerted.load(.SeqCst) {
+            alerted.store(true, .SeqCst)
+            std.sys.Stdio.write_err_bytes_no_sigpipe(
+                "HC_HISTORY_STATUS Cannot persist the history receipt. Coverage is frozen. Check live SQL before retrying.\n") ?? ()
+        }
+        fail reason
+    }
+    if !status.gap.is_empty() {
+        std.sys.Stdio.write_err_bytes_no_sigpipe(
+            "HC_HISTORY_GAP ${status.gap} at sequence ${status.receipt.sequence}. Start a new history to resume coverage.\n") ?? ()
+    }
+}
+
+priv layer HistoryFile(root: str, anchor: std.sys.FileId): hemocortex.HistoryReporter
+    needs { std.sys.Fs, std.sys.Stdio } {
+    let alerted: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn publish(status: hemocortex.HistoryStatus) fails { sql.Error } {
+        history_alert(try write_history_status(root, anchor, status), alerted, status)?
+    }
+}
+
+// The engine serializes publications under its owner lock. A gap on a base
+// is an update, never a reason to advance to the next receipt filename.
+priv layer RollingHistoryFiles(root: str, anchor: std.sys.FileId, windows: u64): hemocortex.HistoryReporter
+    needs { std.sys.Fs, std.sys.Stdio } {
+    let current: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let alerted: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn publish(status: hemocortex.HistoryStatus) fails { sql.Error } {
+        let first = status.points == 1 && status.gap.is_empty()
+        let slot = current.load(.SeqCst)
+        if first { slot += 1 }
+        if slot == 0 || slot > windows { fail .Connection }
+        let result = try write_history_status(root, anchor, status, slot, first)
+        // On a failed switch, never route a later gap to the old terminal
+        // receipt or retry over an unrelated file in the blocked new slot.
+        if first { current.store(if result is .Ok(_) { slot } else { 0 }, .SeqCst) }
+        history_alert(result, alerted, status)?
+    }
+}
+
+priv fn new_history_root(root: str) -> std.sys.FileId needs { std.sys.Fs } fails { sql.Error } {
+    std.sys.Fs.create_dir_mode(root, 448) ?? fail sql.Error.Connection
+    let info = std.sys.Fs.lstat(root) ?? fail sql.Error.Connection
+    if info.kind != .Dir || (info.mode & 63) != 0 { fail .Usage }
+    let parent = std.path.parent(root) ?? fail sql.Error.Usage
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent)) ?? fail sql.Error.Connection
+    info.file_id() ?? fail sql.Error.Connection
+}
+
+priv fn serve_history(file: str, archive: str, status: str, limit: u64, port: u16, points: u64, windows: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { sql.Error, std.sys.IoError } {
+    let source = history_target(file, true)?
+    let chain = history_target(archive, false)?
+    let root = history_target(status, false)?
+    if chain == root || source == chain || source == root { fail sql.Error.Usage }
+    let anchor = new_history_root(root)?
+    if windows != 0 {
+        let archive_anchor = new_history_root(chain)?
+        provide { RollingHistoryFiles(root, anchor, windows), hemocortex.Archived(source, "$chain/1", limit, 60_000_000_000) } {
+            hemocortex.ArchiveControl.configure(points, windows)?
+            // Opening and pinning the first base can take time. Confirm that
+            // both roots are still the newly created ones before readiness.
+            check_history_root(chain, archive_anchor, "$chain/1")?
+            check_history_root(root, anchor, "$root/1.json")?
+            serve_loop(port, true)?
+        }
+        return
+    }
+    provide { HistoryFile(root, anchor), hemocortex.Archived(source, chain, limit, 60_000_000_000) } {
+        serve_loop(port, true)?
+    }
+}

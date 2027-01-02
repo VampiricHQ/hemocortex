@@ -1,0 +1,107 @@
+namespace studio
+
+priv const DAILY_EXPIRY_PATH: str = "/local/backup/expiry"
+
+priv fn daily_review(raw: str) -> http.Response needs { http.App } {
+    import_post(DAILY_EXPIRY_PATH, [("intent","review"),("report",raw.clone())])
+}
+
+priv fn daily_fixture() -> Vec<hc_schema.DailyRetention> {
+    [
+        hc_schema.DailyRetention { id: "1234567890abcdef1234567890abcdef", newer_copies: 1,
+            additional_copies: 1, age_floor_at: .Some(1_798_768_799), projected_expiry: .Some(1_798_768_800) },
+        hc_schema.DailyRetention { id: "abcdef1234567890abcdef1234567890", newer_copies: 0,
+            additional_copies: 2, age_floor_at: .Some(1_798_855_199), projected_expiry: .Some(1_798_855_200) },
+    ]
+}
+
+test "K01 Studio reviews a Daily slice without SQL, distinguishing minimum age and projected expiry in UTC" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let path = DAILY_EXPIRY_PATH
+        let host = "Host: 127.0.0.1:4121"
+        assert listener_text("/local/backup",host).contains("href=\"$path\"")
+        let input = http.call(.Get,path,host)
+        assert input.status == 200 && input.header("Cache-Control") == .Some("private, no-store")
+        let form = edit_response(input)
+        assert form.contains("id=\"daily-report\"") && form.contains("maxlength=\"24576\"")
+        assert form.contains("Review expiry") && import_header(form,"token")? == "fixture"
+        assert form.contains("hc_maintain policy status STATE") && form.contains(".retention[:128]")
+        assert form.contains("vamp db backup status STATE --json") && form.contains(".data.backup.retention[:128]")
+        let rows = daily_fixture()
+        let response = daily_review("${std.json.encode(rows)}\n")
+        assert response.status == 200 && response.header("Cache-Control") == .Some("private, no-store")
+        let result = edit_response(response)
+        assert result.contains("Daily expiry forecast") && result.contains("href=\"/local/backup\"")
+        assert result.contains("successful replacements") && result.contains("approve expiry or prune copies")
+        assert result.contains("data-copy=\"${rows[0].id}\"") && result.contains("data-copy=\"${rows[1].id}\"")
+        assert result.contains("data-newer=\"0\">0") && result.contains("data-additional=\"2\">2")
+        assert result.contains("data-age=\"utc\">2027-01-01 01:59:59 UTC")
+        assert result.contains("data-expiry=\"utc\">2027-01-02 02:00:00 UTC")
+        assert !result.contains("No forecast") && !result.contains("No minimum age")
+        assert !result.contains("<form") && !result.contains("fixture") && !result.contains("projected_expiry")
+        let item = rows[0].clone()
+        item.age_floor_at = .None
+        item.projected_expiry = .None
+        item.additional_copies = 0
+        let stopped: Vec<hc_schema.DailyRetention> = [move item]
+        let unknown = edit_response(daily_review(std.json.encode(stopped)))
+        assert unknown.contains("No minimum age") && unknown.contains("No forecast")
+        assert unknown.contains("pending cleanup") && unknown.contains("data-additional=\"0\">0")
+        assert !unknown.contains("1970-01-01") && !unknown.contains("2027-01-01")
+        assert listener_text(path,host) == form
+    }
+}
+
+test "K01 Studio accepts up to 128 consecutive Daily entries and rejects an oversized slice" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let rows = Vec.new<hc_schema.DailyRetention>()
+        for i in 0u64..129 {
+            let key = std.enc.hex_32(std.crypto.sha256("fixture-$i"))
+            rows.push(hc_schema.DailyRetention { id: key[0..32].clone(), newer_copies: 160-i,
+                additional_copies: 0, age_floor_at: .None, projected_expiry: .None })
+        }
+        assert daily_review(std.json.encode(rows)).status == 422
+        let _ = rows.remove(128)?
+        let raw = std.json.encode(rows)
+        let full = "$raw${std.text.repeat(" ",24_576-raw.len())}"
+        let response = daily_review(full)
+        assert response.status == 200 && edit_response(response).contains("128 retained copies")
+        assert edit_response(response).contains(rows[0].id) && edit_response(response).contains(rows[127].id)
+        let too_large = daily_review("$full ")
+        assert too_large.status == 413 && !edit_response(too_large).contains(rows[0].id)
+    }
+}
+
+test "K01 Studio restricts Daily expiry to the local owner and never reflects private or malformed reports" {
+    let path = DAILY_EXPIRY_PATH
+    let host = "127.0.0.1:4121"
+    let raw = std.json.encode(daily_fixture())
+    for route in app_routes(false).routes { assert route.info.pattern != path }
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase } {
+        provide { ListenerTest(LocalEditor { host: host.clone(), token: "" }) } {
+            assert http.call(.Get,path,"Host: $host").status == 303
+            assert daily_review(raw).status == 403
+        }
+        provide { ListenerTest(LocalEditor { host: host.clone(), token: "fixture" }) } {
+            let form = "Host: $host\r\nContent-Type: application/x-www-form-urlencoded"
+            let body = "token=fixture&intent=review&report=%5B%5D"
+            assert http.call(.Post,path,"$form\r\nOrigin: https://other.test",body).status == 403
+            assert http.call(.Post,path,"$form\r\nOrigin: http://$host",body.replace("fixture","wrong")).status == 403
+            assert http.call(.Get,"$path?report=private","Host: $host").status == 422
+            assert import_post(path,[("intent","prune"),("report",raw.clone())]).status == 422
+            assert import_post(path,[("intent","review"),("report",raw.clone()),("report",raw.clone())]).status == 422
+            assert import_post(path,[("intent","review"),("report",raw.clone()),("approval","sensitive")]).status == 422
+            for bad in ["[]", "{\"retention\":$raw,\"approval\":\"sensitive\"}",
+                raw.replace("1234567890abcdef1234567890abcdef","</textarea><img src=x>"),
+                raw.replace("}",",\"path\":\"sensitive\"}"), raw.replace("1798768800","0")] {
+                let refused = daily_review(bad)
+                assert refused.status == 422 && refused.header("Cache-Control") == .Some("private, no-store")
+                let page = edit_response(refused)
+                assert page.contains("role=\"alert\"") && !page.contains("sensitive") && !page.contains("<img src=x>")
+                assert !page.contains("1234567890abcdef1234567890abcdef") && !page.contains("id=\"daily-forecast\"")
+            }
+        }
+    }
+}

@@ -1,0 +1,91 @@
+namespace hc_assets
+
+priv const STORY_V2: str = r#"{"format":"hemocortex-schema","version":2,"tables":[
+    {"name":"stories","kind":"rich_text","blocks":["paragraph","image"],"marks":["bold","row"],
+     "columns":[{"name":"cover","kind":"image","alt":"required"},
+                {"name":"gallery","kind":"image","many":true,"max":4},
+                {"name":"download","kind":"file","accept":["text/plain"]}]}]}"#
+
+// The schema supplies field constraints. The existing application grants
+// still own identity, row authorization, link checks and the revision check.
+priv layer DeclaredAssets(table: hc_schema.ContentTable): Host needs { Host } {
+    fn access(tx: u64, who: Subject, target: Target, expected: Option<i64>) -> Access fails { sql.Error } {
+        if table.name != target.table { fail .NotFound }
+        for column in table.columns {
+            if column.name != target.field { continue }
+            let definition = column.asset ?? fail sql.Error.NotFound
+            let granted = Host.access(tx, who, target, expected)?
+            return Access { field: definition.clone(), revision: granted.revision }
+        }
+        fail .NotFound
+    }
+    ..
+}
+
+// This host maps the rich document of a stories row to its body field.
+priv layer DeclaredBody(table: hc_schema.ContentTable): RichHost needs { RichHost } {
+    fn authorize(tx: u64, who: Subject, target: Target, expected: Option<i64>) -> RichAccess fails { sql.Error } {
+        if table.name != target.table || table.kind != "rich_text" { fail .NotFound }
+        let definition = table.rich ?? fail sql.Error.NotFound
+        let granted = RichHost.authorize(tx, who, target, expected)?
+        RichAccess { field: definition.clone(), revision: granted.revision }
+    }
+    ..
+}
+
+priv fn compose_story(story: hc_schema.ContentTable, link: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> i64 {
+        // Bind the grants inside InTx so the application's SQL sees the
+        // same nested savepoints as the file and document writes.
+        provide { sql.InTx(tx.id()), Stories(1,11,false), StoryBody(true), DeclaredAssets(story), DeclaredBody(story) } {
+            let warm = save(pixel(30))?.metadata.asset
+            let cool = save(pixel(90))?.metadata.asset
+            let file = save(notes())?.metadata.asset
+            let cover = edit(field("cover"), 1, [image_use(warm, "cover")])?
+            // Four exceeds this fixture host's old hard-coded limit of three.
+            let gallery = edit(field("gallery"), cover, [image_use(cool, "first"), image_use(warm, "second"),
+                image_use(cool, "third"), image_use(warm, "last")])?
+            let download = edit(field("download"), gallery, [hc_schema.AssetPlacement { key: "notes", asset: file }])?
+            edit_rich(field("body"), download, story_body(false, link))?
+        }
+    })?
+}
+
+test "C01 C04 a negotiated v2 story commits typed files, ordered images and linked text as one edit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("story.hcx")?
+        assert hc_schema.negotiate_content(STORY_V2, ["rich_text","image","gallery","file"]) is .None
+        let schema = hc_schema.negotiate_content(STORY_V2, ["rich_text","row_links","image","gallery","file"])
+            ?? fail std.NotFound {}
+        let story = schema.tables[0]
+        provide { hemocortex.Open(path) } {
+            sql.exec_script(STORIES)?
+            sql.exec_script("INSERT INTO stories VALUES (1,9,11,1,'Bay')")?
+            sql.exec_script(SCHEMA)?
+            sql.exec_script(RICH_SCHEMA)?
+            // Story 8 belongs to another owner. Its failed reference undoes
+            // the three preceding fields, uploads and all row advances.
+            assert (try compose_story(story, 8)) is .Err(.NotFound)
+            assert sql"SELECT revision FROM stories WHERE project=1 AND id=7".scalar<i64>()? == 1
+            assert sql"SELECT COUNT(*) FROM hc_asset_versions".scalar<i64>()? == 0
+            assert sql"SELECT COUNT(*) FROM hc_asset_placements".scalar<i64>()? == 0
+            assert compose_story(story, 9)? == 5
+        }
+        provide { hemocortex.Open(path), Stories(1,11,false), StoryBody(true), DeclaredAssets(story), DeclaredBody(story) } {
+            let cover = expand(field("cover"))?.items[0].placement.asset
+            assert (try edit(field("cover"), 5, [hc_schema.AssetPlacement { key: "blank", asset: cover }])) is .Err(.Usage)
+            let italic = story_body(false, 9).replace("\"bold\"", "\"italic\"")
+            assert (try edit_rich(field("body"), 5, italic)) is .Err(.Usage)
+            let body = read_rich(field("body"))?
+            let gallery = expand(field("gallery"))?
+            assert body.revision == 5 && body.review.text == "Read next" && body.review.rows[0].row == 9
+            assert body.review.images[0].asset == cover && download(cover)? == pixel(30).bytes
+            assert gallery.items.len() == 4 && gallery.items[0].placement.key == "first"
+            assert gallery.items[3].placement.key == "last" && gallery.items[3].placement.asset == cover
+            assert download(gallery.items[0].placement.asset)? == pixel(90).bytes
+            assert download(expand(field("download"))?.items[0].placement.asset)? == notes().bytes
+        }
+    }
+}

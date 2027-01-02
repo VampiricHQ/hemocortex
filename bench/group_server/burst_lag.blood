@@ -1,0 +1,54 @@
+namespace hc_group_server
+
+// The client sends a whole burst, observes replies in readiness order,
+// then takes a single UTC reading before beginning the next burst.
+priv fn check_burst_acks(trace: [Ack], sample_ns: u64) fails { sql.Error } {
+    if trace.is_empty() || trace.len() > ACK_ROWS || trace.len() % WIDTH != 0 { fail .Decode }
+    let finish = 0u64
+    let utc = 0i64
+    for round in 0u64..(trace.len() / WIDTH) {
+        let first = round * WIDTH
+        let last_send = trace[first + WIDTH - 1].start_ns
+        if trace[first].start_ns < finish || trace[first].utc_ns < utc { fail .Decode }
+        utc = trace[first].utc_ns
+        for i in first..(first + WIDTH) {
+            let item = trace[i]
+            if item.id != i.to_i64() || item.score != 17 + 1009 * i.to_i64() ||
+                item.utc_ns != utc || item.ack_ns < last_send || item.ack_ns > sample_ns ||
+                (i > first && item.start_ns < trace[i-1].start_ns) { fail .Decode }
+            finish = std.num.max(finish, item.ack_ns)
+        }
+    }
+}
+
+// Recovered IDs must be strictly ordered, with no gaps before the final
+// recovered burst. The database can commit any subset of that burst before
+// the snapshot, independently of the order the client observed replies.
+priv fn burst_lag(trace: [Ack], out: sql.BatchOut, sample_ns: u64) -> (u64,u64) fails { sql.Error } {
+    check_burst_acks(trace,sample_ns)?
+    let .Rows { rows } = out else { fail sql.Error.Decode }
+    if rows.columns != ["id","score"] || rows.items.len() > trace.len() { fail .Decode }
+    let recovered = 0u64
+    let oldest = sample_ns
+    for i in 0u64..trace.len() {
+        let item = trace[i]
+        if recovered < rows.items.len() && rows.items[recovered].vals == [.Int(item.id),.Int(item.score)] {
+            // After any hole the recovered ordinal falls a burst behind
+            // as soon as a row from a later burst appears.
+            if recovered / WIDTH != i / WIDTH { fail .Decode }
+            recovered += 1
+        } else {
+            oldest = std.num.min(oldest,item.ack_ns)
+        }
+    }
+    if recovered != rows.items.len() { fail .Decode }
+    (recovered,sample_ns - oldest)
+}
+
+priv fn burst_latency(trace: [Ack]) -> (u64,u64) fails { sql.Error } {
+    check_burst_acks(trace,std.u64.MAX)?
+    let values = Vec.with_capacity<u64>(trace.len())
+    for item in trace { values.push(item.ack_ns - item.start_ns) }
+    values.sort()
+    (values[(95 * values.len() - 1) / 100],values[values.len() - 1])
+}

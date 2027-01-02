@@ -1,0 +1,111 @@
+namespace hc_search
+
+priv fn vector_grants(shared: bool = true) -> Vec<hemocortex.TableGrant> {
+    let stories = grant()
+    stories.visible.push("project")
+    let vectors = hemocortex.TableGrant { role: 3, table: "story_vectors", shared_read: shared,
+        visible: ["project","owner","id","revision","model","dimensions","embedding"] }
+    [stories,vectors]
+}
+
+priv fn key(owner: i64, id: i64) -> Source {
+    Source { project: 8, owner, id, revision: 1 }
+}
+
+priv fn add_vector(db: hemocortex.Store, space: Space, source: Source, title: str, body: str, values: [f32],
+    block: Field = .Title) needs { std.sys.Fs } fails { sql.Error } {
+    let data = encode_embedding(space, source, block, title, body, values)?
+    let _ = db.run(.Auto, .Exec, "INSERT INTO story_vectors VALUES (?,?,?,?,?,?,?)",
+        [.Int(source.project),.Int(source.owner),.Int(source.id),.Int(source.revision),.Text(space.model.clone()),
+            .Int(space.dimensions.to_i64()),.Bytes(move data)])?
+}
+
+priv fn corpus(path: str) -> hemocortex.Store needs { std.sys.Fs } fails { sql.Error } {
+    let db = seed(path)?
+    errdefer hemocortex.Store.close(move db)
+    db.exec_script(VECTOR_SCHEMA)?
+    db.exec_script("INSERT INTO stories VALUES (8,2,2,1,'Solar','',TRUE),
+        (8,2,3,1,'Midnight','',TRUE),(8,2,4,1,'Zero','',TRUE)")?
+    let space = Space.approve("local-v1",3)?
+    add_vector(db, space, key(1,1), "Moonrise", "Café blue, water! 天空", [1.0,0.0,0.0])?
+    add_vector(db, space, key(1,2), "Blue water", "A quiet harbor", [0.0,1.0,0.0], .Body)?
+    add_vector(db, space, key(1,3), "Blue", "water", [0.0,1.0,0.0])?
+    add_vector(db, space, key(2,1), "Blue water", "A clear day", [1.0,1.0,0.0])?
+    add_vector(db, space, key(2,2), "Solar", "", [2.0,0.0,0.0])?
+    add_vector(db, space, key(2,3), "Midnight", "", [-1.0,0.0,0.0])?
+    add_vector(db, space, key(2,4), "Zero", "", [0.0,0.0,0.0])?
+    // Malformed embeddings for a draft, another owner and another project
+    // must never reach decoding or scoring for this reader.
+    let _ = db.run(.Auto,.Exec,"INSERT INTO story_vectors VALUES
+        (8,1,4,1,'local-v1',3,?),(8,3,1,1,'local-v1',3,?),(9,1,1,1,'local-v1',3,?)",
+        [.Bytes([1]),.Bytes([2]),.Bytes([3])])?
+    move db
+}
+
+priv fn vector_query() -> VectorQuery {
+    VectorQuery { model: "local-v1", values: [1.0,0.0,0.0] }
+}
+
+priv fn order(hits: [Neighbor]) -> Vec<Source> {
+    let sources = Vec.new<Source>()
+    for hit in hits { sources.push(hit.source) }
+    sources
+}
+
+test "X03 exact L2 and cosine match the ordered PostgreSQL 17.11 pgvector 0.8.2 fixture" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let db = corpus(d.join("data")?)?
+        defer hemocortex.Store.close(move db)
+        let session = db.app_session(reader(2), vector_grants())?
+        defer hemocortex.AppSession.close(move session)
+        let space = Space.approve("local-v1",3)?
+        let q = vector_query()
+        let cosine = nearest(db,session,space,q)?
+        assert order(cosine) == [key(1,1),key(2,2),key(2,1),key(1,2),key(1,3),key(2,3)]
+        let expected: Vec<f64> = [0.0,0.0,0.29289321881345254,1.0,1.0,2.0]
+        for i in 0u64..cosine.len() {
+            assert cosine[i].vector_rank == i+1 && cosine[i].lexical_rank == 0
+            assert std.f64.abs((cosine[i].distance ?? -1.0)-expected[i]) < 0.000000000001
+        }
+        assert cosine[3].block == .Some(.Body)
+        q.metric = .L2
+        let l2 = nearest(db,session,space,q)?
+        assert order(l2) == [key(1,1),key(2,1),key(2,2),key(2,4),key(1,2),key(1,3),key(2,3)]
+        let lengths: Vec<f64> = [0.0,1.0,1.0,1.0,1.4142135623730951,1.4142135623730951,2.0]
+        for i in 0u64..l2.len() {
+            assert std.f64.abs((l2[i].distance ?? -1.0)-lengths[i]) < 0.000000000001
+            q.k = i+1
+            assert order(nearest(db,session,space,q)?) == order(l2[0..i+1])
+        }
+    }
+}
+
+test "X03 hybrid fusion ranks the complete authorized lists before top-k and preserves exact ties" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let db = corpus(d.join("data")?)?
+        defer hemocortex.Store.close(move db)
+        let session = db.app_session(reader(2), vector_grants())?
+        defer hemocortex.AppSession.close(move session)
+        let space = Space.approve("local-v1",3)?
+        let q = vector_query()
+        q.text = "blue water"
+        let fused = nearest(db,session,space,q)?
+        assert order(fused) == [key(1,1),key(1,2),key(2,1),key(1,3),key(2,2),key(2,3)]
+        assert fused[0].lexical_rank == 4 && fused[0].vector_rank == 1
+        assert fused[1].lexical_rank == 1 && fused[1].vector_rank == 4
+        q.text = "harbor"
+        q.k = 1
+        let top = nearest(db,session,space,q)?
+        assert order(top) == [key(1,2)] && top[0].vector_rank == 4 && top[0].lexical_rank == 1
+        assert top[0].highlight is .Some(hit) && hit.field == .Body && hit.start == 8 && hit.end == 14
+        q.text = "zero"
+        q.k = 7
+        let zero = nearest(db,session,space,q)?
+        assert zero.len() == 7 && zero[1].source == key(2,4)
+        assert zero[1].lexical_rank == 1 && zero[1].vector_rank == 0 && zero[1].distance.is_none()
+    }
+}

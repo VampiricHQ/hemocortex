@@ -1,0 +1,83 @@
+namespace hc_example
+
+// Simulate interruption between writing a partial block and acknowledging it.
+// A real reservation must exist before a byte can appear at this name.
+priv layer CutStoryCopy: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, data: [u8]) -> u64 fails { std.sys.IoError } {
+        if at == 65_536 && data.len() == 65_536 && data[0] == 97 {
+            return std.sys.Fs.write_at(fd, at, data[0..23])?
+        }
+        std.sys.Fs.write_at(fd, at, data)?
+    }
+    ..
+}
+
+test "K04 a partial recovery refuses a different selection, revocation and stale approval after regrant" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        retired_copies(base)?
+        let working = "$base/working"
+        let target = "$working/database.hcx"
+        let source = "$base/early/database.hcx"
+        let part = "$working/objects/p8-u3.part"
+        let plan = recovery_plan(target,source)?
+        let token = Option<str>.Some(plan.approval.clone())
+        provide { CutStoryCopy } { assert (try story_recovery(target,source,token)) is .Err(.Connection) }
+        pending_repair(target,source,plan)?
+        let partial = std.sys.Fs.read(part)?
+        assert partial.len() == 65_559 && !std.sys.Fs.exists("$working/objects/p8-u3.blob")?
+        assert (try story_recovery(target,"$base/late/database.hcx",token)) is .Err(.Transaction)
+        provide { hemocortex.Open(target) } {
+            assert sql"UPDATE hc_role_members SET role_id=2,epoch=2 WHERE project=8 AND principal=12".exec()? == 1
+        }
+        assert (try story_recovery(target,source,token)) is .Err(.NotFound)
+        provide { hemocortex.Open(target) } {
+            assert sql"UPDATE hc_role_members SET role_id=1,epoch=3 WHERE project=8 AND principal=12".exec()? == 1
+        }
+        assert (try story_recovery(target,source,token)) is .Err(.Transaction)
+        assert std.sys.Fs.read(part)? == partial
+        provide { hemocortex.Open(target) } {
+            assert sql"SELECT COUNT(*) FROM downloads".scalar<i64>()? == 0
+            assert sql"SELECT COUNT(*) FROM hc_outbox".scalar<i64>()? == 0
+            assert sql"SELECT COUNT(*) FROM hc_object_versions".scalar<i64>()? == 0
+        }
+    }
+}
+
+test "K04 a review binds the empty private destination and refuses changed source bytes or target edits" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        retired_copies(base)?
+        let files = "$base/working/objects"
+        let target = "$base/working/database.hcx"
+        let source = "$base/late/database.hcx"
+        let plan = recovery_plan(target,source)?
+        let before = hemocortex.backup_scope(target,0)?
+        std.sys.Fs.rename(files,"$base/unavailable")?
+        std.sys.Fs.create_dir_mode(files,448)?
+        assert (try story_recovery(target,source,.Some(plan.approval.clone()))) is .Err(.Transaction)
+        assert std.sys.Fs.list(files)?.is_empty()
+        let fresh = recovery_plan(target,source)?
+        assert fresh.approval != plan.approval && fresh.review_id != plan.review_id
+        let original = "$base/late/objects/p8-u2.blob"
+        let saved = std.sys.Fs.read(original)?
+        std.sys.Fs.write(original,b"truncated")?
+        assert (try story_recovery(target,source,.Some(fresh.approval.clone()))) is .Err(.Decode)
+        std.sys.Fs.write(original,saved)?
+        assert hemocortex.backup_scope(target,0)? == before && std.sys.Fs.list(files)?.is_empty()
+        provide { hemocortex.Open(target) } {
+            assert sql"UPDATE stories SET title='Keep my edit',revision=3 WHERE id=4 AND project=8".exec()? == 1
+        }
+        assert (try story_recovery(target,source,.Some(fresh.approval.clone()))) is .Err(.Transaction)
+        let current = recovery_plan(target,source)?
+        assert current.linked_revision == 3
+        assert story_recovery(target,source,.Some(current.approval.clone()))?.contains("recovered")
+        provide { hemocortex.Open(target) } {
+            assert sql"SELECT title FROM stories WHERE id=4 AND revision=3".scalar<str>()? == "Keep my edit"
+        }
+    }
+}

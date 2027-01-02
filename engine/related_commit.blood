@@ -1,0 +1,171 @@
+namespace hemocortex
+
+// A second repair from an older archive cannot issue another copy of the
+// same child, even if the application has since removed the replacement.
+priv const RELATED_RECEIPTS: str = "CREATE TABLE hc_recovered_rows(
+    project INTEGER NOT NULL, owner INTEGER NOT NULL, child TEXT NOT NULL,
+    source_id INTEGER NOT NULL, source_revision INTEGER NOT NULL, replacement INTEGER NOT NULL,
+    parent TEXT NOT NULL, parent_id INTEGER NOT NULL, parent_revision INTEGER NOT NULL,
+    PRIMARY KEY(project,owner,child,source_id), UNIQUE(project,owner,child,replacement))"
+
+priv fn receipt_catalog(db: Catalog) -> bool fails { sql.Error } {
+    for t in db.tables {
+        if t.name != "hc_recovered_rows" { continue }
+        let .CreateTable { table, .. } = hc_parse(.Exec,RELATED_RECEIPTS,[])? else { fail sql.Error.Internal }
+        if !t.refs.is_empty() || t.primary != table.primary || t.keys != table.keys ||
+            related_columns(t)? != related_columns(table)? { fail .Usage }
+        return true
+    }
+    false
+}
+
+priv fn related_receipt(s: RelatedSelection, change: RelatedChange) -> Vec<sql.Val> {
+    let r = s.request
+    [.Int(r.project),.Int(r.owner),.Text(r.child.table.clone()),.Int(r.row),.Int(s.source_revision),
+        .Int(r.replacement),.Text(r.parent.table.clone()),.Int(s.parent_id),.Int(change.parent_revision)]
+}
+
+priv fn related_equal(left: sql.Record, right: sql.Record) -> bool {
+    if left.vals != right.vals { return false }
+    // Preserve the real representation too, including signed zero.
+    for i in 0u64..left.vals.len() {
+        if left.vals[i] is .Real(x) {
+            let .Real(y) = right.vals[i] else { return false }
+            if x.to_bits() != y.to_bits() { return false }
+        }
+    }
+    true
+}
+
+priv fn replacement_row(child: HcTable, s: RelatedSelection) -> sql.Record fails { sql.Error } {
+    let row = s.child.clone()
+    row.vals[hc_column(child,"id")?] = .Int(s.request.replacement)
+    row.vals[hc_column(child,"revision")?] = .Int(1)
+    move row
+}
+
+priv fn related_dependency(db: Catalog, s: RelatedSelection) -> i64 fails { sql.Error } {
+    let r = s.request
+    if related_layout(db,r)? != s.layout { fail .Constraint }
+    let t = db.tables[hc_table(db,r.parent.table)?]
+    let parent = t.rows[related_slot(t,r,s.parent_id)? ?? fail sql.Error.ForeignKeyViolation]
+    verify_link(db.tables[hc_table(db,r.child.table)?],s.child,s.layout.reference,t,parent)?
+    let revision = related_integer(t,parent,"revision")?
+    if revision < s.parent_revision || (revision == s.parent_revision && !related_equal(parent,s.parent)) {
+        fail .Transaction
+    }
+    revision
+}
+
+priv fn related_summary(s: RelatedSelection, revision: i64, created: bool) -> RelatedChange {
+    let r = s.request
+    RelatedChange { project: r.project, child: r.child.table.clone(), row: r.row, source_revision: s.source_revision,
+        replacement: r.replacement, fields: r.child.editable.len(), parent: r.parent.table.clone(),
+        parent_id: s.parent_id, earlier_parent_revision: s.parent_revision, parent_revision: revision,
+        receipt_table_created: created }
+}
+
+priv fn check_related_rows(db: Catalog, s: RelatedSelection, change: RelatedChange) fails { sql.Error } {
+    let r = s.request
+    if change != related_summary(s,related_dependency(db,s)?,change.receipt_table_created) ||
+        !receipt_catalog(db)? { fail .Decode }
+    let child = db.tables[hc_table(db,r.child.table)?]
+    let at = related_slot(child,r,r.replacement)? ?? fail sql.Error.Decode
+    if related_slot(child,r,r.row)?.is_some() || !related_equal(child.rows[at],replacement_row(child,s)?) {
+        fail .Decode
+    }
+    let receipts = db.tables[hc_table(db,"hc_recovered_rows")?]
+    let expected = related_receipt(s,change)
+    for row in read_rows(receipts) {
+        if row.vals == expected { return }
+    }
+    fail .Decode
+}
+
+priv fn related_write(mut tx: Working, statement: str, params: [sql.Val], count: i64) fails { sql.Error } {
+    let tree = hc_parse(.Exec,statement,params)?
+    let .Exec { changes } = stage(mut tx,.Exec,statement,params,move tree,true)? else { fail sql.Error.Internal }
+    if changes != count { fail .Transaction }
+}
+
+// Both repair modes share this ledger. Its two unique keys cannot detect a
+// new replacement that reuses an earlier source ID. Probe the source key
+// under the same project, owner and table before publishing either repair.
+priv fn insert_recovery_receipt(mut tx: Working, move vals: Vec<sql.Val>) fails { sql.Error } {
+    let t = tx.snapshot.tables[hc_table(tx.snapshot,"hc_recovered_rows")?]
+    let receipt = sql.Record { vals }
+    let replacement = hc_slots(t,["project","owner","child","replacement"])?
+    if hc_has_parent(t,hc_slots(t,t.primary)?,receipt,replacement)? { fail .Constraint }
+    related_write(mut tx,"INSERT INTO hc_recovered_rows VALUES (?,?,?,?,?,?,?,?,?)",receipt.vals,1)?
+}
+
+priv fn insert_selected_row(mut tx: Working, table: str, row: sql.Record) fails { sql.Error } {
+    if !app_name(table) || table.starts_with("hc_") { fail .Usage }
+    // Only a validated table identifier enters SQL. Preserve the typed
+    // values through the transaction, journal and replay.
+    let statement = "INSERT INTO \"$table\" VALUES (?"
+    for _ in 1u64..row.vals.len() { statement.push(",?") }
+    statement.push(")")
+    related_write(mut tx,statement,row.vals,1)?
+}
+
+priv fn insert_related(mut tx: Working, s: RelatedSelection) -> RelatedChange fails { sql.Error } {
+    let r = s.request
+    let revision = related_dependency(tx.snapshot,s)?
+    let created = !receipt_catalog(tx.snapshot)?
+    let change = related_summary(s,revision,created)
+    let child = tx.snapshot.tables[hc_table(tx.snapshot,r.child.table)?]
+    if related_slot(child,r,r.row)?.is_some() || related_slot(child,r,r.replacement)?.is_some() { fail .Constraint }
+    let row = replacement_row(child,s)?
+    insert_selected_row(mut tx,r.child.table,row)?
+    if created { related_write(mut tx,RELATED_RECEIPTS,[],0)? }
+    insert_recovery_receipt(mut tx,related_receipt(s,change))?
+    check_related_rows(tx.snapshot,s,change)?
+    move change
+}
+
+priv fn related_member(db: Database, r: RelatedRequest, epoch: i64) fails { sql.Error } {
+    if epoch <= 0 { fail .Usage }
+    require_member(db,AppPrincipal { project: r.project, principal: r.owner, role: r.role, epoch })?
+}
+
+// The only publication contains both the row and its receipt. A late
+// uniqueness conflict discards the entire working snapshot.
+priv fn commit_related(fd: std.os.Fd, mut db: Database, s: RelatedSelection, epoch: i64)
+    -> RelatedChange needs { std.sys.Fs } fails { sql.Error } {
+    let id = start_tx(mut db,.Immediate)?
+    let n = db.active.len() - 1
+    errdefer { db.active.truncate(n) }
+    related_member(db,s.request,epoch)?
+    let change = insert_related(mut db.active[n],s)?
+    finish_tx(fd,mut db,id,true)?
+    move change
+}
+
+/// Rehearse only inside an isolated restored journal after recover_access.
+/// The operator owns ancestry, grant provenance and approved publication.
+pub fn recover_related_row(prepared_path: str, selection: RelatedSelection, epoch: i64)
+    -> RelatedChange needs { std.sys.Fs } fails { sql.Error } {
+    let store = related_store(prepared_path)?
+    defer Store.close(move store)
+    std.sync.Mutex.with<Database, Result<RelatedChange, sql.Error>>(store.state,
+        |mut db: Database| -> Result<RelatedChange, sql.Error> {
+            try commit_related(store.fd,mut db,selection,epoch)
+        })?
+}
+
+priv fn reopened_pair(db: Database, selection: RelatedSelection, epoch: i64, change: RelatedChange)
+    fails { sql.Error } {
+    related_member(db,selection.request,epoch)?
+    check_related_rows(db.visible,selection,change)?
+}
+
+/// Reopen the private journal and check membership, revision, all typed
+/// values, dependency and receipt before sealing the planned output.
+pub fn verify_related_row(prepared_path: str, selection: RelatedSelection, epoch: i64, change: RelatedChange)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let store = related_store(prepared_path)?
+    defer Store.close(move store)
+    std.sync.Mutex.with<Database, Result<(), sql.Error>>(store.state,
+        |mut db: Database| -> Result<(), sql.Error> { try reopened_pair(db,selection,epoch,change) })?
+}

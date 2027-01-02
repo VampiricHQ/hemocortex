@@ -1,0 +1,114 @@
+namespace studio
+
+priv fn row_selection_sample() -> hc_schema.RowComparison {
+    hc_schema.RowComparison {
+        version: 1, comparison_id: std.text.repeat("fb",32), earlier_sequence: 23, sequence: 48,
+        project: 2, table: 11, policy: "public", schema_changed: false,
+        earlier_rows: 15, current_rows: 12, added: 1, changed: 6, deleted: 4, filtered: true,
+        entries: [
+            hc_schema.DeletedRow { row: 3, source_version: 4, app_owned: false, cells: 8, exposed_cells: 5, status: "candidate" },
+            hc_schema.DeletedRow { row: 6, source_version: 2, app_owned: true, cells: 2, exposed_cells: 1, status: "owner_changed" },
+            hc_schema.DeletedRow { row: 9, source_version: 1, app_owned: true, cells: 0, exposed_cells: 0, status: "already_recovered" }
+        ]
+    }
+}
+
+priv fn row_selection_post(raw: str) -> http.Response needs { http.App } {
+    import_post("/local/backup/selection", [("intent","review"),("comparison",raw.clone())])
+}
+
+test "K04 owner finds a candidate in a filtered comparison without changing table totals or accessing a database" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let path = "/local/backup/selection"
+        let host = "Host: 127.0.0.1:4121"
+        for source in ["/local/backup/history", "/local/backup/access"] {
+            assert listener_text(source, host).contains("href=\"$path\"")
+        }
+        let initial = http.call(.Get, path, host)
+        assert initial.status == 200 && initial.header("Cache-Control") == .Some("private, no-store")
+        let form = edit_response(initial)
+        assert import_header(form,"token")? == "fixture" && form.contains("maxlength=\"16384\"")
+        assert form.contains("hc_maintain recovery row-list EARLIER CURRENT PROJECT TABLE [TITLE_FILE]")
+        assert form.contains("earlier table name or numeric ID") && form.contains("owner-only file with no trailing newline")
+        let report = row_selection_sample()
+        let response = row_selection_post(std.json.encode(report))
+        assert response.status == 200 && response.header("Cache-Control") == .Some("private, no-store")
+        let page = edit_response(response)
+        for text in ["Project 2 · Table 11", "Earlier sequence 23", "Current sequence 48", "Public read access.",
+            "Earlier</dt><dd>15", "Current</dt><dd>12", "Added</dt><dd>1", "Changed</dt><dd>6", "Deleted</dt><dd>4",
+            "exact title matched 3 of 4", "Row 3 · version 4", "Owner · Studio", "Owner · App user",
+            "Stored fields · 8", "API-enabled fields · 5", "Owner changed", "Already recovered",
+            "vamp db recovery row-preview PLAN_FILE", "href=\"/local/backup/access\""] {
+            assert page.contains(text)
+        }
+        let expected = "vamp db recovery row-plan EARLIER CURRENT NEW_DIRECTORY 2 11 3 ${report.comparison_id}"
+        assert page.contains(expected) && page.split("vamp db recovery row-plan").len() == 2
+        assert page.split("<details>").len() == 2 && !page.contains("row-apply")
+        assert !page.contains("<form") && !page.contains("<button") && !page.contains("fixture")
+        assert !listener_text(path,host).contains(report.comparison_id)
+    }
+}
+
+test "K04 Studio withholds row commands for a full table, changed schema or empty title selection" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let report = row_selection_sample()
+        report.current_rows = 100
+        report.added = 89
+        report.policy = "owner"
+        report.entries = [hc_schema.DeletedRow {
+            row: 8, source_version: 1, app_owned: true, cells: 0, exposed_cells: 0, status: "table_full"
+        }]
+        let full = edit_response(row_selection_post(std.json.encode(report)))
+        assert full.contains("Table full") && !full.contains("Public read access.") && !full.contains("row-plan")
+        report.schema_changed = true
+        report.entries[0].status = "schema_changed"
+        let changed = edit_response(row_selection_post(std.json.encode(report)))
+        assert changed.contains("Schema changed") && changed.contains("No row can be selected")
+        assert !changed.contains("<details") && !changed.contains("row-plan")
+        report.entries = []
+        report.schema_changed = false
+        let filtered = edit_response(row_selection_post(std.json.encode(report)))
+        assert filtered.contains("exact title matched 0 of 4") && !filtered.contains("row-plan")
+        report.filtered = false
+        report.deleted = 0
+        report.added = 85
+        let empty = edit_response(row_selection_post(std.json.encode(report)))
+        assert empty.contains("No rows were deleted.") && !empty.contains("row-plan")
+    }
+}
+
+test "K04 Studio rejects foreign posts, malformed comparisons and operator secrets without echo" {
+    let path = "/local/backup/selection"
+    let host = "Host: 127.0.0.1:4121"
+    let report = row_selection_sample()
+    let raw = std.json.encode(report)
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        for invalid in [raw.replace("\"version\":1","\"version\":1,\"approval\":\"private-sample\""),
+            raw.replace("\"cells\":8","\"cells\":8,\"title\":\"private-sample\""),
+            raw.replace(report.comparison_id,"private-sample"), raw.replace("candidate","private-sample"),
+            raw.replace("\"deleted\":4","\"deleted\":5"), "$raw private-sample"] {
+            let denied = row_selection_post(invalid)
+            assert denied.status == 422 && denied.header("Cache-Control") == .Some("private, no-store")
+            let body = edit_response(denied)
+            assert body.contains("role=\"alert\"") && !body.contains("private-sample") && !body.contains(report.comparison_id)
+        }
+        assert row_selection_post(std.text.repeat("x",16385)).status == 413
+        assert http.call(.Get, "$path?path=private-sample", host).status == 422
+        assert import_post(path,[("intent","apply"),("comparison",raw.clone())]).status == 422
+        assert import_post(path,[("intent","review"),("comparison",raw.clone()),("approval","private-sample")]).status == 422
+        assert import_post(path,[("intent","review"),("comparison",raw.clone()),("comparison",raw.clone())]).status == 422
+        let form = "$host\r\nContent-Type: application/x-www-form-urlencoded"
+        assert http.call(.Post,path,"$form\r\nOrigin: https://other.test","token=fixture").status == 403
+        let local = "$form\r\nOrigin: http://127.0.0.1:4121"
+        assert http.call(.Post,path,local,"token=wrong").status == 403
+        assert http.call(.Post,path,local,"token=fixture&token=fixture").status == 403
+    }
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "" }) } {
+        assert http.call(.Get,path,host).status == 303
+        assert row_selection_post(raw).status == 403
+    }
+}

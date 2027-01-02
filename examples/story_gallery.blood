@@ -1,0 +1,93 @@
+namespace hc_example
+
+// The example app owns the revision policy. Each field edit steps the
+// host row once, including detachments made while deleting an edition.
+priv fn selected_revision(cover_version: i64, gallery: bool) -> i64 {
+    if gallery { 2 + 2 * cover_version } else { 2 + cover_version }
+}
+
+priv fn deleted_revision(gallery: bool) -> i64 {
+    selected_revision(2,gallery) + if gallery { 3i64 } else { 2i64 }
+}
+
+priv fn repaired_revision(gallery: bool) -> i64 {
+    deleted_revision(gallery) + if gallery { 4i64 } else { 3i64 }
+}
+
+priv fn gallery_field() -> hc_schema.AssetField {
+    hc_schema.AssetField { name: "gallery", kind: .Image, many: true, max: hc_schema.MAX_PLACEMENTS, alt_required: true }
+}
+
+// Two uses of the same version keep independent keys and framing.
+// The harbor image can also be used by the linked story.
+priv fn create_gallery(revision: i64, moon: hc_schema.AssetRef, shared: bool)
+    needs { sql.Db, hc_assets.Host } fails { sql.Error } {
+    let bytes = std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4AWNIBAAAYwBiiRilAAAAAABJRU5ErkJggg==", .Standard) ?? fail sql.Error.Decode
+    let harbor = hc_assets.save(hc_assets.Upload { name: "harbor.png", media_type: "image/png", bytes })?
+    let first = hc_schema.AssetPlacement { key: "first", asset: moon, alt: "Moon above the sea",
+        caption: "At daybreak", focal: .Some(hc_schema.ImageFocal { x: 3000, y: 4000 }) }
+    let view = hc_schema.AssetPlacement { key: "harbor", asset: harbor.metadata.asset, alt: "Boats in the harbor",
+        caption: "Before the tide", crop: .Some(hc_schema.ImageCrop { x: 0, y: 0, width: 9000, height: 8000 }) }
+    let close = hc_schema.AssetPlacement { key: "close", asset: moon, alt: "Lunar crater",
+        crop: .Some(hc_schema.ImageCrop { x: 1500, y: 2000, width: 4000, height: 4000 }),
+        focal: .Some(hc_schema.ImageFocal { x: 3500, y: 4000 }) }
+    let _ = hc_assets.edit(story_field("gallery"), revision, [first,view,close])?
+    if shared {
+        let linked = hc_schema.AssetPlacement { key: "port", asset: harbor.metadata.asset, alt: "Harbor at dawn" }
+        let _ = hc_assets.edit(harbor_cover(),1,[linked])?
+    }
+}
+
+priv fn change_gallery(revision: i64, moon: hc_schema.AssetRef)
+    needs { sql.Db, hc_assets.Host } fails { sql.Error } {
+    let old = hc_assets.expand(story_field("gallery"))?
+    if old.items.len() != 3 || old.revision != revision { fail .Transaction }
+    let first = old.items[0].placement.clone()
+    first.asset = moon
+    first.caption = "At dusk"
+    first.alt = "New moon above the sea"
+    first.focal = .Some(hc_schema.ImageFocal { x: 2500, y: 6000 })
+    let close = old.items[2].placement.clone()
+    close.crop = .Some(hc_schema.ImageCrop { x: 2000, y: 3000, width: 3500, height: 3000 })
+    let _ = hc_assets.edit(story_field("gallery"),revision,[old.items[1].placement.clone(),close,first])?
+}
+
+priv fn detach_gallery(revision: i64, moon: hc_schema.AssetRef) -> i64
+    needs { sql.Db, hc_assets.Host } fails { sql.Error } {
+    let images = hc_assets.expand(story_field("gallery"))?
+    if images.items.len() != 3 || images.items[0].placement.key != "harbor" ||
+        images.items[0].placement.asset.id == moon.id { fail .Transaction }
+    let next = hc_assets.edit(story_field("gallery"),revision,[])?
+    let harbor = images.items[0].placement.asset
+    let other = hc_assets.expand(harbor_cover())?
+    if other.items.is_empty() || other.items[0].placement.asset.id != harbor.id { hc_assets.remove(harbor)? }
+    next
+}
+
+priv fn harbor_cover() -> hc_assets.Target {
+    hc_assets.Target { table: "stories", row: 4, field: "cover" }
+}
+
+priv fn replace_harbor() needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()), Editor } {
+            let upload = hc_assets.Upload { name: "dusk.png", media_type: "image/png", bytes: new_moon_png()? }
+            let _ = hc_assets.replace_here(harbor_cover(),2,"port",upload)?
+            if sql"UPDATE stories SET title='Harbor at dusk' WHERE project=8 AND id=4 AND owner=12
+                AND revision=3".exec()? != 1 { fail sql.Error.Transaction }
+        }
+    })?
+}
+
+// This app allows reuse only through a current, authorized placement on
+// the linked row. An ID match in the general catalog confers no access.
+priv fn shared_heads(edition: Edition) -> Vec<hc_schema.AssetRef>
+    needs { sql.Db, hc_assets.Host } fails { sql.Error } {
+    if edition.gallery.is_empty() { return [] }
+    let linked = hc_assets.expand(harbor_cover())?
+    if linked.items.is_empty() { return [] }
+    let head = linked.items[0].placement.asset
+    if head.id == edition.cover.asset.id { fail .Constraint }
+    for use in edition.gallery { if use.asset.id == head.id { return [head] } }
+    []
+}

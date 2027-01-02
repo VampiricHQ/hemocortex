@@ -1,0 +1,144 @@
+namespace hc_group_server
+
+@derive(std.Json)
+priv struct BurstRun {
+    waited_for_slots: bool
+    clients: u64
+    bursts: u64
+    windows: u64
+    retry_in_flight_after_burst: bool
+    write_p95_ns: u64
+    write_max_ns: u64
+    retry_ns: u64
+    final_tick_ns: u64
+    replica_files: u64
+    replica_bytes: u64
+    outage: ReplicaSample
+    resumed: ReplicaSample
+    caught_up: ReplicaSample
+}
+
+@derive(std.Json)
+priv struct TrialInventory {
+    status: str
+    destination: str
+    unique_files: u64
+    unique_bytes: u64
+}
+
+// Start the real due tick in a separate process. Observe whether the process
+// is still running after the client has persisted all eight replies. Do not
+// assume how many of those rows were included in the chosen publication.
+priv fn retry_with_writers(trial: ReplicaTrial, port: u16, pid: u32, mut trace: Vec<Ack>) -> (TrialStatus,bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { sql.Error, std.sys.IoError } {
+    let cmd = trial_command(trial,["protection","tick","${trial.root}/primary/state"],false)?
+    let tick = std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped())?
+    defer tick.abort()
+    write_burst(port,pid,"${trial.root}/observer/acks.json",mut trace)?
+    let early = tick.wait_within(0)?
+    let running = early.is_none()
+    let exit = if running { tick.wait_within(60_000_000_000)? } else { early }
+    if exit != .Some(.Code(0)) { fail sql.Error.Connection }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    if tick.read_stderr_within(mut err,1_000_000_000)? != 0 { fail sql.Error.Connection }
+    while tick.read_stdout_within(mut out,1_000_000_000)? != 0 {
+        if out.len() > 1_048_576 { fail sql.Error.Decode }
+    }
+    (verify_trial_tick(trial,out.to_str() ?? fail sql.Error.Decode,false)?,running)
+}
+
+priv fn burst_inventory(trial: ReplicaTrial, init: bool) -> TrialInventory
+    needs { std.sys.Process } fails { sql.Error, std.sys.IoError } {
+    let action = if init { "replica-init" } else { "replica-list" }
+    let raw = trial_operator(trial,["protection",action,"${trial.root}/primary/state","mirror","${trial.root}/safe"],false)?
+    let list = std.json.decode<TrialInventory>(raw) ?? fail sql.Error.Decode
+    if list.destination != "mirror" { fail sql.Error.Decode }
+    if init {
+        if list.status != "initialized" || list.unique_files != 0 || list.unique_bytes != 0 { fail sql.Error.Decode }
+    } else if list.status != "listed" || list.unique_bytes == 0 || list.unique_files < 3 { fail sql.Error.Decode }
+    move list
+}
+
+priv fn burst_run(trial: ReplicaTrial, timed: bool) -> BurstRun
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs }
+    fails { sql.Error, std.sys.IoError } {
+    let root = trial.root
+    let path = "$root/observer/acks.json"
+    let trace = Vec.new<Ack>()
+    let cmd = std.sys.command(trial.server)
+    cmd.args = ["--rolling-history", "$root/primary/journal", "$root/primary/windows", "$root/primary/live",
+        "16777216", "33", "8", "0"]
+    cmd.env = .Some([])
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    defer child.abort()
+    let port = ready(mut child)?
+    let pid = child.pid()
+    {
+        let conn = hc_client.Connection.open(port)?
+        defer hc_client.Connection.close(move conn)
+        conn.exec_script("CREATE TABLE stories (id BIGINT PRIMARY KEY, score BIGINT NOT NULL)")?
+    }
+    write_burst(port,pid,path,mut trace)?
+    approve_trial(trial)?
+    let _ = burst_inventory(trial,true)?
+    let first = tick_trial(trial,false)?
+    if first.current_window != 1 { fail sql.Error.Decode }
+    if !timed { approve_trial(trial)? }
+    for i in 0i64..6 {
+        if timed { wait_trial_second(first.next_run - 55 + 10*i)? }
+        write_burst(port,pid,path,mut trace)?
+    }
+    if timed { wait_trial_second(first.next_run)? }
+    std.sys.Fs.rename("$root/mirror", "$root/held")?
+    std.sys.Fs.create_dir_mode("$root/mirror",448)?
+    let failed = tick_trial(trial,true)?
+    if failed.last_replica != first.last_replica || failed.current_window != 1 ||
+        (timed && failed.next_run != first.next_run) { fail sql.Error.Decode }
+    for i in 1i64..3 {
+        if timed { wait_trial_second(first.next_run + 4*i)? }
+        write_burst(port,pid,path,mut trace)?
+    }
+    if !std.sys.Fs.list("$root/mirror")?.is_empty() { fail sql.Error.Decode }
+    std.sys.Fs.rename("$root/mirror","$root/refused")?
+    std.sys.Fs.rename("$root/held","$root/mirror")?
+    let outage = sample_replica(trial,first.last_replica,"$root/before",trace,true)?
+    if outage.recovered != WIDTH || outage.lag_ns == 0 { fail sql.Error.Decode }
+
+    // The operator checks the wall second at tick start. Leave room for
+    // concurrent publication within that second, even on a short exercise.
+    wait_trial_second(std.sys.Clock.wall().ns / 1_000_000_000 + 1)?
+    let start = std.sys.Clock.now()
+    let (retry,running) = retry_with_writers(trial,port,pid,mut trace)?
+    let end = std.sys.Clock.now()
+    if end < start || retry.next_run <= failed.next_run || retry.last_replica == first.last_replica ||
+        (timed && retry.next_run != first.next_run + 60) { fail sql.Error.Decode }
+    // This burst is definitely outside the retry's publication.
+    write_burst(port,pid,path,mut trace)?
+    let resumed = sample_replica(trial,retry.last_replica,"$root/resumed",trace,true)?
+    if resumed.recovered < outage.acknowledged || resumed.recovered > 10 * WIDTH { fail sql.Error.Decode }
+    if !timed { approve_trial(trial,retry.current_window)? }
+    for i in 0i64..5 {
+        if timed { wait_trial_second(retry.next_run - 45 + 10*i)? }
+        write_burst(port,pid,path,mut trace)?
+    }
+    if timed { wait_trial_second(retry.next_run)? }
+    let begin = std.sys.Clock.now()
+    let final = tick_trial(trial,false)?
+    let finish = std.sys.Clock.now()
+    if finish < begin || final.last_replica == retry.last_replica ||
+        (timed && final.next_run != retry.next_run + 60) { fail sql.Error.Decode }
+    let inventory = burst_inventory(trial,false)?
+    std.sys.Process.kill(pid.to_u64(),std.sys.SIGKILL) ?? fail sql.Error.Connection
+    if child.wait_within(5_000_000_000)? != .Some(.Signal { number: 9 }) { fail sql.Error.Connection }
+    std.sys.Fs.rename("$root/primary","$root/offline")?
+    let caught_up = sample_replica(trial,final.last_replica,"$root/after",trace,true)?
+    if caught_up.recovered != trace.len() || caught_up.lag_ns != 0 { fail sql.Error.Decode }
+    let (p95,max) = burst_latency(trace)?
+    BurstRun { waited_for_slots: timed, clients: WIDTH, bursts: trace.len()/WIDTH, windows: final.current_window,
+        retry_in_flight_after_burst: running, write_p95_ns: p95, write_max_ns: max,
+        retry_ns: end-start, final_tick_ns: finish-begin,
+        replica_files: inventory.unique_files, replica_bytes: inventory.unique_bytes,
+        outage: move outage, resumed: move resumed, caught_up: move caught_up }
+}

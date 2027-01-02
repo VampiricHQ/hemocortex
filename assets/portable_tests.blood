@@ -1,0 +1,165 @@
+namespace hc_assets
+
+priv const PORTABLE_BODY: str = r#"[
+    {"_type":"block","_key":"9A-B","style":"blockquote",
+     "children":[{"_type":"span","_key":"first","text":"Follow the tide","marks":["strong","next"]}],
+     "markDefs":[{"_type":"hcRow","_key":"next","target":{"project":1,"table":"stories","row":9}}]},
+    {"_type":"hcImage","_key":"seal","placement":{"key":"seal","asset":{"project":1,"id":1,"version":1},
+        "alt":"Harbor","caption":"Low tide","focal":{"x":3000,"y":4000}}}
+]"#
+
+priv const PORTABLE_PLAIN: str = r#"[{"_type":"block","_key":"news",
+    "children":[{"_type":"span","_key":"first","text":"Update"}]}]"#
+
+test "C04 direct Portable Text import saves authorized pins and survives backup and restore" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("authoring")?
+        let target = field("body")
+        let rules = hc_schema.RichField {}
+        let expected = hc_schema.import_portable_text(PORTABLE_BODY, 1, rules)?
+        let pin = expected.images[0].asset
+        provide { hemocortex.Open(path), Stories(1,11,false), StoryBody(true) } {
+            sql.exec_script(STORIES)?
+            sql.exec_script("INSERT INTO stories VALUES (1,9,11,1,'Bay')")?
+            sql.exec_script(SCHEMA)?
+            sql.exec_script(RICH_SCHEMA)?
+            assert save(pixel(50))?.metadata.asset == pin
+            let latest = save(pixel(90), .Some(pin))?.metadata.asset
+            assert latest.version == 2
+            assert (try import_portable_text(target, 1, PORTABLE_BODY, .Some([latest]))) is .Err(.NotFound)
+            assert open_rich(target)?.review is .None
+            assert import_portable_text(target, 1, PORTABLE_BODY, .Some([pin]))? == 2
+            assert read_rich(target)?.review == expected
+            assert used_by_rich(latest, [target.clone()])?.is_empty()
+            // An application veto after the library write must undo the entire import.
+            let result = try sql.tx_with(.Immediate, |mut tx: sql.Tx| -> i64 {
+                let _ = import_portable_text_in(tx, target, 2, PORTABLE_PLAIN)?
+                fail sql.Error.Constraint
+            })
+            assert result is .Err(.Constraint)
+            assert read_rich(target)?.revision == 2
+        }
+        let archive = dir.join("backup")?
+        let restored = dir.join("restored")?
+        let info = hemocortex.backup(path, archive)?
+        assert hemocortex.restore(archive, restored)? == info
+        provide { hemocortex.Open("$restored/database.hcx"), Stories(1,11,false), StoryBody(true) } {
+            let saved = read_rich(target)?
+            assert saved.revision == 2 && saved.review == expected && saved.review.text == "Follow the tide"
+            assert download(pin)? == pixel(50).bytes
+            let uses = used_by_rich(pin, [target.clone()])?
+            assert uses.len() == 1 && uses[0].key == "seal"
+            let doc = hc_schema.parse_rich_text(saved.review.canonical, 1, rules) ?? fail sql.Error.Decode
+            let exported = hc_schema.export_portable_text(1, rules, doc)?
+            assert exported.contains("9A-B") && hc_schema.import_portable_text(exported, 1, rules)? == expected
+            assert sql"UPDATE stories SET owner=22 WHERE project=1 AND id=9".exec()? == 1
+            assert (try read_rich(target)) is .Err(.NotFound)
+            assert (try import_portable_text(target, 2, PORTABLE_PLAIN)) is .Err(.NotFound)
+            assert used_by_rich(pin, [target.clone()])?.is_empty()
+            assert sql"SELECT revision FROM stories WHERE project=1 AND id=7".scalar<i64>()? == 2
+        }
+    }
+}
+
+// Restrict editing separately from reading. A revision cap models an app
+// that withdraws read access as soon as the edit changes the story.
+priv layer ImportAccess(writable: bool, last_read: i64): RichHost needs { RichHost } {
+    fn authorize(tx: u64, who: Subject, target: Target, expected: Option<i64>) -> RichAccess fails { sql.Error } {
+        if expected is .Some(_) && !writable { fail .NotFound }
+        let grant = RichHost.authorize(tx, who, target, expected)?
+        if expected is .None && grant.revision > last_read { fail .NotFound }
+        grant.field.blocks = ["paragraph", "image"]
+        move grant
+    }
+    ..
+}
+
+test "C04 Portable Text preserves a field when the old or a second incoming image has damaged bytes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let target = field("body")
+        provide { hemocortex.Open(dir.join("images")?), Stories(1,11,false), StoryBody(true) } {
+            let original = seed_body(target)?
+            let sibling = save(pixel(93))?.metadata.asset
+            assert sibling.id == 2
+            let second = r#"{"_type":"hcImage","_key":"second","placement":{"key":"second",
+                "asset":{"project":1,"id":2,"version":1},"alt":"Second"}}"#
+            let pair = PORTABLE_BODY.replace("}\n]", "},$second\n]")
+            assert hc_schema.import_portable_text(pair, 1, hc_schema.RichField {})?.images.len() == 2
+            assert sql.exec("UPDATE hc_asset_versions SET content=? WHERE asset_id=2",[.Bytes([1,2,3])])? == 1
+            assert (try import_portable_text(target, 3, pair)) is .Err(.Decode)
+            let prior = read_rich(target)?
+            assert prior.revision == 3 && prior.review.canonical == original
+            assert used_by_rich(sibling, [target.clone()])?.is_empty()
+            assert sql.exec("UPDATE hc_asset_versions SET content=? WHERE asset_id=1",[.Bytes([4,5,6])])? == 1
+            assert (try import_portable_text(target, 3, PORTABLE_PLAIN)) is .Err(.Decode)
+            assert sql"SELECT document FROM hc_rich_fields".scalar<str>()? == original
+            assert sql"SELECT COUNT(*) FROM hc_rich_links WHERE target_row=10".scalar<i64>()? == 1
+        }
+    }
+}
+
+test "C04 Portable Text rejects lost permissions and malformed or stale replacements without dropping old uses" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("private")?
+        let target = field("body")
+        provide { hemocortex.Open(path), Stories(1,11,false), StoryBody(true) } {
+            let original = seed_body(target)?
+            let pin = read_rich(target)?.review.images[0].asset
+            let fresh = save(pixel(90), .Some(pin))?.metadata.asset
+            let changed = PORTABLE_BODY.replace("\"version\":1", "\"version\":2")
+            let simple = changed.replace("blockquote", "normal")
+            provide { ImportAccess(false, 4) } {
+                assert (try import_portable_text(target, 3, simple)) is .Err(.NotFound)
+            }
+            provide { ImportAccess(true, 3) } {
+                assert (try import_portable_text(target, 3, changed)) is .Err(.Usage)
+                assert (try import_portable_text(target, 3, simple)) is .Err(.NotFound)
+            }
+            provide { Stories(1,22,true) } {
+                assert (try import_portable_text(target, 3, simple)) is .Err(.NotFound)
+                assert save(pixel(42))?.metadata.asset.id == 2
+            }
+            assert (try import_portable_text(target, 3, changed, .Some([pin]))) is .Err(.NotFound)
+            assert (try import_portable_text(target, 3, changed, .Some([fresh]))) is .Err(.NotFound)
+            assert (try import_portable_text(target, 2, changed)) is .Err(.Transaction)
+            assert (try import_portable_text(target, 3, "[]")) is .Err(.Usage)
+            assert (try import_portable_text(target, 3, changed.replace("strong", "unknown"))) is .Err(.Usage)
+            assert (try import_portable_text(target, 3, changed.replace("hcImage", "image"))) is .Err(.Usage)
+            assert (try import_portable_text(target, 3, changed.replace("\"project\":1", "\"project\":2"))) is .Err(.Usage)
+            for denied in [8i64, 404] {
+                let hidden = changed.replace("\"row\":9", "\"row\":$denied")
+                assert (try import_portable_text(target, 3, hidden)) is .Err(.NotFound)
+            }
+            for denied in [2i64, 404] {
+                let hidden = PORTABLE_BODY.replace("\"id\":1", "\"id\":$denied")
+                assert (try import_portable_text(target, 3, hidden)) is .Err(.NotFound)
+            }
+            let missing = changed.replace("\"version\":2", "\"version\":3")
+            assert (try import_portable_text(target, 3, missing)) is .Err(.NotFound)
+            // The first replacement image is usable. Rejecting a later
+            // sibling must roll back that placement and restore the old one.
+            let sibling = r#"{"_type":"hcImage","_key":"other","placement":{"key":"other",
+                "asset":{"project":1,"id":2,"version":1},"alt":"Pier"}}"#
+            let pair = changed.replace("}\n]", "},$sibling\n]")
+            assert hc_schema.import_portable_text(pair, 1, hc_schema.RichField {})?.images.len() == 2
+            assert (try import_portable_text(target, 3, pair)) is .Err(.NotFound)
+            assert save(notes())?.metadata.asset.id == 3
+            let wrong_kind = pair.replace("\"id\":2", "\"id\":3")
+            assert (try import_portable_text(target, 3, wrong_kind)) is .Err(.Usage)
+            let unchanged = read_rich(target)?
+            assert unchanged.revision == 3 && unchanged.review.canonical == original
+            assert unchanged.review.rows[0].row == 10 && unchanged.review.images[0].asset == pin
+            assert import_portable_text(target, 3, changed, .Some([pin, fresh]))? == 4
+            let after = read_rich(target)?
+            assert after.review.rows[0].row == 9 && after.review.images[0].asset == fresh
+            assert used_by_rich(pin, [target.clone()])?.is_empty()
+            assert sql"SELECT COUNT(*) FROM hc_rich_links WHERE target_row=10".scalar<i64>()? == 0
+        }
+    }
+}

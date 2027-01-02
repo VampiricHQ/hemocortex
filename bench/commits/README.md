@@ -1,5 +1,24 @@
 # Cost of a durable score update
 
+## Local archive and recovery exercise
+
+With Blood 0.0.24 on Linux, run the [history exercise](history.blood) from the repository root on private, disposable storage.
+
+```sh
+mkdir -p tmp
+work=$(mktemp -d "$PWD/tmp/history-XXXXXXXX")
+blood build --frozen --dev --opt 0 hc_commits.main -o "$work/hc_commits"
+"$work/hc_commits" --history "$work/run"
+```
+
+The two databases start with identical 1,024-row fixtures. The driver runs 64 ordinary updates, then the same 64 updates under the archived provider. Timing ends at SQL return. The driver reads the receipt before issuing the next update. The publication-to-return interval starts at the UTC observation of the durable journal position. It includes local segment and receipt work and can be affected by wall-clock changes. Both paths retain the real sync calls.
+
+In [one local Btrfs run](history-local.json) on a busy development machine, the median update took 3.31 ms with ordinary commits and 12.11 ms with synchronous archiving. The respective p95 values were 9.10 and 19.50 ms. Median publication-to-return time was 8.91 ms. All 64 positions were covered at return. The history used 78,779 logical bytes for an 18,760-byte journal, excluding filesystem allocation and the separate trusted status file. Restore and all 1,024 row checks took 63.45 ms. The restored receipt matched the independent control at sequence 73. This single, fixed-order development run gives no estimate of production cost or off-host recovery lag.
+
+In a [repeat on the same machine](history-local-repeat.json), ordinary and archived medians were 1.80 and 12.55 ms. The respective p95 values were 7.45 and 35.51 ms. Median publication-to-return time was 9.36 ms. All 64 updates were covered at return. The file sizes and restored sequence matched the first run. Restore and validation of all 1,024 rows took 33.70 ms. The variation between these runs limits conclusions about tail latency and restore time.
+
+## Other experiments
+
 The [write latency experiment](tails/) measures five operations with 102,400 starting rows and either eight or forty commits in each block. It records flush times, old-reader probes and the time to release the snapshot. The [reproduction instructions](tails/#reproduce-from-the-repository-root) include resource limits and an audit of every timing sample.
 
 The [duplicate vote experiment](duplicates/) measures a commit that changes no rows while a reader holds a snapshot. It includes the costs of committing, looking up the original vote and releasing the reader.

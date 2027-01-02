@@ -1,0 +1,116 @@
+namespace hc_publish
+
+@derive(sql.Row)
+priv struct CatalogHead { project: i64, story_id: i64, locale: str, draft: i64, published: i64, generation: i64 }
+
+@derive(sql.Row)
+priv struct CatalogBody { revision: i64, author: i64, document: str, images: str }
+
+@derive(sql.Row)
+priv struct CatalogMove { generation: i64, request_id: str, revision: i64 }
+
+@derive(sql.Row)
+priv struct Batch {
+    project: i64, request_id: str, locale: str, publisher: i64, released_at: i64, story_count: i64
+}
+
+// Validate one bounded immutable revision at a time. Host-specific policy
+// and live catalog availability are deliberately outside this check.
+priv fn verify_body(key: Story, i: i64) needs { sql.Db } fails { sql.Error } {
+    let body = sql"SELECT revision,author,document,images FROM hc_revisions WHERE project=${key.project}
+        AND story_id=${key.id} AND locale=${key.locale} ORDER BY revision LIMIT 1 OFFSET $i".query_one<CatalogBody>()?
+    if body.revision != i+1 || body.author <= 0 || body.images.len() > 32_768 { fail .Decode }
+    let field = hc_schema.RichField { image_alt_required: false }
+    let data = hc_schema.review_rich_text(body.document, key.project, field) ?? fail sql.Error.Decode
+    let originals = std.json.decode<Vec<Original>>(body.images) ?? fail sql.Error.Decode
+    if data.canonical != body.document || originals.len() != data.images.len() ||
+        std.json.encode(originals) != body.images { fail .Decode }
+    let images = hc_schema.rich_image_field(field)
+    for j in 0u64..originals.len() {
+        if !matches_original(images, key.project, data.images[j], originals[j]) { fail .Decode }
+    }
+}
+
+priv fn verify_moves(key: Story, row: CatalogHead) needs { sql.Db } fails { sql.Error } {
+    let current = 0i64
+    let high = 0i64
+    for i in 0i64..row.generation {
+        let entry = sql"SELECT generation,request_id,revision FROM hc_publications WHERE project=${key.project}
+            AND story_id=${key.id} AND locale=${key.locale} ORDER BY generation LIMIT 1 OFFSET $i".query_one<CatalogMove>()?
+        if entry.generation != i+1 || entry.revision == current || entry.revision < 0 ||
+            entry.revision > row.draft || !request_id(entry.request_id) { fail .Decode }
+        if entry.revision != 0 {
+            if entry.revision < high { fail .Decode }
+            high = entry.revision
+        }
+        current = entry.revision
+        // An operation can affect each story once. A notification only
+        // belongs to this publication if its generation and time also match.
+        if sql"SELECT COUNT(*) FROM hc_publications WHERE project=${key.project}
+            AND request_id=${entry.request_id} AND story_id=${key.id}".scalar<i64>()? != 1 { fail .Decode }
+        let stamp = sql"SELECT released_at FROM hc_releases WHERE project=${key.project}
+            AND locale=${key.locale} AND request_id=${entry.request_id} LIMIT 1".scalar_opt<i64>()? ?? fail sql.Error.Decode
+        let event = "${entry.request_id}-${key.id}"
+        for work in [Work.Invalidate, Work.Export] {
+            let queue = job_scope(key, work)
+            if sql"SELECT COUNT(*) FROM hc_outbox WHERE project=${key.project} AND handler=${queue.handler}
+                AND handler_version=${queue.version} AND event_id=$event AND row_id=${key.id}
+                AND revision=${entry.generation} AND created_at=$stamp AND scheduled_at=$stamp".scalar<i64>()? != 1 {
+                fail .Decode
+            }
+        }
+    }
+    if current != row.published { fail .Decode }
+}
+
+priv fn verify_batches() needs { sql.Db } fails { sql.Error } {
+    let count = sql"SELECT COUNT(*) FROM hc_releases".scalar<i64>()?
+    for i in 0i64..count {
+        let batch = sql"SELECT project,request_id,locale,publisher,released_at,story_count FROM hc_releases
+            ORDER BY project,request_id LIMIT 1 OFFSET $i".query_one<Batch>()?
+        if batch.project <= 0 || !language(batch.locale) || !request_id(batch.request_id) ||
+            batch.publisher <= 0 || batch.released_at < 0 || batch.story_count <= 0 ||
+            batch.story_count > MAX_STORIES.to_i64() { fail .Decode }
+        if sql"SELECT COUNT(*) FROM hc_releases WHERE project=${batch.project}
+            AND request_id=${batch.request_id}".scalar<i64>()? != 1 { fail .Decode }
+        if sql"SELECT COUNT(*) FROM hc_publications WHERE project=${batch.project}
+            AND request_id=${batch.request_id} AND locale=${batch.locale}".scalar<i64>()? != batch.story_count {
+            fail .Decode
+        }
+    }
+}
+
+/// Structural consistency check for an operator's private restored copy.
+/// No host, worker or remote calls. Check immutable revision chains, image
+/// metadata pins, publication history, current pointers and notification links.
+pub fn verify_catalog() needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let count = sql"SELECT COUNT(*) FROM hc_story_heads".scalar<i64>()?
+            let revisions = sql"SELECT COUNT(*) FROM hc_revisions".scalar<i64>()?
+            let publications = sql"SELECT COUNT(*) FROM hc_publications".scalar<i64>()?
+            let _ = sql"SELECT COUNT(*) FROM hc_outbox".scalar<i64>()?
+            for i in 0i64..count {
+                let row = sql"SELECT project,story_id,locale,draft,published,generation FROM hc_story_heads
+                    ORDER BY project,story_id,locale LIMIT 1 OFFSET $i".query_one<CatalogHead>()?
+                let key = Story { project: row.project, id: row.story_id, locale: row.locale.clone() }
+                if key.project <= 0 || key.id <= 0 || !language(key.locale) || row.draft <= 0 ||
+                    row.draft > revisions || row.generation < 0 || row.generation > publications {
+                    fail sql.Error.Decode
+                }
+                if sql"SELECT COUNT(*) FROM hc_story_heads WHERE project=${key.project}
+                    AND story_id=${key.id} AND locale=${key.locale}".scalar<i64>()? != 1 { fail sql.Error.Decode }
+                if sql"SELECT COUNT(*) FROM hc_revisions WHERE project=${key.project}
+                    AND story_id=${key.id} AND locale=${key.locale}".scalar<i64>()? != row.draft { fail sql.Error.Decode }
+                if sql"SELECT COUNT(*) FROM hc_publications WHERE project=${key.project}
+                    AND story_id=${key.id} AND locale=${key.locale}".scalar<i64>()? != row.generation { fail sql.Error.Decode }
+                for j in 0i64..row.draft { verify_body(key, j)? }
+                verify_moves(key, row)?
+                revisions -= row.draft
+                publications -= row.generation
+            }
+            if revisions != 0 || publications != 0 { fail sql.Error.Decode }
+            verify_batches()?
+        }
+    })?
+}

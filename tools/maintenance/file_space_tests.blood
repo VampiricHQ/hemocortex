@@ -1,0 +1,76 @@
+namespace hc_maintain
+
+priv fn kernel_allocation(path: str) -> u64 needs { std.sys.Fs, std.os.Libc } fails { sql.Error } {
+    let fd = sealed_input(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.stat_blocks(fd.fstat() ?? fail sql.Error.Connection).to_u64() * 512
+}
+
+priv fn pair_allocation(vault: str, id: str) -> u64 needs { std.sys.Fs, std.os.Libc } fails { sql.Error } {
+    kernel_allocation(history_copy_path(vault,id))? + kernel_allocation(original_path(vault,id))?
+}
+
+test "K03 measure a retired file once while every schedule still proves coverage" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let payload = "$base/media/p7-u1.blob"
+        provide { PolicyEnv(base), MirrorEnv(base) } {
+            collection_fixture(base)?
+            let original = kernel_allocation(payload)?
+            let solo = ["original-space","$base/state","$base/db","7","1"]
+            let group = ["original-group-space","$base/group.json","$base/db","7","1"]
+            let raw = space_command(solo,200)?
+            let before = hc_schema.parse_space_preview(raw) ?? fail sql.Error.Decode
+            assert before.allocated_bytes == original && before.shared_allocated_bytes == 0 && before.replica.is_none()
+            let one = before.original ?? fail sql.Error.Decode
+            assert one.bytes == 7 && one.schedules.len() == 1
+            assert std.json.encode(one) == protection_command(["original-preview","$base/state","$base/db","7","1"],200)?
+            assert !raw.contains("approval") && !raw.contains(base)
+            assert (try space_command(["original-collect","$base/state","$base/db","7","1"],200)) is .Err(.Usage)
+            assert (try space_command(solo,99)) is .Err(.Constraint)
+            second_collection_schedule(base,true)?
+            assert (try space_command(solo,200)) is .Err(.Constraint)
+            let second = hc_schema.parse_space_preview(space_command(group,200)?) ?? fail sql.Error.Decode
+            let both = second.original ?? fail sql.Error.Decode
+            assert both.schedules.len() == 2 && both.schedules[1].replicated
+            assert both.bytes == 7 && second.allocated_bytes == original && second.shared_allocated_bytes == 0
+            assert !std.sys.Fs.exists("$base/state/hc-original-group-7-1.json")?
+            assert !std.sys.Fs.exists("$base/state/hc-original-7-1.json")?
+            assert std.sys.Fs.read(payload)? == b"morning"
+            let plan = group_collection_plan(base,200)?
+            provide { CollectionCut(base,"unlink") } {
+                assert (try group_collection_apply(base,plan,200)) is .Err(.Connection)
+            }
+            assert (try space_command(group,200)) is .Err(.Constraint)
+            assert group_collection_apply(base,plan,200)?.status == "collected"
+            assert (try space_command(group,200)) is .Err(.Constraint)
+        }
+    }
+}
+
+test "K03 refuse descriptor allocation on a changed identity or a virtual handle" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.os.Libc } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = "${dir.path()}/data"
+        std.sys.Fs.write(path,b"first")?
+        let before = std.sys.Fs.lstat(path)?
+        std.sys.Fs.write(path,b"second")?
+        let fd = sealed_input(path)?
+        defer std.sys.Fs.close_quiet(move fd)
+        provide { LocalAllocation } {
+            assert (try FileAllocation.bytes(fd,before)) is .Err(.Constraint)
+        }
+    }
+    provide { std.sys.MemFs, std.os.Libc } {
+        std.sys.Fs.write("store",b"fictional")?
+        let fd = std.sys.Fs.open("store",.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let info = std.sys.Fs.stat_fd(fd)?
+        provide { LocalAllocation } {
+            assert (try FileAllocation.bytes(fd,info)) is .Err(.Usage)
+        }
+    }
+}

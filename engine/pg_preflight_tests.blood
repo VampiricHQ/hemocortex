@@ -1,0 +1,126 @@
+namespace hemocortex
+
+test "P02 preflight lists application mappings without pretending the source table is executable" {
+    let report = pg_preflight("CREATE TABLE invoices(public_id uuid PRIMARY KEY,
+        issued timestamptz NOT NULL, due date, amount numeric(18,2) DEFAULT 441.73, details text);
+        SELECT due FROM invoices")
+    assert report.blocked >= 2 && report.translations == 4
+    assert pg_has(report, "invoices.public_id", "uuid", "translation")
+    assert pg_has(report, "invoices.issued", "timestamptz", "translation")
+    assert pg_has(report, "invoices.due", "date", "translation")
+    assert pg_has(report, "invoices.amount", "numeric", "translation")
+    assert !std.json.encode(report).contains("441.73")
+    let other = pg_preflight("CREATE TABLE notes(id bigint, body text DEFAULT 'uuid', value jsonb)")
+    assert other.blocked == 1 && other.translations == 0
+}
+
+priv fn pg_has(report: PgPreflight, object: str, feature: str, status: str, dependency: str = "") -> bool {
+    for finding in report.findings {
+        if finding.object == object && finding.feature == feature && finding.status == status &&
+            finding.dependency == dependency { return true }
+    }
+    false
+}
+
+test "P01 Nightwire declarations bind keys and a ranked parameterized feed without rows" {
+    // The exact Q03 story schema ends with two data statements. Review
+    // the declarations alone, then explicitly refuse the data statements.
+    let parts = std.text.split(STORY_SCHEMA, "INSERT INTO stories")
+    let text = parts[0].clone()
+    text.push("SELECT s.id, COUNT(DISTINCT v.member) AS votes, COUNT(DISTINCT r.id) AS replies
+        FROM stories AS s LEFT JOIN votes v ON s.id=v.story
+        LEFT JOIN replies AS r ON s.id=r.story
+        WHERE s.id>$$1 GROUP BY s.id ORDER BY votes DESC, s.id LIMIT $$2 OFFSET $$3")
+    let report = pg_preflight(text)
+    assert report.version == 1 && report.engine == version() && report.statements == 5
+    assert report.blocked == 0 && report.direct >= 12
+    assert pg_has(report, "stories.id", "identity", "translation")
+    assert !pg_has(report, "replies.id", "identity", "translation")
+    assert pg_has(report, "replies", "table", "direct")
+    assert pg_has(report, "votes.story", "foreign_key", "direct", "stories")
+    assert pg_has(report, "replies.body", "default", "direct")
+    assert pg_has(report, "by_parent", "index", "direct", "replies")
+    assert pg_has(report, "stories", "select", "direct")
+    assert !std.json.encode(report).contains("Moon")
+    assert pg_preflight(STORY_SCHEMA).blocked == 2
+    assert pg_review_matches(report, text)
+    assert !pg_review_matches(report, "$text ")
+    let revised = report.clone()
+    revised.capabilities = "other"
+    assert !pg_review_matches(revised, text)
+}
+
+test "P01 reports an unsupported function, default and dependent view without exposing SQL bodies" {
+    let input = "-- fake; CREATE TABLE leaked(x TEXT)\n  CREATE FUNCTION nightly() RETURNS text
+        LANGUAGE sql AS $$body$$ SELECT 'body_secret'; SELECT 'hidden'; $$body$$;
+        CREATE TABLE stories (id BIGINT, title TEXT DEFAULT nightly());
+        CREATE VIEW daily AS SELECT title FROM stories;
+        CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\" VERSION 'secret_version';
+        CREATE TRIGGER refresh BEFORE INSERT ON stories EXECUTE FUNCTION nightly();
+        CREATE POLICY read_stories ON stories USING (title='other_secret')"
+    let report = pg_preflight(input)
+    assert report.statements == 6 && report.blocked >= 7
+    assert report.findings[0].line == 2 && report.findings[0].column == 10
+    assert pg_has(report, "nightly", "function", "blocked")
+    assert pg_has(report, "stories", "default", "blocked", "nightly")
+    assert pg_has(report, "daily", "view", "blocked", "stories")
+    assert pg_has(report, "daily", "dependency", "blocked", "nightly")
+    assert pg_has(report, "uuid-ossp", "extension", "blocked")
+    assert pg_has(report, "refresh", "trigger", "blocked", "stories")
+    assert pg_has(report, "read_stories", "policy", "blocked", "stories")
+    let encoded = std.json.encode(report)
+    for name in ["secret", "hidden", "leaked", "SELECT", "fake"] { assert !encoded.contains(name) }
+}
+
+test "P01 parse success cannot excuse bad bindings, unknown grammar or untested expressions" {
+    let report = pg_preflight("CREATE TABLE stories(id BIGINT PRIMARY KEY, slug TEXT);
+        CREATE TABLE invalid_fk(id TEXT REFERENCES stories(id));
+        CREATE INDEX missing ON stories(absent);
+        CREATE TABLE draft(note JSONB);
+        CREATE INDEX partial ON stories(slug) WHERE slug IS NOT NULL;
+        SELECT unknown FROM stories;
+        SELECT id FROM stories WHERE slug=$$1;
+        SELECT id FROM stories WHERE id=$$2;
+        SELECT 1/0;
+        TRUNCATE stories;
+        CREATE TABLE statuses (id SERIAL PRIMARY KEY, label TEXT NOT NULL DEFAULT 'keep_private')")
+    assert report.blocked == 9 && report.translations > 0
+    assert pg_has(report, "invalid_fk", "foreign_key", "blocked", "stories")
+    assert pg_has(report, "missing", "index", "blocked", "stories")
+    assert pg_has(report, "draft", "type", "blocked", "jsonb")
+    assert pg_has(report, "partial", "index", "blocked", "stories")
+    assert pg_has(report, "statuses.id", "serial", "translation")
+    assert !std.json.encode(report).contains("keep_private")
+}
+
+test "P01 bounded lexer stops before COPY data, psql and malformed quoted input" {
+    for input in ["COPY private FROM stdin;\nCREATE TABLE leaked(a TEXT);",
+        "\\i private.sql\nCREATE TABLE leaked(a TEXT)",
+        "SELECT 'leaked;", "SELECT $$tag$$leaked;", "/* leaked /* nested */", "",
+        "SELECT $$65", "CREATE TABLE leaked(x TEXT)\0", "SELECT E'abc\\';leaked;def';"] {
+        let report = pg_preflight(input)
+        assert report.blocked > 0 && !std.json.encode(report).contains("leaked")
+    }
+    let large = std.text.repeat("x", PG_INPUT+1)
+    let limit = pg_preflight(large)
+    assert limit.blocked == 1 && limit.source_sha256.is_empty()
+    assert !pg_review_matches(limit, large)
+    assert pg_preflight(std.text.repeat("SELECT 1;", PG_STATEMENTS+1)).blocked == 1
+    assert pg_preflight("/* /* nested */ ok */ CREATE TABLE \"a;b\"(s TEXT DEFAULT 'a;''b')").blocked == 0
+}
+
+test "P01 exposes lookup version drift and preserves exact identifier spelling and locations" {
+    let input = "-- no DDL here\nCREATE TABLE \"Stories\" (id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY);
+        SELECT id FROM \"Stories\" WHERE id=$$1"
+    let report = pg_preflight(input)
+    assert report.blocked == 0 && report.translations == 0 && report.statements == 2
+    assert report.findings[0].offset == 15 && report.findings[0].line == 2 && report.findings[0].column == 1
+    assert pg_has(report, "Stories", "select", "direct")
+    let pins = pg_capabilities()
+    assert report.capabilities == std.enc.hex_32(std.crypto.sha256(std.json.encode(pins)))
+    pins.wire += 1
+    report.capabilities = std.enc.hex_32(std.crypto.sha256(std.json.encode(pins)))
+    assert !pg_review_matches(report, input)
+    assert pg_preflight("CREATE TABLE b(id INTEGER AUTOINCREMENT)").blocked == 1
+    assert pg_preflight("CREATE TABLE b(data BLOB)").blocked == 1
+}

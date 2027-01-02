@@ -1,0 +1,149 @@
+namespace hc_group_server
+
+@derive(std.Json)
+priv struct LossTip {
+    id: str
+    through_ns: i64
+}
+
+@derive(std.Json)
+priv struct LossHead {
+    status: str
+    destination: str
+    known_generation: str
+    generation: str
+    publication: u64
+    known_publication: u64
+    sampled_ns: i64
+    age_ns: i64
+    recorded_lag: str
+    timeline: LossTip
+}
+
+@derive(std.Json)
+priv struct ReplicaLoss {
+    due: i64
+    failed_attempts: u64
+    unavailable_ns: u64
+    loss_ns: u64
+    replica_age_ns: i64
+    window: RetainedWindow
+    refused_utc_ns: i64
+    first: ReplicaSample
+    again: ReplicaSample
+    missing_acks: u64
+    first_missing_id: i64
+    last_missing_id: i64
+    oldest_missing_age_ns: u64
+    lag_before_loss: hc_schema.ProtectionLag
+}
+
+// The operator knows how old the tip is, but only the independent observer
+// knows what was lost. The initial publication must still be the latest.
+priv fn verify_loss_head(head: LossHead, generation: str, window: RetainedWindow, timed: bool)
+    fails { sql.Error } {
+    if head.status != "verified" || head.destination != "mirror" || !trial_hex(generation,64) ||
+        head.generation != generation || head.known_generation != generation ||
+        head.publication != 1 || head.known_publication != 1 || head.recorded_lag != "unmeasured" ||
+        !trial_hex(head.timeline.id,32) || head.timeline.through_ns != window.through_ns ||
+        window.oldest_ns < 0 || window.through_ns < window.oldest_ns || window.through_ns == std.i64.MAX ||
+        window.plan.target_ns != window.through_ns || window.plan.selected_ns != window.through_ns ||
+        window.plan.sequence != WIDTH+1 || window.retained_seconds != 300 ||
+        window.target_met != (window.through_ns-window.oldest_ns >= 300_000_000_000) ||
+        head.sampled_ns < window.through_ns || head.age_ns != head.sampled_ns-window.through_ns ||
+        (timed && head.age_ns <= 300_000_000_000) { fail .Decode }
+}
+
+// A process failure, missing file or unavailable key cannot establish that
+// the operator refused to cross the last verified publication.
+priv fn refuse_later(trial: ReplicaTrial, head: LossHead) -> i64
+    needs { std.sys.Process, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let root = trial.root
+    let generation = head.generation
+    let target = "$root/too-late"
+    let later = head.timeline.through_ns+1
+    if std.sys.Fs.exists(target)? { fail sql.Error.Usage }
+    let cmd = trial_command(trial,["history","recover","$root/safe/$generation",head.timeline.id.clone(),
+        "$later",target.clone()],true)?
+    let result = std.sys.run_bytes(cmd,1_048_576)?
+    let error = std.bytes.to_str(result.stderr) ?? fail sql.Error.Decode
+    if result.timed_out || result.truncated || result.spawn.is_some() || result.status != .Code(2) ||
+        !result.stdout.is_empty() || !error.starts_with("HC_HISTORY_FAILED (") ||
+        !error.contains("hc_maintain history recover STATE ID UTC_NS|latest NEW_DIRECTORY") ||
+        std.sys.Fs.exists(target)? { fail sql.Error.Decode }
+    later
+}
+
+priv fn verify_loss(run: ReplicaLoss, trace: [Ack], head: LossHead, generation: str, timed: bool)
+    fails { sql.Error } {
+    verify_loss_head(head,generation,run.window,timed)?
+    lag_restored(run.lag_before_loss,run.first,run.window.through_ns)?
+    let expected = if timed { 79*WIDTH } else { 19*WIDTH }
+    let attempts = if timed { 6u64 } else { 1u64 }
+    if run.due < 0 || run.unavailable_ns == 0 || run.loss_ns < run.unavailable_ns ||
+        (timed && run.unavailable_ns <= 300_000_000_000) || run.failed_attempts != attempts ||
+        run.replica_age_ns != head.age_ns || run.refused_utc_ns != run.window.through_ns+1 ||
+        trace.len() != expected { fail .Decode }
+    check_burst_acks(trace,run.loss_ns)?
+    let offline = run.loss_ns-run.unavailable_ns
+    if trace[17*WIDTH].start_ns < offline || trace[expected-1].utc_ns > head.sampled_ns ||
+        trace[WIDTH].utc_ns <= run.window.through_ns { fail .Decode }
+    for i in 16*WIDTH..17*WIDTH { if trace[i].ack_ns > offline { fail .Decode } }
+    check_repeat_sample(run.first,expected,WIDTH,WIDTH,run.loss_ns,head.sampled_ns)?
+    check_repeat_sample(run.again,expected,WIDTH,WIDTH,run.first.sample_ns,run.first.sample_utc_ns)?
+    // All eight rows in the initial burst must match. Reply order in the
+    // first missing burst need not agree with numeric ID order.
+    let oldest = trace[WIDTH].ack_ns
+    for i in WIDTH..2*WIDTH { oldest = std.num.min(oldest,trace[i].ack_ns) }
+    if run.first.generation != generation || run.again.generation != generation ||
+        run.first.lag_ns != run.first.sample_ns-oldest || run.again.lag_ns != run.again.sample_ns-oldest ||
+        run.missing_acks != expected-WIDTH || run.oldest_missing_age_ns != run.loss_ns-oldest ||
+        run.first_missing_id != trace[WIDTH].id || run.last_missing_id != trace[expected-1].id {
+        fail .Decode
+    }
+}
+
+// Only the native test uses a short, immediately due slot. The public
+// timer always requires six refused attempts and a five-minute outage.
+priv fn loss_run(trial: ReplicaTrial, timed: bool) -> ReplicaLoss
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs }
+    fails { sql.Error, std.sys.IoError } {
+    let root = trial.root
+    let child = repeat_owner(trial)?
+    defer child.abort()
+    let port = ready(mut child)?
+    let client = RepeatClient { port, pid: child.pid(), path: "$root/observer/acks.json", timed }
+    let trace = Vec.new<Ack>()
+    let status = seed_repeat(trial,client,mut trace)?
+    let generation = status.last_replica
+    let (due,offline,attempts) = disconnect_slot(trial,client,status,mut trace,timed)?
+    let lag_before_loss = trial_lag(trial,trace,status.current_window,true,timed)?
+    check_ack_path(client.path,trace)?
+    let loss_ns = std.sys.Clock.now()
+    if loss_ns <= offline || (timed && loss_ns-offline <= 300_000_000_000) { fail sql.Error.Decode }
+    take_primary_offline(root,mut child)?
+    if std.sys.Fs.exists("$root/primary")? || !std.sys.Fs.list("$root/mirror")?.is_empty() { fail sql.Error.Decode }
+    std.sys.Fs.rename("$root/mirror","$root/refused")?
+    std.sys.Fs.rename("$root/held","$root/mirror")?
+
+    let raw = trial_operator(trial,["protection","replica-head","$root/safe","mirror",generation.clone()],true)?
+    let head = std.json.decode<LossHead>(raw) ?? fail sql.Error.Decode
+    let window = trial_window(trial,generation,"latest")?
+    verify_loss_head(head,generation,window,timed)?
+    let first = sample_replica(trial,generation,"$root/first",trace,true)?
+    let refused = refuse_later(trial,head)?
+    let through = window.through_ns
+    let again = sample_replica(trial,generation,"$root/again",trace,true,"$through")?
+    let a = std.sys.Fs.read_regular_bounded_nofollow("$root/first/database.hcx",16_777_216)?
+    let b = std.sys.Fs.read_regular_bounded_nofollow("$root/again/database.hcx",16_777_216)?
+    if a.view_of() != b.view_of() || std.sys.Fs.exists("$root/primary")? || first.recovered != WIDTH ||
+        first.recovered >= trace.len() || first.lag_ns > first.sample_ns ||
+        first.sample_ns-first.lag_ns > loss_ns { fail sql.Error.Decode }
+    let run = ReplicaLoss { due, failed_attempts: attempts, unavailable_ns: loss_ns-offline,
+        loss_ns, replica_age_ns: head.age_ns, window, refused_utc_ns: refused,
+        missing_acks: trace.len()-first.recovered, first_missing_id: trace[first.recovered].id,
+        last_missing_id: trace[trace.len()-1].id, oldest_missing_age_ns: loss_ns-(first.sample_ns-first.lag_ns),
+        first, again, lag_before_loss }
+    verify_loss(run,trace,head,generation,timed)?
+    move run
+}

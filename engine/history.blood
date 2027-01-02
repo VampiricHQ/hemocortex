@@ -1,0 +1,97 @@
+namespace hemocortex
+
+// A local, bounded journal archive. Only code holding the owner can publish
+// a point. Every record is immutable, including those for older receipts.
+priv const HISTORY_LIMIT: u64 = 4096
+priv const HISTORY_ENTRY_LIMIT: u64 = 4096
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct HistoryReceipt {
+    pub sequence: u64
+    pub utc_ns: i64
+    pub digest: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct HistoryPoint {
+    sequence: u64
+    offset: u64
+    previous: u32
+    utc_ns: i64
+    digest: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct HistoryEntry {
+    format: u64 = 1
+    engine: str
+    database: str
+    lineage: str
+    journal: u64
+    point: HistoryPoint
+    prior: Option<HistoryReceipt> = .None
+    base: Option<BackupInfo> = .None
+}
+
+priv struct HistoryIndex {
+    base: BackupInfo
+    points: Vec<HistoryPoint>
+}
+
+priv fn history_segment(root: str, sequence: u64) -> str { "$root/segment-$sequence.wal" }
+priv fn history_record(root: str, sequence: u64) -> str { "$root/point-$sequence.json" }
+
+priv fn history_digest(fd: std.os.Fd, start: u64, length: u64) -> str needs { std.sys.Fs } fails { sql.Error } {
+    let sha = std.crypto.Sha256.new()
+    let i = 0u64
+    while i < length {
+        let part = read_block(fd, start + i, std.num.min(65_536u64, length - i))?
+        sha.update(part.view_of())
+        i += part.len()
+    }
+    std.enc.hex_str(sha.finish())
+}
+
+priv fn history_copy(input: std.os.Fd, start: u64, output: std.os.Fd, at: u64, length: u64)
+    -> str needs { std.sys.Fs } fails { sql.Error } {
+    let sha = std.crypto.Sha256.new()
+    let i = 0u64
+    while i < length {
+        let part = read_block(input, start + i, std.num.min(65_536u64, length - i))?
+        sha.update(part.view_of())
+        write_exact_at(output, at + i, part.view_of())?
+        i += part.len()
+    }
+    std.enc.hex_str(sha.finish())
+}
+
+priv fn history_read(root: str, receipt: HistoryReceipt) -> HistoryEntry needs { std.sys.Fs } fails { sql.Error } {
+    let path = history_record(root, receipt.sequence)
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, HISTORY_ENTRY_LIMIT) ?? fail sql.Error.Connection
+    let text = bytes.to_str() ?? fail sql.Error.Decode
+    if std.enc.hex_32(std.crypto.sha256(text)) != receipt.digest { fail .Decode }
+    let entry = std.json.decode<HistoryEntry>(text) ?? fail sql.Error.Decode
+    if text != "${std.json.encode(entry)}\n" || entry.format != 1 || entry.engine != version() ||
+        (entry.journal != 1 && entry.journal != 2) || entry.database.len() != 64 || entry.lineage.len() != 64 ||
+        entry.point.sequence != receipt.sequence || entry.point.utc_ns != receipt.utc_ns ||
+        entry.point.utc_ns < 0 || entry.point.offset < 16 || entry.point.offset > std.sys.MAX_FILE_LEN ||
+        entry.point.digest.len() != 64 { fail .Decode }
+    move entry
+}
+
+priv fn history_publish(root: str, entry: HistoryEntry) -> (HistoryReceipt, u64) needs { std.sys.Fs } fails { sql.Error } {
+    let text = "${std.json.encode(entry)}\n"
+    if text.len() > HISTORY_ENTRY_LIMIT { fail .Usage }
+    let receipt = HistoryReceipt { sequence: entry.point.sequence, utc_ns: entry.point.utc_ns,
+        digest: std.enc.hex_32(std.crypto.sha256(text)) }
+    let fd = backup_output(history_record(root, receipt.sequence))?
+    defer close_file(move fd)
+    write_exact_at(fd, 0, std.bytes.of_str(text).view_of())?
+    std.sys.Fs.sync(fd, .Stable) ?? fail .Connection
+    copy_sync_dir(root)?
+    let _ = history_read(root, receipt)?
+    (move receipt, text.len())
+}

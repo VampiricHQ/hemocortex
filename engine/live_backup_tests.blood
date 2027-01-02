@@ -1,0 +1,224 @@
+namespace hemocortex
+
+priv const LIVE_BYTES: u64 = 1_048_576
+priv const LIVE_NS: u64 = 10_000_000_000
+
+priv fn seed_live(path: str) -> LiveStore needs { std.sys.Fs } fails { sql.Error } {
+    let db = Store.open(path)?
+    errdefer Store.close(move db)
+    seed_update(db, true)?
+    LiveStore.attach(move db)
+}
+
+priv fn live_updates(store: LiveStore) needs { std.sys.Fs } fails { sql.Error } {
+    let sql_text = "UPDATE stories SET score=score+?,prior=score WHERE id=?"
+    let ops: Vec<sql.BatchOp> = [
+        .{ kind: .Exec, sql: sql_text.clone(), params: [.Int(2), .Int(1)] },
+        .{ kind: .Exec, sql: sql_text.clone(), params: [.Int(3), .Int(2)] },
+        .{ kind: .Exec, sql: sql_text.clone(), params: [.Int(8), .Int(1)] },
+    ]
+    if !(store.try_commit_group(ops)? is .Some(_)) { fail .Internal }
+}
+
+// Block the copier between two actual disk writes. The writer has to
+// complete its publication before the copier is allowed to read again.
+priv layer PausePrefix(ready: std.sync.Channel<bool>, go: std.sync.Channel<bool>): std.sys.Fs
+    needs { std.sys.Fs } {
+    let first: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(true)
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Fs.write_at(fd, at, bytes)?
+        if first.load(.SeqCst) {
+            first.store(false, .SeqCst)
+            let _ = ready.send(at == 0 && n == 65_536)
+            if !(go.recv_timeout(5_000_000_000) is .Ok(true)) { fail cut_error() }
+        }
+        n
+    }
+    ..
+}
+
+priv fn paused_backup(store: LiveStore, directory: str, ready: std.sync.Channel<bool>, go: std.sync.Channel<bool>)
+    -> BackupInfo needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { PausePrefix(ready, go) } { store.backup_live(directory, LIVE_BYTES, LIVE_NS)? }
+}
+
+priv fn restore_scores(archive: str, stamp: BackupInfo, scores: [i64])
+    needs { std.sys.Fs, std.r#test.Asserts } fails { sql.Error } {
+    let target = "$archive-restored"
+    assert verify_backup(archive)? == stamp
+    assert restore(archive, target)? == stamp
+    provide { Open("$target/database.hcx") } {
+        let .Rows { rows } = sql.Db.run(.Auto, .Query, "SELECT score FROM stories ORDER BY id", [], 0)?
+            else { fail sql.Error.Internal }
+        assert rows.items.len() == scores.len()
+        for i in 0u64..scores.len() { assert rows.items[i].vals == [.Int(scores[i])] }
+    }
+}
+
+test "K02 live copy overlaps a whole group and preserves both sides of a later deletion" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for version in [JournalVersion.Legacy, JournalVersion.Marker] {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let path = dir.join("live")?
+            close_file(acquire(path, version)?)
+            let store = seed_live(path)?
+            defer LiveStore.close(move store)
+            let large = std.text.repeat("moonlight", 10_000)
+            store.exec_script("CREATE TABLE notes(content TEXT); INSERT INTO notes VALUES ('$large')")?
+            let initial = std.sys.Fs.lstat(path)?.len
+            let first = dir.join("before")?
+            let second = dir.join("after")?
+            let third = dir.join("deleted")?
+            let ready = std.sync.Channel.new<bool>(1)
+            defer ready.release()
+            let go = std.sync.Channel.new<bool>(1)
+            defer go.release()
+            scope {
+                let capture = fork { try paused_backup(store, first, ready, go) }
+                let paused = ready.recv_timeout(5_000_000_000)
+                let competing = try store.backup_live(second, LIVE_BYTES, LIVE_NS)
+                let offline = try backup(path, second)
+                let published = try live_updates(store)
+                let _ = go.send(true)
+                let copy = std.tasks.Task.join_ok(move capture)
+                assert paused is .Ok(true) && published is .Ok(_)
+                assert competing is .Err(.Busy) && offline is .Err(.Busy)
+                let before = copy?
+                assert before.sequence == 2 && before.journal_bytes == initial
+                restore_scores(first, before, [5i64, 6])?
+            }
+            let pending = store.begin(.Immediate)?
+            let _ = store.run(.In(pending), .Exec, "DELETE FROM stories", [])?
+            let after = store.backup_live(second, LIVE_BYTES, LIVE_NS)?
+            store.rollback(pending)?
+            assert after.sequence == 5
+            restore_scores(second, after, [15i64, 9])?
+            let deletion = store.begin(.Immediate)?
+            store.save(deletion, .Save, 1)?
+            let _ = store.run_batch(.In(deletion), [grouped_exec("DELETE FROM stories WHERE id=2")])?
+            store.commit(deletion)?
+            let deleted = store.backup_live(third, LIVE_BYTES, LIVE_NS)?
+            assert deleted.sequence == 6
+            restore_scores(third, deleted, [15i64])?
+        }
+    }
+}
+
+priv fn lost_group(store: LiveStore, trace: std.sync.Atomic<u64>) needs { std.sys.Fs } fails { sql.Error } {
+    provide { ObserveCommit(trace, 3) } { live_updates(store)? }
+}
+
+test "K02 an uncertain publication requires reopen, never a prefix ending inside the group" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        for version in [JournalVersion.Legacy, JournalVersion.Marker] {
+            for lost_reply in [false, true] {
+                let dir = std.r#test.TempDir.new()?
+                defer dir.close_quiet()
+                let path = dir.join("live")?
+                let archive = dir.join("archive")?
+                close_file(acquire(path, version)?)
+                {
+                    let store = seed_live(path)?
+                    defer LiveStore.close(move store)
+                    if lost_reply {
+                        let trace = std.sync.Atomic.new<u64>(0)
+                        assert (try lost_group(store, trace)) is .Err(.Connection)
+                    } else {
+                        provide { ShortGroup } { assert (try live_updates(store)) is .Err(.Connection) }
+                    }
+                    assert (try store.backup_live(archive, LIVE_BYTES, LIVE_NS)) is .Err(.Connection)
+                    assert !std.sys.Fs.exists(archive)?
+                }
+                let store = LiveStore.attach(Store.open(path)?)
+                defer LiveStore.close(move store)
+                let receipt = store.backup_live(archive, LIVE_BYTES, LIVE_NS)?
+                if lost_reply {
+                    assert receipt.sequence == 4
+                    restore_scores(archive, receipt, [15i64, 9])?
+                } else {
+                    assert receipt.sequence == 1
+                    restore_scores(archive, receipt, [5i64, 6])?
+                }
+            }
+        }
+    }
+}
+
+priv layer PrefixClock: std.sys.Clock needs { std.sys.Clock } {
+    let ticks: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn now() -> u64 { ticks.fetch_add(1, .SeqCst) }
+    ..
+}
+
+test "K02 output and prefix time limits fail closed and allow a fresh attempt" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("live")?
+        let store = seed_live(path)?
+        defer LiveStore.close(move store)
+        let first = dir.join("first")?
+        let receipt = store.backup_live(first, LIVE_BYTES, LIVE_NS)?
+        let data = receipt.journal_bytes + receipt.checkpoint_bytes
+        let total = data + std.sys.Fs.lstat("$first/manifest.json")?.len
+        let rejected = dir.join("rejected")?
+        assert (try store.backup_live(rejected, LIVE_BYTES, 0)) is .Err(.Usage)
+        assert (try store.backup_live(rejected, receipt.journal_bytes, LIVE_NS)) is .Err(.Usage)
+        assert !std.sys.Fs.exists(rejected)?
+        assert (try store.backup_live("$path.head/child", LIVE_BYTES, LIVE_NS)) is .Err(.Usage)
+        let alone = store.begin(.Exclusive)?
+        assert (try store.backup_live(rejected, LIVE_BYTES, LIVE_NS)) is .Err(.Busy)
+        store.rollback(alone)?
+        provide { PrefixClock } {
+            assert (try store.backup_live(rejected, LIVE_BYTES, 4)) is .Err(.Timeout)
+        }
+        assert !std.sys.Fs.exists("$rejected/manifest.json")?
+        for bytes in [data-1, total-1] {
+            let small = dir.join("small-$bytes")?
+            assert (try store.backup_live(small, bytes, LIVE_NS)) is .Err(.Usage)
+            assert !std.sys.Fs.exists("$small/manifest.json")?
+            assert std.sys.Fs.lstat("$small/checkpoint.bin")?.len +
+                std.sys.Fs.lstat("$small/committed.wal")?.len <= bytes
+        }
+        assert store.backup_live(dir.join("exact")?, total, LIVE_NS)? == receipt
+        assert verify_backup(first)? == receipt
+    }
+}
+
+priv layer LiveCuts(version: JournalVersion): std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
+    let ack: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn setup() fails { std.sys.IoError } {
+        ack.store(false, .SeqCst)
+        recovery_setup("source", version) ?? fail cut_error()
+        let _ = backup("source", "prior") ?? fail cut_error()
+        if !(submit_sol("source") ?? false) { fail cut_error() }
+    }
+    fn run() fails { std.sys.IoError } {
+        let store = LiveStore.attach(Store.open("source") ?? fail cut_error())
+        defer LiveStore.close(move store)
+        let _ = store.backup_live("next", LIVE_BYTES, LIVE_NS) ?? fail cut_error()
+        ack.store(true, .SeqCst)
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        if (recovered_pair("source") ?? .Invalid) != .Matched { return false }
+        if (verify_backup("prior") ?? return false).sequence != 1 { return false }
+        let check = try restore("next", "restored")
+        if check is .Ok(info) {
+            return info.sequence == 2 && (recovered_pair("restored/database.hcx") ?? .Invalid) == .Matched
+        }
+        !ack.load(.SeqCst) && !std.sys.Fs.exists("restored/database.hcx.head")?
+    }
+}
+
+@timeout(ms: 240_000)
+test "K02 interrupted live captures preserve the prior receipt and never restore a partial copy" {
+    for version in [JournalVersion.Legacy, JournalVersion.Marker] {
+        provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, LiveCuts(version) } {
+            let sweep = std.sim.sim_fs_cut_sweep()?
+            assert sweep.baseline() && sweep.edges() > 10
+            std.r#test.assert_eq("first failed live backup cut", sweep.first_bad(), (0u64, false))
+            assert sweep.passed()
+        }
+    }
+}

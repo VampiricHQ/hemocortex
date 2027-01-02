@@ -1,0 +1,120 @@
+namespace hemocortex
+
+priv const KEYED_EDITION: str = "
+    CREATE TABLE editions(project INTEGER, owner INTEGER, locale TEXT, slug TEXT, revision INTEGER NOT NULL,
+        title TEXT, PRIMARY KEY(owner,locale,project,slug));
+    CREATE TABLE notes(project INTEGER, owner INTEGER, id INTEGER, revision INTEGER NOT NULL,
+        lang TEXT NOT NULL, topic TEXT NOT NULL, extra TEXT, PRIMARY KEY(project,owner,id),
+        FOREIGN KEY(owner,lang,project,topic) REFERENCES editions);
+    INSERT INTO editions VALUES (7,7,'en','harbor',3,'Earlier'), (7,7,'fr','harbor',6,'Other'),
+        (7,8,'en','harbor',8,'Different owner'), (8,7,'en','harbor',9,'Different project');
+    INSERT INTO notes VALUES (7,7,21,4,'en','harbor',NULL),(7,7,22,7,'en','harbor','Unselected')"
+
+priv const DROP_EDITION: str = "
+    DELETE FROM notes WHERE project=7 AND owner=7;
+    DELETE FROM editions WHERE project=7 AND owner=7 AND locale='en';
+    UPDATE editions SET revision=7,title='Newer' WHERE project=7 AND owner=7 AND locale='fr'"
+
+priv fn natural_tuple(slug: str) -> Vec<GraphKeyPart> {
+    [GraphKeyPart { field: "locale",text: .Some("en") },GraphKeyPart { field: "slug",text: .Some(slug.clone()) }]
+}
+
+priv fn natural_graph() -> GraphRequest {
+    GraphRequest { version: 2,project: 7,owner: 7,role: 9,rows: [
+        GraphPick { grant: TableGrant { role: 9,table: "notes",create: true,
+            visible: ["revision","id","lang","topic","extra"],editable: ["lang","topic","extra"] },
+            row: 21,replacement: 44 },
+        GraphPick { grant: TableGrant { role: 9,table: "editions",create: true,
+            visible: ["revision","locale","slug","title"],editable: ["locale","slug","title"] },
+            key: .Some(GraphKey { source: natural_tuple("harbor"),replacement: natural_tuple("port") }) }
+    ] }
+}
+
+test "K04 rekey a composite primary key and its integer child, verify both ledgers after restore" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let db = related_fixture(dir.join("edition")?,KEYED_EDITION)?
+        let selection = select_recovery_graph(db,natural_graph())?
+        provide { Open(db) } { sql.exec_script(DROP_EDITION)? }
+        rejected_graph_write(db,selection,5)?
+        let change = recover_graph(db,selection,4)?
+        assert change.key_receipt_table_created == .Some(true) && change.receipt_table_created
+        assert change.rows[0].parents == [2] && change.rows[1].key == .Some(GraphKeySummary { columns: 2,restore: true })
+        assert !std.json.encode(change).contains("harbor") && !std.json.encode(change).contains("port")
+        verify_recovery_graph(db,selection,4,change)?
+        let path = dir.join("copy")?
+        let info = backup(db,dir.join("archive")?)?
+        assert restore(dir.join("archive")?,path)? == info
+        let restored = "$path/database.hcx"
+        verify_recovery_graph(restored,selection,4,change)?
+        provide { Open(restored) } {
+            assert sql"SELECT COUNT(*) FROM notes WHERE id=44 AND revision=1 AND lang='en' AND topic='port'
+                AND extra IS NULL".scalar<i64>()? == 1
+            assert sql"SELECT COUNT(*) FROM notes".scalar<i64>()? == 1
+            assert sql"SELECT COUNT(*) FROM editions WHERE slug='harbor'".scalar<i64>()? == 3
+            assert sql"SELECT title FROM editions WHERE slug='port' AND revision=1".scalar<str>()? == "Earlier"
+            assert sql"SELECT title FROM editions WHERE locale='fr' AND revision=7".scalar<str>()? == "Newer"
+            assert sql"SELECT COUNT(*) FROM hc_recovered_rows".scalar<i64>()? == 1
+            assert sql"SELECT COUNT(*) FROM hc_recovered_keys".scalar<i64>()? == 1
+            let _ = sql"DELETE FROM hc_recovered_keys".exec()?
+        }
+        assert (try verify_recovery_graph(restored,selection,4,change)) is .Err(.Decode)
+    }
+}
+
+test "K04 reject malformed, hidden, colliding and unauthorized primary key changes before writing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let db = related_fixture(dir.join("decline")?,KEYED_EDITION)?
+        let original = std.sys.Fs.read(db)?
+        for mode in ["missing","wrong_type","both","hidden","not_editable","same","wrong_order","reserved_id","too_long","version"] {
+            let r = natural_graph()
+            let key = r.rows[1].key.clone() ?? fail sql.Error.Decode
+            match mode {
+                "missing" => key.source.truncate(1),
+                "wrong_type" => key.source[0] = GraphKeyPart { field: "locale", integer: .Some(7) },
+                "both" => key.replacement[0].integer = .Some(1),
+                "hidden" => r.rows[1].grant.visible = ["revision","slug","title"],
+                "not_editable" => r.rows[1].grant.editable = ["title","slug"],
+                "same" => key.replacement = key.source.clone(),
+                "wrong_order" => key.source[0].field = "slug",
+                "reserved_id" => r.rows[1].row = 3,
+                "too_long" => key.replacement[0].text = .Some(std.text.repeat("x",257)),
+                _ => r.version = 1,
+            }
+            r.rows[1].key = .Some(move key)
+            assert (try select_recovery_graph(db,r)) is .Err(.Usage)
+        }
+        assert std.sys.Fs.read(db)? == original
+        let s = select_recovery_graph(db,natural_graph())?
+        provide { Open(db) } {
+            sql.exec_script("$DROP_EDITION; INSERT INTO editions VALUES (7,7,'en','port',1,'Occupied')")?
+        }
+        rejected_graph_write(db,s)?
+    }
+}
+
+test "K04 an unchanged keyed dependency can stay but a reassigned address cannot redirect the child" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let db = related_fixture(dir.join("keep")?,KEYED_EDITION)?
+        let r = natural_graph()
+        r.rows[1].grant.editable = []
+        r.rows[1].grant.create = false
+        r.rows[1].key = .Some(GraphKey { source: natural_tuple("harbor"), replacement: [] })
+        let s = select_recovery_graph(db,r)?
+        provide { Open(db) } {
+            sql.exec_script("DELETE FROM notes; UPDATE editions SET title='Reassigned',revision=7 WHERE project=7 AND owner=7 AND locale='en'")?
+        }
+        rejected_graph_write(db,s)?
+        provide { Open(db) } {
+            sql.exec_script("UPDATE editions SET title='Earlier',revision=3 WHERE project=7 AND owner=7 AND locale='en'")?
+        }
+        let done = recover_graph(db,s,4)?
+        assert done.key_receipt_table_created == .Some(false) && done.rows[1].revision == 3
+        verify_recovery_graph(db,s,4,done)?
+    }
+}

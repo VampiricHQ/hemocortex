@@ -6,6 +6,8 @@ Use the same commit path for the embedded library and server. The server owns lo
 
 ## N01 Define a shared session contract
 
+**Verified work.** [Session contract](../spec/protocol.md).
+
 **Requires** F04 F03
 
 **Files** In `hemocortex`, `engine/session.blood`, `protocol/{request,response,error}.blood`, `test/session_tests.blood` and `spec/protocol.md`.
@@ -19,6 +21,8 @@ Use the same commit path for the embedded library and server. The server owns lo
 **Stop** This tests the contract with a test double. It cannot satisfy the durable end-to-end checks in N02 and N04.
 
 ## N02 Prove one durable operation across a process boundary
+
+**Verified work.** [Two-process handoff](../spec/protocol.md).
 
 **Requires** N01 S02
 
@@ -34,6 +38,8 @@ Use the same commit path for the embedded library and server. The server owns lo
 
 ## N03 Run the relational engine through both builds
 
+**Verified work.** [Page-backed SQL](../server/README.md#experimental-page-backed-sql).
+
 **Requires** N02 Q03 Q04
 
 **Files** In `hemocortex`, `engine/{database,session}.blood`, `server/{dispatch,workers}.blood`, `client/session.blood`, `test/sql_modes_tests.blood`.
@@ -47,6 +53,8 @@ Use the same commit path for the embedded library and server. The server owns lo
 **Stop** Reject unsupported options before changing data. Keep a lost confirmation distinct from a known rollback throughout the transport.
 
 ## N04 Repeat crash and concurrency tests on release binaries
+
+**Verified work.** [Native restart and concurrency tests](../spec/release-evidence.md).
 
 **Requires** N03 Q06
 
@@ -62,6 +70,8 @@ Use the same commit path for the embedded library and server. The server owns lo
 
 ## V01 Map Blood’s SQL interface to Hemocortex
 
+**Verified work.** [SQL adapter](../spec/integration.md#adapter-and-transaction-receipts).
+
 **Requires** F02 N03
 
 **Files** In `vamp_hemocortex`, `package.blood`, `adapter.blood`, `values.blood`, `errors.blood`, `adapter_tests.blood` and `README.md`.
@@ -75,6 +85,8 @@ Use the same commit path for the embedded library and server. The server owns lo
 **Stop** Do not introduce SQLite or PostgreSQL as a hidden execution dependency. Do not claim PostgreSQL server compatibility from the dialect flag.
 
 ## V02 Support migrations, rollback and event delivery
+
+**Verified work.** [Migration and receipt tests](../spec/integration.md#adapter-and-transaction-receipts).
 
 **Requires** V01
 
@@ -90,6 +102,8 @@ Use the same commit path for the embedded library and server. The server owns lo
 
 ## V03 Select the same provider at every generated entry point
 
+**Verified work.** [Generated provider verification](../spec/integration.md#generated-vampiric-provider).
+
 **Requires** V02
 
 **Files** In `vampiric-web/framework`, `vamp/templates/app/{main.blood.in,config/workers.blood.in,db/migrations.blood.in}`, `vamp/db.blood`, `web/database.blood` and `test/provider_smoke_tests.blood`.
@@ -104,6 +118,8 @@ Use the same commit path for the embedded library and server. The server owns lo
 
 ## V04 Prove parity against the existing framework tests
 
+**Verified work.** [Framework provider parity](../spec/integration.md#framework-provider-parity).
+
 **Requires** V03 N04
 
 **Files** In `vampiric-web/framework`, `web/{database_tests,database_pg_tests}.blood`, `journal/test/{query_tests,transaction_tests}.blood`, proposed `test/hemocortex_fixture.blood` and `test/hemocortex_tests.blood`.
@@ -117,6 +133,8 @@ Use the same commit path for the embedded library and server. The server owns lo
 **Stop** Do not weaken existing assertions to achieve parity. Track each gap by test name.
 
 ## V05 Install the adapter and generate all three examples
+
+**Verified work.** [Adapter installation and example verification](../spec/integration.md#installing-the-adapter-and-examples).
 
 **Requires** V04 A07
 

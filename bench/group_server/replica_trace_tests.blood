@@ -1,0 +1,97 @@
+namespace hc_group_server
+
+priv fn ack_fixture() -> Vec<Ack> {
+    [Ack { id: 0, score: 17, start_ns: 10, ack_ns: 20, utc_ns: 1_000_000 },
+     Ack { id: 1, score: 1026, start_ns: 25, ack_ns: 45, utc_ns: 1_000_025 },
+     Ack { id: 2, score: 2035, start_ns: 60, ack_ns: 80, utc_ns: 1_000_060 }]
+}
+
+priv fn recovered_rows(move items: Vec<sql.Record>) -> sql.BatchOut {
+    .Rows { rows: .{ columns: ["id","score"], items: move items } }
+}
+
+test "K02 acknowledgment lag ages the oldest missing reply, independent of wall time" {
+    let trace = ack_fixture()
+    let rows = Vec.new<sql.Record>()
+    assert ack_lag([], recovered_rows([]), 0)? == (0u64, 0u64)
+    assert ack_lag(trace, recovered_rows([]), 110)? == (0u64, 90u64)
+    rows.push(sql.Record { vals: [.Int(0),.Int(17)] })
+    assert ack_lag(trace, recovered_rows(rows.clone()), 110)? == (1u64, 65u64)
+    rows.push(sql.Record { vals: [.Int(1),.Int(1026)] })
+    assert ack_lag(trace, recovered_rows(rows.clone()), 110)? == (2u64, 30u64)
+    // An acknowledgment exactly at sampling time is still missing. The
+    // count distinguishes this from a fully recovered prefix with zero lag.
+    assert ack_lag(trace, recovered_rows(rows.clone()), 80)? == (2u64, 0u64)
+    rows.push(sql.Record { vals: [.Int(2),.Int(2035)] })
+    assert ack_lag(trace, recovered_rows(move rows), 110)? == (3u64, 0u64)
+}
+
+test "K02 lag refuses unexpected columns, duplicate IDs, interior holes and changed values" {
+    let trace = ack_fixture()
+    let a = sql.Record { vals: [.Int(0),.Int(17)] }
+    let b = sql.Record { vals: [.Int(1),.Int(1026)] }
+    let c = sql.Record { vals: [.Int(2),.Int(2035)] }
+    let extra = sql.Record { vals: [.Int(3),.Int(3044)] }
+    let wrong = sql.Record { vals: [.Int(1),.Int(17)] }
+    let missing = sql.Record { vals: [.Int(1)] }
+    let text = sql.Record { vals: [.Int(1),.Text("1026")] }
+    for out in [recovered_rows([a.clone(), c.clone()]), recovered_rows([a.clone(), a.clone()]),
+                recovered_rows([b.clone(), a.clone()]), recovered_rows([a.clone(), wrong]),
+                recovered_rows([a.clone(), missing]), recovered_rows([a.clone(), text]),
+                recovered_rows([a, b, c, extra])] {
+        assert (try ack_lag(trace, out, 110)) == .Err(.Decode)
+    }
+    let swapped = sql.BatchOut.Rows { rows: .{ columns: ["score","id"], items: [] } }
+    assert (try ack_lag(trace, swapped, 110)) == .Err(.Decode)
+    assert (try ack_lag(trace, .Exec { changes: 0 }, 110)) == .Err(.Decode)
+}
+
+test "K02 observer rejects a malformed trace even when no missing row has been read yet" {
+    let trace = ack_fixture()
+    let empty = recovered_rows([])
+    assert (try ack_lag(trace, empty, 79)) == .Err(.Decode)
+    trace[1].ack_ns = 24
+    assert (try ack_lag(trace, empty, 110)) == .Err(.Decode)
+    trace[1].ack_ns = 45
+    trace[1].start_ns = 19
+    assert (try ack_lag(trace, empty, 110)) == .Err(.Decode)
+    trace[1].start_ns = 20
+    trace[1].utc_ns = 999_999
+    assert (try ack_lag(trace, empty, 110)) == .Err(.Decode)
+    trace[1].utc_ns = 1_000_000
+    assert ack_lag(trace, empty, 110)? == (0u64, 90u64)
+    trace[0].utc_ns = -1
+    assert (try ack_lag(trace, empty, 110)) == .Err(.Decode)
+    trace[0].utc_ns = 1
+    trace[2].id = 4
+    assert (try ack_lag(trace, empty, 110)) == .Err(.Decode)
+}
+
+test "K02 each acknowledgment persists a complete private trace and a changed continuation is refused" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("acks.json")?
+        let trace = Vec.new<Ack>()
+        check_ack_path(path, trace)?
+        for item in ack_fixture() {
+            persist_ack(path, mut trace, item)?
+            assert std.sys.Fs.lstat(path)?.mode & 511 == 384
+            let raw = std.sys.Fs.read_text(path)?
+            assert raw == "${std.json.encode(trace)}\n"
+            let persisted = std.json.decode<Vec<Ack>>(raw)?
+            assert persisted.len() == trace.len() && persisted[trace.len()-1].ack_ns == item.ack_ns
+            check_ack_path(path, trace)?
+            let fresh: Option<()> = try check_ack_path(path, [])
+            assert fresh.is_none()
+        }
+        let link = dir.join("alias")?
+        std.sys.Fs.symlink(path, link)?
+        let redirected: Option<()> = try check_ack_path(link, trace)
+        assert redirected.is_none()
+        std.sys.write_text(path, "[]\n")?
+        let changed: Option<()> = try check_ack_path(path, trace)
+        assert changed.is_none()
+        assert std.sys.Fs.read_text(path)? == "[]\n"
+    }
+}

@@ -1,0 +1,101 @@
+namespace hc_story_reader
+
+priv fn editor_style(mut block: hc_schema.RichBlock, value: str) fails { sql.Error } {
+    if block.kind == "image" { fail .Usage }
+    if value == "paragraph" || value == "quote" {
+        block.kind = value.clone()
+        block.level = 0
+        return
+    }
+    for i in 1u64..7 {
+        if value == "h$i" { block.kind = "heading"; block.level = i; return }
+        if i <= 4 && value == "bullet$i" { block.kind = "list_item"; block.level = i; return }
+    }
+    fail sql.Error.Usage
+}
+
+priv fn edit_command(mut doc: hc_schema.RichText, line: str, choices: Choices) fails { sql.Error } {
+    let command = line.split_once(" ") ?? fail sql.Error.Usage
+    let action = command.before
+    if action == "unlink" { edit_row(mut doc,command.after,.None)?; return }
+    if action == "up" || action == "down" {
+        for i in 0u64..doc.blocks.len() {
+            if doc.blocks[i].key != command.after { continue }
+            if action == "up" && i > 0 { doc.blocks.swap(i,i-1); return }
+            if action == "down" && i+1 < doc.blocks.len() { doc.blocks.swap(i,i+1); return }
+            fail sql.Error.Usage
+        }
+        fail sql.Error.Usage
+    }
+    let pair = command.after.split_once(" ") ?? fail sql.Error.Usage
+    let key = pair.before
+    let value = pair.after
+    if !hc_schema.identifier(key) { fail .Usage }
+    if action == "add" || action == "append" {
+        add_text(mut doc,key,value,action == "append")?
+        return
+    }
+    if action == "row" {
+        let link = for row in choices.rows {
+            if row.name == value { break row.target.clone() }
+        } else { fail sql.Error.NotFound }
+        edit_row(mut doc,key,.Some(move link))?
+        return
+    }
+    if action == "image" { add_image(mut doc,choices,key,value)?; return }
+    for i in 0u64..doc.blocks.len() {
+        if action == "text" {
+            for j in 0u64..doc.blocks[i].spans.len() {
+                if doc.blocks[i].spans[j].key == key {
+                    doc.blocks[i].spans[j].text = value.clone()
+                    return
+                }
+            }
+        } else if doc.blocks[i].key == key {
+            if action == "style" { editor_style(mut doc.blocks[i],value)?; return }
+            let image = doc.blocks[i].image.clone() ?? fail sql.Error.Usage
+            if action == "alt" { image.alt = value.clone() }
+            else if action == "caption" { image.caption = value.clone() }
+            else { fail sql.Error.Usage }
+            doc.blocks[i].image = .Some(move image)
+            return
+        }
+    }
+    fail sql.Error.Usage
+}
+
+/// Append a bounded, literal paste as one draft step. Never dispatch
+/// any of its lines through the command parser, including "save".
+pub fn paste(mut draft: Draft, text: str) fails { sql.Error } {
+    let next = hc_schema.paste_paragraphs(draft.who.project,draft.field,draft.doc,text) ?? fail sql.Error.Usage
+    draft.previous = .Some(draft.doc.clone())
+    draft.doc = move next
+}
+
+/// Apply a single keyed change. Keep one valid undo snapshot. Unknown keys
+/// and unsupported shapes never partially update the draft.
+pub fn change(mut draft: Draft, line: str) fails { sql.Error } {
+    if line == "undo" {
+        let old = draft.previous.clone() ?? fail sql.Error.Usage
+        draft.doc = move old
+        draft.previous = .None
+        return
+    }
+    if line.len() > 4160 { fail .Usage }
+    if (try line.strip_prefix("paste ")) is .Ok(payload) {
+        // Quoted one-line input keeps automation separate from interactive
+        // terminal paste mode. Decode exactly one JSON string, never markup.
+        if payload.contains("\n") || payload.contains("\r") { fail .Usage }
+        let text = std.json.decode<str>(payload) ?? fail sql.Error.Usage
+        paste(mut draft,text)?
+        return
+    }
+    if !printable(line) { fail .Usage }
+    let next = draft.doc.clone()
+    edit_command(mut next,line,draft.menu.choices)?
+    let _ = hc_schema.project_rich_text(draft.who.project,draft.field,next) ?? fail sql.Error.Usage
+    if next != draft.doc {
+        draft.previous = .Some(draft.doc.clone())
+        draft.doc = move next
+    }
+}

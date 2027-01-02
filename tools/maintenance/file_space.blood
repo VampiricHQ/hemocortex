@@ -1,0 +1,77 @@
+namespace hc_maintain
+
+priv service FileAllocation {
+    fn bytes(fd: std.os.Fd, info: std.sys.Stat) -> u64 fails { sql.Error }
+}
+
+// Read allocation from the verified descriptor. Virtual filesystem handles
+// cannot be passed to the host. A sparse file can occupy zero blocks.
+priv layer LocalAllocation: FileAllocation needs { std.sys.Fs, std.os.Libc } {
+    fn bytes(fd: std.os.Fd, info: std.sys.Stat) -> u64 fails { sql.Error } {
+        if std.sys.Fs.native_fd(fd) is .None { fail .Usage }
+        let st = fd.fstat() ?? fail sql.Error.Connection
+        if std.sys.stat_meta(st) != info { fail .Constraint }
+        let blocks = std.sys.stat_blocks(st)
+        if blocks < 0 || blocks.to_u64() > std.u64.MAX / 512 { fail .Decode }
+        blocks.to_u64() * 512
+    }
+}
+
+priv layer NoAllocation: FileAllocation {
+    fn bytes(fd: std.os.Fd, info: std.sys.Stat) -> u64 fails { sql.Error } { fail .Usage }
+}
+
+priv fn space_preview(report: hc_schema.SpacePreview) -> str fails { sql.Error } {
+    let raw = std.json.encode(report)
+    if hc_schema.parse_space_preview(raw).is_none() { fail .Decode }
+    move raw
+}
+
+// Reopen the exact generation under the retention locks. Measure only its
+// own members and classify them with the same selection as approved expiry.
+priv fn replica_space(vault: str, dir: str, preview: hc_schema.ReplicaPreview, remove: [SealedHistory])
+    -> str needs { std.sys.Fs, FileAllocation } fails { sql.Error } {
+    let set = read_generation(dir,preview.generation)?
+    let parent = replica_parent_id("$vault/probe")?
+    let ids = Set.new<str>()
+    for item in remove { let _ = ids.insert(item.id.clone()) }
+    let exclusive = 0u64
+    let shared = 0u64
+    let files = 0u64
+    let logical = 0u64
+    let retained = 0u64
+    let members = reclaim_members(set.copies)?
+    for member in members {
+        let path = if member.originals { original_path(vault,member.id) } else { history_copy_path(vault,member.id) }
+        let fd = sealed_input(path)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let info = replica_stat(path,fd,member.size)?
+        if sealed_hash(fd,member.size)? != member.digest { fail .Decode }
+        let size = FileAllocation.bytes(fd,info)?
+        if replica_stat(path,fd,member.size)? != info || replica_parent_id(path)? != parent { fail .Constraint }
+        if ids.contains(member.id) {
+            files += 1
+            exclusive = checked_bytes(exclusive,size)?
+            logical = checked_bytes(logical,member.size)?
+        } else {
+            shared = checked_bytes(shared,size)?
+            retained = checked_bytes(retained,member.size)?
+        }
+    }
+    if preview.files != files || preview.shared_files != members.len()-files ||
+        preview.bytes != logical || preview.shared_bytes != retained { fail .Decode }
+    space_preview(hc_schema.SpacePreview { allocated_bytes: exclusive, shared_allocated_bytes: shared,
+        replica: .Some(preview.clone()) })?
+}
+
+priv fn space_command(args: [str], now: i64) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.os.Libc } fails { sql.Error } {
+    if args.len() != 5 || now < 0 || now > 10_000_000_000 { fail .Usage }
+    provide { LocalAllocation } {
+        match args[0] {
+            "original-space" | "original-group-space" => original_command(args,now)?,
+            "replica-space" => replica_management(args)?,
+            _ => fail sql.Error.Usage,
+        }
+    }
+}

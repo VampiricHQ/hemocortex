@@ -1,0 +1,117 @@
+namespace hc_search
+
+priv fn block_store(path: str) -> hemocortex.Store needs { std.sys.Fs } fails { sql.Error } {
+    let db = seed(path)?
+    errdefer hemocortex.Store.close(move db)
+    db.exec_script(VECTOR_SCHEMA)?
+    db.exec_script("DELETE FROM stories WHERE project=8 AND owner=1 AND (id=2 OR id=3)")?
+    let _ = db.run(.Auto,.Exec,"UPDATE stories SET body=? WHERE project=8 AND owner=1 AND id=1",
+        [.Text("Moonrise\n\nHarbor\n天空\nHarbor")])?
+    move db
+}
+
+priv fn block_catalog(path: str, archive: str) -> hemocortex.HistoryDb
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let history = provide { At(100) } { hemocortex.HistoryOwner.start(block_store(path)?,archive,1_048_576,10_000_000_000)? }
+    hemocortex.HistoryDb.attach(move history)
+}
+
+priv fn block_space(provider: str = "fixture", model: str = "local-v1") -> BlockSpace fails { sql.Error } {
+    BlockSpace.local(provider,Space.approve(model,3)?)?
+}
+
+// Any unexpected or unauthorized text is an error. Count invocations to
+// distinguish actual reuse from recomputing an identical result.
+priv layer FixtureEncoder(calls: std.sync.Atomic<u64>, stop: u64): LocalEmbedder {
+    fn provider() -> str { "fixture" }
+    fn embed(model: str, dimensions: u64, text: str) -> Vec<f32> fails { sql.Error } {
+        let n = calls.load(.SeqCst) + 1
+        calls.store(n,.SeqCst)
+        if n == stop { fail .Connection }
+        if dimensions != 3 || model != "local-v1" { fail .Constraint }
+        match text {
+            "Moonrise" => [0.0,1.0,0.0],
+            "Harbor" => [0.0,0.0,1.0],
+            "天空" => [1.0,0.0,0.0],
+            "Storm" => [-1.0,0.0,0.0],
+            _ => fail sql.Error.NotFound,
+        }
+    }
+}
+
+priv fn test_refresh(db: hemocortex.HistoryDb, worker: BlockWorker, job: BlockJob,
+    calls: std.sync.Atomic<u64>, stop: u64 = 0) -> bool needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { FixtureEncoder(calls,stop) } { refresh_blocks(db,worker,job)? }
+}
+
+priv fn block_order(hits: [BlockHit]) -> Vec<u64> {
+    let ids = Vec.new<u64>()
+    for item in hits { ids.push(item.block_id) }
+    ids
+}
+
+test "X03 job batches unique local embeddings and reuses only unchanged passages of this owner and space" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let db = block_catalog(dir.join("db")?,dir.join("history")?)?
+        defer hemocortex.HistoryDb.close(move db)
+        let space = block_space()?
+        let worker = block_worker(db,reader(1),vector_grants(),space)?
+        defer BlockWorker.close(move worker)
+        let session = db.app_session(reader(2),vector_grants())?
+        defer hemocortex.AppSession.close(move session)
+        let jobs = block_jobs(db,worker)?
+        assert jobs.len() == 1 && jobs[0].source == key(1,1)
+        assert jobs[0].changed == 3 && jobs[0].reused == 2
+        let calls = std.sync.Atomic.new<u64>(0)
+        let q = vector_query()
+        assert nearest_blocks_history(db,session,space,q)?.is_empty()
+        provide { At(200) } {
+            assert test_refresh(db,worker,jobs[0],calls)?
+            assert !test_refresh(db,worker,jobs[0],calls)?
+        }
+        assert calls.load(.SeqCst) == 3 && block_jobs(db,worker)?.is_empty()
+        let hits = nearest_blocks_history(db,session,space,q)?
+        assert block_order(hits) == [5u64,1,2,4,6]
+        assert hits[0].hit.source == key(1,1) && hits[0].hit.distance == .Some(0.0)
+        assert hits[0].start == 17 && hits[0].end == 23 && hits[0].hit.block == .Some(.Body)
+        q.text = "harbor"
+        let hybrid = nearest_blocks_history(db,session,space,q)?
+        assert block_order(hybrid) == [4u64,6,5,1,2]
+        let mark = hybrid[0].hit.highlight ?? fail sql.Error.Decode
+        assert mark.field == .Body && mark.start == 10 && mark.end == 16
+        assert hybrid[0].hit.lexical_rank == 1 && hybrid[0].hit.vector_rank == 4
+        let edit = hemocortex.AppChange { table: "stories", id: 1, expected: 1, operation: .Update,
+            fields: [("body",.Text("天空\nStorm\nHarbor"))] }
+        provide { At(300) } { let _ = db.change_as(worker.session,edit)? }
+        let waiting = nearest_blocks_history(db,session,space,q)?
+        assert waiting.len() == 1 && waiting[0].hit.distance.is_none() && waiting[0].hit.source.revision == 2
+        let next = block_jobs(db,worker)?
+        assert next.len() == 1 && next[0].changed == 1 && next[0].reused == 3
+        provide { At(400) } {
+            assert (try test_refresh(db,worker,jobs[0],calls)) is .Err(.Transaction)
+            assert test_refresh(db,worker,next[0],calls)?
+        }
+        assert calls.load(.SeqCst) == 4
+        q.text = ""
+        assert block_order(nearest_blocks_history(db,session,space,q)?) == [2u64,1,4,3]
+        let reordered = hemocortex.AppChange { table: "stories", id: 1, expected: 2, operation: .Update,
+            fields: [("body",.Text("Harbor\n天空"))] }
+        provide { At(500) } { let _ = db.change_as(worker.session,reordered)? }
+        let reuse = block_jobs(db,worker)?
+        assert reuse.len() == 1 && reuse[0].changed == 0 && reuse[0].reused == 3
+        provide { At(600) } { assert test_refresh(db,worker,reuse[0],calls)? }
+        assert calls.load(.SeqCst) == 4 && block_order(nearest_blocks_history(db,session,space,q)?) == [3u64,1,2]
+        for other in [block_space("other")?,block_space("fixture","local-v2")?] {
+            let changed = block_worker(db,reader(1),vector_grants(),other)?
+            defer BlockWorker.close(move changed)
+            let pending = block_jobs(db,changed)?
+            assert pending.len() == 1 && pending[0].changed == 3
+            assert nearest_blocks_history(db,session,other,VectorQuery { model: other.space.model.clone(), values: q.values.clone() })?.is_empty()
+            provide { At(700) } {
+                assert (try test_refresh(db,changed,pending[0],calls)) is .Err(.Constraint)
+            }
+        }
+    }
+}

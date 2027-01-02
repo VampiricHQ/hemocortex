@@ -1,0 +1,89 @@
+namespace hc_group_server
+
+// The first client receives the last reply in this fixture. Give every
+// interval a different duration so misplaced stage boundaries are visible.
+priv fn fixture_clocks(trace: [Ack]) -> Vec<BurstClocks> {
+    let clocks = Vec.with_capacity<BurstClocks>(trace.len()/WIDTH)
+    for i in 0u64..(trace.len()/WIDTH) {
+        let send = trace[i*WIDTH].start_ns
+        let ack = trace[i*WIDTH].ack_ns
+        clocks.push(BurstClocks { began_ns: send-15, prepared_ns: send-14, verified_ns: send-12,
+            connected_ns: send-9, greeted_ns: send-5, first_send_ns: send, last_ack_ns: ack, published_ns: ack+6 })
+    }
+    move clocks
+}
+
+test "K02 paced stage intervals account for every pause and distinguish observer writes from scheduled gaps" {
+    let f = pace_fixture(972)
+    let clocks = fixture_clocks(f.trace)
+    clocks[1].published_ns += 225_000_000
+    let stages = paced_stages(f.timing,f.trace,clocks)?
+    assert stages.kind == "diagnostic_only" && stages.seed == clocks[0] && stages.bursts.len() == 240
+    for i in 0u64..240 {
+        let s = stages.bursts[i]
+        assert s.burst == i+1 && s.first_id == ((i+1)*WIDTH).to_i64() && s.clocks == clocks[i+1]
+        assert !s.start_missed && !s.reply_missed
+        assert s.prepare_ns == 1 && s.verify_ns == 2 && s.connect_ns == 3 && s.hello_ns == 4 && s.dispatch_ns == 5
+        assert s.request_span_ns == 27 && s.start_delay_ns-s.begin_delay_ns == 15
+        assert s.previous_publish_ns+s.gap_ns+s.prepare_ns+s.verify_ns+s.connect_ns+s.hello_ns+s.dispatch_ns == s.pause_ns
+        assert s.pause_ns == f.trace[(i+1)*WIDTH].start_ns-f.trace[i*WIDTH].ack_ns
+        assert s.previous_publish_ns == clocks[i].published_ns-clocks[i].last_ack_ns
+    }
+    assert stages.bursts[0].publish_ns == 225_000_006 && stages.bursts[1].previous_publish_ns == 225_000_006
+    assert stages.bursts[1].gap_ns == stages.bursts[2].gap_ns-225_000_000
+}
+
+test "K02 paced diagnostics localize a simulated greeting delay separately from observed insert time" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let observer = dir.join("observer")?
+        std.sys.Fs.create_dir_mode(observer,448)?
+        let f = pace_fixture(972)
+        let clocks = fixture_clocks(f.trace)
+        for id in 1240u64..1248 {
+            f.trace[id].start_ns += 392_000_000
+            f.trace[id].ack_ns += 423_000_000
+            f.trace[id].utc_ns += 423_000_000
+        }
+        clocks[155].greeted_ns += 392_000_000
+        clocks[155].first_send_ns += 392_000_000
+        clocks[155].last_ack_ns += 423_000_000
+        clocks[155].published_ns += 423_000_000
+        save_paced_stages(observer,f.timing,f.trace,clocks)?
+        let path = "$observer/stages.json"
+        assert std.sys.Fs.lstat(path)?.mode & 511 == 384
+        let stages = std.json.decode<PaceStages>(std.sys.Fs.read_text(path)?)?
+        let missed = stages.bursts[154]
+        let d = pace_deadlines(f.timing,f.trace)?
+        assert d.missed == 1 && missed.burst == d.slowest.burst && missed.first_id == 1240
+        assert missed.start_missed && missed.reply_missed && missed.start_delay_ns == d.slowest.start_delay_ns
+        assert missed.begin_delay_ns == 15_485 && missed.hello_ns == 392_000_004
+        assert missed.request_span_ns == 31_000_027 && missed.request_span_ns == d.slowest.request_span_ns
+        assert missed.pause_ns == d.slowest.pause_ns && missed.publish_ns == 6
+        assert (try pace_eval(f)) is .Err(.Decode)
+    }
+}
+
+test "K02 paced stage verification rejects clock regression, crossed bursts and disagreement with replies" {
+    let f = pace_fixture(972)
+    for fault in 0u64..13 {
+        let c = fixture_clocks(f.trace)
+        match fault {
+            0 => c.truncate(240),
+            1 => c[2].began_ns = c[2].prepared_ns+1,
+            2 => c[2].prepared_ns = c[2].verified_ns+1,
+            3 => c[2].verified_ns = c[2].connected_ns+1,
+            4 => c[2].connected_ns = c[2].greeted_ns+1,
+            5 => c[2].greeted_ns = c[2].first_send_ns+1,
+            6 => c[2].first_send_ns += 1,
+            7 => c[2].last_ack_ns = f.trace[23].ack_ns,
+            8 => c[2].published_ns = c[2].last_ack_ns-1,
+            9 => c[2].published_ns = c[3].began_ns+1,
+            10 => c[240].published_ns = f.timing.stopped_ns+1,
+            11 => c[0].published_ns = f.timing.pace_start_ns+1,
+            _ => c[120].published_ns = f.timing.spawned_ns+1,
+        }
+        assert (try paced_stages(f.timing,f.trace,c)) is .Err(.Decode)
+    }
+}

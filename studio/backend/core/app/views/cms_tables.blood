@@ -131,35 +131,96 @@ priv fn cms_table_view(id: i64, table: BackendTable, records: CmsRecords, token:
     """
 }
 
+// Only the local HTTPS listener uses the preview CA. An app's registered
+// origin does not determine how the CLI connects to Studio.
+priv fn studio_cli_ca(host: str, secure: bool) -> str {
+    if !secure || (host != "127.0.0.1" && !host.starts_with("127.0.0.1:")) ||
+       !backend_origin(database_origin(host, secure), secure) { return "" }
+    r#" --ca "$PREVIEW_TLS/ca.pem""#
+}
+
+priv fn studio_cli_trust(ca: str) -> html.Html {
+    if ca.is_empty() { return html.Html.empty() }
+    html"""
+      <p>Set <code>PREVIEW_TLS</code> locally to the folder containing this server’s public <code>ca.pem</code>.
+        Keep <code>--ca</code> on each <code>vamp db</code> command, including with <code>--from-env</code>.</p>
+      <p>For the app process only, set <code>NODE_EXTRA_CA_CERTS</code> (Node.js) or
+        <code>SSL_CERT_FILE</code> (Ruby) to the absolute path of <code>ca.pem</code>. Leave system trust unchanged.</p>
+    """
+}
+
 priv fn cms_clients(id: i64, clients: [BackendClient], token: str, host: str, tables: [BackendTable],
                     change_stream: bool, secure: bool = false) -> html.Html {
     let origin = database_origin(host, secure)
+    let ca = studio_cli_ca(host, secure)
+    let from_env = "vamp db connect --from-env$ca"
+    let trust = studio_cli_trust(ca)
     let example = database_origin("localhost:3000", secure)
+    let guidance = if HOST_HTTPS_APPS && secure {
+        "Use an exact HTTPS domain such as https://notes.example.test or a loopback origin. Only register domains you control."
+    } else { "Use HTTP or HTTPS on localhost or 127.0.0.1." }
     let rows: Vec<html.Html> = []
+    let active: Vec<BackendClient> = []
     for client in clients {
         let endpoint = "$origin/api/v1/$id"
+        let connect = "vamp db connect --origin $origin --project $id --client ${client.id} --app-origin ${client.origin}$ca"
         let settings = "HEMOCORTEX_URL=$endpoint\nHEMOCORTEX_CLIENT_ID=${client.id}\nHEMOCORTEX_APP_ORIGIN=${client.origin}"
         let js = "import { createClient } from '@vampiric/hemocortex'\nconst db = createClient('$endpoint', ${client.id})"
         let rails = "require 'hemocortex'\ndb = Hemocortex::Client.new('$endpoint', ${client.id})"
+        let access = if !backend_origin(client.origin, secure) {
+            html"<p>Open Studio over HTTPS to use this registration.</p>"
+        } else {
+            active.push(client.clone())
+            html"""
+              <a href="/backends/$id/explore/${client.id}">Explore</a>
+              <details><summary>Connect an app</summary>
+                <p><strong>Preview setup</strong> · Run one command from your app directory with the development CLI.
+                Review the file list, then run it again without <code>--dry-run</code> to create missing files.</p>
+                $trust
+                <p>Next.js · <code>@vampiric/hemocortex</code></p>
+                <pre class="cms-request">$connect --setup nextjs --dry-run</pre>
+                <p>JavaScript · <code>@vampiric/hemocortex</code></p>
+                <pre class="cms-request">$connect --setup javascript --dry-run</pre>
+                <p>Rails · <code>hemocortex-rails</code></p>
+                <pre class="cms-request">$connect --setup rails --dry-run</pre>
+                <p>After Rails setup, add <code>draw :hemocortex</code> inside the routes block in <code>config/routes.rb</code>.</p>
+                <p><strong>Already configured?</strong> Export these settings and replace the four registration flags with
+                <code>--from-env</code> to leave environment files untouched. Keep local settings out of Git.</p>
+                <pre class="cms-request">$settings</pre>
+                <details><summary>Verify the registration or create individual files</summary>
+                  <p>Print settings without a Studio key</p><pre class="cms-request">$connect</pre>
+                  <p>Next.js · Create a new settings file and restart the dev server.</p>
+                  <pre class="cms-request">$connect --output .env.local</pre>
+                  <p>Generate types for owner and public tables with exposed fields only.</p>
+                  <pre class="cms-request">$connect --types typescript --output database.ts</pre>
+                  <pre class="cms-request">$connect --types ruby --output app/models/hemocortex_schema.rb</pre>
+                  <a href="/backends/$id/export/app-schema">Download app schema</a>
+                  <p>After exporting the settings in your shell or CI job, verify the app and check generated types.</p>
+                  <pre class="cms-request">$from_env</pre>
+                  <pre class="cms-request">$from_env --types typescript --check database.ts</pre>
+                  <pre class="cms-request">$from_env --types ruby --check app/models/hemocortex_schema.rb</pre>
+                </details>
+                <p><strong>Test sign-in</strong> · Start with a fictional .test address,
+                approve the matching request under <a href="/backends/$id/users">App users</a>, then exchange it in the same browser.</p>
+                <p>For a custom Rails controller, include <code>Hemocortex::Sessions</code> and call
+                <code>handle_hemocortex_session</code> from a POST action with CSRF protection.</p>
+                <details><summary>Manual client examples</summary>
+                <p>Next.js · Copy <code>examples/session-route.ts</code> from the npm package to
+                <code>app/api/session/route.ts</code>. Use <code>createSessions</code> from
+                <code>@vampiric/hemocortex/server</code> in private routes.</p>
+                <p>JavaScript</p><pre class="cms-request">$js</pre>
+                <p>Rails</p><pre class="cms-request">$rails</pre>
+                </details>
+                <p>This client ID is public. Keep each user's session separate. Never ship a Studio key.</p>
+                <a href="/backends/$id/schema">Review a schema file</a>
+              </details>
+            """
+        }
         rows.push(html"""
           <tr>
             <td><strong>${client.name}</strong></td><td><code>${client.id}</code></td><td><code>${client.origin}</code></td>
             <td>
-              <a href="/backends/$id/explore/${client.id}">Explore</a>
-              <details><summary>Connect an app</summary>
-                <p>Server environment for this app</p><pre class="cms-request">$settings</pre>
-                <p>Use the 0.3.0 preview packages for browser sessions. Start with a fictional .test address,
-                approve the matching request under <a href="/backends/$id/users">App users</a>, then exchange it in the same browser.</p>
-                <p>Next.js · Copy <code>examples/session-route.ts</code> from the npm package to
-                <code>app/api/session/route.ts</code>. Use <code>createSessions</code> from
-                <code>@vampiric/hemocortex/server</code> in private routes.</p>
-                <p>Rails · Include <code>Hemocortex::Sessions</code> in the controller.
-                Call <code>handle_hemocortex_session</code> from a POST action with CSRF protection.</p>
-                <p>JavaScript</p><pre class="cms-request">$js</pre>
-                <p>Rails</p><pre class="cms-request">$rails</pre>
-                <p>This client ID is public. Keep each user's session separate. Never ship a Studio key.</p>
-                <a href="/backends/$id/schema">Review a schema file</a>
-              </details>
+              $access
               <details><summary>Revoke…</summary>
                 <form method="post" action="/backends/$id/clients/${client.id}">
                   ${cms_token(token)}<p>This ends every session for this client.</p><button class="danger">Revoke client</button>
@@ -169,10 +230,10 @@ priv fn cms_clients(id: i64, clients: [BackendClient], token: str, host: str, ta
           </tr>
         """)
     }
-    if rows.is_empty() { rows.push(html"<tr><td colspan=\"4\">Register a local client to start using the API.</td></tr>") }
-    let first = if clients.is_empty() { html.Html.empty() } else {
+    if rows.is_empty() { rows.push(html"<tr><td colspan=\"4\">Register a client to start using the API.</td></tr>") }
+    let first = if active.is_empty() { html.Html.empty() } else {
         let body = "{\"email\":\"mira@field.test\"}"
-        let sample = "POST /api/v1/$id/auth/start HTTP/1.1\nHost: $host\nX-Client-Id: ${clients[0].id}\nContent-Type: application/json\nContent-Length: ${body.len()}\n\n$body"
+        let sample = "POST /api/v1/$id/auth/start HTTP/1.1\nHost: $host\nX-Client-Id: ${active[0].id}\nContent-Type: application/json\nContent-Length: ${body.len()}\n\n$body"
         html"<pre class=\"cms-request\">$sample</pre>"
     }
     html"""
@@ -191,7 +252,7 @@ priv fn cms_clients(id: i64, clients: [BackendClient], token: str, host: str, ta
           ${cms_token(token)}
           <label>Name<input required name="name" maxlength="64" placeholder="Field Notes web"></label>
           <label>Browser origin<input required type="url" name="origin" placeholder="$example">
-            <span>Use HTTP or HTTPS on localhost or 127.0.0.1. Omit the default port, path and trailing slash.</span>
+            <span>$guidance Omit the default port, path and trailing slash.</span>
           </label>
           <button class="primary">Register client</button>
         </form>
@@ -203,15 +264,40 @@ priv fn cms_clients(id: i64, clients: [BackendClient], token: str, host: str, ta
             <li>POST a fictional <code>.test</code> email to <code>/api/v1/$id/auth/start</code> as JSON.</li>
             <li>Match the request ID in <a href="/backends/$id/users">App users</a> and approve it.</li>
             <li>POST the JSON field <code>ticket</code> to <code>/api/v1/$id/auth/exchange</code>. Send the returned token as a bearer token on private requests.</li>
-            <li>Add <code>Idempotency-Key</code> when creating a row, uploading a file or replacing one.</li>
+            <li>Add <code>Idempotency-Key</code> when creating rows, uploading a file or replacing one.</li>
+            <li>To save up to 16 rows together, send <code>POST /api/v1/$id/batch</code> with a
+              <code>rows</code> array. Give each row a <code>table</code>, <code>title</code> and typed
+              <code>body</code>. If one row fails, none are saved. Retry with the same key and exact request.</li>
+            <li>To mix writes, send the array under <code>rows</code> to <code>POST /api/v1/$id/transactions</code>.
+              Set <code>op</code> to <code>insert</code>, <code>update</code> or <code>delete</code>.
+              For updates and deletes include the current <code>id</code> and <code>version</code>.
+              A delete needs no title or body. Use each row once.</li>
           </ol>
         </aside>
       </div>
-      ${client_examples(id, clients, host, tables, change_stream, secure)}
+      ${client_examples(id, active, host, tables, change_stream, secure)}
     """
 }
 
-priv fn cms_users(id: i64, users: [BackendUser], requests: [BackendRequest], token: str) -> html.Html {
+priv fn cms_user_sessions(user: i64, sessions: [ProjectActiveSession]) -> html.Html {
+    let entries: Vec<html.Html> = []
+    for session in sessions {
+        if session.owner != user { continue }
+        entries.push(html"""
+          <li><strong>${session.name}</strong> · Client #${session.client}
+            <br>Expires ${cleanup_time(session.expires)}</li>
+        """)
+    }
+    if entries.is_empty() { return html"<span>No active sessions</span>" }
+    let label = if entries.len() == 1 { "1 active session" } else { "${entries.len()} active sessions" }
+    html"""
+      <details><summary>$label</summary>
+        <ul>${html.Html.concat(entries)}</ul>
+      </details>
+    """
+}
+
+priv fn cms_users(id: i64, users: [BackendUser], requests: [BackendRequest], sessions: [ProjectActiveSession], token: str) -> html.Html {
     let pending: Vec<html.Html> = []
     for request in requests {
         let button = if request.recovery_user > 0 && request.approved == 1 {
@@ -238,7 +324,9 @@ priv fn cms_users(id: i64, users: [BackendUser], requests: [BackendRequest], tok
     for user in users {
         entries.push(html"""
           <tr><td>${user.id}</td><td>${user.email}</td><td>
+            ${cms_user_sessions(user.id, sessions)}
             <details><summary>Sign out…</summary>
+              <p>Ends every session for ${user.email} in this backend and cancels pending sign-in and recovery requests.</p>
               <form method="post" action="/backends/$id/signout/${user.id}">
                 ${cms_token(token)}<button class="danger">End all sessions</button>
               </form>
@@ -283,6 +371,16 @@ priv fn cms_files(id: i64, files: [StudioFile], token: str) -> html.Html {
     for entry in files {
         let file = entry.metadata
         used += file.size
+        let revoke = if entry.link.is_empty() { html.Html.empty() } else {
+            html"""
+              <form method="post" action="/backends/$id/files/${file.id}">
+                ${cms_token(token)}
+                <input type="hidden" name="operation" value="revoke">
+                <input type="hidden" name="link_${file.id}" value="${entry.link}">
+                <button aria-label="Revoke link for ${file.name}">Revoke link</button>
+              </form>
+            """
+        }
         rows.push(html"""
           <div class="db-file">
             <label><input type="checkbox" form="file-review" name="file_${file.id}" value="${entry.version}">
@@ -294,6 +392,7 @@ priv fn cms_files(id: i64, files: [StudioFile], token: str) -> html.Html {
               <input type="hidden" name="version" value="${entry.version}">
               <button aria-label="Download ${file.name}">Download</button>
             </form>
+            $revoke
           </div>
         """)
     }
@@ -312,6 +411,8 @@ priv fn cms_files(id: i64, files: [StudioFile], token: str) -> html.Html {
       <p>${files.len()} of 32 files · $used of 1,048,576 bytes stored · 32 KiB per file</p>
       <div class="db-files">${html.Html.concat(rows)}$actions</div>
       <p>Signed-in users can upload and read their own attachments through <code>/api/v1/$id/files</code>.</p>
+      <p>Anyone with a temporary download link can read that file for up to 15 minutes.
+        Choose <strong>Revoke link</strong> beside a shared file to stop downloads immediately.</p>
       <h3>Replace your own file</h3>
       <p>Read <code>GET /api/v1/$id/files/{file}</code> and copy the quoted <code>ETag</code> into <code>If-Match</code>.
         Send <code>PATCH</code> to that file with a fresh <code>Idempotency-Key</code>, the name and base64 content.

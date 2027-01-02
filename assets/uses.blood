@@ -1,0 +1,162 @@
+namespace hc_assets
+
+pub struct Use {
+    pub placement: hc_schema.AssetPlacement
+    pub original: Version
+}
+
+pub struct FieldValue { pub revision: i64, pub items: Vec<Use> }
+
+/// Source identity and rules from the same authorization as the list.
+/// An empty list is a readable field with no attachments.
+pub struct FieldOpening {
+    pub subject: Subject
+    pub field: hc_schema.AssetField
+    pub value: FieldValue
+}
+
+priv struct Authorized {
+    who: Subject
+    target: Target
+    field: hc_schema.AssetField
+    revision: i64
+}
+
+priv fn authorize(tx: u64, target: Target, expected: Option<i64>) -> Authorized
+    needs { Host } fails { sql.Error } {
+    if !hc_schema.identifier(target.table) || target.row <= 0 || !hc_schema.identifier(target.field) { fail .Usage }
+    if expected is .Some(v) && (v <= 0 || v == std.i64.MAX) { fail .Usage }
+    let who = subject()?
+    let row = Host.access(tx, who, target, expected)?
+    if row.field.name != target.field || !hc_schema.valid_asset_field(row.field) { fail .Usage }
+    if row.revision <= 0 || (expected is .Some(v) && row.revision != v + 1) { fail .Transaction }
+    Authorized { who, target: target.clone(), field: row.field.clone(), revision: row.revision }
+}
+
+@derive(sql.Row)
+priv struct Link {
+    owner: i64, ordinal: i64, row_revision: i64, placement_key: str,
+    asset_id: i64, revision: i64, placement: str
+}
+
+// Never silently omit a private use and then replace it with another owner's
+// list. The host may grant reads on a story without granting its originals.
+priv fn links(a: Authorized) -> Vec<hc_schema.AssetPlacement> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT owner,ordinal,row_revision,placement_key,asset_id,revision,placement
+        FROM hc_asset_placements WHERE project=${a.who.project} AND table_name=${a.target.table}
+        AND row_id=${a.target.row} AND field_name=${a.target.field} ORDER BY ordinal LIMIT 33".query_as<Link>()?
+    let result: Vec<hc_schema.AssetPlacement> = []
+    for row in rows {
+        if row.owner != a.who.owner { fail .NotFound }
+        if row.ordinal != result.len().to_i64() || row.row_revision > a.revision { fail .Decode }
+        let list = hc_schema.parse_placements(row.placement, a.who.project, a.field) ?? fail sql.Error.Decode
+        if list.len() != 1 || list[0].key != row.placement_key ||
+            list[0].asset.id != row.asset_id || list[0].asset.version != row.revision { fail .Decode }
+        result.push(list[0].clone())
+    }
+    if !hc_schema.valid_placements(a.who.project, a.field, result) { fail .Decode }
+    move result
+}
+
+priv fn permitted(a: Authorized, p: hc_schema.AssetPlacement) -> Version needs { sql.Db } fails { sql.Error } {
+    let item = lookup(a.who, p.asset)?
+    if !hc_schema.matches_asset(a.field, a.who.project, p, item.metadata) { fail .Usage }
+    move item
+}
+
+/// Authorize both the row and each exact version in one read snapshot.
+/// No originals are selected or embedded in the returned placements.
+pub fn expand(target: Target) -> FieldValue needs { sql.Db, Host } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> FieldValue {
+        let a = authorize(tx.id(), target, .None)?
+        provide { sql.InTx(tx.id()) } { expanded(a)? }
+    })?
+}
+
+priv fn expanded(a: Authorized) -> FieldValue needs { sql.Db } fails { sql.Error } {
+    let items: Vec<Use> = []
+    // Repeated placements share an immutable version. Check each use but
+    // query its metadata only once in this snapshot.
+    for p in links(a)? {
+        let original = for item in items {
+            if item.placement.asset == p.asset {
+                if !hc_schema.matches_asset(a.field, a.who.project, p, item.original.metadata) { fail .Usage }
+                break item.original.clone()
+            }
+        } else { permitted(a, p)? }
+        items.push(Use { placement: p.clone(), original: move original })
+    }
+    FieldValue { revision: a.revision, items }
+}
+
+/// For an application editor, hold one snapshot across its field, edit
+/// grant and picker. Never edit a rich document's private placement index.
+pub fn open_field_in(tx: sql.Tx, target: Target) -> FieldOpening needs { sql.Db, Host } fails { sql.Error } {
+    let a = authorize(tx.id(), target, .None)?
+    let value = provide { sql.InTx(tx.id()) } {
+        if contains_rich(a)? { fail sql.Error.NotFound }
+        expanded(a)?
+    }
+    FieldOpening { subject: a.who, field: move a.field, value }
+}
+
+priv fn write_field(a: Authorized, items: [hc_schema.AssetPlacement]) needs { sql.Db } fails { sql.Error } {
+    let project = a.who.project
+    let owner = a.who.owner
+    let table_name = a.target.table
+    let row_id = a.target.row
+    let field_name = a.target.field
+    if items.len() > a.field.max { fail .Usage }
+    for p in items { check_reference(a.who, p.asset)? }
+    // Enforce the shared JSON bound on the complete field as well as its
+    // individual records. Every accepted list must round-trip on the wire.
+    if hc_schema.encode_placements(project, a.field, items) is .None { fail .Usage }
+    let _ = sql"DELETE FROM hc_asset_placements WHERE project=$project AND owner=$owner
+        AND table_name=$table_name AND row_id=$row_id AND field_name=$field_name".exec()?
+    for i in 0..items.len() {
+        let p = items[i]
+        let _ = permitted(a, p)?
+        let payload = hc_schema.encode_placements(project, a.field, [p.clone()]) ?? fail sql.Error.Usage
+        let ordinal = i.to_i64()
+        let _ = sql"INSERT INTO hc_asset_placements VALUES ($project,$table_name,$row_id,$field_name,
+            $ordinal,${p.key},${a.revision},${p.asset.id},$owner,${p.asset.version},$payload)".exec()?
+    }
+}
+
+/// Replace one ordered field. Preserve keys when reordering, send [] to
+/// detach. A rejected item rolls back the entire field and the host edit.
+pub fn edit(target: Target, expected: i64, items: [hc_schema.AssetPlacement]) -> i64
+    needs { sql.Db, Host } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> i64 { edit_in(tx, target, expected, items)? })?
+}
+
+/// Join a host-owned write transaction. Propagate every error to its
+/// owner so a later failed check rolls back every placement and revision.
+pub fn edit_in(tx: sql.Tx, target: Target, expected: i64, items: [hc_schema.AssetPlacement]) -> i64
+    needs { sql.Db, Host } fails { sql.Error } {
+    let a = authorize(tx.id(), target, .Some(expected))?
+    provide { sql.InTx(tx.id()) } {
+        let _ = links(a)?
+        write_field(a, items)?
+    }
+    a.revision
+}
+
+/// Append an immutable original and update just the named placement of the
+/// current row. Other fields and repeated uses retain their pinned versions.
+pub fn replace_here(target: Target, expected: i64, key: str, upload: Upload) -> Version
+    needs { sql.Db, Host } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> Version {
+        let a = authorize(tx.id(), target, .Some(expected))?
+        provide { sql.InTx(tx.id()) } {
+            let items = links(a)?
+            let slot = items.len()
+            for i in 0..items.len() { if items[i].key == key { slot = i; break } }
+            if slot == items.len() { fail sql.Error.NotFound }
+            let item = store(a.who, .Some(items[slot].asset), upload)?
+            items[slot].asset = item.metadata.asset
+            write_field(a, items)?
+            move item
+        }
+    })?
+}

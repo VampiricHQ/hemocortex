@@ -1,0 +1,36 @@
+namespace hc_example
+
+// The retired-story example queues a fresh change for this edit. It never
+// activates a worker or imports delivery state from the earlier database.
+priv fn recovery_events() -> hc_jobs.Scope {
+    hc_jobs.Scope { project: 8, handler: "story_recovered", version: 1 }
+}
+
+priv fn recovered_key(deleted_revision: i64, digest: str) -> str {
+    let identity = "story-recovered-v1/8/3/$deleted_revision/$digest"
+    std.enc.hex_32(std.crypto.sha256(identity))
+}
+
+priv fn event_key(plan: StoryPlan) -> str { recovered_key(plan.deleted_revision,plan.source_digest) }
+
+priv fn check_recovery_event(deleted_revision: i64, digest: str, gallery: bool) needs { sql.Db } fails { sql.Error } {
+    let change = hc_jobs.lookup(recovery_events(),recovered_key(deleted_revision,digest))?
+    if change.row_id != 3 || change.revision != repaired_revision(gallery) { fail .Transaction }
+}
+
+priv fn check_event_slot(plan: StoryPlan) needs { sql.Db } fails { sql.Error } {
+    let key = event_key(plan)
+    let next = sql"SELECT COALESCE(MAX(seq),0) FROM hc_outbox WHERE project=8 AND
+        handler=${plan.queued_handler} AND handler_version=1".scalar<i64>()?
+    if next >= hc_jobs.MAX_EVENTS || sql"SELECT COUNT(*) FROM hc_outbox WHERE project=8 AND
+        handler=${plan.queued_handler} AND handler_version=1 AND event_id=$key".scalar<i64>()? != 0 { fail .Constraint }
+}
+
+priv fn record_repair(tx: sql.Tx, plan: StoryPlan) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns
+    if now < 0 { fail .Usage }
+    let revision = sql"SELECT revision FROM stories WHERE project=8 AND id=3 AND owner=12".scalar<i64>()?
+    if revision != repaired_revision(!plan.gallery.is_empty()) { fail .Transaction }
+    let _ = hc_jobs.enqueue(tx,recovery_events(),hc_jobs.Event { event_id: event_key(plan),
+        row_id: plan.story, revision, created_at: now / 1_000_000_000, scheduled_at: now / 1_000_000_000 })?
+}

@@ -1,0 +1,141 @@
+namespace hc_storage_host
+
+// The first format covers the fast and repeated outage exercises.
+// The sustained format additionally checks writes during every export.
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+priv struct Ack { id: i64, score: i64, start_ns: u64, ack_ns: u64, utc_ns: i64 }
+
+@derive(std.Json)
+priv struct Sample {
+    generation: str
+    sample_ns: u64
+    sequence: u64
+    acknowledged: u64
+    recovered: u64
+    lag_ns: u64
+}
+
+@derive(std.Json)
+priv struct ShortRun { windows: u64, outage: Sample, caught_up: Sample }
+
+@derive(std.Json)
+priv struct Cycle { outage: Sample }
+
+@derive(std.Json)
+priv struct LongRun { waited_for_slots: bool, outages: Vec<Cycle>, caught_up: Sample }
+
+@derive(std.Json)
+priv struct RetentionRun { run: LongRun, cutoff: Sample }
+
+// Keep this document and the manifests on the trusted side, entirely
+// separate from the vault. Times are in the original observer's clock.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Evidence {
+    version: u64 = 1
+    first: Sample
+    latest: Sample
+    retained_sequence: u64
+    first_hash: str
+    latest_hash: str
+    retained_hash: str
+    trace: Vec<Ack>
+}
+
+priv fn validate(e: Evidence) fails { sql.Error } {
+    let long = e.trace.len() == 936
+    let width = if long { 8u64 } else { 1u64 }
+    let a = e.first
+    let b = e.latest
+    if e.version != 1 || (!long && e.trace.len() != 19) ||
+        !hex(a.generation,64) || !hex(b.generation,64) || a.generation == b.generation ||
+        !hex(e.first_hash,64) || !hex(e.latest_hash,64) || !hex(e.retained_hash,64) ||
+        a.acknowledged != (if long { 152u64 } else { 19u64 }) ||
+        a.recovered != (if long { 8u64 } else { 2u64 }) || a.sequence != a.recovered + 1 ||
+        a.lag_ns == 0 || a.sample_ns >= b.sample_ns ||
+        b.acknowledged != e.trace.len() || b.recovered != b.acknowledged ||
+        b.sequence != b.recovered + 1 || b.lag_ns != 0 || e.retained_sequence >= b.sequence ||
+        e.retained_sequence < a.sequence ||
+        (!long && (e.retained_sequence != a.sequence || e.retained_hash != e.first_hash)) { fail .Decode }
+    let finish = 0u64
+    let utc = 0i64
+    let missing = a.sample_ns
+    for burst in 0u64..(e.trace.len()/width) {
+        let start = burst*width
+        if e.trace[start].start_ns < finish || e.trace[start].utc_ns < utc { fail .Decode }
+        utc = e.trace[start].utc_ns
+        for i in start..(start+width) {
+            let ack = e.trace[i]
+            if ack.id != i.to_i64() || ack.score != 17 + 1009*ack.id || ack.utc_ns != utc ||
+                (i > start && ack.start_ns < e.trace[i-1].start_ns) ||
+                ack.ack_ns < e.trace[start+width-1].start_ns || ack.ack_ns > b.sample_ns ||
+                (i < a.acknowledged && ack.ack_ns > a.sample_ns) ||
+                (i >= a.acknowledged && ack.start_ns < a.sample_ns) { fail .Decode }
+            finish = std.num.max(finish,ack.ack_ns)
+            if i >= a.recovered && i < a.acknowledged { missing = std.num.min(missing,ack.ack_ns) }
+        }
+    }
+    if a.sample_ns - missing != a.lag_ns { fail .Decode }
+}
+
+priv fn journal_hash(root: str) -> str needs { std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    hash(read_file("$root/database.hcx",4_194_304)?)
+}
+
+priv fn observations(root: str, report: str) -> Evidence needs { std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let raw = read_text("$root/observer/acks.json",262_144)?
+    let trace = std.json.decode<Vec<Ack>>(raw) ?? fail sql.Error.Decode
+    if raw != "${std.json.encode(trace)}\n" { fail sql.Error.Decode }
+    let result = read_text(report,65_536)?
+    let latest_hash = journal_hash("$root/after")?
+    let evidence = if trace.len() == 19 {
+        let trial = std.json.decode<ShortRun>(result) ?? fail sql.Error.Decode
+        if trial.windows != 3 { fail sql.Error.Decode }
+        let first_hash = journal_hash("$root/before")?
+        Evidence { first: trial.outage.clone(), latest: trial.caught_up, retained_sequence: trial.outage.sequence,
+            first_hash: first_hash.clone(), latest_hash, retained_hash: first_hash, trace }
+    } else {
+        let trial = std.json.decode<RetentionRun>(result) ?? fail sql.Error.Decode
+        if !trial.run.waited_for_slots || trial.run.outages.len() != 5 ||
+            trial.cutoff.generation != trial.run.caught_up.generation || trial.cutoff.acknowledged != 936 ||
+            trial.cutoff.recovered >= 936 || trial.cutoff.sequence != trial.cutoff.recovered + 1 {
+            fail sql.Error.Decode
+        }
+        Evidence { first: trial.run.outages[0].outage.clone(), latest: trial.run.caught_up,
+            retained_sequence: trial.cutoff.sequence, first_hash: journal_hash("$root/before-0")?,
+            latest_hash, retained_hash: journal_hash("$root/cutoff")?, trace }
+    }
+    validate(evidence)?
+    move evidence
+}
+
+priv fn stage(root: str, report: str, route: Route) -> Shipment
+    needs { std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let trust = route.trust
+    let data = route.data
+    isolated([root.clone(),report.clone(),trust.clone(),data.clone()])?
+    private_dir(root)?
+    check_new(trust)?
+    check_new(data)?
+    let e = observations(root,report)?
+    ship(root,route,[e.first.generation.clone(),e.latest.generation.clone()],"${std.json.encode(e)}\n")?
+}
+
+priv fn ship(root: str, route: Route, generations: [str], record: str)
+    -> Shipment needs { std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let trust = route.trust
+    let files = Vec.new<Sealed>()
+    create_dir(trust)?
+    for id in generations {
+        if !hex(id,64) { fail sql.Error.Decode }
+        let raw = read_text("$root/safe/$id/hc-recovery.json",65_536)?
+        collect_files(raw,id,mut files,if generations.len() == 6 { 32u64 } else { 16u64 })?
+        std.sys.write_text("$trust/$id.json",raw)?
+        if read_text("$trust/$id.json",65_536)? != raw { fail sql.Error.Decode }
+    }
+    let shipment = transfer("$root/mirror",route.data,files)?
+    std.sys.write_text("$trust/evidence.json",record)?
+    if read_text("$trust/evidence.json",record.len())? != record { fail sql.Error.Decode }
+    shipment
+}

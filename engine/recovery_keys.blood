@@ -1,0 +1,98 @@
+namespace hemocortex
+
+// Integer receipts identify a row by (project,owner,id), independently
+// of the primary key the application uses to link rows.
+@derive(Eq)
+priv struct RecoveryLink {
+    parent: str
+    local: Vec<str>
+    remote: Vec<str>
+    remap: Option<str>
+}
+
+priv fn recovery_id_key(t: HcTable) -> Vec<str> fails { sql.Error } {
+    for key in t.keys {
+        if key == ["project","owner","id"] || key == ["owner","project","id"] { return key.clone() }
+    }
+    fail .Usage
+}
+
+// Either supported ID order bounds discovery to exactly this owner's
+// rows, sorted by ID, even if a different key is the primary key.
+priv fn recovery_order(t: HcTable, project: i64, owner: i64) -> (u64,Vec<sql.Val>) fails { sql.Error } {
+    let names = recovery_id_key(t)?
+    let key = hc_slots(t,names)?
+    for i in 0u64..t.orders.len() {
+        if !t.orders[i].unique || t.orders[i].slots != key { continue }
+        if names[0] == "owner" { return (i,[.Int(owner),.Int(project)]) }
+        return (i,[.Int(project),.Int(owner)])
+    }
+    fail .Internal
+}
+
+priv fn scoped_row_slot(t: HcTable, project: i64, owner: i64, id: i64) -> Option<u64> fails { sql.Error } {
+    let (index,key) = recovery_order(t,project,owner)?
+    let order = t.orders[index]
+    key.push(.Int(id))
+    let (lo,hi) = hc_span(t.rows,order,key)?
+    if lo == hi { return .None }
+    .Some(order.rows[lo])
+}
+
+priv fn scope_field(field: str) -> bool {
+    field == "project" || field == "owner"
+}
+
+// Keep both scope components aligned by name, even when SQL declares
+// them in another order. Additional primary key rewrites are checked by
+// graph_remap, including overlapping child primary keys.
+priv fn recovery_link(db: Catalog, t: HcTable, g: TableGrant, fk: HcReference) -> RecoveryLink fails { sql.Error } {
+    let parent = db.tables[hc_table(db,fk.parent)?]
+    let remote = if fk.remote.is_empty() { parent.primary.clone() } else { fk.remote.clone() }
+    if fk.cascade || fk.local.len() != remote.len() || remote.len() < 3 || remote.len() > 6 ||
+        !remote.contains("project") || !remote.contains("owner") || !parent.keys.contains(remote) { fail .Usage }
+    let remap: Option<str> = .None
+    for i in 0u64..remote.len() {
+        let field = fk.local[i]
+        let target = remote[i]
+        if scope_field(target) {
+            if field != target { fail .Usage }
+            continue
+        }
+        if scope_field(field) || field == "revision" || target == "revision" ||
+            !g.visible.contains(field) { fail .Usage }
+        let child_col = t.columns[hc_column(t,field)?]
+        let parent_col = parent.columns[hc_column(parent,target)?]
+        if !child_col.required || !parent_col.required || child_col.kind != parent_col.kind ||
+            !key_kind(child_col.kind) || child_col.bit || parent_col.bit { fail .Usage }
+        // Only an integer id uses the historical ID-only rules.
+        if field == "id" && child_col.kind == .Integer { fail .Usage }
+        if target == "id" && parent_col.kind == .Integer {
+            if remote.len() != 3 { fail .Usage }
+            remap = .Some(field.clone())
+        }
+    }
+    RecoveryLink { parent: fk.parent.clone(), local: fk.local.clone(), remote, remap }
+}
+
+// A visible child field does not authorize looking up a hidden parent key.
+priv fn check_link_grant(link: RecoveryLink, grant: TableGrant) fails { sql.Error } {
+    if link.parent != grant.table { fail .Usage }
+    for field in link.remote {
+        if !scope_field(field) && !grant.visible.contains(field) { fail .Usage }
+    }
+}
+
+priv fn linked_parent(child: HcTable, row: sql.Record, link: RecoveryLink, parent: HcTable)
+    -> u64 fails { sql.Error } {
+    hc_parent_slot(parent,hc_slots(parent,link.remote)?,row,hc_slots(child,link.local)?)? ??
+        fail sql.Error.ForeignKeyViolation
+}
+
+priv fn verify_link(child: HcTable, row: sql.Record, link: RecoveryLink, parent: HcTable, expected: sql.Record)
+    fails { sql.Error } {
+    if !hc_same_key(row,hc_slots(child,link.local)?,expected,hc_slots(parent,link.remote)?) {
+        // A natural key may now identify a different row in this scope.
+        fail .Transaction
+    }
+}

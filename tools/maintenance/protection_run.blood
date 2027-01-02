@@ -1,0 +1,282 @@
+namespace hc_maintain
+
+@derive(std.Json)
+priv struct ProtectionReport {
+    status: str
+    @std.Json(omit_empty) current_window: Option<u64> = .None
+    policy: hc_schema.HistoryPolicy
+    projects: Vec<i64>
+    next_run: i64
+    missed: i64
+    overdue: bool
+    last_attempt: i64
+    last_result: str
+    @std.Json(omit_empty) last_replica: str = ""
+    @std.Json(omit_empty) replica_pending: Option<bool> = .None
+    last_verified: i64
+    duration_ms: u64
+    pending: str
+    last_unclaimed: str
+    copies: Vec<SealedHistory>
+    retiring: Vec<str>
+}
+
+priv fn protection_report(state: Protection, now: i64) -> str {
+    let retiring = Vec.new<str>()
+    for item in state.retiring { retiring.push(item.id.clone()) }
+    std.json.encode(ProtectionReport {
+        status: if !state.retirement.is_empty() { "retired" } else if state.active { "active" } else { "cancelled" },
+        current_window: state.current_window,
+        policy: state.policy.clone(), projects: state.projects.clone(), next_run: state.next_run, missed: state.missed,
+        overdue: state.active && now >= state.next_run + state.policy.intervalSeconds,
+        last_attempt: state.last_attempt, last_result: state.last_result.clone(),
+        last_replica: state.last_replica.clone(), replica_pending: state.replica_pending,
+        last_verified: state.verified, duration_ms: state.duration_ms, pending: state.pending.clone(),
+        last_unclaimed: state.last_unclaimed.clone(), copies: state.copies.clone(), retiring
+    })
+}
+
+priv fn recheck_copy(root: str, vault: str, key: [u8], item: SealedHistory)
+    needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    if std.json.encode(history_anchor(root, item.id)?) != std.json.encode(item) { fail .Decode }
+    let work = scratch_directory(root)?
+    errdefer discard_scratch(work)
+    let copy = item.clone()
+    rehearse_window(vault, key, mut copy, work)?
+    std.sys.Fs.remove_tree(work) ?? fail .Connection
+}
+
+// Never enumerate or infer ownership of vault files. On interruption the
+// ledger authorizes only these exact bytes. An absent file can mean the
+// previous process was killed just after the unlink.
+priv fn expire_windows(root: str, vault: str, mut state: Protection) needs { std.sys.Fs } fails { sql.Error } {
+    if state.retiring.is_empty() { return }
+    if replica_exists(owner_marker(vault))? { fail .Usage }
+    if state.replica_pending.is_some() ||
+        (!state.policy.replicaDestination.is_empty() && state.last_replica.is_empty()) { fail .Constraint }
+    if state.copies.is_empty() || fingerprint(vault)? != state.vault_id { fail .Constraint }
+    for item in state.retiring {
+        let file = history_copy_path(vault, item.id)
+        let receipt = history_anchor_path(root, item.id)
+        let exists = std.sys.Fs.exists(receipt) ?? fail sql.Error.Connection
+        if exists && std.json.encode(history_anchor(root, item.id)?) != std.json.encode(item) { fail .Decode }
+        let objects = original_path(vault, item.id)
+        let journal_present = std.sys.Fs.exists(file) ?? fail sql.Error.Connection
+        let originals_present = !item.object_digest.is_empty() && (std.sys.Fs.exists(objects) ?? fail sql.Error.Connection)
+        if !exists && (journal_present || originals_present) { fail .Decode }
+        if journal_present {
+            let fd = sealed_input(file)?
+            defer std.sys.Fs.close_quiet(move fd)
+            if (std.sys.Fs.size(fd) ?? fail sql.Error.Connection) != item.bytes ||
+                sealed_hash(fd, item.bytes)? != item.digest { fail .Decode }
+        }
+        if originals_present {
+            let fd = sealed_input(objects)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let bytes = item.object_bytes ?? fail sql.Error.Decode
+            if (std.sys.Fs.size(fd) ?? fail sql.Error.Connection) != bytes ||
+                sealed_hash(fd, bytes)? != item.object_digest { fail .Decode }
+            std.sys.Fs.remove(objects) ?? fail .Connection
+        }
+        if journal_present { std.sys.Fs.remove(file) ?? fail .Connection }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(vault)) ?? fail .Connection
+        if exists { std.sys.Fs.remove(receipt) ?? fail .Connection }
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root)) ?? fail .Connection
+    state.retiring.clear()
+    save_protection(root, state)?
+}
+
+// The reviewed ID must still be the newest retained receipt. A changed live
+// scope or absent recorder does not invalidate the verified replacement.
+priv fn cleanup_history(root: str, mut state: Protection, id: str, now: i64) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    if !hex_id(id, 32) { fail .Usage }
+    if state.copies.is_empty() || now < state.last_attempt { fail .Constraint }
+    let latest = state.copies[state.copies.len()-1]
+    if latest.id != id { fail .Constraint }
+    let sequence = latest.status.receipt.sequence
+    if !state.retiring.is_empty() || state.replica_pending.is_some() {
+        let vault = history_vault(root, state.policy.destination)?
+        if fingerprint(vault)? != state.vault_id || fingerprint(root)? != state.root_id ||
+            latest.key_ref != state.policy.keyRef { fail .Constraint }
+        let key = std.crypto.Secret.new(policy_key(latest.key_ref, root, vault)?)
+        defer std.crypto.Secret.wipe(move key)
+        if std.enc.hex_str(std.crypto.sha256(key.expose_bytes())) != state.key_id { fail .Constraint }
+        if state.policy.retainSeconds is .Some(_) {
+            let _ = verified_timeline(root, state, "latest")?
+        } else { recheck_copy(root, vault, key.expose_bytes(), latest)? }
+        finish_replica(root,mut state)?
+        expire_windows(root, vault, mut state)?
+    }
+    std.json.encode(PolicyResult { status: "cleanup_complete", id: id.clone(), sequence })
+}
+
+priv fn advance_slot(mut state: Protection, now: i64) {
+    let interval = state.policy.intervalSeconds
+    let skipped = (now - state.next_run) / interval
+    state.missed += skipped
+    state.next_run += (skipped + 1) * interval
+}
+
+priv fn capture_window(root: str, mut state: Protection, now: i64, replicated: bool = false) -> PolicyResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let begin = std.sys.Clock.now()
+    // Exporting an earlier window can take seconds while the writer
+    // continues. Validate each selected publication against a fresh clock
+    // reading. Keep the start of the tick for slot and missed-run accounting.
+    let (tip, _, projects) = recorded_tip(state)?
+    let observed = std.sys.Clock.wall().ns
+    if now < state.last_attempt || observed / 1_000_000_000 < now ||
+        tip.receipt.utc_ns > observed || projects != state.projects { fail .Constraint }
+    let vault = history_vault(root, state.policy.destination)?
+    let originals = originals_root(root, vault, state)?
+    if !originals.is_empty() && fingerprint(originals)? != state.originals_id { fail .Constraint }
+    if fingerprint(vault)? != state.vault_id || fingerprint(root)? != state.root_id { fail .Constraint }
+    let key = std.crypto.Secret.new(policy_key(state.policy.keyRef, root, vault)?)
+    defer std.crypto.Secret.wipe(move key)
+    if std.enc.hex_str(std.crypto.sha256(key.expose_bytes())) != state.key_id { fail .Constraint }
+    let reuse = false
+    verify_handoff(root, state, tip)?
+    if !state.copies.is_empty() {
+        let last = state.copies[state.copies.len()-1]
+        reuse = last.status.receipt == tip.receipt && last.key_ref == state.policy.keyRef
+        if state.policy.retainSeconds is .None && (reuse || !state.retiring.is_empty()) {
+            recheck_copy(root, vault, key.expose_bytes(), last)?
+        }
+    }
+    let resumed = replicated || !state.retiring.is_empty()
+    if !replicated && !state.retiring.is_empty() { finish_replica(root,mut state)? }
+    expire_windows(root, vault, mut state)?
+    if now < state.next_run {
+        state.last_result = "cleanup_complete"
+        save_protection(root, state)?
+        return PolicyResult { status: "cleanup_complete" }
+    }
+    let expiring = retiring_ids(state, tip, !reuse)?
+    if !state.pending.is_empty() {
+        // The previous writer may have left a partial upload or even a
+        // complete manual receipt. Neither can authorize an automatic delete.
+        state.last_unclaimed = state.pending.clone()
+        state.pending = ""
+    }
+    if !reuse {
+        let id = std.enc.hex_str(std.sys.Random.bytes(16) ?? fail sql.Error.Connection)
+        state.pending = id.clone()
+        save_protection(root, state)?
+        let item = seal_selected(root, state.archive, tip, vault, state.policy.destination,
+            state.policy.keyRef, key.expose_bytes(), id, originals)?
+        state.copies.push(move item)
+        state.pending = ""
+    }
+    state.anchor = tip.receipt.clone()
+    let result = if reuse { "rechecked" } else { "verified" }
+    if !expiring.is_empty() {
+        let keep = Vec.new<SealedHistory>()
+        for item in state.copies {
+            if expiring.contains(item.id) { state.retiring.push(item.clone()) }
+            else { keep.push(item.clone()) }
+        }
+        state.copies = move keep
+    }
+    if !state.policy.replicaDestination.is_empty() && !(resumed && reuse && expiring.is_empty()) {
+        // Claim the sealed primary and retain earlier files before any
+        // network-mounted I/O. Retry this exact ID if the mirror fails.
+        state.replica_pending = .Some(true)
+        save_protection(root,state)?
+        finish_replica(root,mut state)?
+    }
+    if state.current_window is .None {
+        advance_slot(mut state, now)
+        state.last_result = result.clone()
+    }
+    state.duration_ms = (std.sys.Clock.now() - begin) / 1_000_000
+    state.verified = now
+    save_protection(root, state)?
+    expire_windows(root, vault, mut state)?
+    let last = state.copies[state.copies.len()-1]
+    PolicyResult { status: result, id: last.id.clone(),
+        sequence: last.status.receipt.sequence, checks: last.checks.clone() }
+}
+
+priv fn protection_command(args: [str], now: i64) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if args.is_empty() || now < 0 || now > 10_000_000_000 { fail .Usage }
+    if args[0] == "plan" || args[0] == "apply" { return review_protection(args, now)? }
+    if args[0] == "drill" { return protection_drill(args)? }
+    if args[0] == "lag" { return protection_lag(args)? }
+    if args[0] == "replicate" { return replicate_command(args)? }
+    if args[0] == "replica-head" { return replica_head(args)? }
+    if args[0].starts_with("replica-") { return provide { NoAllocation } { replica_management(args)? } }
+    if args[0].starts_with("branch-") { return branch_command(args,now)? }
+    if args[0] == "schedule-plan" || args[0] == "schedule-retire" { return schedule_command(args,now)? }
+    if args[0] == "original-preview" || args[0] == "original-group-preview" ||
+        args[0] == "original-plan" || args[0] == "original-collect" ||
+        args[0] == "original-group-plan" || args[0] == "original-group-collect" {
+        return provide { NoAllocation } { original_command(args,now)? }
+    }
+    if args.len() != (if args[0] == "cleanup" || args[0] == "timeline" { 3u64 } else { 2u64 }) { fail .Usage }
+    let root = private_directory(args[1])?
+    let lock = policy_lock(root)?
+    defer std.sys.Fs.close_quiet(move lock)
+    if has_replica(root)? {
+        if args[0] != "timeline" { fail .Usage }
+        let replica = read_replica(root)?
+        let reader = policy_lock(history_vault(root,replica.copies[0].destination)?,true)?
+        defer std.sys.Fs.close_quiet(move reader)
+        return std.json.encode(timeline_from_copies(root, replica.copies, replica.retained_seconds, args[2], false)?)
+    }
+    let state = read_protection(root)?
+    if args[0] == "timeline" { return std.json.encode(verified_timeline(root, state, args[2])?) }
+    if !state.retirement.is_empty() {
+        if args[0] == "tick" { return std.json.encode(PolicyResult { status: "retired" }) }
+        if args[0] == "status" || args[0] == "cancel" { return protection_report(state,now) }
+        fail .Usage
+    }
+    if args[0] == "cleanup" { return cleanup_history(root, mut state, args[2], now)? }
+    if args[0] == "status" { return protection_report(state, now) }
+    if args[0] == "cancel" {
+        state.active = false
+        save_protection(root, state)?
+        return protection_report(state, now)
+    }
+    if args[0] != "tick" { fail .Usage }
+    // Always run a due capture, even when a preview needs manual review.
+    // Read the published state again after either success or failure.
+    let capture = try protection_tick(root,mut state,now)
+    if state.branch_book.is_some() {
+        match try reap_branches(root,read_protection(root)?,now) {
+            .Ok(_) => {},
+            .Err(.Busy) => {},
+            .Err(reason) => { if capture is .Ok(_) { fail reason } },
+        }
+    }
+    match capture {
+        .Ok(result) => result.clone(),
+        .Err(reason) => fail reason,
+    }
+}
+
+priv fn protection_tick(root: str, mut state: Protection, now: i64) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if !state.active { return std.json.encode(PolicyResult { status: "cancelled" }) }
+    if now < state.last_attempt { fail .Constraint }
+    enroll_existing(root,mut state)?
+    if now < state.next_run && state.retiring.is_empty() { return std.json.encode(PolicyResult { status: "not_due" }) }
+    // Retain the original due slot on failure. Even a killed process leaves
+    // visible evidence and a timer can retry without waiting a full interval.
+    state.last_attempt = now
+    state.last_result = "interrupted"
+    save_protection(root, state)?
+    match try capture_due(root, mut state, now) {
+        .Ok(result) => result.clone(),
+        .Err(reason) => {
+            // Only the last durable publication is authoritative. Never save
+            // a partially prepared, in-memory retention list on an I/O error.
+            let durable = read_protection(root)?
+            durable.last_result = backup_failure(reason)
+            save_protection(root, durable)?
+            fail reason
+        },
+    }
+}

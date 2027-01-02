@@ -1,0 +1,220 @@
+namespace hc_jobs
+
+/// Optional migration for a project using recurring work. Install only
+/// after SCHEMA. Creating or reopening a schedule never starts a timer.
+pub const SCHEDULE_SCHEMA: str = "
+    CREATE TABLE hc_schedules (
+        project INTEGER NOT NULL, handler TEXT NOT NULL, handler_version INTEGER NOT NULL,
+        schedule_id TEXT NOT NULL, row_id INTEGER NOT NULL, revision INTEGER NOT NULL,
+        first_at INTEGER NOT NULL, every_seconds INTEGER NOT NULL, grace INTEGER NOT NULL,
+        next_at INTEGER NOT NULL, last_due INTEGER NOT NULL, enqueued INTEGER NOT NULL, skipped INTEGER NOT NULL,
+        created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, cancelled_by INTEGER NOT NULL, cancelled_at INTEGER NOT NULL,
+        PRIMARY KEY(project,handler,handler_version,schedule_id),
+        CHECK(project>0 AND handler_version>0 AND handler_version<=65535 AND row_id>0 AND revision>0),
+        CHECK(first_at>=0 AND every_seconds>0 AND every_seconds<=31536000 AND next_at>=first_at),
+        CHECK(grace>=-1 AND grace<every_seconds AND last_due>=-1 AND enqueued>=0 AND skipped>=0),
+        CHECK(created_by>0 AND created_at>=0 AND cancelled_by>=0 AND cancelled_at>=0))"
+
+pub const MAX_SCHEDULES: i64 = 64
+pub const MAX_INTERVAL: i64 = 31_536_000
+priv const LAST_TICK: i64 = 9_223_372_036
+
+/// Queue at most one occurrence per call. Coalesce selects the most recent
+/// elapsed boundary. Skip accepts that boundary only within its grace period.
+@derive(Copy, Eq)
+pub enum Missed { Coalesce, Skip { grace_seconds: i64 } }
+
+@derive(Eq)
+pub struct Schedule {
+    pub id: str
+    pub row_id: i64
+    pub revision: i64
+    pub first_at: i64
+    pub every_seconds: i64
+    pub missed: Missed
+}
+
+@derive(Eq)
+pub struct ScheduleStatus {
+    pub plan: Schedule
+    pub next_at: i64
+    pub last_due: Option<i64>
+    pub enqueued: i64
+    pub skipped: i64
+    pub created_by: i64
+    pub created_at: i64
+    pub cancelled_by: i64
+    pub cancelled_at: i64
+}
+
+@derive(Eq)
+pub enum Tick {
+    Disabled,
+    Cancelled,
+    Waiting,
+    Held { event_id: str },
+    Skipped { count: i64 },
+    Queued { due: i64, skipped: i64, cursor: Cursor },
+}
+
+/// Separate from worker activation. Pin the exact journal selected by the
+/// authorized operator. Hold this handle in the host, never in the database.
+pub linear struct Scheduler { permit: Approval, actor: i64 }
+
+pub fn Scheduler.open(path: str, scope: Scope, actor: i64) -> Scheduler needs { std.sys.Fs } fails { sql.Error } {
+    if actor <= 0 { fail .Usage }
+    Scheduler { permit: approve(path, scope)?, actor }
+}
+
+pub fn Scheduler.close(move scheduler: Scheduler) needs { std.sys.Fs } {
+    let Scheduler { permit, .. } = move scheduler
+    Approval.close(move permit)
+}
+
+priv fn schedule_owner(scheduler: Scheduler, worker: Worker) needs { std.sys.Fs } fails { sql.Error } {
+    if scheduler.permit.identity != worker.approval ||
+        worker.approval.origin != origin(worker.approval.path)? { fail .Usage }
+}
+
+// The event prefix uses a hyphen delimiter. Keep identifiers distinct and
+// free of SQL pattern wildcards for the recovery consistency check.
+priv fn schedule_name(id: str) -> bool {
+    if id.is_empty() || id.len() > 32 { return false }
+    for i in 0..id.len() {
+        if !std.text.is_ascii_lower(id.byte(i)) && !std.text.is_ascii_digit(id.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn valid_schedule(plan: Schedule) -> bool {
+    if !schedule_name(plan.id) || plan.row_id <= 0 || plan.revision <= 0 ||
+        plan.first_at < 0 || plan.first_at > LAST_TICK ||
+        plan.every_seconds <= 0 || plan.every_seconds > MAX_INTERVAL { return false }
+    if plan.missed is .Skip { grace_seconds } {
+        return grace_seconds >= 0 && grace_seconds < plan.every_seconds
+    }
+    true
+}
+
+@derive(sql.Row)
+priv struct ScheduleRow {
+    row_id: i64, revision: i64, first_at: i64, every_seconds: i64, grace: i64,
+    next_at: i64, last_due: i64, enqueued: i64, skipped: i64,
+    created_by: i64, created_at: i64, cancelled_by: i64, cancelled_at: i64
+}
+
+pub fn schedule(scope: Scope, id: str) -> ScheduleStatus needs { sql.Db } fails { sql.Error } {
+    if !valid_scope(scope) || !schedule_name(id) { fail .Usage }
+    let row = sql"SELECT row_id,revision,first_at,every_seconds,grace,next_at,last_due,enqueued,skipped,
+        created_by,created_at,cancelled_by,cancelled_at FROM hc_schedules WHERE project=${scope.project}
+        AND handler=${scope.handler} AND handler_version=${scope.version} AND schedule_id=$id LIMIT 1"
+        .query_one<ScheduleRow>()?
+    let missed: Missed = if row.grace == -1 { .Coalesce } else { .Skip { grace_seconds: row.grace } }
+    let plan = Schedule { id: id.clone(), row_id: row.row_id, revision: row.revision,
+        first_at: row.first_at, every_seconds: row.every_seconds, missed }
+    if !valid_schedule(plan) || row.enqueued < 0 || row.enqueued > MAX_EVENTS || row.skipped < 0 ||
+        row.next_at < row.first_at || row.next_at > LAST_TICK + row.every_seconds ||
+        row.created_by <= 0 || row.created_at < 0 || row.created_at > LAST_TICK || row.cancelled_by < 0 ||
+        row.cancelled_at < 0 || row.cancelled_at > LAST_TICK || (row.cancelled_by == 0 && row.cancelled_at != 0) {
+        fail .Decode
+    }
+    let distance = row.next_at - row.first_at
+    if distance % row.every_seconds != 0 || distance / row.every_seconds - row.enqueued != row.skipped ||
+        (row.enqueued == 0 && row.last_due != -1) || (row.enqueued > 0 &&
+        (row.last_due < row.first_at || row.last_due >= row.next_at || row.last_due > LAST_TICK ||
+        (row.last_due-row.first_at) % row.every_seconds != 0)) { fail .Decode }
+    let previous: Option<i64> = if row.enqueued == 0 { .None } else { .Some(row.last_due) }
+    ScheduleStatus { plan, next_at: row.next_at, last_due: previous, enqueued: row.enqueued, skipped: row.skipped,
+        created_by: row.created_by, created_at: row.created_at, cancelled_by: row.cancelled_by, cancelled_at: row.cancelled_at }
+}
+
+/// Configuration and cancellation can happen before activating delivery.
+/// IDs are immutable and stay reserved even after cancellation.
+pub fn Scheduler.create(scheduler: Scheduler, worker: Worker, plan: Schedule)
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    schedule_owner(scheduler, worker)?
+    if !valid_schedule(plan) { fail .Usage }
+    let scope = worker.approval.scope
+    let grace = match plan.missed { .Coalesce => -1i64, .Skip { grace_seconds } => grace_seconds }
+    let now = clock_seconds()?
+    provide { Local(worker) } {
+        sql.tx_with(.Immediate, |mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                let count = sql"SELECT COUNT(*) FROM hc_schedules WHERE project=${scope.project}
+                    AND handler=${scope.handler} AND handler_version=${scope.version}".scalar<i64>()?
+                if count >= MAX_SCHEDULES { fail sql.Error.Constraint }
+                let _ = sql"INSERT INTO hc_schedules VALUES (${scope.project},${scope.handler},${scope.version},
+                    ${plan.id},${plan.row_id},${plan.revision},${plan.first_at},${plan.every_seconds},$grace,
+                    ${plan.first_at},-1,0,0,${scheduler.actor},$now,0,0)".exec()?
+                let pattern = "tick-${plan.id}-%"
+                if sql"SELECT COUNT(*) FROM hc_outbox WHERE project=${scope.project}
+                    AND handler=${scope.handler} AND handler_version=${scope.version}
+                    AND event_id LIKE $pattern".scalar<i64>()? != 0 { fail sql.Error.Constraint }
+            }
+        })?
+    }
+}
+
+/// Stop future occurrences only. Already committed jobs retain their normal
+/// retry, dead-letter and replay semantics.
+pub fn Scheduler.cancel(scheduler: Scheduler, worker: Worker, id: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    schedule_owner(scheduler, worker)?
+    if !schedule_name(id) { fail .Usage }
+    let scope = worker.approval.scope
+    let now = clock_seconds()?
+    provide { Local(worker) } {
+        if sql"UPDATE hc_schedules SET cancelled_by=${scheduler.actor},cancelled_at=$now
+            WHERE project=${scope.project} AND handler=${scope.handler} AND handler_version=${scope.version}
+            AND schedule_id=$id AND cancelled_by=0".exec()? != 1 { fail .Transaction }
+    }
+}
+
+/// Compute at most one new occurrence from the current UTC second.
+/// Update the cursor and insert the ordinary outbox event atomically.
+pub fn Scheduler.tick(scheduler: Scheduler, worker: Worker, id: str) -> Tick
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    schedule_owner(scheduler, worker)?
+    if !worker.active()? { return .Disabled }
+    let now = clock_seconds()?
+    let scope = worker.approval.scope
+    provide { Local(worker) } {
+        sql.tx_with(.Immediate, |mut tx: sql.Tx| -> Tick {
+            let state = provide { sql.InTx(tx.id()) } { schedule(scope, id)? }
+            if state.cancelled_by != 0 { return .Cancelled }
+            if now < state.next_at { return .Waiting }
+            if state.last_due is .Some(previous) {
+                let event_id = "tick-$id-$previous"
+                provide { sql.InTx(tx.id()) } {
+                    let event = lookup(scope, event_id)?
+                    if event.row_id != state.plan.row_id || event.revision != state.plan.revision ||
+                        event.created_at != previous || event.scheduled_at != previous { fail sql.Error.Decode }
+                    if activity(scope, event_id)?.phase != "done" { return .Held { event_id } }
+                }
+            }
+            let every = state.plan.every_seconds
+            let older = (now-state.next_at) / every
+            let due = state.next_at + older*every
+            let next = due + every
+            let expired = match state.plan.missed {
+                .Coalesce => false,
+                .Skip { grace_seconds } => now-due > grace_seconds,
+            }
+            let skipped = if expired { older+1 } else { older }
+            let last = if expired { state.last_due ?? -1 } else { due }
+            let count = if expired { state.enqueued } else { state.enqueued+1 }
+            let total_skipped = state.skipped + skipped
+            provide { sql.InTx(tx.id()) } {
+                if sql"UPDATE hc_schedules SET next_at=$next,last_due=$last,enqueued=$count,skipped=$total_skipped
+                    WHERE project=${scope.project} AND handler=${scope.handler} AND handler_version=${scope.version}
+                    AND schedule_id=$id AND cancelled_by=0 AND next_at=${state.next_at}".exec()? != 1 {
+                    fail sql.Error.Transaction
+                }
+            }
+            if expired { return .Skipped { count: skipped } }
+            let cursor = enqueue(tx, scope, Event { event_id: "tick-$id-$due", row_id: state.plan.row_id,
+                revision: state.plan.revision, created_at: due, scheduled_at: due })?
+            Tick.Queued { due, skipped, cursor }
+        })?
+    }
+}

@@ -1,0 +1,179 @@
+namespace hemocortex
+
+// Capture an independent trace at the owner, including a three-frame
+// publication followed by a deletion and a multi-block schema change.
+priv fn prefix_trace(root: str, version: JournalVersion, large: bool) -> HistoryIndex
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let source = "$root-original"
+    close_file(acquire(source, version)?)
+    let owner = start_trace(source, root, LIVE_BYTES)?
+    defer HistoryOwner.close(move owner)
+    let entry = history_read(root, owner.status().receipt)?
+    let base = entry.base ?? fail sql.Error.Decode
+    let points: Vec<HistoryPoint> = [entry.point.clone()]
+    archive_updates(mut owner)?
+    points.push(history_read(root, owner.status().receipt)?.point.clone())
+    let note = if large { std.text.repeat("archived", 10_000) } else { "sample" }
+    provide { PublicationClock(300) } {
+        owner.exec_script("DELETE FROM stories WHERE id=2; CREATE TABLE notes(body TEXT);
+            INSERT INTO notes VALUES ('$note')")?
+    }
+    points.push(history_read(root, owner.status().receipt)?.point.clone())
+    if !owner.status().gap.is_empty() || points[0].sequence != 1 ||
+        points[1].sequence != 4 || points[2].sequence != 5 { fail .Decode }
+    HistoryIndex { base, points }
+}
+
+priv fn restored_prefix_state(path: str) -> u64 needs { std.sys.Fs } fails { sql.Error } {
+    let db = Store.open(path)?
+    defer Store.close(move db)
+    let tip = backup_tip(db.fd, path)?
+    if !valid_live_orders(db) || tip.offset != (std.sys.Fs.size(db.fd) ?? fail sql.Error.Connection) { fail .Decode }
+    let .Rows { rows } = db.run(.Auto, .Query, "SELECT score,prior FROM stories ORDER BY id", [])?
+        else { fail sql.Error.Internal }
+    if tip.sequence == 1 && rows.items == [
+        .{ vals: [.Int(5),.Int(2)] }, .{ vals: [.Int(6),.Null] }
+    ] { return 1 }
+    if tip.sequence == 4 && rows.items == [
+        .{ vals: [.Int(15),.Int(7)] }, .{ vals: [.Int(9),.Int(6)] }
+    ] { return 4 }
+    if tip.sequence == 5 && rows.items == [.{ vals: [.Int(15),.Int(7)] }] {
+        let .Rows { rows: notes } = db.run(.Auto, .Query, "SELECT COUNT(*) FROM notes", [])?
+            else { fail sql.Error.Internal }
+        if notes.items == [.{ vals: [.Int(1)] }] { return 5 }
+    }
+    fail .Decode
+}
+
+test "K02 indexed restore uses full publication boundaries and never needs the live journal" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        for version in [JournalVersion.Legacy, JournalVersion.Marker] {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let root = dir.join("history")?
+            let index = prefix_trace(root, version, true)?
+            std.sys.Fs.remove("$root-original")?
+            assert (try restore_history_prefix(root, index, 3, "$root-invalid")) is .Err(.Usage)
+            assert (try restore_history_prefix(root, index, 0, "$root/child")) is .Err(.Usage)
+            for i in 0u64..3 {
+                let target = "$root-recovered-$i"
+                let info = restore_history_prefix(root, index, i, target)?
+                assert info.sequence == index.points[i].sequence && info.journal_bytes == index.points[i].offset
+                assert info.journal == index.base.journal
+                if i == 0 { assert info == index.base }
+                assert !std.sys.Fs.exists("$target/.history-checkpoint")?
+                assert (try restore_history_prefix(root, index, 0, target)) is .Err(.Usage)
+                assert restored_prefix_state("$target/database.hcx")? == info.sequence
+                assert backup("$target/database.hcx", "$target-check")? == info
+            }
+            assert !std.sys.Fs.exists("$root-original")?
+        }
+    }
+}
+
+priv fn refuse_history_restore(root: str, index: HistoryIndex, label: str)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    let target = "$root-failed-$label"
+    assert (try restore_history_prefix(root, index, 2, target)) is .Err(_)
+    assert !std.sys.Fs.exists("$target/database.hcx.head")?
+    if std.sys.Fs.exists("$target/database.hcx")? {
+        let refused = match try Store.open("$target/database.hcx") {
+            .Ok(db) => { Store.close(move db); false },
+            .Err(_) => true,
+        }
+        assert refused
+    }
+}
+
+priv fn interrupt_history_restore(root: str, index: HistoryIndex, trace: std.sync.Atomic<u64>)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    provide { ObserveCommit(trace, 3) } {
+        refuse_history_restore(root, index, "interrupted")?
+    }
+}
+
+test "K02 a missing, altered or misplaced segment never publishes a partial database" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        for version in [JournalVersion.Legacy, JournalVersion.Marker] {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let root = dir.join("history")?
+            let index = prefix_trace(root, version, false)?
+            let wrong = index.clone()
+            wrong.base.records += 1
+            refuse_history_restore(root, wrong, "base")?
+            let stale = index.clone()
+            stale.points[1].previous = stale.points[1].previous ^ 1u32
+            refuse_history_restore(root, stale, "boundary")?
+            let segment = history_segment(root, 4)
+            let last = history_segment(root, 5)
+            let bytes = std.sys.Fs.read(segment)?
+            std.sys.Fs.remove(segment)?
+            refuse_history_restore(root, index, "gap")?
+            assert restore_history_prefix(root, index, 0, "$root-base")? == index.base
+            std.sys.Fs.write(segment, bytes[0..bytes.len()-1].to_vec())?
+            refuse_history_restore(root, index, "short")?
+            let changed = bytes.clone()
+            changed[0] = changed[0] ^ 1u8
+            std.sys.Fs.write(segment, changed)?
+            refuse_history_restore(root, index, "digest")?
+            let invalid = index.clone()
+            invalid.points[1].digest = std.enc.hex_32(std.crypto.sha256(changed))
+            refuse_history_restore(root, invalid, "frame")?
+            std.sys.Fs.write(segment, bytes)?
+            std.sys.Fs.rename(last, "$root-hidden")?
+            std.sys.Fs.symlink("$root-hidden", last)?
+            refuse_history_restore(root, index, "link")?
+            assert restore_history_prefix(root, index, 1, "$root-earlier")?.sequence == 4
+            std.sys.Fs.remove(last)?
+            std.sys.Fs.rename("$root-hidden", last)?
+            // Lose the first directory sync after both the WAL and replay
+            // witness have synced. A different target can reuse the archive.
+            let trace = std.sync.Atomic.new<u64>(0)
+            interrupt_history_restore(root, index, trace)?
+            assert trace.load(.SeqCst) == 11
+            assert restore_history_prefix(root, index, 2, "$root-retry")?.sequence == 5
+            assert verify_backup("$root/base")? == index.base
+        }
+    }
+}
+
+priv layer HistoryRestoreCuts(version: JournalVersion): std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
+    let saved: std.sync.Mutex<Option<HistoryIndex>> = std.sync.Mutex.new<Option<HistoryIndex>>(.None)
+    let ack: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn setup() fails { std.sys.IoError } {
+        ack.store(false, .SeqCst)
+        let trace = prefix_trace("archive", version, false) ?? fail cut_error()
+        std.sync.Mutex.with<Option<HistoryIndex>, ()>(saved, |mut slot: Option<HistoryIndex>| -> () {
+            slot = .Some(trace.clone())
+        })
+    }
+    fn run() fails { std.sys.IoError } {
+        let index = std.sync.Mutex.with<Option<HistoryIndex>, Option<HistoryIndex>>(saved,
+            |mut slot: Option<HistoryIndex>| -> Option<HistoryIndex> { slot.clone() }) ?? fail cut_error()
+        let info = restore_history_prefix("archive", index, 2, "copy") ?? fail cut_error()
+        if info.sequence != 5 { fail cut_error() }
+        ack.store(true, .SeqCst)
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let required = ack.load(.SeqCst)
+        let path = "copy/database.hcx"
+        if !std.sys.Fs.exists(path)? { return !required }
+        match try restored_prefix_state(path) {
+            .Ok(sequence) => sequence == 5,
+            .Err(_) => !required && (try committed_tip(path, std.sys.Fs.lstat(path)?.len)) is .Err(_),
+        }
+    }
+}
+
+@timeout(ms: 240_000)
+test "K02 storage cuts during history restore expose only the final replayed database" {
+    for version in [JournalVersion.Legacy, JournalVersion.Marker] {
+        provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, HistoryRestoreCuts(version) } {
+            let sweep = std.sim.sim_fs_cut_sweep()?
+            assert sweep.baseline() && sweep.edges() > 10
+            std.r#test.assert_eq("first failed history restore cut", sweep.first_bad(), (0u64, false))
+            assert sweep.passed()
+        }
+    }
+}

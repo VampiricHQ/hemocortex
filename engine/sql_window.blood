@@ -1,0 +1,126 @@
+namespace hemocortex
+
+@derive(Copy, Eq)
+priv enum HcRanking { Plain, RowNumber, Rank, DenseRank }
+
+@derive(Eq)
+priv struct HcWindowKey {
+    source: str
+    name: str
+    slot: u64 = 0
+    desc: bool = false
+    nulls_first: bool = false
+}
+
+@derive(Eq)
+priv struct HcWindow {
+    kind: HcRanking = .Plain
+    partition: u64 = 0
+    keys: Vec<HcWindowKey> = []
+}
+
+priv fn hc_window_start(p: HcParser) -> bool {
+    (hc_at(p, "row_number") || hc_at(p, "rank") || hc_at(p, "dense_rank")) &&
+        p.tokens[p.pos+1].kind == .Symbol && p.tokens[p.pos+1].text == "("
+}
+
+// Resolve direct input columns in hc_expand, before output aliases exist.
+// Partition keys form the prefix of the ordinal sort.
+priv fn hc_window_keys(mut p: HcParser, mut window: HcWindow, ordering: bool) fails { sql.Error } {
+    hc_need(mut p, "by")?
+    loop {
+        if window.keys.len() >= 8 { fail .Usage }
+        if hc_at(p, "null") || hc_at(p, "true") || hc_at(p, "false") { fail hc_syntax(p) }
+        let first = hc_name(mut p)?
+        let key = if hc_take(mut p, ".") {
+            HcWindowKey { source: move first, name: hc_name(mut p)? }
+        } else { HcWindowKey { source: "", name: move first } }
+        if ordering {
+            let (desc, nulls_first) = hc_sort_direction(mut p)?
+            key.desc = desc
+            key.nulls_first = nulls_first
+        }
+        window.keys.push(move key)
+        if !hc_take(mut p, ",") { break }
+    }
+}
+
+priv fn hc_window_item(mut p: HcParser) -> HcItem fails { sql.Error } {
+    let label = hc_name(mut p)?
+    let kind: HcRanking = match label {
+        "row_number" => .RowNumber, "rank" => .Rank, "dense_rank" => .DenseRank,
+        _ => fail .Internal,
+    }
+    hc_need(mut p, "(")?
+    hc_need(mut p, ")")?
+    hc_need(mut p, "over")?
+    hc_need(mut p, "(")?
+    let window = HcWindow { kind }
+    if hc_take(mut p, "partition") {
+        hc_window_keys(mut p, mut window, false)?
+        window.partition = window.keys.len()
+    }
+    hc_need(mut p, "order")?
+    hc_window_keys(mut p, mut window, true)?
+    hc_need(mut p, ")")?
+    HcItem { label, window }
+}
+
+priv fn hc_window_cmp(a: sql.Record, b: sql.Record, keys: [HcWindowKey]) -> Ordering fails { sql.Error } {
+    for key in keys {
+        let order = hc_sort_value(a.vals[key.slot], b.vals[key.slot], key.desc, key.nulls_first)?
+        if order != .Equal { return order }
+    }
+    .Equal
+}
+
+// Sort ordinals, never the input rows. The final tie break is deliberately
+// excluded from peer comparisons and from partition boundaries.
+priv fn hc_rank_rows(window: HcWindow, rows: [sql.Record]) -> Vec<i64> fails { sql.Error } {
+    let ids = Vec.with_capacity<u64>(rows.len())
+    for i in 0u64..rows.len() { ids.push(i) }
+    ids.sort_by(|a: u64, b: u64| -> Ordering {
+        let cmp = hc_window_cmp(rows[a], rows[b], window.keys)?
+        if cmp == .Equal { a.cmp(b) } else { cmp }
+    })?
+    let values = Vec.filled<i64>(rows.len(), 0)
+    let start = 0u64
+    let rank = 1u64
+    let dense = 1u64
+    for i in 0u64..ids.len() {
+        if i > 0 {
+            let a = rows[ids[i-1]]
+            let b = rows[ids[i]]
+            if hc_window_cmp(a, b, window.keys[0..window.partition])? != .Equal {
+                start = i
+                rank = 1
+                dense = 1
+            } else if hc_window_cmp(a, b, window.keys[window.partition..window.keys.len()])? != .Equal {
+                rank = i - start + 1
+                dense += 1
+            }
+        }
+        values[ids[i]] = match window.kind {
+            .RowNumber => (i - start + 1).to_i64(),
+            .Rank => rank.to_i64(),
+            .DenseRank => dense.to_i64(),
+            .Plain => fail .Internal,
+        }
+    }
+    move values
+}
+
+// Ranking is restricted to singleton groups. Keep one vector per output
+// window and charge the temporary ordinal sort once at its peak size.
+priv fn hc_window_values(items: [HcItem], rows: [sql.Record], limits: ReadLimits, mut bytes: u64)
+    -> Vec<Vec<i64>> fails { sql.Error } {
+    let ranks = Vec.new<Vec<i64>>()
+    for item in items {
+        if item.window.kind == .Plain { continue }
+        if rows.len() > 16_384 { fail .Usage }
+        if ranks.is_empty() { read_reserve(mut bytes, 64 + 16 * rows.len(), limits.workspace_bytes)? }
+        read_reserve(mut bytes, 64 + 8 * rows.len(), limits.workspace_bytes)?
+        ranks.push(hc_rank_rows(item.window, rows)?)
+    }
+    move ranks
+}

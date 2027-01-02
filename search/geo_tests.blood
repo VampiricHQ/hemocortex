@@ -1,0 +1,114 @@
+namespace hc_search
+
+test "X04 spherical point distances compare with PostgreSQL 17.11 and PostGIS 3.3.7" {
+    // PostGIS geography inputs with use_spheroid=false. At the exact pole
+    // the reference reports distance zero but rejects a zero radius.
+    let cases: Vec<(f64,f64,f64,f64,f64,f64,bool)> = [
+        (0.0,0.0,0.0,0.0,0.0,0.0,true),
+        (180.0,0.0,-180.0,0.0,0.0,0.0,true),
+        (0.0,90.0,-79.0,90.0,0.0,0.0,false),
+        (179.9,0.0,-179.9,0.0,22239.0,22239.01594693,false),
+        (0.0,0.0,1.0,0.0,111195.08,111195.07973463,true),
+        (0.0,0.0,-1.0,0.0,111195.081,111195.07973463,true),
+        (0.0,89.9,180.0,89.9,22240.0,22239.01594693,true),
+        (13.0,-89.999999,-174.0,-89.999999,0.223,0.22197536,true),
+        (0.0,0.0,180.0,0.0,20015115.0,20015114.35223369,true),
+        (0.0,0.0,179.999999,0.0,20015114.25,20015114.24103861,true),
+        (0.0,0.0,0.000001,0.0,0.111,0.11119508,false),
+        (-80.123456,40.654321,2.333333,49.888888,6400000.0,6202060.38260586,true),
+        (15.12,0.001,-164.88,-0.000999,20015114.25,20015114.24103861,true),
+        (70.0,80.0,160.0,80.0,1600000.0,1568522.71629392,true),
+        (52.0,-90.0,33.0,90.0,20015115.0,20015114.35223369,true),
+        (179.999999,45.0,-179.999999,45.0,0.158,0.15725359,true),
+        (0.0,0.0,0.0,1.0,111195.08,111195.07973463,true),
+    ]
+    let differences = 0u64
+    for (ax,ay,bx,by,r,reference,inside) in cases {
+        let a = GeoPoint.wgs84(ax,ay)?
+        let b = GeoPoint.wgs84(bx,by)?
+        let metres = distance_metres(a,b)?
+        assert std.f64.abs(metres-reference) <= 0.000001
+        assert distance_metres(b,a)? == metres
+        assert within_metres(a,b,metres)?
+        if metres > 0.0 { assert !within_metres(a,b,metres-0.000001)? }
+        if within_metres(a,b,r)? != inside {
+            assert ay == 90.0 && by == 90.0 && r == 0.0 && metres == 0.0
+            differences += 1
+        }
+    }
+    assert differences == 1
+}
+
+priv fn venue_grant() -> hemocortex.TableGrant {
+    hemocortex.TableGrant { role: 3, table: "venues",
+        visible: ["owner","id","revision","published","longitude_e6","latitude_e6","srid"],
+        editable: ["longitude_e6","latitude_e6","published"], shared_read: true, remove: true }
+}
+
+priv fn venue_store(path: str) -> hemocortex.Store needs { std.sys.Fs } fails { sql.Error } {
+    let store = hemocortex.Store.open(path)?
+    errdefer hemocortex.Store.close(move store)
+    store.exec_script(hemocortex.ACCESS_SCHEMA)?
+    store.exec_script(GEO_SCHEMA)?
+    store.exec_script("INSERT INTO hc_role_members VALUES (8,1,3,1),(8,2,3,1);
+        INSERT INTO hc_read_shares VALUES (8,1,2);
+        INSERT INTO venues VALUES
+            (8,1,1,1,179900000,0,4326,TRUE),(8,1,2,1,-179900000,0,4326,TRUE),
+            (8,1,3,1,180000000,0,4326,TRUE),(8,1,4,1,-180000000,0,4326,TRUE),
+            (8,1,5,1,0,89900000,4326,TRUE),(8,1,6,1,-180000000,89900000,4326,TRUE),
+            (8,1,7,1,35000000,90000000,4326,TRUE),(8,1,8,1,180000000,100000,4326,TRUE),
+            (8,1,9,1,179910000,90000,4326,TRUE),(8,1,10,1,0,-90000000,4326,TRUE),
+            (8,1,11,1,180000000,0,4326,FALSE),(8,3,1,1,180000000,0,4326,TRUE),
+            (9,1,1,1,180000000,0,4326,TRUE)")?
+    move store
+}
+
+test "X04 authorized bounding boxes equal full scans across the antimeridian, poles and inclusive ties" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let db = venue_store(dir.join("map.hcx")?)?
+        defer hemocortex.Store.close(move db)
+        let session = db.app_session(reader(2), [venue_grant()])?
+        defer hemocortex.AppSession.close(move session)
+        let cases: Vec<(f64,f64,f64,Vec<i64>)> = [
+            (180.0,0.0,11119.507974,[3,4,1,2,8]),
+            (180.0,0.0,11119.507973,[3,4,1,2,8]),
+            (180.0,0.0,11119.507972,[3,4]),
+            (0.0,89.9,22239.02,[5,7,6]),
+            (0.0,90.0,11120.0,[7,5,6]),
+            (180.0,0.0,0.0,[3,4]),
+            (0.0,-90.0,20015115.0,[10,1,2,3,4,9,8,5,6,7]),
+        ]
+        for (lon,lat,r,ids) in cases {
+            let query = GeoQuery { center: GeoPoint.wgs84(lon,lat)?, radius_m: r }
+            let page = nearby(db, session, query)?
+            assert page.total == ids.len() && page.hits.len() == ids.len()
+            for i in 0u64..ids.len() {
+                assert page.hits[i].owner == 1 && page.hits[i].id == ids[i]
+                assert page.hits[i].metres() <= r
+            }
+            query.mode = .Scan
+            assert nearby(db, session, query)? == page
+        }
+    }
+}
+
+test "X04 the candidate box retains exact-radius points on a polar and antimeridian grid" {
+    let latitudes: Vec<f64> = [-90.0,-89.999999,-89.9,-80.0,-45.0,-0.000001,0.0,0.000001,
+        45.0,80.0,89.9,89.999999,90.0]
+    let longitudes: Vec<f64> = [-180.0,-179.999999,-135.0,-90.0,-0.000001,0.0,0.000001,90.0,135.0,179.999999,180.0]
+    for north in latitudes {
+        let center = GeoPoint.wgs84(179.999999,north)?
+        for east in longitudes {
+            for latitude in latitudes {
+                let target = GeoPoint.wgs84(east,latitude)?
+                let radius_m = distance_metres(center,target)?
+                let box = geo_bounds(GeoQuery { center, radius_m })?
+                assert box.radius == point_um(center,target)
+                assert longitude_gap(center,target) <= box.longitude
+                assert std.i64.abs(center.latitude_e6-target.latitude_e6) <= box.latitude
+            }
+        }
+    }
+}

@@ -1,0 +1,130 @@
+namespace hc_group_server
+
+// Read only the fields needed to cross-check the operator's decisions.
+@derive(std.Json)
+priv struct TrialApproval {
+    status: str
+    approval: str
+    current_window: u64
+    replica_vault_id: str
+    replica_receipts_id: str
+}
+
+@derive(std.Json)
+priv struct TrialStatus {
+    status: str
+    last_result: str
+    last_replica: str = ""
+    replica_pending: Option<bool> = .None
+    current_window: u64
+    next_run: i64
+    missed: i64
+    last_attempt: i64
+}
+
+@derive(std.Json)
+priv struct TrialTick { status: str, id: str }
+
+@derive(std.Json, Copy)
+priv struct TrialPosition { sequence: u64, journal: u64, journal_bytes: u64 }
+
+@derive(std.Json)
+priv struct TrialTimeline { id: str, plan: TrialPosition }
+
+priv fn trial_hex(value: str, width: u64) -> bool {
+    value.len() == width && std.enc.is_lower_hex(value)
+}
+
+// Replace the entire environment. Retrieval has neither a primary alias
+// nor a path to the scheduling state. Only key file names cross exec.
+priv fn trial_command(trial: ReplicaTrial, move args: Vec<str>, recovery: bool)
+    -> std.sys.Command fails { sql.Error } {
+    if !trial.maint.starts_with("/") || !trial.root.starts_with("/") { fail sql.Error.Usage }
+    let root = trial.root
+    let aliases: Vec<str> = ["HC_BACKUP_DEST_MIRROR=$root/mirror", "HC_BACKUP_KEY_BACKUP_KEY=$root/key"]
+    if !recovery {
+        aliases.push("HC_BACKUP_DEST_OFFSITE=$root/primary/vault")
+        aliases.push("HC_BACKUP_RECEIPTS_SAFE=$root/safe")
+    }
+    let cmd = std.sys.command(trial.maint)
+    cmd.args = move args
+    cmd.env = .Some(move aliases)
+    cmd.timeout_ns = 60_000_000_000
+    move cmd
+}
+
+priv fn trial_operator(trial: ReplicaTrial, move args: Vec<str>, recovery: bool, outage: bool = false)
+    -> str needs { std.sys.Process } fails { sql.Error, std.sys.IoError } {
+    let cmd = trial_command(trial, move args, recovery)?
+    let result = std.sys.run_bytes(cmd, 1_048_576)?
+    if result.timed_out || result.truncated || result.spawn.is_some() { fail sql.Error.Connection }
+    if outage {
+        let error = std.bytes.to_str(result.stderr) ?? fail sql.Error.Decode
+        if result.status != .Code(2) || !result.stdout.is_empty() || !error.starts_with("HC_PROTECTION_FAILED (") {
+            fail sql.Error.Connection
+        }
+        return ""
+    }
+    if result.status != .Code(0) || !result.stderr.is_empty() { fail sql.Error.Connection }
+    (std.bytes.to_str(result.stdout) ?? fail sql.Error.Decode).clone()
+}
+
+priv fn approve_trial(trial: ReplicaTrial, window: u64 = 1) needs { std.sys.Process } fails { sql.Error, std.sys.IoError } {
+    let primary = "${trial.root}/primary"
+    let args: Vec<str> = ["protection", "plan", "$primary/policy", "$primary/windows/$window", "$primary/live/$window.json", "$primary/state"]
+    let review = trial_operator(trial, args.clone(), false)?
+    let plan = std.json.decode<TrialApproval>(review) ?? fail sql.Error.Decode
+    if plan.status != "review" || plan.current_window != window || !trial_hex(plan.approval, 64) ||
+        !trial_hex(plan.replica_vault_id, 64) || !trial_hex(plan.replica_receipts_id, 64) ||
+        plan.replica_vault_id == plan.replica_receipts_id { fail sql.Error.Decode }
+    args[1] = "apply"
+    args.push(plan.approval.clone())
+    let saved = trial_operator(trial, move args, false)?
+    let applied = std.json.decode<TrialApproval>(saved) ?? fail sql.Error.Decode
+    if applied.status != "applied" || applied.approval != plan.approval || applied.current_window != window ||
+        applied.replica_vault_id != plan.replica_vault_id || applied.replica_receipts_id != plan.replica_receipts_id {
+        fail sql.Error.Decode
+    }
+}
+
+priv fn tick_trial(trial: ReplicaTrial, outage: bool) -> TrialStatus
+    needs { std.sys.Process } fails { sql.Error, std.sys.IoError } {
+    let state = "${trial.root}/primary/state"
+    let tick = trial_operator(trial, ["protection","tick",state.clone()], false, outage)?
+    verify_trial_tick(trial,tick,outage)?
+}
+
+priv fn verify_trial_tick(trial: ReplicaTrial, tick: str, outage: bool) -> TrialStatus
+    needs { std.sys.Process } fails { sql.Error, std.sys.IoError } {
+    let report = trial_operator(trial, ["protection","status","${trial.root}/primary/state"], false)?
+    let status = std.json.decode<TrialStatus>(report) ?? fail sql.Error.Decode
+    if status.status != "active" || status.current_window == 0 || status.current_window > 64 ||
+        status.next_run < 0 || status.last_attempt < 0 ||
+        (!status.last_replica.is_empty() && !trial_hex(status.last_replica, 64)) { fail sql.Error.Decode }
+    if outage {
+        // An unrelated process failure must never count as a replica outage.
+        if status.last_result != "HC_BACKUP_STALE" || status.replica_pending != .Some(true) ||
+            status.next_run > status.last_attempt { fail sql.Error.Decode }
+    } else {
+        let result = std.json.decode<TrialTick>(tick) ?? fail sql.Error.Decode
+        if (result.status != "verified" && result.status != "rechecked") || !trial_hex(result.id, 32) ||
+            status.last_result != result.status || status.last_replica.is_empty() ||
+            status.replica_pending.is_some() || status.next_run <= status.last_attempt { fail sql.Error.Decode }
+    }
+    move status
+}
+
+priv fn recover_trial(trial: ReplicaTrial, generation: str, target: str, at: str = "latest") -> u64
+    needs { std.sys.Process } fails { sql.Error, std.sys.IoError } {
+    if !trial_hex(generation, 64) { fail sql.Error.Usage }
+    let root = "${trial.root}/safe/$generation"
+    let report = trial_operator(trial, ["protection","timeline",root.clone(),at.clone()], true)?
+    let timeline = std.json.decode<TrialTimeline>(report) ?? fail sql.Error.Decode
+    if !trial_hex(timeline.id, 32) || timeline.plan.journal_bytes < 16 ||
+        (timeline.plan.journal != 1 && timeline.plan.journal != 2) { fail sql.Error.Decode }
+    let raw = trial_operator(trial, ["history","recover",root.clone(),timeline.id.clone(),at.clone(),target.clone()], true)?
+    let restored = std.json.decode<TrialPosition>(raw) ?? fail sql.Error.Decode
+    if restored.sequence != timeline.plan.sequence || restored.journal_bytes != timeline.plan.journal_bytes ||
+        restored.journal != timeline.plan.journal { fail sql.Error.Decode }
+    restored.sequence
+}

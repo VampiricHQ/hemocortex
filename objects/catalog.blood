@@ -1,0 +1,136 @@
+namespace hc_objects
+
+/// Install explicitly in a fresh catalog. Phase 0 reserves bytes, 1 charges a
+/// published or retiring version, 2 keeps a tombstone so IDs cannot be reused.
+pub const SCHEMA: str = "
+    CREATE TABLE hc_object_uploads (
+        project INTEGER NOT NULL, upload_id INTEGER NOT NULL, owner INTEGER NOT NULL,
+        object_id INTEGER NOT NULL, revision INTEGER NOT NULL, size INTEGER NOT NULL,
+        digest TEXT NOT NULL, media_type TEXT NOT NULL, received INTEGER NOT NULL,
+        expires INTEGER NOT NULL, phase INTEGER NOT NULL,
+        PRIMARY KEY(project,upload_id), UNIQUE(project,upload_id,owner),
+        CHECK(project>0 AND upload_id>0 AND owner>0 AND object_id>0 AND revision>0),
+        CHECK(size>0 AND size<=67108864 AND received>=0 AND received<=size AND expires>0),
+        CHECK(phase>=0 AND phase<=2));
+    CREATE TABLE hc_object_versions (
+        project INTEGER NOT NULL, object_id INTEGER NOT NULL, owner INTEGER NOT NULL,
+        revision INTEGER NOT NULL, upload_id INTEGER NOT NULL, size INTEGER NOT NULL,
+        digest TEXT NOT NULL, media_type TEXT NOT NULL, blocks TEXT NOT NULL,
+        PRIMARY KEY(project,object_id,owner,revision), UNIQUE(project,object_id,revision),
+        UNIQUE(project,upload_id),
+        FOREIGN KEY(project,upload_id,owner) REFERENCES hc_object_uploads(project,upload_id,owner),
+        CHECK(object_id>0 AND revision>0 AND size>0 AND size<=67108864))"
+
+@derive(sql.Row, Eq)
+priv struct Stage {
+    project: i64, upload_id: i64, owner: i64, object_id: i64, revision: i64,
+    size: i64, digest: str, media_type: str, received: i64, expires: i64, phase: i64
+}
+
+@derive(sql.Row)
+priv struct Published {
+    project: i64, object_id: i64, owner: i64, revision: i64, upload_id: i64,
+    size: i64, digest: str, media_type: str, blocks: str
+}
+
+priv fn valid(size: i64, digest: str, media_type: str) -> bool {
+    size > 0 && size <= MAX_BYTES && media_type == "application/octet-stream" &&
+        digest.len() == 64 && std.enc.is_lower_hex(digest)
+}
+
+priv fn actor(tx: u64) -> Access needs { Host } fails { sql.Error } {
+    let who = Host.access(tx)?
+    if who.project <= 0 || who.owner <= 0 { fail .NotFound }
+    move who
+}
+
+priv fn stage(project: i64, owner: i64, upload: i64) -> Stage needs { sql.Db } fails { sql.Error } {
+    let item = sql"SELECT project,upload_id,owner,object_id,revision,size,digest,media_type,received,expires,phase
+        FROM hc_object_uploads WHERE project=$project AND owner=$owner AND upload_id=$upload".query_one<Stage>()?
+    if upload <= 0 || item.object_id <= 0 || item.revision <= 0 || item.received < 0 ||
+        item.received > item.size || item.expires <= 0 || item.phase < 0 || item.phase > 2 ||
+        !valid(item.size, item.digest, item.media_type) { fail .Decode }
+    move item
+}
+
+priv fn reference(item: Stage) -> ObjectRef {
+    ObjectRef { project: item.project, id: item.object_id, version: item.revision }
+}
+
+priv fn details(item: Stage) -> Original {
+    Original { object: reference(item), size: item.size, digest: item.digest.clone(), media_type: item.media_type.clone() }
+}
+
+priv fn check_link(row: Published, item: Stage) fails { sql.Error } {
+    // Also bound the combined block map of many tiny originals in a pack.
+    let count = 1 + (item.size.to_u64() - 1) / CHUNK_BYTES
+    let encoded = 4 * ((count * 32 + 2) / 3)
+    if item.phase != 1 || item.received != item.size || row.project != item.project ||
+        row.object_id != item.object_id || row.revision != item.revision || row.upload_id != item.upload_id ||
+        row.owner != item.owner || row.media_type != item.media_type || row.size != item.size ||
+        row.digest != item.digest || row.blocks.len() != encoded { fail .Decode }
+}
+
+priv fn version(who: Access, object: ObjectRef) -> Published needs { sql.Db } fails { sql.Error } {
+    if object.project != who.project || object.id <= 0 || object.version <= 0 { fail .NotFound }
+    sql"SELECT project,object_id,owner,revision,upload_id,size,digest,media_type,blocks
+        FROM hc_object_versions WHERE project=${who.project} AND owner=${who.owner}
+        AND object_id=${object.id} AND revision=${object.version}".query_one<Published>()?
+}
+
+// Ordinary uploads expire within one day. This sentinel is reserved for a
+// private, durable recovery intent until the new version is published.
+priv fn reserved_recovery(item: Stage) -> bool { item.phase == 0 && item.expires == std.i64.MAX }
+
+priv fn live(item: Stage) needs { std.sys.Clock } fails { sql.Error } {
+    if item.phase == 2 || reserved_recovery(item) { fail .NotFound }
+    if item.phase != 0 { fail .Transaction }
+    if std.sys.Clock.wall().ns / 1_000_000_000 >= item.expires { fail .Timeout }
+}
+
+priv fn capacity(who: Access, additional: i64) needs { sql.Db } fails { sql.Error } {
+    let reserved = sql"SELECT COALESCE(SUM(size),0) FROM hc_object_uploads
+        WHERE project=${who.project} AND phase<2".scalar<i64>()?
+    if reserved < 0 || who.quota < reserved || who.quota - reserved < additional { fail .Constraint }
+}
+
+priv fn head(who: Access, id: i64, expected: i64) needs { sql.Db } fails { sql.Error } {
+    let current = sql"SELECT COALESCE(MAX(revision),0) FROM hc_object_versions
+        WHERE project=${who.project} AND owner=${who.owner} AND object_id=$id".scalar<i64>()?
+    if current != expected { fail .Transaction }
+}
+
+/// Reserve bytes for up to one day. Replacements name the exact current
+/// version and preserve the project-local object ID. Size is in bytes.
+pub fn start(size: i64, digest: str, media_type: str, lifetime: i64, previous: Option<ObjectRef> = .None)
+    -> i64 needs { sql.Db, Host, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if !valid(size, digest, media_type) || lifetime <= 0 || lifetime > 86_400 { fail .Usage }
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> i64 {
+        let who = actor(tx.id())?
+        check_root(who.root)?
+        provide { sql.InTx(tx.id()) } {
+            let now = std.sys.Clock.wall().ns / 1_000_000_000
+            if now < 0 { fail sql.Error.Usage }
+            let expires = now + lifetime
+            let project = who.project
+            let owner = who.owner
+            let prior = sql"SELECT COALESCE(MAX(upload_id),0) FROM hc_object_uploads WHERE project=$project".scalar<i64>()?
+            if prior == std.i64.MAX { fail sql.Error.Constraint }
+            let upload = prior + 1
+            let id = upload
+            let revision = 1i64
+            if previous is .Some(old) {
+                let _ = version(who, old)?
+                head(who, old.id, old.version)?
+                if old.version == std.i64.MAX { fail sql.Error.Constraint }
+                id = old.id
+                revision = old.version + 1
+            }
+            capacity(who, size)?
+            reserve_name(who, upload)?
+            let _ = sql"INSERT INTO hc_object_uploads VALUES
+                ($project,$upload,$owner,$id,$revision,$size,$digest,$media_type,0,$expires,0)".exec()?
+            upload
+        }
+    })?
+}

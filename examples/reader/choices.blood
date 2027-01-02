@@ -1,0 +1,68 @@
+namespace hc_story_reader
+
+/// Only name and label are shown to the terminal. Keep these choices
+/// session-local and use stable names instead of indexes into a result set.
+@derive(Eq)
+pub struct RowChoice {
+    pub name: str
+    pub label: str
+    pub target: hc_schema.RichTarget
+}
+
+@derive(Eq)
+pub struct ImageChoice {
+    pub name: str
+    pub label: str
+    pub asset: hc_schema.AssetRef
+}
+
+@derive(Eq)
+pub struct Choices {
+    pub rows: Vec<RowChoice> = []
+    pub images: Vec<ImageChoice> = []
+}
+
+@derive(Eq)
+priv struct Menu {
+    choices: Choices = Choices {}
+    digests: Vec<str> = []
+}
+
+priv fn choice_name(name: str, label: str, mut seen: Vec<str>) fails { sql.Error } {
+    if !hc_schema.identifier(name) || seen.contains(name) ||
+        label.len() > 96 || label.trim().is_empty() || !printable(label) { fail .Usage }
+    seen.push(name.clone())
+}
+
+// Check grants and pin candidate bytes before disclosing even a label.
+// Reload this entire menu inside the transaction that applies the edit.
+priv fn approved_menu(tx: sql.Tx, target: hc_assets.Target, opening: hc_assets.RichOpening) -> Menu
+    needs { sql.Db, hc_assets.Host, hc_assets.RichHost, EditorHost } fails { sql.Error } {
+    let choices = EditorHost.choices(tx.id(),target,opening)?
+    if choices.rows.len() > 16 || choices.images.len() > 16 { fail .Constraint }
+    if (!choices.rows.is_empty() && !opening.field.marks.contains("row")) ||
+        (!choices.images.is_empty() && !opening.field.blocks.contains("image")) { fail .Usage }
+    let names = Vec.new<str>()
+    let rows = Vec.new<hc_schema.RichTarget>()
+    for row in choices.rows {
+        choice_name(row.name,row.label,mut names)?
+        let link = row.target
+        if !hc_schema.identifier(link.table) || link.project != opening.subject.project || link.row <= 0 ||
+            rows.contains(link) { fail .NotFound }
+        hc_assets.RichHost.follow(tx.id(),opening.subject,hc_schema.RichRow { key: "choice",
+            project: link.project, table: link.table.clone(), row: link.row })?
+        rows.push(link.clone())
+    }
+    let seen = Vec.new<hc_schema.AssetRef>()
+    let digests = Vec.new<str>()
+    for image in choices.images {
+        choice_name(image.name,image.label,mut names)?
+        if image.asset.project != opening.subject.project || seen.contains(image.asset) { fail .NotFound }
+        let item = provide { sql.InTx(tx.id()) } { hc_assets.describe(image.asset)? }
+        if item.metadata.media_type != "image/png" { fail .NotFound }
+        let bytes = hc_assets.download_in(tx,image.asset)?
+        digests.push(std.enc.hex_32(std.crypto.sha256(bytes)))
+        seen.push(image.asset)
+    }
+    Menu { choices, digests }
+}

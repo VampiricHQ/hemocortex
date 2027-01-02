@@ -1,0 +1,143 @@
+namespace hemocortex
+
+priv fn mixed_discovery() -> (IncomingRequest,OutgoingRequest) {
+    let parent = TableGrant { role: 9,table: "editions",visible: ["id","ordinal","revision"] }
+    let child = TableGrant { role: 9,table: "pages",visible: ["lang","edition","id","revision"] }
+    (IncomingRequest { version: 2,project: 7,owner: 7,role: 9,parent: parent.clone(),
+        key: .Some(edition_parts("harbor",1)),children: [child.clone()] },
+        OutgoingRequest { version: 2,project: 7,owner: 7,role: 9,child,parents: [parent],
+            key: .Some(page_parts("en",1,"harbor")) })
+}
+
+test "K04 discover interleaved child and parent keys in scope and restore the selected pair" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let (earlier,current) = incoming_fixture(d.join("private")?,
+            "$MIXED_KEY_GRAPH; INSERT INTO pages VALUES (7,7,'harbor',1,'de',3,'Kept out of repair'),
+            (7,7,'harbor',2,'es',5,'Other ordinal')", DROP_MIXED_SOURCE)?
+        let before = std.sys.Fs.read(current)?
+        let (incoming,outgoing) = mixed_discovery()
+        let (a,keys) = incoming_recovery_keys(earlier,current,incoming,5)?
+        assert a == incoming_recovery_graph(earlier,current,incoming,5)?
+        assert a.row == 0 && a.entry == .Some(1) && a.key_widths == [2,3] && a.matches.len() == 2
+        assert a.revision == 3 && a.current_revision == 0 && keys.len() == 3
+        assert keys[0].source == edition_parts("harbor",1) && keys[0].table == "editions"
+        assert keys[1].source == page_parts("de",1,"harbor") && keys[2].source == page_parts("en",1,"harbor")
+        assert a.matches[0].entry == .Some(2) && a.matches[0].revision == 3
+        assert a.matches[1].entry == .Some(3) && a.matches[1].links == [1] && a.matches[1].revision == 4
+        let (b,parents) = outgoing_recovery_keys(earlier,current,outgoing,5)?
+        assert b == outgoing_recovery_graph(earlier,current,outgoing,5)?
+        assert b.key_widths == [3,2] && b.entry == .Some(1) && b.links.len() == 1 && b.links[0].entry == .Some(2)
+        assert b.links[0].current_revision == 0 && parents == [keys[2].clone(),keys[0].clone()]
+        for report in [std.json.encode(a),std.json.encode(b)] {
+            for hidden in ["harbor","ordinal","lang","body","editions","pages","grant","approval"] {
+                assert !report.contains(hidden)
+            }
+        }
+        assert std.sys.Fs.read(current)? == before
+        let req = overlapping_request("port",2)
+        req.rows[0].key = .Some(GraphKey { source: keys[2].source.clone(),replacement: page_parts("de",2,"port") })
+        req.rows[1].key = .Some(GraphKey { source: parents[1].source.clone(),replacement: edition_parts("port",2) })
+        let selection = select_recovery_graph(earlier,req)?
+        let done = recover_graph(current,selection,5)?
+        verify_recovery_graph(current,selection,5,done)?
+        provide { Open(current) } {
+            assert sql"SELECT COUNT(*) FROM pages WHERE project=7 AND owner=7 AND edition=2 AND id='port' AND lang='de'".scalar<i64>()? == 1
+            assert sql"SELECT COUNT(*) FROM pages WHERE body='Kept out of repair'".scalar<i64>()? == 0
+        }
+    }
+}
+
+test "K04 key discovery rejects missing grants malformed tuples and stale access before reading old rows" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let (earlier,current) = incoming_fixture(d.join("scope")?,MIXED_KEY_GRAPH,DROP_MIXED_SOURCE)?
+        let (a,b) = mixed_discovery()
+        assert (try outgoing_recovery_keys(earlier,current,b,4)) is .Err(.NotFound)
+        for reserved in ["hc_role_members","hc_no_such_table"] {
+            let blocked = b.clone()
+            blocked.parents[0].table = reserved.clone()
+            assert (try outgoing_recovery_keys("$earlier-absent",current,blocked,5)) is .Err(.Usage)
+        }
+        for fault in 0u64..9 {
+            let r = a.clone()
+            match fault {
+                0 => r.key = .None,
+                1 => r.row = 2,
+                2 => r.version = 1,
+                3 => r.key = .Some(edition_parts("",1)),
+                4 => r.key = .Some([GraphKeyPart { field: "id",integer: .Some(5) },GraphKeyPart { field: "ordinal",integer: .Some(1) }]),
+                5 => r.parent.visible = ["id","revision"],
+                6 => r.children[0].visible = ["id","edition","revision"],
+                7 => r.children[0].visible = ["id","lang","edition"],
+                _ => r.children[0].role = 8,
+            }
+            assert (try incoming_recovery_keys("$earlier-absent",current,r,5)) is .Err(.Usage)
+        }
+        let changed = b.clone()
+        changed.parents[0].visible = ["id","revision"]
+        assert (try outgoing_recovery_keys("$earlier-absent",current,changed,5)) is .Err(.Usage)
+        provide { Open(current) } { sql.exec_script("ALTER TABLE pages ADD COLUMN extra INT")? }
+        assert (try incoming_recovery_keys(earlier,current,a,5)) is .Err(.Constraint)
+        assert (try outgoing_recovery_keys(earlier,current,b,5)) is .Err(.Constraint)
+        provide { Open(current) } { sql.exec_script("DELETE FROM hc_role_members WHERE principal=7")? }
+        assert (try incoming_recovery_keys("$earlier-absent",current,a,5)) is .Err(.NotFound)
+    }
+}
+
+test "K04 keyed discovery applies the 64 match bound after owner filtering with a leading text key" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let schema = "
+            CREATE TABLE parents(project INT,owner INT,id INT,revision INT NOT NULL,PRIMARY KEY(project,owner,id));
+            CREATE TABLE notes(project INT,owner INT,slug TEXT,revision INT NOT NULL,post INT NOT NULL,
+                PRIMARY KEY(slug,project,owner),FOREIGN KEY(project,owner,post) REFERENCES parents);
+            INSERT INTO parents VALUES (7,7,1,1),(7,7,2,2),(7,7,3,3),(7,8,1,5),(8,7,1,4);
+            INSERT INTO notes VALUES (7,8,'',2,1),(8,7,'other',3,1),(7,7,'extra',6,2)"
+        for n in 0i64..64 {
+            schema.push("; INSERT INTO notes VALUES (7,7,'item-$n',3,1),(7,7,'two-$n',4,2)")
+        }
+        let (earlier,current) = incoming_fixture(d.join("key-limit")?,schema,"DELETE FROM notes")?
+        let search = IncomingRequest { version: 2,project: 7,owner: 7,role: 9,row: 1,
+            parent: TableGrant { role: 9,table: "parents",visible: ["id","revision"] },
+            children: [TableGrant { role: 9,table: "notes",visible: ["slug","revision","post"] }] }
+        let (found,keys) = incoming_recovery_keys(earlier,current,search,5)?
+        assert found.matches.len() == 64 && keys.len() == 64 && found.matches[63].entry == .Some(64)
+        assert keys[0].source[0].text == .Some("item-0") && keys[2].source[0].text == .Some("item-10")
+        search.row = 2
+        assert (try incoming_recovery_keys(earlier,current,search,5)) is .Err(.Usage)
+        search.row = 3
+        let (empty,none) = incoming_recovery_keys(earlier,current,search,5)?
+        assert empty.key_widths == [0,1] && empty.matches.is_empty() && none.is_empty()
+    }
+}
+
+test "K04 owner keys with repeated references retain entry numbers and compare only the earlier identities" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let (earlier,current) = incoming_fixture(d.join("refs")?,"
+            CREATE TABLE authors(project INT,owner INT,name TEXT,revision INT NOT NULL,PRIMARY KEY(name,project,owner));
+            CREATE TABLE posts(project INT,owner INT,id INT,writer TEXT NOT NULL,editor TEXT NOT NULL,revision INT NOT NULL,
+            PRIMARY KEY(project,owner,id),FOREIGN KEY(writer,project,owner) REFERENCES authors,
+            FOREIGN KEY(editor,project,owner) REFERENCES authors);
+            INSERT INTO authors VALUES (7,7,'Ada',3),(7,7,'Maia',8);
+            INSERT INTO posts VALUES (7,7,9,'Ada','Ada',5)",
+            "UPDATE posts SET writer='Maia',revision=6; UPDATE authors SET revision=4 WHERE name='Ada'")?
+        let parent = TableGrant { role: 9,table: "authors",visible: ["name","revision"] }
+        let child = TableGrant { role: 9,table: "posts",visible: ["id","revision","writer","editor"] }
+        let lookup = OutgoingRequest { version: 2,project: 7,owner: 7,role: 9,child: child.clone(),row: 9,parents: [parent.clone()] }
+        let (out,keys) = outgoing_recovery_keys(earlier,current,lookup,5)?
+        assert out.key_widths == [0,1] && out.links.len() == 2 && out.links[0] == out.links[1]
+        assert keys.len() == 1 && keys[0].source[0].text == .Some("Ada") && out.links[1].entry == .Some(1)
+        assert out.current_revision == 6 && out.links[0].current_revision == 4
+        let search = IncomingRequest { version: 2,project: 7,owner: 7,role: 9,parent,
+            key: .Some(keys[0].source.clone()),children: [child] }
+        let back = incoming_recovery_graph(earlier,current,search,5)?
+        assert back.key_widths == [1,0] && back.matches.len() == 1 && back.matches[0].links == [1,2]
+        assert back.matches[0].row == 9 && back.matches[0].current_revision == 6 && back.matches[0].entry.is_none()
+    }
+}

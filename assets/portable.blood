@@ -1,0 +1,57 @@
+namespace hc_assets
+
+/// Replace a readable rich field with one complete Portable Text array.
+/// The host may restrict both old and new images to an approved list of
+/// exact pins. Never populate that list from the submitted document.
+pub fn import_portable_text(target: Target, expected: i64, raw: str,
+    visible: Option<Vec<hc_schema.AssetRef>> = .None) -> i64
+    needs { sql.Db, Host, RichHost } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> i64 {
+        import_portable_text_in(tx, target, expected, raw, visible)?
+    })?
+}
+
+// An authorized placement can still point at damaged bytes. Check each
+// version once in this snapshot, even if several spans reuse the image.
+priv fn portable_pins(tx: sql.Tx, who: Subject, review: hc_schema.RichReview,
+    visible: Option<Vec<hc_schema.AssetRef>>, mut checked: Vec<hc_schema.AssetRef>)
+    needs { sql.Db } fails { sql.Error } {
+    for image in review.images {
+        let asset = image.asset
+        if visible is .Some(pins) && !pins.contains(asset) { fail .NotFound }
+        if checked.contains(asset) { continue }
+        provide { sql.InTx(tx.id()) } { let _ = verified_bytes(who, asset)? }
+        checked.push(asset)
+    }
+}
+
+/// Join an immediate host transaction. Propagate failures so that any
+/// rejected reference or final permission check rolls back the entire edit.
+pub fn import_portable_text_in(tx: sql.Tx, target: Target, expected: i64, raw: str,
+    visible: Option<Vec<hc_schema.AssetRef>> = .None) -> i64
+    needs { sql.Db, Host, RichHost } fails { sql.Error } {
+    if expected <= 0 || expected == std.i64.MAX || raw.len() > hc_schema.MAX_PORTABLE_BYTES ||
+        (visible is .Some(pins) && pins.len() > hc_schema.MAX_PLACEMENTS) { fail .Usage }
+
+    // Denial of the prior body must never look like an empty field.
+    let before = open_rich_in(tx, target)?
+    let checked = Vec.new<hc_schema.AssetRef>()
+    if before.review is .Some(old) { portable_pins(tx, before.subject, old, visible, mut checked)? }
+    if before.revision != expected { fail .Transaction }
+    let (a, field) = rich_authorize(tx.id(), target, .Some(expected))?
+    if a.who != before.subject || field != before.field { fail .NotFound }
+    let review = hc_schema.import_portable_text(raw, a.who.project, field) ?? fail sql.Error.Usage
+    if review.text.is_empty() && review.images.is_empty() { fail .Usage }
+    rich_follow(tx.id(), a.who, review)?
+    portable_pins(tx, a.who, review, visible, mut checked)?
+    provide { sql.InTx(tx.id()) } { persist_rich(a, review)? }
+
+    // Recheck the host after its revision changed and compare the saved
+    // projections before permitting the transaction to commit.
+    let after = open_rich_in(tx, target)?
+    if after.subject != a.who || after.field != field { fail .NotFound }
+    if after.revision != a.revision { fail .Transaction }
+    let saved = after.review ?? fail sql.Error.Decode
+    if saved != review { fail .Decode }
+    a.revision
+}

@@ -1,0 +1,229 @@
+namespace studio
+
+// A local owner draft has no RichHost to authorize image versions or row
+// links. Both pasted formats, the undo snapshot and every edit use this
+// same field policy. Nothing here reads or writes the application database.
+priv const DRAFT_BYTES: u64 = hc_schema.RICH_EDITOR_BYTES
+priv const PASTE_BYTES: u64 = 12288
+
+priv fn draft_field() -> hc_schema.RichField {
+    hc_schema.RichField { blocks: ["paragraph", "heading", "quote", "list_item"],
+        marks: ["bold", "italic", "code", "link"], max_bytes: DRAFT_BYTES }
+}
+
+priv struct LocalDraft {
+    doc: hc_schema.RichText
+    encoded: str
+    html: str
+    spans: u64
+}
+
+priv fn draft_link(doc: hc_schema.RichText, span: hc_schema.RichSpan) -> str {
+    for mark in doc.marks {
+        if mark.kind == "link" && span.marks.contains(mark.key) { return mark.href.clone() }
+    }
+    ""
+}
+
+priv fn draft_checked(doc: hc_schema.RichText) -> Option<LocalDraft> {
+    editor_draft(doc, 2, draft_field())
+}
+
+priv fn editor_draft(doc: hc_schema.RichText, project: i64, field: hc_schema.RichField) -> Option<LocalDraft> {
+    if doc.blocks.len() > 24 { return .None }
+    let canonical = hc_schema.encode_rich_text(project, field, doc) ?? return .None
+    if canonical.len() > DRAFT_BYTES { return .None }
+    let spans = hc_schema.rich_editor_spans(doc) ?? return .None
+    let view = hc_schema.render_rich(project, field, doc) ?? return .None
+    .Some(LocalDraft { doc: doc.clone(), encoded: std.enc.base64_str(canonical, .UrlNoPad),
+        html: move view.html, spans })
+}
+
+priv fn draft_load(state: str) -> Option<LocalDraft> {
+    editor_load(state, 2, draft_field())
+}
+
+priv fn editor_load(state: str, project: i64, field: hc_schema.RichField) -> Option<LocalDraft> {
+    if state.is_empty() || state.len() > 10923 { return .None }
+    let bytes = std.enc.base64_decode_vec(state, .UrlNoPad) ?? return .None
+    let raw = std.bytes.to_str(bytes) ?? return .None
+    let doc = hc_schema.parse_rich_text(raw, project, field) ?? return .None
+    let result = editor_draft(doc, project, field) ?? return .None
+    if result.encoded != state { return .None }
+    .Some(move result)
+}
+
+priv fn draft_keys(doc: hc_schema.RichText) -> Vec<str> {
+    let keys: Vec<str> = ["draft", "previous", "intent", "new_text", "new_style"]
+    for block in doc.blocks {
+        if block.image is .Some { continue }
+        keys.push("style_${block.key}")
+        for span in block.spans {
+            keys.push("text_${span.key}")
+            keys.push("href_${span.key}")
+        }
+    }
+    move keys
+}
+
+priv fn draft_fresh(doc: hc_schema.RichText, prefix: str, preferred: str = "") -> str {
+    let used = std.Set.new<str>()
+    for block in doc.blocks {
+        let _ = used.insert(block.key.clone())
+        for span in block.spans { let _ = used.insert(span.key.clone()) }
+    }
+    for mark in doc.marks { let _ = used.insert(mark.key.clone()) }
+    if !preferred.is_empty() && !used.contains(preferred) { return preferred.clone() }
+    let i = 1u64
+    while used.contains("${prefix}_$i") { i += 1 }
+    "${prefix}_$i"
+}
+
+priv fn draft_style(block: hc_schema.RichBlock) -> str {
+    match block.kind {
+        "heading" => "h${block.level}",
+        "list_item" => "bullet${block.level}",
+        _ => block.kind.clone(),
+    }
+}
+
+priv fn draft_set_style(mut block: hc_schema.RichBlock, style: str) -> bool {
+    if style == "paragraph" || style == "quote" {
+        block.kind = style.clone()
+        block.level = 0
+        return true
+    }
+    for i in 1u64..7 {
+        if style == "h$i" { block.kind = "heading"; block.level = i; return true }
+        if i <= 4 && style == "bullet$i" { block.kind = "list_item"; block.level = i; return true }
+    }
+    false
+}
+
+priv fn draft_uses(doc: hc_schema.RichText, key: str) -> u64 {
+    let count = 0u64
+    for block in doc.blocks {
+        for span in block.spans {
+            if span.marks.contains(key) { count += 1 }
+        }
+    }
+    count
+}
+
+priv fn draft_mark(doc: hc_schema.RichText, span: hc_schema.RichSpan, kind: str) -> Option<(u64, u64)> {
+    for i in 0u64..doc.marks.len() {
+        if doc.marks[i].kind != kind { continue }
+        for j in 0u64..span.marks.len() {
+            if span.marks[j] == doc.marks[i].key { return .Some((i, j)) }
+        }
+    }
+    .None
+}
+
+// A changed link shared with other spans gets a fresh definition so editing
+// this span cannot silently retarget its siblings.
+priv fn draft_href(mut doc: hc_schema.RichText, mut span: hc_schema.RichSpan, href: str) -> bool {
+    if draft_mark(doc, span, "link") is .Some((i, j)) {
+        if href.is_empty() { return (try span.marks.remove(j)) is .Ok }
+        if doc.marks[i].href == href { return true }
+        if draft_uses(doc, doc.marks[i].key) == 1 {
+            doc.marks[i].href = href.clone()
+            return true
+        }
+        let key = draft_fresh(doc, "link")
+        span.marks[j] = key.clone()
+        doc.marks.push(hc_schema.RichMark { key, kind: "link", href: href.clone() })
+        return true
+    }
+    if !href.is_empty() {
+        let key = draft_fresh(doc, "link")
+        span.marks.push(key.clone())
+        doc.marks.push(hc_schema.RichMark { key, kind: "link", href: href.clone() })
+    }
+    true
+}
+
+priv fn draft_toggle(mut doc: hc_schema.RichText, mut span: hc_schema.RichSpan, kind: str) -> bool {
+    if draft_mark(doc, span, kind) is .Some((_, j)) { return (try span.marks.remove(j)) is .Ok }
+    let plain = match kind { "bold" => "strong", "italic" => "em", "code" => "code", _ => return false }
+    for mark in doc.marks {
+        if mark.key == plain && mark.kind == kind { span.marks.push(plain.clone()); return true }
+    }
+    let key = draft_fresh(doc, "mark", plain)
+    span.marks.push(key.clone())
+    doc.marks.push(hc_schema.RichMark { key, kind: kind.clone() })
+    true
+}
+
+priv fn draft_edit(current: LocalDraft, fields: [str]) -> Option<LocalDraft> {
+    let doc = draft_changes(current, fields) ?? return .None
+    draft_checked(doc)
+}
+
+priv fn draft_changes(current: LocalDraft, fields: [str]) -> Option<hc_schema.RichText> {
+    if fields.len() != draft_keys(current.doc).len() { return .None }
+    let doc = current.doc.clone()
+    let intent = fields[2]
+    let handled = intent == "preview" || intent == "native" || intent == "portable"
+    let at = 5u64
+    for i in 0u64..doc.blocks.len() {
+        if doc.blocks[i].image is .Some { continue }
+        if !draft_set_style(mut doc.blocks[i], fields[at]) { return .None }
+        at += 1
+        for j in 0u64..doc.blocks[i].spans.len() {
+            let span = doc.blocks[i].spans[j].clone()
+            if fields[at].len() > 4096 || fields[at+1].len() > 2048 { return .None }
+            span.text = fields[at].clone()
+            if !draft_href(mut doc, mut span, fields[at+1]) { return .None }
+            at += 2
+            for kind in ["bold", "italic", "code"] {
+                if intent == "$kind:${span.key}" {
+                    if !draft_toggle(mut doc, mut span, kind) { return .None }
+                    handled = true
+                }
+            }
+            doc.blocks[i].spans[j] = move span
+        }
+    }
+    for i in 0u64..doc.blocks.len() {
+        let key = doc.blocks[i].key.clone()
+        if intent == "up:$key" && i > 0 { doc.blocks.swap(i, i-1); handled = true; break }
+        if intent == "down:$key" && i+1 < doc.blocks.len() { doc.blocks.swap(i, i+1); handled = true; break }
+        if intent == "remove:$key" { let _ = doc.blocks.remove(i) ?? return .None; handled = true; break }
+        if doc.blocks[i].spans.len() > 1 {
+            for j in 0u64..doc.blocks[i].spans.len() {
+                if intent == "remove_span:${doc.blocks[i].spans[j].key}" {
+                    let _ = doc.blocks[i].spans.remove(j) ?? return .None
+                    handled = true
+                    break
+                }
+            }
+        }
+    }
+    if intent == "add" {
+        if fields[3].is_empty() { return .None }
+        handled = true
+    }
+    if !handled { return .None }
+    if !fields[3].is_empty() {
+        let item = hc_schema.RichSpan { key: draft_fresh(current.doc, "span"), text: fields[3].clone() }
+        if (try fields[4].strip_prefix("append:")) is .Ok(key) {
+            let found = for i in 0u64..doc.blocks.len() {
+                if doc.blocks[i].key == key { doc.blocks[i].spans.push(item.clone()); break true }
+            } else { false }
+            if !found { return .None }
+        } else {
+            let block = hc_schema.RichBlock { key: draft_fresh(current.doc, "block"), kind: "paragraph", spans: [move item] }
+            if !draft_set_style(mut block, fields[4]) { return .None }
+            doc.blocks.push(move block)
+        }
+    }
+    // Only explicit edits may detach the last use of a known mark. Imports
+    // and snapshots were validated before this step and can never be fixed up.
+    let keep: Vec<hc_schema.RichMark> = []
+    for mark in doc.marks {
+        if draft_uses(doc, mark.key) > 0 { keep.push(mark.clone()) }
+    }
+    doc.marks = move keep
+    .Some(move doc)
+}

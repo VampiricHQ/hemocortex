@@ -1,0 +1,100 @@
+namespace hc_maintain
+
+// As for capture, the operator keeps both parent paths stable and private.
+// Never infer an identity from an absent inode or follow a parent symlink.
+priv fn replica_parent_id(path: str) -> std.sys.FileId needs { std.sys.Fs } fails { sql.Error } {
+    let parent = hemocortex.backup_parent(path)?
+    let dir = std.sys.Fs.lstat(parent) ?? fail sql.Error.Connection
+    if dir.kind != .Dir || (dir.mode & 4095) != 448 { fail .Usage }
+    dir.file_id() ?? fail .Usage
+}
+
+priv fn replica_stat(path: str, fd: std.os.Fd, size: u64) -> std.sys.Stat
+    needs { std.sys.Fs } fails { sql.Error } {
+    let info = std.sys.Fs.stat_fd(fd) ?? fail sql.Error.Connection
+    let mode = info.mode & 4095
+    if info.kind != .File || info.file_id().is_none() || info.nlink != 1 ||
+        (mode != 384 && mode != 256) || info != (std.sys.Fs.lstat(path) ?? fail sql.Error.Connection) {
+        fail .Usage
+    }
+    if info.len != size { fail .Decode }
+    info
+}
+
+// The temporary name belongs to this attempt only while it still names
+// our open descriptor. Never remove a pre-existing file or the final name.
+priv fn unstage_replica(path: str, fd: std.os.Fd, parent: std.sys.FileId) -> bool needs { std.sys.Fs } {
+    let id = (std.sys.Fs.stat_fd(fd) ?? return false).file_id() ?? return false
+    if (replica_parent_id(path) ?? return false) != parent ||
+        (std.sys.Fs.lstat(path) ?? return false).file_id() != .Some(id) { return false }
+    std.sys.Fs.remove(path) ?? return false
+    true
+}
+
+priv fn stage_replica(source: str, input: std.os.Fd, original: std.sys.Stat, target: str,
+    parent: std.sys.FileId, digest: str) -> Option<std.sys.FileId>
+    needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    let suffix = std.enc.hex_str(std.sys.Random.bytes(16) ?? fail sql.Error.Connection)
+    let name = ".hc-replica-$suffix.pending"
+    if (std.path.file_name(target) ?? fail sql.Error.Usage) == name { fail .Usage }
+    let temp = std.path.join(std.path.parent(target) ?? ".", name)
+    let fd = sealed_output(temp)?
+    defer std.sys.Fs.close_quiet(move fd)
+    errdefer { let _ = unstage_replica(temp, fd, parent) }
+    let sha = std.crypto.Sha256.new()
+    let at = 0u64
+    while at < original.len {
+        let n = std.num.min(SEALED_CHUNK, original.len - at)
+        let chunk = std.sys.Fs.read_exact_at(input, at, n) ?? fail sql.Error.Connection
+        sha.update(chunk)
+        std.sys.Fs.write_all(fd, chunk) ?? fail .Connection
+        at += n
+    }
+    if std.enc.hex_str(sha.finish()) != digest || replica_stat(source, input, at)? != original { fail .Decode }
+    sealed_sync(fd, at)?
+    let saved = replica_stat(temp, fd, at)?
+    if (saved.mode & 4095) != 384 || saved.file_id() == original.file_id() ||
+        sealed_hash(fd, at)? != digest || replica_stat(temp, fd, at)? != saved { fail .Decode }
+    if replica_parent_id(target)? != parent { fail .Constraint }
+    // A link is exclusive even if another writer won after our first check.
+    // On a crash between link and unlink the extra name blocks acceptance.
+    // An ordinary retry never deletes an earlier attempt's staging file.
+    let created = match try std.sys.Fs.link_os(std.path.OsPath.from_str(temp), std.path.OsPath.from_str(target)) {
+        .Ok(_) => saved.file_id(),
+        .Err(e) if e.kind == .Exists => .None,
+        .Err(_) => fail sql.Error.Connection,
+    }
+    if !unstage_replica(temp, fd, parent) { fail .Connection }
+    created
+}
+
+// True means this call created the destination. A retry after a lost reply
+// checks both files and repeats the durability steps before reporting reuse.
+priv fn replicate_file(source: str, target: str, size: u64, digest: str) -> bool
+    needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    if size == 0 || size > std.sys.MAX_FILE_LEN || !hex_id(digest, 64) { fail .Usage }
+    let from = replica_parent_id(source)?
+    let parent = replica_parent_id(target)?
+    let leaf = std.path.file_name(target) ?? fail sql.Error.Usage
+    if leaf == "checkpoint.bin" || leaf == "commit.hch" || leaf == "manifest.hcb" { fail .Usage }
+    let input = sealed_input(source)?
+    defer std.sys.Fs.close_quiet(move input)
+    let original = replica_stat(source, input, size)?
+    let created = if std.sys.Fs.exists(target) ?? fail sql.Error.Connection {
+        if sealed_hash(input, size)? != digest { fail .Decode }
+        Option<std.sys.FileId>.None
+    } else {
+        stage_replica(source, input, original, target, parent, digest)?
+    }
+    if replica_parent_id(target)? != parent { fail .Constraint }
+    let output = sealed_input(target)?
+    defer std.sys.Fs.close_quiet(move output)
+    let saved = replica_stat(target, output, size)?
+    if saved.file_id() == original.file_id() || (created.is_some() && saved.file_id() != created) { fail .Usage }
+    sealed_sync(output, size)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(target) ?? ".")) ?? fail .Connection
+    if sealed_hash(output, size)? != digest || replica_stat(target, output, size)? != saved ||
+        replica_stat(source, input, size)? != original { fail .Decode }
+    if replica_parent_id(source)? != from || replica_parent_id(target)? != parent { fail .Constraint }
+    created.is_some()
+}

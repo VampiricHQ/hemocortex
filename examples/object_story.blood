@@ -1,0 +1,149 @@
+namespace hc_example
+
+// One external attachment larger than a native response frame. The file
+// never goes through SQL. Only a finalized, owner-scoped version can be linked.
+priv const PARTS: i64 = 17
+priv const PART: i64 = 65_536
+
+priv fn attach_document(previous: Option<hc_objects.ObjectRef>, gallery: bool) -> hc_objects.ObjectRef
+    needs { hc_objects.Host, sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let symbol = if previous is .None { "a" } else { "b" }
+    let chunk = std.bytes.of_str(std.text.repeat(symbol, 65_536))
+    let sha = std.crypto.Sha256.new()
+    for _ in 0i64..PARTS { sha.update(chunk.view_of()) }
+    let id = hc_objects.start(PARTS * PART, std.enc.hex_str(sha.finish()), "application/octet-stream", 900, previous)?
+    for number in 0i64..PARTS {
+        if hc_objects.append(id, number * PART, chunk.view_of())? != (number + 1) * PART { fail .Decode }
+    }
+    let file = hc_objects.finish(id)?
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            // A point between upload and publication still shows the complete
+            // earlier edition. Publish all changed uses in this transaction.
+            if previous.is_some() { change_cover(gallery)? }
+            let revision = sql"SELECT revision FROM stories WHERE project=8 AND id=3 AND owner=12".scalar<i64>()?
+            if revision != selected_revision(file.object.version, gallery) { fail .Transaction }
+            let object = file.object.id
+            let version = file.object.version
+            if previous is .Some(old) {
+                if sql"UPDATE downloads SET version=$version WHERE project=8 AND story=3 AND owner=12
+                    AND object_id=$object AND version=${old.version}".exec()? != 1 { fail .Transaction }
+            } else {
+                let _ = sql"INSERT INTO downloads VALUES (8,3,12,$object,$version)".exec()?
+            }
+        }
+    })?
+    file.object
+}
+
+@derive(Copy, Eq)
+priv enum StoryArchive { Retained, Rotated, Retired, Gallery, SharedGallery }
+
+priv fn object_story(directory: str, mode: StoryArchive = .Retained)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, sql.Error } {
+    let _ = hemocortex.backup_parent(directory)?
+    std.sys.Fs.create_dir_mode(directory, 448)?
+    let root = std.sys.Fs.resolve(directory)?
+    let media = "$root/objects"
+    std.sys.Fs.create_dir_mode(media, 448)?
+    let owner = hemocortex.HistoryOwner.start(hemocortex.Store.open("$root/story.hcx")?,
+        "$root/history", 16_777_216, 10_000_000_000)?
+    let db = hemocortex.HistoryDb.attach(move owner)
+    defer hemocortex.HistoryDb.close(move db)
+    record_object_story(root, media, db, mode)?
+}
+
+priv fn record_object_story(root: str, media: str, db: hemocortex.HistoryDb, mode: StoryArchive)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, sql.Error } {
+    let shared = mode == .SharedGallery
+    let gallery = mode == .Gallery || shared
+    let retire = mode == .Retired || gallery
+    provide { hemocortex.Recording(db), hc_objects.Local(media, 8, 12, 4_194_304) } {
+        create_story(gallery,shared)?
+        sql.exec_script("${hc_objects.SCHEMA}; ${hemocortex.ACCESS_SCHEMA};
+            INSERT INTO hc_role_members VALUES (8,12,1,1),(8,23,2,1);
+            INSERT INTO hc_read_shares VALUES (8,12,23);
+            CREATE TABLE downloads(project INTEGER NOT NULL, story INTEGER NOT NULL, owner INTEGER NOT NULL,
+                object_id INTEGER NOT NULL, version INTEGER NOT NULL, PRIMARY KEY(project,story),
+                FOREIGN KEY(project,object_id,owner,version)
+                REFERENCES hc_object_versions(project,object_id,owner,revision))")?
+        if retire { sql.exec_script("${hc_objects.RETIREMENT_SCHEMA}; ${hc_jobs.SCHEMA}")? }
+        let old = attach_document(.None, gallery)?
+        let morning = db.status()
+        std.sys.write_text("$root/morning.json", "${std.json.encode(morning)}\n")?
+        let current = attach_document(.Some(old), gallery)?
+        let afternoon = db.status()
+        std.sys.write_text("$root/afternoon.json", "${std.json.encode(afternoon)}\n")?
+        if mode == .Rotated {
+            let rotation = db.rotate("$root/next-history", 16_777_216, 10_000_000_000)?
+            if rotation.previous.receipt != afternoon.receipt { fail sql.Error.Constraint }
+            std.sys.write_text("$root/next-base.json", "${std.json.encode(rotation.current)}\n")?
+        }
+        sql.exec_script("DELETE FROM downloads WHERE project=8 AND story=3 AND owner=12;
+            DELETE FROM hc_read_shares WHERE project=8 AND owner=12 AND reader=23")?
+        delete_story(gallery)?
+        if retire {
+            // Drop the older revision first. Both files still belong to the
+            // archive even though the terminal SQL snapshot has no download.
+            if hc_objects.retire(old, 0)? != 1 || hc_objects.retire(current, 0)? != 2 { fail sql.Error.Constraint }
+            if shared { replace_harbor()? } else { rename_harbor()? }
+        }
+        let latest = db.status()
+        if !latest.gap.is_empty() || morning.receipt.utc_ns >= afternoon.receipt.utc_ns ||
+            afternoon.receipt.utc_ns >= latest.receipt.utc_ns { fail sql.Error.Constraint }
+        std.sys.write_text("$root/status.json", "${std.json.encode(latest)}\n")?
+        std.sys.Stdio.write_out("morning_ns=${morning.receipt.utc_ns} afternoon_ns=${afternoon.receipt.utc_ns} deleted=true\n")?
+    }
+}
+
+// A remapped download starts at revision 1 even for the afternoon edition.
+// Only a committed repair can use this path. Its original revision is the
+// selected cover version, not the revision assigned to the new download.
+priv fn check_story_download(story: Edition, file: Download) needs { sql.Db } fails { sql.Error } {
+    let cover = story.cover.asset.version
+    if file.size != PART * PARTS { fail .Decode }
+    if file.object_id == 1 {
+        if file.revision != cover { fail .Decode }
+        return
+    }
+    let gallery = !story.gallery.is_empty()
+    if file.object_id <= 1 || file.revision != 1 || story.revision != repaired_revision(gallery) ||
+        story.cover.asset.id <= 1 { fail .Decode }
+    let slot = deleted_story()?
+    if slot.deleted_revision != deleted_revision(gallery) || slot.approval.len() != 64 || !std.enc.is_lower_hex(slot.approval) ||
+        slot.selected.len() != 64 || !std.enc.is_lower_hex(slot.selected) { fail .Decode }
+    let old = sql"SELECT object_id,revision,size,digest FROM hc_object_retirements
+        WHERE project=8 AND owner=12 AND object_id=1 AND revision=$cover".query_one<Download>()?
+    if old.size != file.size || old.digest != file.digest { fail .Decode }
+}
+
+priv fn read_story_download() -> str needs { sql.Db, hc_objects.Host, std.sys.Fs } fails { sql.Error } {
+    let story = read_edition()?
+    let file = linked_download()?
+    check_story_download(story, file)?
+    let cover = story.cover.asset.version
+    let object = hc_objects.ObjectRef { project: 8, id: file.object_id, version: file.revision }
+    let symbol = if cover == 1 { "a" } else { "b" }
+    let expected = std.bytes.of_str(std.text.repeat(symbol, 65_536))
+    let sha = std.crypto.Sha256.new()
+    for part in 0i64..PARTS {
+        let chunk = hc_objects.read_range(object, part * PART, PART)?
+        if chunk != expected.view_of() { fail sql.Error.Decode }
+        sha.update(chunk.view_of())
+    }
+    if std.enc.hex_str(sha.finish()) != file.digest { fail .Decode }
+    let extra = if object.id == 1 { "" } else { " attachment_id=${object.id}" }
+    if !story.gallery.is_empty() { extra.push(" gallery=${story.gallery.len()}") }
+    "story=3 cover_version=$cover inline_version=1 attachment_version=${object.version} bytes=${file.size}$extra\n"
+}
+
+priv fn read_object_story(directory: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, sql.Error } {
+    let root = std.sys.Fs.resolve(directory)?
+    if std.sys.Fs.lstat("$root/database.hcx")?.kind != .File { fail sql.Error.Usage }
+    provide { hemocortex.Open("$root/database.hcx"), hc_objects.Local("$root/objects", 8, 12, 4_194_304) } {
+        let summary = sql.tx_with(.Deferred, |mut tx: sql.Tx| -> str {
+            provide { sql.InTx(tx.id()) } { read_story_download()? }
+        })?
+        std.sys.Stdio.write_out(summary)?
+    }
+}

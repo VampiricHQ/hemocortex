@@ -1,0 +1,88 @@
+namespace hc_example
+
+// An external attachment is an immutable catalog reference. The host
+// may relink it or copy an exact retired version from a private restore.
+@derive(sql.Row, Eq, std.Json)
+priv struct Download {
+    object_id: i64
+    revision: i64
+    size: i64
+    digest: str
+}
+
+priv fn has_downloads() -> bool needs { sql.Db } fails { sql.Error } {
+    let .Rows { rows } = sql.Db.run(.Auto, .Query, "SHOW COLUMNS", [], 0)? else { fail sql.Error.Decode }
+    let downloads = false
+    let versions = false
+    let uploads = false
+    for row in rows.items {
+        if row.vals.is_empty() { fail .Decode }
+        if row.vals[0] == .Text("downloads") { downloads = true }
+        if row.vals[0] == .Text("hc_object_versions") { versions = true }
+        if row.vals[0] == .Text("hc_object_uploads") { uploads = true }
+    }
+    if downloads != versions || downloads != uploads { fail .Decode }
+    downloads
+}
+
+priv fn linked_download() -> Download needs { sql.Db } fails { sql.Error } {
+    sql"SELECT v.object_id,v.revision,v.size,v.digest FROM downloads d
+        JOIN hc_object_versions v ON v.project=d.project AND v.object_id=d.object_id
+        AND v.owner=d.owner AND v.revision=d.version
+        WHERE d.project=8 AND d.story=3 AND d.owner=12".query_one<Download>()?
+}
+
+priv fn download_root_for(path: str) -> str needs { std.sys.Fs } fails { sql.Error } {
+    let parent = hemocortex.backup_parent(path)?
+    let root = std.sys.Fs.resolve(parent) ?? fail sql.Error.Connection
+    "$root/objects"
+}
+
+priv fn summary_download(file: hc_objects.Original) -> Download {
+    Download { object_id: file.object.id, revision: file.object.version, size: file.size, digest: file.digest.clone() }
+}
+
+priv fn verified_download(file: Download) -> hc_objects.RecoverySource
+    needs { sql.Db, std.sys.Fs, hc_objects.Host } fails { sql.Error } {
+    let object = hc_objects.ObjectRef { project: 8, id: file.object_id, version: file.revision }
+    let selected = hc_objects.recovery_source(object)?
+    if summary_download(selected.metadata()) != file { fail .Decode }
+    move selected
+}
+
+priv fn download_at(path: str) -> Option<hc_objects.RecoverySource> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if !has_downloads()? { return .None }
+    provide { hc_objects.Local(download_root_for(path)?, 8, 12, 4_194_304) } {
+        .Some(verified_download(linked_download()?)?)
+    }
+}
+
+priv fn recovery_role() needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT COUNT(*) FROM hc_role_members
+        WHERE project=8 AND principal=12 AND role_id=1".scalar<i64>()? != 1 { fail .NotFound }
+}
+
+// A missing file for a published row is corruption. Only an exact retirement
+// can request the separate reservation path. A replay checks the actual link
+// and its bytes again under current owner access.
+priv fn working_download(file: Download, approval: Option<str>) -> bool
+    needs { sql.Db, std.sys.Fs, hc_objects.Host } fails { sql.Error } {
+    recovery_role()?
+    let slot = deleted_story()?
+    if !slot.approval.is_empty() {
+        if approval != .Some(slot.approval.clone()) { fail .Transaction }
+        let current = linked_download()?
+        if current != file && (current.object_id <= file.object_id || current.revision != 1 ||
+            current.size != file.size || current.digest != file.digest) { fail .Transaction }
+        let _ = verified_download(current)?
+        return current != file
+    }
+    let count = sql"SELECT COUNT(*) FROM hc_object_versions WHERE project=8
+        AND object_id=${file.object_id} AND revision=${file.revision}".scalar<i64>()?
+    if count == 1 {
+        let _ = verified_download(file)?
+        return false
+    }
+    if count != 0 { fail .Decode }
+    true
+}

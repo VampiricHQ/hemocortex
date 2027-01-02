@@ -1,0 +1,70 @@
+namespace hc_objects
+
+/// Local operator paths, derived only from the private root and catalog IDs.
+/// The caller must hold the live journal and object directory exclusively.
+pub fn retirement_paths(root: str, project: i64, upload: i64) -> (str,str)
+    needs { std.sys.Fs } fails { sql.Error } {
+    if project <= 0 || upload <= 0 { fail .Usage }
+    check_root(root)?
+    (file_name(root,project,upload,true),file_name(root,project,upload,false))
+}
+
+// Compare the authenticated pre-deletion row with the tip's append-only
+// retirement record and upload receipt. Never take paths from a transport.
+priv fn checked_retirement(original: hemocortex.HistoryOriginal) -> (Stage, Retired)
+    needs { sql.Db } fails { sql.Error } {
+    let item = stage(original.project,original.owner,original.upload_id)?
+    let retired = retired_row(original.project,original.owner,original.upload_id)?
+    check_retired(retired,item)?
+    if retired.object_id != original.object_id || retired.revision != original.revision ||
+        retired.digest != original.digest || retired.media_type != original.media_type ||
+        retired.size != original.size || retired.blocks != original.blocks ||
+        sql"SELECT COUNT(*) FROM hc_object_versions WHERE project=${item.project}
+            AND (upload_id=${item.upload_id} OR (object_id=${item.object_id} AND revision=${item.revision}))".scalar<i64>()? != 0 {
+        fail .Decode
+    }
+    (move item,move retired)
+}
+
+priv fn historical_entry(original: hemocortex.HistoryOriginal) -> (Stage,str)
+    needs { sql.Db } fails { sql.Error } {
+    let (item,retired) = checked_retirement(original)?
+    (move item,move retired.blocks)
+}
+
+/// Operator-only. Open the exact trusted SQL tip first. Reconstruct the
+/// window's full set of live and since-retired files from its history.
+pub fn pack_history_originals(root: str, destination: str, history: str, tip: hemocortex.HistoryReceipt)
+    -> u64 needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let retired = hemocortex.history_retired(history,tip)?
+    pack_set(root,destination,retired)?
+}
+
+/// Operator-only. Use the authenticated journal and its restored SQL tip.
+/// Keep the returned directory private. A point restore must filter this
+/// temporary superset using copy_originals against the selected SQL point.
+pub fn unpack_history_originals(source: str, destination: str, history: str, tip: hemocortex.HistoryReceipt)
+    -> u64 needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let retired = hemocortex.history_retired(history,tip)?
+    unpack_set(source,destination,retired)?
+}
+
+/// Operator-only. Require a pending retirement on the authenticated SQL
+/// tip. Count positive grace from the first full second at or after the
+/// recorded publication, never earlier than the owner's SQL timestamp.
+pub fn retirement_times(original: hemocortex.HistoryOriginal) -> (i64,i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> (i64,i64) {
+        provide { sql.InTx(tx.id()) } {
+            let (item,row) = checked_retirement(original)?
+            if item.phase != 1 { fail sql.Error.Constraint }
+            if sql"SELECT COUNT(*) FROM hc_object_uploads WHERE project=${item.project}
+                AND object_id=${item.object_id} AND phase=0".scalar<i64>()? != 0 { fail sql.Error.Busy }
+            let grace = row.eligible_at - row.retired_at
+            if original.retirement_ns < 0 { fail sql.Error.Decode }
+            let published = original.retirement_ns / 1_000_000_000
+            if grace > 0 && original.retirement_ns % 1_000_000_000 != 0 { published += 1 }
+            let start = std.num.max(published, row.retired_at)
+            (start,start + grace)
+        }
+    })?
+}

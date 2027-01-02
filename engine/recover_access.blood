@@ -1,0 +1,199 @@
+namespace hemocortex
+
+priv const ACCESS_RECOVERY_LIMIT: u64 = 1024
+
+@derive(std.Json, Eq, Copy)
+@std.Json(deny_unknown_fields)
+pub struct RecoveryMember { pub project: i64, pub principal: i64, pub role: i64 }
+
+@derive(std.Json, Eq, Copy, sql.Row)
+@std.Json(deny_unknown_fields)
+pub struct RecoveryShare { pub project: i64, pub owner: i64, pub reader: i64 }
+
+/// Complete trusted replacement across every project in a private restore.
+/// Even an empty decision must explicitly provide both lists. The host must
+/// advance the epoch beyond any issued outside this restored snapshot.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct RecoveryAuthority {
+    pub version: i64
+    pub epoch: i64
+    pub members: Vec<RecoveryMember>
+    pub shares: Vec<RecoveryShare>
+}
+
+/// Bound to both exact sets, including each old membership's epoch. The
+/// digests detect changed inputs and are not credentials or approvals.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct AccessReview {
+    pub version: i64
+    pub current_members: u64
+    pub current_shares: u64
+    pub current_epoch: i64
+    pub members: u64
+    pub shares: u64
+    pub epoch: i64
+    pub current_digest: str
+    pub authority_digest: str
+}
+
+@derive(sql.Row, std.Json, Eq, Copy)
+priv struct AccessMember { project: i64, principal: i64, role_id: i64, epoch: i64 }
+
+@derive(std.Json, Eq)
+priv struct AccessSet { members: Vec<AccessMember>, shares: Vec<RecoveryShare> }
+
+priv fn access_table(name: str) -> bool {
+    name == "hc_role_members" || name == "hc_read_shares"
+}
+
+// Require exactly the integer columns, nullability and key membership from
+// ACCESS_SCHEMA. SHOW COLUMNS alone cannot identify composite references or
+// dependencies from other tables. Refuse even an empty cascading child.
+priv fn check_access_schema() needs { sql.Db } fails { sql.Error } {
+    let .Rows { rows } = sql.Db.run(.Auto, .Query, "SHOW COLUMNS", [], 0)? else { fail sql.Error.Decode }
+    let members = 0u64
+    let shares = 0u64
+    let member_columns: Vec<str> = ["project", "principal", "role_id", "epoch"]
+    let share_columns: Vec<str> = ["project", "owner", "reader"]
+    for row in rows.items {
+        if row.vals.len() != 9 { fail .Decode }
+        let .Text(name) = row.vals[0] else { fail sql.Error.Decode }
+        if !access_table(name) { continue }
+        let is_member = name == "hc_role_members"
+        let slot = if is_member { members } else { shares }
+        let columns = if is_member { member_columns } else { share_columns }
+        if slot >= columns.len() || row.vals != [
+            .Text(name.clone()), .Text(columns[slot].clone()), .Text("integer"), .Bool(false),
+            .Bool(!is_member || slot < 2), .Bool(false), .Bool(false), .Text(""), .Text("")
+        ] { fail .Usage }
+        if is_member { members += 1 } else { shares += 1 }
+    }
+    if members == 0 || shares == 0 { fail .NotFound }
+    if members != member_columns.len() || shares != share_columns.len() { fail .Usage }
+    let .Rows { rows: keys } = sql.Db.run(.Auto, .Query, "SHOW FOREIGN KEYS", [], 0)? else { fail sql.Error.Decode }
+    for key in keys.items {
+        if key.vals.len() != 7 { fail .Decode }
+        let .Text(child) = key.vals[0] else { fail sql.Error.Decode }
+        let .Text(parent) = key.vals[4] else { fail sql.Error.Decode }
+        if access_table(child) || access_table(parent) { fail .ForeignKeyViolation }
+    }
+}
+
+// Sort by catalog keys for a deterministic review, independent of SQL row
+// order or the order in which the external authority supplied decisions.
+priv fn canonical_access(mut records: AccessSet, requested: bool) fails { sql.Error } {
+    if records.members.len() > ACCESS_RECOVERY_LIMIT || records.shares.len() > ACCESS_RECOVERY_LIMIT {
+        fail .Usage
+    }
+    records.members.sort_by(|a: AccessMember, b: AccessMember| -> Ordering {
+        if a.project == b.project { a.principal.cmp(b.principal) } else { a.project.cmp(b.project) }
+    })
+    records.shares.sort_by(|a: RecoveryShare, b: RecoveryShare| -> Ordering {
+        if a.project != b.project { return a.project.cmp(b.project) }
+        if a.owner != b.owner { return a.owner.cmp(b.owner) }
+        a.reader.cmp(b.reader)
+    })
+    let members = Map.new<str, bool>()
+    for row in records.members {
+        if row.project <= 0 || row.principal <= 0 || row.role_id <= 0 || row.epoch <= 0 { fail .Usage }
+        let key = "${row.project}/${row.principal}"
+        if members.get(key) ?? false { fail .Usage }
+        members.insert(move key, true)
+    }
+    for i in 0..records.shares.len() {
+        let row = records.shares[i]
+        if row.project <= 0 || row.owner <= 0 || row.reader <= 0 || row.owner == row.reader ||
+            (i > 0 && records.shares[i-1] == row) { fail .Usage }
+        // Old rows can outlive withdrawn memberships. Clear them on recovery
+        // but never install a new share without two same-project endpoints.
+        if requested && (!(members.get("${row.project}/${row.owner}") ?? false) ||
+            !(members.get("${row.project}/${row.reader}") ?? false)) { fail .Usage }
+    }
+}
+
+priv fn requested_access(authority: RecoveryAuthority) -> AccessSet fails { sql.Error } {
+    if authority.version != 1 || authority.epoch <= 0 || authority.members.len() > ACCESS_RECOVERY_LIMIT ||
+        authority.shares.len() > ACCESS_RECOVERY_LIMIT { fail .Usage }
+    let records = AccessSet { members: [], shares: authority.shares.clone() }
+    for row in authority.members {
+        records.members.push(AccessMember { project: row.project, principal: row.principal,
+            role_id: row.role, epoch: authority.epoch })
+    }
+    canonical_access(mut records, true)?
+    move records
+}
+
+priv fn restored_access() -> AccessSet needs { sql.Db } fails { sql.Error } {
+    let bound = ACCESS_RECOVERY_LIMIT.to_i64() + 1
+    let members = sql"SELECT project,principal,role_id,epoch FROM hc_role_members LIMIT $bound"
+        .query_as<AccessMember>()?
+    let shares = sql"SELECT project,owner,reader FROM hc_read_shares LIMIT $bound".query_as<RecoveryShare>()?
+    let records = AccessSet { members: move members, shares: move shares }
+    canonical_access(mut records, false)?
+    move records
+}
+
+priv fn access_review(request: AccessSet, epoch: i64) -> AccessReview needs { sql.Db } fails { sql.Error } {
+    check_access_schema()?
+    let old = restored_access()?
+    let highest = 0i64
+    for row in old.members { highest = std.num.max(highest, row.epoch) }
+    if epoch <= highest { fail .Transaction }
+    AccessReview { version: 1, current_members: old.members.len(), current_shares: old.shares.len(),
+        current_epoch: highest, members: request.members.len(), shares: request.shares.len(), epoch,
+        current_digest: std.enc.hex_32(std.crypto.sha256("hc-access-current-v1/${std.json.encode(old)}")),
+        authority_digest: std.enc.hex_32(std.crypto.sha256("hc-access-authority-v1/$epoch/${std.json.encode(request)}")) }
+}
+
+/// Review a complete replacement on one read-only snapshot without disclosing
+/// the membership or sharing rows. Never expose the owner SQL provider.
+pub fn review_access(authority: RecoveryAuthority) -> AccessReview needs { sql.Db } fails { sql.Error } {
+    let request = requested_access(authority)?
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> AccessReview {
+        provide { sql.InTx(tx.id()) } { access_review(request, authority.epoch)? }
+    })?
+}
+
+/// Reopen the private target and check every restored decision before use.
+/// An empty catalog has no epoch row. The host retains its high-water mark.
+pub fn verify_recovered_access(authority: RecoveryAuthority) needs { sql.Db } fails { sql.Error } {
+    let request = requested_access(authority)?
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            check_access_schema()?
+            if restored_access()? != request { fail sql.Error.Decode }
+        }
+    })?
+}
+
+/// Use only on a private restored journal, before issuing any app handles.
+/// Recheck the review under the writer lock and read back both tables before
+/// commit. The caller owns current policy, grants and external epoch history.
+pub fn recover_access(authority: RecoveryAuthority, expected: AccessReview)
+    -> AccessReview needs { sql.Db } fails { sql.Error } {
+    let request = requested_access(authority)?
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> AccessReview {
+        provide { sql.InTx(tx.id()) } {
+            let review = access_review(request, authority.epoch)?
+            if review != expected { fail sql.Error.Transaction }
+            if sql"DELETE FROM hc_read_shares".exec()? != review.current_shares.to_i64() ||
+                sql"DELETE FROM hc_role_members".exec()? != review.current_members.to_i64() {
+                fail sql.Error.Transaction
+            }
+            for row in request.members {
+                if sql"INSERT INTO hc_role_members (project,principal,role_id,epoch) VALUES
+                    (${row.project},${row.principal},${row.role_id},${row.epoch})".exec()? != 1 {
+                    fail sql.Error.Transaction
+                }
+            }
+            for row in request.shares {
+                if sql"INSERT INTO hc_read_shares (project,owner,reader) VALUES
+                    (${row.project},${row.owner},${row.reader})".exec()? != 1 { fail sql.Error.Transaction }
+            }
+            if restored_access()? != request { fail sql.Error.Transaction }
+            move review
+        }
+    })?
+}

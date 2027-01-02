@@ -1,0 +1,164 @@
+namespace studio
+
+priv const QUERY_REPORT_BYTES: u64 = 4096
+
+priv fn query_input(project: Project, token: str, warning: str = "", status: u16 = 200) -> http.Response {
+    let notice = if warning.is_empty() { html.Html.empty() } else { html"<p role=\"alert\">$warning</p>" }
+    let body = html"""
+      <main class="vc-wrap vc-recovery">
+        <a href="/local/preflight">Back to PostgreSQL review</a>
+        <h1>Query inspection</h1>
+        <p>Review a redacted plan or analysis from a verified journal backup. Studio never runs a query or opens a backup here.</p>
+        <form class="vc-panel" method="post" action="/local/explain" autocomplete="off">
+          ${cms_token(token)}
+          $notice
+          <label for="query-report">Query report JSON</label>
+          <p id="query-help">Paste one operator report, up to 4 KiB. Keep SQL, names, paths and credentials off this page.</p>
+          <textarea id="query-report" name="report" rows="6" maxlength="$QUERY_REPORT_BYTES"
+            spellcheck="false" aria-describedby="query-help" required></textarea>
+          <label for="query-after">After analysis JSON (optional)</label>
+          <p id="query-compare">To compare changes, paste the before analysis above and the after analysis here.
+            Both must have the same query shape. Each report may be up to 4 KiB.</p>
+          <textarea id="query-after" name="after" rows="4" maxlength="$QUERY_REPORT_BYTES"
+            spellcheck="false" aria-describedby="query-compare"></textarea>
+          <button class="primary" name="intent" value="review">Review reports</button>
+        </form>
+        <h2>Prepare a report</h2>
+        <p>On the operator host, use <code>hc_maintain explain plan JOURNAL_BACKUP SELECT_FILE</code>
+          for an estimate. Use <code>hc_maintain explain analyze JOURNAL_BACKUP SELECT_FILE</code>
+          to execute a bounded read on the snapshot and measure it.</p>
+        <p>To test an index in memory, run <code>hc_maintain explain trial JOURNAL_BACKUP SELECT_FILE INDEX_FILE</code>.
+          Paste the <code>before</code> and <code>after</code> objects separately above.</p>
+      </main>
+    """
+    let response = studio_page(project, "database", body)
+    response.status = status
+    response.with_header("Cache-Control", "private, no-store")
+}
+
+// Never interpolate a supplied label, fingerprint or pasted JSON. The engine
+// validator checks all fields before the page renders any part of a report.
+priv fn query_access(kind: str) -> str {
+    match kind {
+        "scan" => "Table scan",
+        "primary_point" => "Primary key lookup",
+        "unique_point" => "Unique index lookup",
+        "prefix" => "Index prefix",
+        "range" => "Index range",
+        "multi_seek" => "Multiple index lookups",
+        _ => "Unknown",
+    }
+}
+
+priv fn query_metrics(report: hemocortex.BackupExplanation) -> Vec<(str, str)> {
+    let rows: Vec<(str, str)> = [("Backup sequence", "${report.sequence}")]
+    if report.estimate is .Some(plan) {
+        rows.push(("Access path", query_access(plan.access)))
+        rows.push(("Rows in source", "${plan.source_rows}"))
+        rows.push(("Candidate upper bound", "${plan.candidate_upper_bound}"))
+        rows.push(("Equality columns", "${plan.equality_columns}"))
+        rows.push(("Grouped", if plan.grouped { "Yes" } else { "No" }))
+        rows.push(("Distinct", if plan.distinct { "Yes" } else { "No" }))
+    } else if report.measured is .Some(trace) {
+        let paths = Vec.new<str>()
+        for kind in trace.access { paths.push(query_access(kind)) }
+        let access = if paths.is_empty() { "No source table" } else { std.text.join(paths, " · ") }
+        rows.push(("Access by source", move access))
+        rows.push(("Rows visited", "${trace.visited}"))
+        rows.push(("Rows returned", "${trace.returned}"))
+        rows.push(("Probes", "${trace.probes}"))
+        rows.push(("Index steps", "${trace.index_steps}"))
+        rows.push(("Peak stage bytes", "${trace.peak_stage_bytes}"))
+        rows.push(("Read time", "${trace.elapsed_ns} ns"))
+        rows.push(("Request number", "${trace.request}"))
+    }
+    move rows
+}
+
+priv fn query_change(before: u64, after: u64) -> str {
+    if before == after { return "Unchanged" }
+    if before > after { return "${before-after} fewer" }
+    "${after-before} more"
+}
+
+priv fn query_result(first: hemocortex.BackupExplanation, after: Option<hemocortex.BackupExplanation>)
+    -> html.Html {
+    let plan = first.estimate.is_some()
+    let title = if after.is_some() { "Query comparison" } else if plan { "Query plan" } else { "Query analysis" }
+    let heading = if after.is_some() { html"<th scope=\"col\">Before</th><th scope=\"col\">After</th>" }
+        else if plan { html"<th scope=\"col\">Plan</th>" } else { html"<th scope=\"col\">Measured</th>" }
+    let values = query_metrics(first)
+    let comparison = html.Html.empty()
+    let other: Vec<(str, str)> = []
+    if after is .Some(second) && first.measured is .Some(a) && second.measured is .Some(b) {
+        other = query_metrics(second)
+        comparison = html"""
+          <p>Rows visited · <strong>${query_change(a.visited, b.visited)}</strong>.
+            Rows returned · <strong>${query_change(a.returned, b.returned)}</strong>.</p>
+          <p>These reports share a query shape. Literal values can differ. Matching shapes or counts cannot
+            establish that the sources, inputs or results are equivalent. Check them privately.</p>
+        """
+    }
+    let rows = Vec.new<html.Html>()
+    for i in 0u64..values.len() {
+        let extra = if other.is_empty() { html.Html.empty() } else { html"<td>${other[i].1}</td>" }
+        rows.push(html"<tr><th scope=\"row\">${values[i].0}</th><td>${values[i].1}</td>$extra</tr>")
+    }
+    let caveat = if plan {
+        html"""
+          <p>The operator selected an access path without executing the read. The candidate bound is a
+            conservative maximum. Use an analysis to see actual visits and returned rows.</p>
+        """
+    } else {
+        html"""
+          <p>Read time includes parsing, binding and execution. It excludes backup recovery, network time and queue waits.
+            Peak stage bytes measure the largest logical read stage and exclude allocator overhead.</p>
+          <p>A probe represents one outer row, including all its lookups. Request numbers are local to each measurement.</p>
+        """
+    }
+    html"""
+      <main class="vc-wrap vc-recovery">
+        <a href="/local/explain">Review another report</a>
+        <h1>$title</h1>
+        $comparison
+        <div id="query-summary" class="vc-review-table vc-query-table" role="region" aria-label="$title" tabindex="0">
+          <table>
+            <thead><tr><th scope="col">Measure</th>$heading</tr></thead>
+            <tbody>${html.Html.concat(rows)}</tbody>
+          </table>
+        </div>
+        $caveat
+        <p>An imported report cannot verify the source backup. Keep the original reports private.</p>
+      </main>
+    """
+}
+
+priv fn local_explain(req: http.Request, name: str, token: str) -> http.Response {
+    let title = if name.is_empty() { "Local database" } else { name.clone() }
+    let project = Project { id: 2, name: move title, kind: "backend" }
+    let invalid = "Use one complete, redacted plan or analysis. For comparisons, paste the two analyses separately."
+    if !req.query().is_empty() { return query_input(project, token, invalid, 422) }
+    if req.head.method == .Get {
+        if !req.body_bytes().is_empty() { return query_input(project, token, invalid, 422) }
+        return query_input(project, token)
+    }
+    let pairs = editor_pairs(req) ?? return query_input(project, token, invalid, 422)
+    if pairs.len() == 2 { pairs.push(("after", "")) }
+    let fields = vamp_web.checked_fields(pairs, ["report", "after", "intent"]) ??
+        return query_input(project, token, invalid, 422)
+    if fields[2] != "review" { return query_input(project, token, invalid, 422) }
+    if fields[0].len() > QUERY_REPORT_BYTES || fields[1].len() > QUERY_REPORT_BYTES {
+        return query_input(project, token, "Each report must fit within 4 KiB.", 413)
+    }
+    let first = hemocortex.parse_explanation(fields[0]) ?? return query_input(project, token, invalid, 422)
+    let after: Option<hemocortex.BackupExplanation> = .None
+    if !fields[1].is_empty() {
+        let second = hemocortex.parse_explanation(fields[1]) ?? return query_input(project, token, invalid, 422)
+        let mismatch = "Comparisons require two analyses with the same query shape."
+        let left = first.measured ?? return query_input(project, token, mismatch, 422)
+        let right = second.measured ?? return query_input(project, token, mismatch, 422)
+        if left.shape != right.shape { return query_input(project, token, mismatch, 422) }
+        after = .Some(move second)
+    }
+    studio_page(project, "database", query_result(first, after)).with_header("Cache-Control", "private, no-store")
+}

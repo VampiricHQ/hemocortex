@@ -1,0 +1,148 @@
+namespace studio
+
+// Exercise the actual wire parser and route, including arbitrary PNG bytes.
+priv fn gallery_send_file(page: str, png: [u8], changes: [(str,str)] = [], field: str = "gallery",
+    name: str = "dawn.png", media: str = "image/png", origin: str = "http://127.0.0.1:4121",
+    repeat_file: bool = false) -> http.Response needs { http.App } fails { sql.Error } {
+    let body = std.bytes.Bytes.new()
+    let fields = gallery_form(page, "upload", field)?
+    for pair in fields {
+        if pair.0 == "png" { continue }
+        let value = for change in changes { if pair.0 == change.0 { break change.1.clone() } } else { pair.1.clone() }
+        body.push_str("--photos\r\nContent-Disposition: form-data; name=\"${pair.0}\"\r\n\r\n$value\r\n")
+    }
+    let count = if repeat_file { 2u64 } else { 1u64 }
+    for _i in 0..count {
+        body.push_str("--photos\r\nContent-Disposition: form-data; name=\"png\"; filename=\"$name\"\r\n")
+        body.push_str("Content-Type: $media\r\n\r\n")
+        body.push_bytes(png)
+        body.push_str("\r\n")
+    }
+    body.push_str("--photos--\r\n")
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("POST /stories/3/$field HTTP/1.1\r\nHost: $FIELD_HOST\r\nOrigin: $origin\r\n")
+    rx.push_str("Content-Type: multipart/form-data; boundary=\"photos\"\r\nContent-Length: ${body.len()}\r\n\r\n")
+    rx.push_bytes(body.view_of())
+    let scan = 0u64
+    let .Whole { req: wire } = http.next_request(rx.view_of(), mut scan, rx.len()) else { fail sql.Error.Decode }
+    let req = http.Request.from_wire(wire, move rx)
+    let router = http.compile_app() ?? fail sql.Error.Usage
+    http.dispatch(router, mut req)
+}
+
+test "C01 upload and save atomically attaches a fresh PNG, respects the project quota and survives restore" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("gallery.hcx")?
+        let host = "Host: $FIELD_HOST"
+        let png = std.enc.base64_decode_vec(FIELD_MOON,.Standard)?
+        let grant = gallery_grant()
+        provide { hemocortex.Open(path) } {
+            provide { PhotoSession(8,12,grant.clone()) } { field_seed()? }
+            provide { PhotoSession(8,19,grant.clone()) } {
+                let _ = hc_assets.save(hc_assets.Upload { name: "private.txt", media_type: "text/plain", bytes: [65] })?
+            }
+            let used = sql"SELECT SUM(size) FROM hc_asset_versions WHERE project=8".scalar<i64>()?
+            grant.upload_quota_bytes = used.to_u64() + png.len() - 1
+            provide { PhotoSession(8,12,grant.clone()), PhotoEditor(FIELD_HOST) } {
+                let home = listener_text(GALLERY_PATH,host)
+                let denied = gallery_send_file(home,png)?
+                assert denied.status == 422 && !edit_response(denied).contains("private.txt")
+                assert sql"SELECT COUNT(*) FROM hc_assets".scalar<i64>()? == 2
+            }
+            grant.upload_quota_bytes += 1
+            provide { PhotoSession(8,12,grant.clone()), PhotoEditor(FIELD_HOST) } {
+                let home = listener_text(GALLERY_PATH,host)
+                assert home.contains("Upload and save") && home.contains("formenctype=\"multipart/form-data\"")
+                let add = gallery_post(home,"add",[("new_image","1:2"),("new_alt","First")])?
+                assert add.status == 200
+                let page = edit_response(add)
+                let changes: Vec<(str,str)> = [("caption_image_1","Also changed"),("new_alt","Dawn"),("new_caption","New image")]
+                let saved = gallery_send_file(page,png,changes)?
+                assert saved.status == 200 && edit_response(saved).contains("Saved revision 2.")
+                assert edit_response(saved).contains("dawn.png") && saved.header("Cache-Control") == .Some("private, no-store")
+                assert gallery_send_file(page,png,changes)?.status == 409
+                assert gallery_send_file(edit_response(saved),png)?.status == 422
+                assert sql"SELECT COUNT(*) FROM hc_assets".scalar<i64>()? == 3
+                assert sql"SELECT SUM(size) FROM hc_asset_versions WHERE project=8".scalar<i64>()? == grant.upload_quota_bytes.to_i64()
+            }
+        }
+        let before = dir.join("archive")?
+        let copy = dir.join("restored")?
+        let manifest = hemocortex.backup(path,before)?
+        assert hemocortex.restore(before,copy)? == manifest
+        provide { hemocortex.Open("$copy/database.hcx"), PhotoSession(8,12,grant), PhotoEditor(FIELD_HOST) } {
+            hc_assets.verify_originals()?
+            let value = hc_assets.expand(gallery_target())?
+            assert value.revision == 2 && value.items.len() == 2
+            assert value.items[0].placement.caption == "Also changed" && value.items[0].placement.asset.version == 2
+            let pinned = value.items[1].placement
+            assert pinned.key == "image_2" && pinned.alt == "Dawn" && pinned.caption == "New image"
+            assert pinned.asset.id == 3 && pinned.asset.version == 1 && hc_assets.download(pinned.asset)? == png
+            assert listener_text(GALLERY_PATH,host).contains("dawn.png")
+            let _ = sql"UPDATE stories SET editable=0 WHERE project=8 AND id=3".exec()?
+            assert http.call(.Get,GALLERY_PATH,host).status == 404
+        }
+    }
+}
+
+test "C01 gallery refuses unapproved files and stale upload forms and rolls back a rejected placement or grant" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("refusals.hcx")?
+        let png = std.enc.base64_decode_vec(FIELD_MOON,.Standard)?
+        let grant = gallery_grant()
+        grant.upload_quota_bytes = 4096
+        let host = "Host: $FIELD_HOST"
+        provide { hemocortex.Open(path) } {
+            let page = provide { PhotoSession(8,12,grant.clone()), PhotoEditor(FIELD_HOST) } {
+                field_seed()?
+                let home = listener_text(GALLERY_PATH,host)
+                assert gallery_send_file(home,png,[("token",std.text.repeat("0",64))])?.status == 403
+                assert gallery_send_file(home,png,[],"gallery","a.png","image/png","https://other.test")?.status == 403
+                assert gallery_send_file(home,png,[],"gallery","a.png","image/png","http://127.0.0.1:4121",true)?.status == 422
+                assert gallery_send_file(home,png,[],"gallery","a.png","text/plain")?.status == 422
+                assert gallery_send_file(home,png,[],"gallery","../other.png")?.status == 422
+                assert gallery_send_file(home,b"not a PNG")?.status == 422
+                let oversized = std.bytes.of_str(std.text.repeat("a",32_769))
+                assert gallery_send_file(home,oversized.view_of())?.status == 422
+                assert gallery_send_file(home,png,[("new_image","1:1")])?.status == 422
+                assert gallery_send_file(home,png,[("intent","save")])?.status == 422
+                assert gallery_post(home,"save",[("png","dawn.png")])?.status == 422
+                assert gallery_post(home,"upload")?.status == 422
+                // Invalid required alt is discovered after allocating the ID.
+                let cover = listener_text(COVER_PATH,host)
+                assert gallery_send_file(cover,png,[],"cover")?.status == 422
+                // The host no longer grants the picker after revision one.
+                let _ = sql"UPDATE stories SET editable=2 WHERE project=8 AND id=3".exec()?
+                assert gallery_send_file(home,png)?.status == 404
+                assert hc_assets.expand(gallery_target())?.revision == 1
+                let _ = sql"UPDATE stories SET editable=1 WHERE project=8 AND id=3".exec()?
+                move home
+            }
+            provide { PhotoSession(8,12,gallery_grant()), PhotoEditor(FIELD_HOST) } {
+                let disabled = listener_text(GALLERY_PATH,host)
+                assert !disabled.contains("type=\"file\"")
+                assert gallery_send_file(disabled,png)?.status == 404
+                assert gallery_send_file(page,png)?.status == 404
+            }
+            provide { PhotoSession(8,19,grant.clone()), PhotoEditor(FIELD_HOST) } {
+                assert gallery_send_file(page,png)?.status == 404
+            }
+            provide { PhotoSession(8,12,grant), PhotoEditor(FIELD_HOST) } {
+                assert hc_assets.edit(gallery_target(),1,[])? == 2
+                assert gallery_send_file(page,png)?.status == 409
+                assert hc_assets.expand(gallery_target())?.items.is_empty()
+                assert sql"SELECT COUNT(*) FROM hc_assets".scalar<i64>()? == 1
+                assert sql"SELECT COUNT(*) FROM hc_asset_versions".scalar<i64>()? == 2
+                assert sql"SELECT COUNT(*) FROM hc_asset_placements".scalar<i64>()? == 0
+                let cover = listener_text(COVER_PATH,host)
+                let saved = gallery_send_file(cover,png,[("new_alt","Dawn")],"cover")?
+                assert saved.status == 200 && !edit_response(saved).contains("type=\"file\"")
+                assert hc_assets.expand(gallery_target("cover"))?.items[0].placement.asset.id == 2
+            }
+        }
+    }
+}

@@ -1,0 +1,97 @@
+namespace hemocortex
+
+priv fn diagnostic_fixture() -> Catalog fails { sql.Error } {
+    let db = empty_catalog()
+    let _ = evaluate(mut db, .Exec, "CREATE TABLE hidden_stories (id INTEGER PRIMARY KEY, title TEXT, score INTEGER)", [])?
+    let _ = evaluate(mut db, .Exec, "INSERT INTO hidden_stories VALUES (1, 'Luna', 5), (2, 'Fog', 7), (3, 'Night', 8)", [])?
+    move db
+}
+
+test "X01 planning never executes expressions and measured probes change after an index" {
+    provide { std.sys.Clock.Fixed } {
+        let db = diagnostic_fixture()?
+        let scope = DiagnosticScope { project: 17, role: 3 }
+        let meter = ReadMeter.open(scope)?
+        let budget = ReadLimits {}
+        let statement = "SELECT id FROM hidden_stories WHERE title = ?"
+        let before = db.explain(scope, statement, [.Text("Luna")], budget)?
+        assert before.access == "scan" && before.source_rows == 3 && before.candidate_upper_bound == 3
+        let (scan, first) = meter.measure(scope, db, statement, [.Text("Luna")], budget)?
+        assert first.shape == before.shape && first.visited == 3 && first.returned == 1
+        let _ = evaluate(mut db, .Exec, "CREATE UNIQUE INDEX private_title ON hidden_stories(title)", [])?
+        let plan = db.explain(scope, statement, [.Text("Luna")], budget)?
+        assert plan.access == "unique_point" && plan.candidate_upper_bound == 1
+        let text = "select ID from hidden_stories /* confidential */ where TITLE='Luna';"
+        let (indexed, second) = meter.measure(scope, db, text, [], budget)?
+        assert scan == indexed && second.shape == first.shape && second.visited == 1
+        assert second.index_steps > 0 && second.probes == 1 && second.request != first.request
+        let (_, third) = meter.measure(scope, db, statement, [.Text("unknown_secret")], budget)?
+        assert third.visited == 0 && third.returned == 0
+        let snap = meter.snapshot(scope)?
+        assert snap.groups.len() == 1 && snap.groups[0].calls == 3 && snap.groups[0].visited == 4
+        assert snap.groups[0].returned == 2 && snap.groups[0].peak_stage_bytes > 0
+        let raw = std.json.encode(snap)
+        for hidden in ["hidden_stories","title","private_title","Luna","unknown_secret","confidential","SELECT"] {
+            assert !raw.contains(hidden)
+        }
+        let failure = "SELECT 1 / 0 FROM hidden_stories"
+        assert db.explain(scope, failure, [], budget)?.access == "scan"
+        assert (try meter.measure(scope, db, failure, [], budget)) is .Err(_)
+        assert meter.snapshot(scope)?.groups[1].errors == 1
+    }
+}
+
+test "X01 query counters are isolated, bounded and reset independently of database state" {
+    provide { std.sys.Clock.Fixed } {
+        let db = diagnostic_fixture()?
+        let role = DiagnosticScope { project: 8, role: 1 }
+        let meter = ReadMeter.open(role, 1)?
+        let sql1 = "SELECT title FROM hidden_stories WHERE id=1"
+        let budget = ReadLimits {}
+        let (_, one) = meter.measure(role, db, sql1, [], budget)?
+        assert one.access == ["primary_point"]
+        for other in [DiagnosticScope { project: 7, role: 1 }, DiagnosticScope { project: 8, role: 2 }] {
+            assert (try meter.snapshot(other)) is .Err(.Usage)
+            assert (try meter.reset(other)) is .Err(.Usage)
+            assert (try meter.measure(other, db, sql1, [], budget)) is .Err(.Usage)
+            assert db.explain(other, sql1, [], budget)?.shape != one.shape
+        }
+        let over = ReadLimits { rows: 1 }
+        assert (try meter.measure(role, db, "SELECT title FROM hidden_stories", [], over)) is .Err(.Usage)
+        assert meter.snapshot(role)?.dropped == 1
+        assert (try meter.measure(role, db, "SELECT 'lost", [], budget)) is .Err(_)
+        assert meter.snapshot(role)?.unclassified == 1
+        meter.reset(role)?
+        assert meter.snapshot(role)?.groups.is_empty() && meter.snapshot(role)?.dropped == 0
+        assert (try meter.measure(role, db, "DELETE FROM hidden_stories", [], budget)) is .Err(.Usage)
+        assert (try meter.measure(role, db, "$sql1; DELETE FROM hidden_stories", [], budget)) is .Err(_)
+        assert (try db.explain(role, "SHOW COLUMNS", [], budget)) is .Err(.Usage)
+        assert (try db.explain(role, "$sql1 ORDER BY title", [], budget)) is .Err(.Usage)
+        assert db.explain(role, sql1, [], budget)?.source_rows == 3
+    }
+}
+
+test "X01 backup plan and analysis omit row data and reject damaged inputs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let path = d.join("live")?
+        let archive = d.join("snapshot")?
+        provide { Open(path) } {
+            sql.exec_script("CREATE TABLE personal (id INTEGER PRIMARY KEY, title TEXT);
+                INSERT INTO personal VALUES (1,'Never returned')")?
+        }
+        let original = backup(path, archive)?
+        let statement = "SELECT title FROM personal WHERE id=1"
+        let preview = explain_backup(archive, statement, false)?
+        assert preview.estimate is .Some(_) && preview.measured is .None
+        let actual = explain_backup(archive, statement, true)?
+        let .Some(trace) = actual.measured else { fail sql.Error.Internal }
+        assert trace.access == ["primary_point"] && trace.returned == 1
+        assert !std.json.encode(actual).contains("Never returned")
+        assert (try explain_backup(archive, "DELETE FROM personal", true)) is .Err(.Usage)
+        assert verify_backup(archive)? == original
+        std.sys.Fs.write("$archive/manifest.json", b"broken")?
+        assert (try explain_backup(archive, statement, false)) is .Err(.Decode)
+    }
+}

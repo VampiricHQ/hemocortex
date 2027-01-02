@@ -1,0 +1,75 @@
+namespace studio
+
+priv const ACCESS_PUBLISH_FIXTURE: str = r#"{"format":"hemocortex-access","version":1,"tables":[{"name":"ponds","kind":"number","policy":"public","columns":[{"name":"summer","kind":"boolean","exposed":true}]},{"name":"trails","kind":"text","policy":"owner","columns":[]}]}"#
+
+priv fn publish_fixture(key: str, approval: str = "", phrase: str = "WIDEN 2 TABLES",
+                        raw: str = ACCESS_PUBLISH_FIXTURE, interrupt: bool = false)
+    -> AccessDeployment needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> AccessDeployment {
+        provide { sql.InTx(tx.id()) } {
+            let target = owned_project(2, "backend", LOCAL_OWNER)?
+            let consent: Option<AccessConsent> = .None
+            if !approval.is_empty() { consent = .Some(AccessConsent { code: approval.clone(), phrase: phrase.clone() }) }
+            let report = deploy_access(target, backend_digest(key), LOCAL_OWNER, raw, consent)?
+            if interrupt { fail sql.Error.Connection }
+            report
+        }
+    })?
+}
+
+test "access publisher binds review, transaction and retry to the exact grant, source and live audience" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("project.hcx")?
+        let approval = ""
+        provide { hemocortex.Open(path) } {
+            prepare()?
+            let _ = backend_create_table(2, "unlisted", "text", "closed")?
+            let _ = backend_create_table(2, "trails", "text", "closed")?
+            let lake = backend_create_table(2, "ponds", "number", "closed")?
+            let _ = field_add(2, lake, "summer", "boolean")?
+            let _ = backend_save(2, lake, 0, 0, "Private row", "4")?
+            let raw = ACCESS_PUBLISH_FIXTURE
+            let mismatched = raw.replace("summer", "winter")
+            assert (try publish_fixture("first", "", "", mismatched)) is .Err(.Usage)
+            let stale = publish_fixture("first")?
+            let _ = backend_register(2, "Garden", "http://localhost:4431")?
+            assert (try publish_fixture("first", stale.approval)) is .Err(.Transaction)
+            let prior = publish_fixture("first")?
+            let _ = backend_save(2, lake, 1, 1, "Private row", "5")?
+            assert (try publish_fixture("first", prior.approval)) is .Err(.Transaction)
+            let review = publish_fixture("first")?
+            assert review.state == "review" && review.clients == 1 && review.confirmation == "WIDEN 2 TABLES"
+            assert review.changes.len() == 2 && review.changes[1].rows == 1 && review.changes[1].user_rows == 0
+            assert review.changes[1].fields.len() == 1 && review.changes[1].fields[0].after
+            let out = std.json.encode(review)
+            assert !out.contains("Private row") && !out.contains("unlisted") && !out.contains("localhost")
+            approval = review.approval.clone()
+            let before = sql"SELECT count(*) FROM activity".scalar<i64>()?
+            assert (try publish_fixture("second", approval)) is .Err(.Transaction)
+            assert (try publish_fixture("first", approval, "APPLY 2 TABLES")) is .Err(.Usage)
+            assert (try publish_fixture("first", approval, review.confirmation, "$raw ")) is .Err(.Transaction)
+            assert (try publish_fixture("first", approval, review.confirmation, mismatched)) is .Err(.Transaction)
+            assert (try publish_fixture("first", approval, review.confirmation, raw, true)) is .Err(.Connection)
+            assert sql"SELECT count(*) FROM activity".scalar<i64>()? == before
+            assert backend_app_schema(2)?.tables.is_empty()
+            let applied = publish_fixture("first", approval)?
+            assert applied.state == "applied" && applied.approval.is_empty() && applied.confirmation.is_empty()
+            assert std.json.encode(applied.changes) == std.json.encode(review.changes)
+        }
+        provide { hemocortex.Open(path) } {
+            let count = sql"SELECT count(*) FROM activity".scalar<i64>()?
+            assert publish_fixture("first")?.state == "current"
+            assert publish_fixture("first", approval)?.state == "replayed"
+            assert (try publish_fixture("second", approval)) is .Err(.Transaction)
+            assert (try publish_fixture("first", approval, "APPLY 2 TABLES")) is .Err(.Transaction)
+            assert sql"SELECT count(*) FROM activity".scalar<i64>()? == count
+            assert backend_named_table(2, "unlisted")?.policy == "closed"
+            let lake = backend_named_table(2, "ponds")?
+            backend_policy(2, lake.id, "closed")?
+            backend_policy(2, lake.id, "public")?
+            assert (try publish_fixture("first", approval)) is .Err(.Transaction)
+        }
+    }
+}

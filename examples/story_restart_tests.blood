@@ -1,0 +1,98 @@
+namespace hc_example
+
+// Kill the fixture process immediately after durable I/O, without a normal
+// rollback, acknowledgment or close. Only the target has a fresh upload #3.
+priv layer StopStory(root: str, point: str): std.sys.Fs needs { std.sys.Fs, std.sys.Process } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd,how)?
+        if point == "journal" && std.sys.Fs.exists("$root/objects/p8-u3.blob")? &&
+            std.sys.Fs.stat_fd(fd)?.file_id() == std.sys.Fs.lstat("$root/database.hcx")?.file_id() {
+            std.sys.Process.exit(74)
+        }
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.sync_dir_os(dir)?
+        let path = dir.to_str() ?? return
+        if std.sys.Fs.exists("$root/objects/p8-u3.blob")? {
+            if point == "file" && path == "$root/objects" {
+                std.sys.Process.exit(73)
+            }
+            if point == "marker" && path == "$root/database.hcx.head" {
+                std.sys.Process.exit(75)
+            }
+        }
+    }
+    ..
+}
+
+@timeout(ms: 180_000)
+test "K04 resume a private repair after process exit at file, journal and marker sync" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        if std.sys.Env.var("HC_STORY_RESTART_ROOT") is .Some(base) {
+            // The child never opens or modifies a pre-existing database.
+            std.sys.Fs.create_dir_mode(base,448)?
+            let point = std.sys.Env.var("HC_STORY_RESTART_POINT") ?? fail sql.Error.Usage
+            let gallery = std.sys.Env.var("HC_STORY_GALLERY") == .Some("yes")
+            retired_copies(base,gallery)?
+            let root = std.sys.Fs.resolve("$base/working")?
+            let target = "$root/database.hcx"
+            let source = "$base/early/database.hcx"
+            let plan = recovery_plan(target,source)?
+            std.sys.write_text("$base/approval",plan.approval)?
+            provide { StopStory(root,point) } {
+                let _ = story_recovery(target,source,.Some(plan.approval.clone()))?
+            }
+            std.sys.Process.exit(76)
+        }
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        for (point,gallery) in [("file","no"),("journal","no"),("marker","no"),
+            ("file","yes"),("journal","yes"),("marker","yes")] {
+            let base = dir.join("$point-$gallery")?
+            let child = std.sys.command(std.sys.Process.self_path()?)
+            let n = 0u64
+            while std.sys.Env.arg(n) is .Some(arg) {
+                child.args.push(arg.clone())
+                n += 1
+            }
+            child.env = .Some(["HC_STORY_RESTART_ROOT=$base", "HC_STORY_RESTART_POINT=$point", "HC_STORY_GALLERY=$gallery"])
+            child.timeout_ns = 45_000_000_000
+            let result = std.sys.Process.run_status(child)?
+            if point == "file" { std.r#test.assert_eq(result.stderr,result.status,.Code(73)) }
+            if point == "journal" { std.r#test.assert_eq(result.stderr,result.status,.Code(74)) }
+            if point == "marker" { std.r#test.assert_eq(result.stderr,result.status,.Code(75)) }
+            let working = "$base/working"
+            let target = "$working/database.hcx"
+            let source = "$base/early/database.hcx"
+            let token = std.sys.Fs.read_text("$base/approval")?
+            let scope = hemocortex.backup_scope(target,0)?
+            let length = std.sys.Fs.lstat(target)?.len
+            if point == "journal" {
+                assert length > scope.bytes
+                assert (try story_recovery(target,source,.None,true)) is .Err(.Transaction)
+                assert std.sys.Fs.lstat(target)?.len == length
+            } else { assert length == scope.bytes }
+            let reply = story_recovery(target,source,.Some(token.clone()))?
+            let latest = hemocortex.backup_scope(target,0)?
+            if point == "marker" {
+                assert reply.contains("replayed") && scope == latest
+            } else {
+                assert reply.contains("recovered") && latest.sequence == scope.sequence + 1
+            }
+            assert story_recovery(target,source,.Some(token.clone()))?.contains("replayed")
+            assert hemocortex.backup_scope(target,0)? == latest
+            assert std.sys.Fs.list("$working/objects")?.len() == 1
+            read_object_story(working)?
+            provide { hemocortex.Open(target) } {
+                if gallery == "yes" {
+                    let row = read_edition()?
+                    assert row.revision == 13 && row.gallery.len() == 3 && row.images.versions.len() == 2
+                    assert row.gallery[0].asset == row.cover.asset && row.gallery[2].asset == row.cover.asset
+                    assert row.gallery[1].asset.id == 4 && row.gallery[1].key == "harbor"
+                }
+                assert sql"SELECT COUNT(*) FROM hc_outbox WHERE phase='pending' AND attempts=0".scalar<i64>()? == 1
+                assert sql"SELECT COUNT(*) FROM hc_object_uploads".scalar<i64>()? == 3
+            }
+        }
+    }
+}

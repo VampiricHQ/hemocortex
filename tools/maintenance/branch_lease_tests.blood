@@ -1,0 +1,144 @@
+namespace hc_maintain
+
+priv fn lease_for(root: str, name: str, until: i64, approval: str = "", now: i64 = 100) -> BranchResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let args: Vec<str> = ["branch-lease-plan",root.clone(),name.clone(),"20000000000","$until"]
+    if !approval.is_empty() {
+        args[0] = "branch-lease"
+        args.push(approval.clone())
+    }
+    provide { WindowClock(now*1_000_000_000) } {
+        std.json.decode<BranchResult>(protection_command(args,now)?) ?? fail .Decode
+    }
+}
+
+priv fn expire_leases(root: str, now: i64) -> BranchExpiry
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    std.json.decode<BranchExpiry>(protection_command(["branch-reap",root.clone()],now)?) ?? fail .Decode
+}
+
+priv fn admit_job(root: str, name: str, id: str, now: i64)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { sql.Error } {
+    provide { WindowClock(now*1_000_000_000) } {
+        let reader = open_branch_reader(root,name,id)?
+        defer BranchReader.close(move reader)
+        reader.check()?
+    }
+}
+
+test "K03 an expiring branch drains active readers and never authorizes a different version or principal" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        provide { PolicyEnv(base) } {
+            collection_fixture(base)?
+            let stale = collection_plan(base,100)?
+            let plan = lease_for(root,"preview",101)?
+            let term = plan.lease ?? fail sql.Error.Decode
+            assert term.expires_at == 101 && term.id != plan.approval && hex_id(term.id,64)
+            assert (try admit_job(root,"preview",term.id,100)) is .Err(.NotFound)
+            assert (try lease_for(root,"preview",102,plan.approval)) is .Err(.Constraint)
+            assert (try branch_for(root,"preview",plan.at_ns,plan.approval)) is .Err(.Constraint)
+            let held = lease_for(root,"preview",101,plan.approval)?
+            assert held.status == "held" && held.lease == plan.lease
+            assert lease_for(root,"preview",101,plan.approval)?.lease == held.lease
+            assert (try branch_for(root,"preview",plan.at_ns,plan.approval)) is .Err(.Constraint)
+            let list = held_branches(root)?
+            assert list.contains(term.id) && !list.contains(plan.approval)
+            assert (try admit_job(root,"preview",term.id,99)) is .Err(.Timeout)
+            assert (try admit_job(root,"preview",plan.approval,100)) is .Err(.NotFound)
+            assert (try admit_job(root,"other",term.id,100)) is .Err(.NotFound)
+            assert expire_leases(root,100)?.expired.is_empty()
+            let release = release_for(root,"preview")?
+            // Check a catalog containing two versions. Only the first was
+            // present at the publication selected by this branch.
+            let _ = sealed_history_command(["recover",root.clone(),plan.copy_id.clone(),"30000000000","$base/branch"])?
+            let photo = hc_objects.ObjectRef { project: 7, id: 1, version: 1 }
+            let later = hc_objects.ObjectRef { project: 7, id: 1, version: 2 }
+            provide { WindowClock(100_000_000_000), hemocortex.Open("$base/branch/database.hcx") } {
+                let reader = open_branch_reader(root,"preview",term.id)?
+                defer BranchReader.close(move reader)
+                provide { hc_objects.Local("$base/media",7,23,1000) } {
+                    let part = reader.segment(photo,1,4)?
+                    assert part.total == 7 && part.bytes == b"orni"
+                    assert (try reader.segment(later,0,4)) is .Err(.NotFound)
+                    provide { WindowClock(101_000_000_000) } {
+                        assert (try reader.segment(photo,0,1)) is .Err(.Timeout)
+                    }
+                }
+                provide { hc_objects.Local("$base/media",7,24,1000) } {
+                    assert (try reader.segment(photo,0,1)) is .Err(.NotFound)
+                }
+                provide { hc_objects.Local("$base/branch/objects",7,23,1000) } {
+                    assert (try reader.segment(photo,0,1)) is .Err(.NotFound)
+                }
+                assert (try release_for(root,"preview",release.approval)) is .Err(.Busy)
+                assert (try expire_leases(root,101)) is .Err(.Busy)
+                assert (try admit_job(root,"preview",term.id,101)) is .Err(.Timeout)
+                assert (try lease_for(root,"preview",101,plan.approval,101)) is .Err(.Constraint)
+                let _ = test_tick(root,101)?
+                assert held_branches(root)? == list
+                assert (try collection_plan(base,101)) is .Err(_)
+            }
+            let _ = test_tick(root,101)?
+            assert held_branches(root)? == r#"{"branches":[]}"#
+            assert (try admit_job(root,"preview",term.id,101)) is .Err(.NotFound)
+            assert (try collection_apply(base,stale,101)) is .Err(.Constraint)
+            assert std.sys.Fs.read("$base/media/p7-u1.blob")? == b"morning"
+            let reviewed = collection_plan(base,101)?
+            assert collection_apply(base,reviewed,101)?.status == "collected"
+            assert std.sys.Fs.read("$base/media/p7-u2.blob")? == b"afternoon"
+            assert std.sys.Fs.read("$base/branch/objects/p7-u1.blob")? == b"morning"
+        }
+    }
+}
+
+test "K03 expiry keeps manual and later holds, works after cancellation and cannot release a reused alias" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        provide { PolicyEnv(base) } {
+            collection_fixture(base)?
+            let original = std.sys.Fs.read(protection_file(root))?
+            for until in [-1i64,0,100,31_536_101,9_223_372_037] {
+                assert (try lease_for(root,"temp",until)) is .Err(.Usage)
+            }
+            for ts in ["latest","0101","101.0","-1","9223372036854775808"] {
+                assert (try protection_command(["branch-lease-plan",root.clone(),"temp","20000000000",ts.clone()],100)) is .Err(.Usage)
+            }
+            assert std.sys.Fs.read(protection_file(root))? == original
+            let manual = branch_for(root,"manual",20_000_000_000)?
+            let _ = branch_for(root,"manual",manual.at_ns,manual.approval)?
+            let hold = lease_for(root,"temp",102)?
+            let generation = hold.lease ?? fail sql.Error.Decode
+            let _ = lease_for(root,"temp",102,hold.approval)?
+            let release = release_for(root,"temp")?
+            let _ = release_for(root,"temp",release.approval)?
+            let next = lease_for(root,"temp",102)?
+            assert next.lease != hold.lease && next.approval != hold.approval
+            let _ = lease_for(root,"temp",102,next.approval)?
+            assert (try admit_job(root,"temp",generation.id,101)) is .Err(.NotFound)
+            for name in ["extra","later"] {
+                let deadline = if name == "later" { 105i64 } else { 102i64 }
+                let p = lease_for(root,name,deadline)?
+                let _ = lease_for(root,name,deadline,p.approval)?
+            }
+            let _ = protection_command(["cancel",root.clone()],101)?
+            let expired = expire_leases(root,102)?
+            assert expired.checked_at == 102 && expired.expired.len() == 2
+            assert expired.expired[0].branch == "temp" && expired.expired[1].branch == "extra"
+            assert expire_leases(root,102)?.expired.is_empty()
+            let list = held_branches(root)?
+            assert !list.contains("temp") && list.contains("manual") && list.contains("later")
+            let _ = protection_command(["tick",root.clone()],105)?
+            let last = held_branches(root)?
+            assert !last.contains("later") && last.contains("manual")
+            assert !read_protection(root)?.active
+            assert std.sys.Fs.read("$base/media/p7-u1.blob")? == b"morning"
+        }
+    }
+}

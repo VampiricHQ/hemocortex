@@ -1,0 +1,61 @@
+namespace hc_maintain
+
+priv fn timed_sample(root: str, now: i64) -> hc_schema.RecoveryReport
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    let raw = provide { WindowClock(now) } {
+        protection_command(["drill", root.clone(), "60", "30"], now / 1_000_000_000)?
+    }
+    hc_schema.parse_recovery_report(raw) ?? fail sql.Error.Decode
+}
+
+test "K02 a timed recovery observes the oldest queued write, without mutating the export schedule" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        let root = "$base/state"
+        policy_fixture(base)?
+        std.sys.write_text("$base/policy", FREQUENT)?
+        let owner = provide { WindowClock(1_000_000_000) } {
+            hemocortex.HistoryOwner.start(hemocortex.Store.open("$base/journal")?, "$base/archive", 1_048_576, 10_000_000_000)?
+        }
+        defer hemocortex.HistoryOwner.close(move owner)
+        std.sys.write_text("$base/status.json", std.json.encode(owner.status()))?
+        provide { PolicyEnv(base) } {
+            apply_live(base, review_live(base, 1)?, 1)?
+            assert (try timed_sample(root, 1_000_000_000)) is .Err(.NotFound)
+            let first = live_tick(base, 1)?
+            let initial = timed_sample(root, 1_000_000_000)?
+            assert initial.id == first.id && initial.lag_ns() == .Some(0) && initial.recorded_lag == "within_goal"
+            let before = std.sys.Fs.read(protection_file(root))?
+            provide { WindowClock(2_000_000_000) } {
+                owner.exec_script("CREATE TABLE stories(id INTEGER PRIMARY KEY)")?
+                owner.exec_script("INSERT INTO stories VALUES (11)")?
+            }
+            provide { WindowClock(5_000_000_000) } { owner.exec_script("INSERT INTO stories VALUES (22)")? }
+            std.sys.write_text("$base/status.json", std.json.encode(owner.status()))?
+            let exact = timed_sample(root, 62_000_000_000)?
+            assert exact.observed is .Some(ob) && ob.latest_sequence == 3 && ob.latest_ns == 5_000_000_000
+            assert exact.lag_ns() == .Some(60_000_000_000) && exact.recorded_lag == "within_goal"
+            let missed = timed_sample(root, 62_000_000_001)?
+            assert missed.recorded_lag == "missed" && missed.restore_time == "within_goal"
+            assert missed.checks.contains("sql_reopen") && missed.bytes > 0
+            assert std.sys.Fs.read(protection_file(root))? == before
+            let gap = owner.status()
+            gap.gap = "archive_limit"
+            std.sys.write_text("$base/status.json", std.json.encode(gap))?
+            assert timed_sample(root, 63_000_000_000)?.recorded_lag == "unmeasured"
+            std.sys.Fs.remove("$base/status.json")?
+            let offline = timed_sample(root, 65_000_000_000)?
+            assert offline.observed is .None && offline.id == first.id && offline.restore_time == "within_goal"
+            assert std.sys.Fs.read(protection_file(root))? == before
+            for bad in ["0","31536001","1.2","-1",""] {
+                assert (try protection_command(["drill",root.clone(),bad.clone(),"1"], 1)) is .Err(.Usage)
+                assert (try protection_command(["drill",root.clone(),"1",bad.clone()], 1)) is .Err(.Usage)
+            }
+            std.sys.Fs.write(history_copy_path("$base/vault", first.id), b"broken")?
+            assert (try timed_sample(root, 65_000_000_000)) is .Err(.Decode)
+            assert std.sys.Fs.read(protection_file(root))? == before
+        }
+    }
+}

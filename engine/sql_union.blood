@@ -1,0 +1,149 @@
+namespace hemocortex
+
+// One token stream and one suffix keep parameter numbering, byte positions
+// and pagination global. Nothing is executed while parsing or binding.
+priv struct HcUnion {
+    arms: Vec<HcSelect>
+    sorts: Vec<HcSort>
+    limit: u64
+    offset: u64
+}
+
+priv struct HcBoundUnion {
+    arms: Vec<HcQuery>
+    types: Vec<CatalogType>
+    sorts: Vec<HcSort>
+    limit: u64
+    offset: u64
+}
+
+priv enum HcBoundRead { Single(HcQuery), UnionAll(HcBoundUnion), With(HcBoundCte), ForeignKeys }
+
+priv fn hc_parse_read(mut p: HcParser, params: [sql.Val], extended_reads: bool) -> HcStatement fails { sql.Error } {
+    let first = hc_parse_select(mut p, params, extended_reads)?
+    if extended_reads && hc_take(mut p, "having") {
+        if first.by.is_empty() { fail .Usage }
+        first.having = hc_having(mut p, params)?
+    }
+    if !extended_reads || !hc_at(p, "union") {
+        first.sorts = hc_order(mut p, params, false)?
+        if hc_take(mut p, "limit") { first.limit = hc_limit(mut p, params)? }
+        if hc_take(mut p, "offset") { first.offset = hc_limit(mut p, params)? }
+        return .Select(move first)
+    }
+    let arms = Vec.new<HcSelect>()
+    arms.push(move first)
+    while hc_take(mut p, "union") {
+        if arms.len() >= 8 { fail .Usage }
+        hc_need(mut p, "all")?
+        hc_need(mut p, "select")?
+        arms.push(hc_parse_select(mut p, params)?)
+    }
+    for arm in arms {
+        if arm.distinct || !arm.by.is_empty() || arm.sources.len() > 1 ||
+            arm.items.any(|item: HcItem| !item.aggregate.is_empty() || item.window.kind != .Plain) { fail .Usage }
+    }
+    let sorts = hc_order(mut p, params, true)?
+    let limit = if hc_take(mut p, "limit") { hc_limit(mut p, params)? } else { std.u64.MAX }
+    let offset = if hc_take(mut p, "offset") { hc_limit(mut p, params)? } else { 0u64 }
+    .UnionAll(HcUnion { arms, sorts, limit, offset })
+}
+
+priv fn bind_union(db: Catalog, move tree: HcUnion) -> HcBoundUnion fails { sql.Error } {
+    let HcUnion { arms: parts, sorts, limit, offset } = move tree
+    let arms = Vec.new<HcQuery>()
+    let types = Vec.new<CatalogType>()
+    let labels = 0u64
+    for part in move parts {
+        let query = hc_bind_branch(db, move part, mut labels)?
+        let next = catalog_query_types(db, query)?
+        if arms.is_empty() { types = move next }
+        else {
+            if next.len() != types.len() { fail .Usage }
+            for i in 0u64..next.len() {
+                if types[i] == .Null { types[i] = next[i] }
+                else { require_catalog_type(next[i], types[i])? }
+            }
+        }
+        arms.push(move query)
+    }
+    for sort in mut sorts {
+        let index = hc_order_index(sort.item, arms[0].items)? ?? fail sql.Error.Usage
+        sort.output = .Some(index)
+        sort.item = HcItem { label: "" }
+    }
+    HcBoundUnion { arms, types, sorts, limit, offset }
+}
+
+priv fn hc_bind_read(db: Catalog, move tree: HcStatement) -> HcBoundRead fails { sql.Error } {
+    match move tree {
+        .Select(single) => .Single(hc_bind_select(db, move single)?),
+        .UnionAll(set) => .UnionAll(bind_union(db, move set)?),
+        .With(cte) => .With(bind_cte(db, move cte)?),
+        _ => fail .Usage,
+    }
+}
+
+priv fn hc_bound_query(db: Catalog, move read: HcBoundRead, path: ReadPath = .Automatic,
+    limits: ReadLimits = ReadLimits {}) -> sql.BatchOut fails { sql.Error } {
+    match move read {
+        .Single(q) => hc_select(db, move q, path, limits)?,
+        other => {
+            let result = inspect_bound_read(db, move other, path, limits)?
+            .Rows { rows: move result.rows }
+        },
+    }
+}
+
+priv fn inspect_bound_read(db: Catalog, move read: HcBoundRead, path: ReadPath, limits: ReadLimits)
+    -> InspectedRead fails { sql.Error } {
+    match move read {
+        .Single(q) => execute_read(db, move q, path, limits)?,
+        .UnionAll(set) => execute_union(db, move set, path, limits)?,
+        .With(cte) => execute_cte(db, move cte, path, limits)?,
+        .ForeignKeys => show_foreign_keys(db, limits)?,
+    }
+}
+
+// A branch contributes zero or one relation, so its reference probe count
+// is known without scanning. Charge that count even on an index hit.
+priv fn execute_union(db: Catalog, move query: HcBoundUnion, path: ReadPath, limits: ReadLimits)
+    -> InspectedRead fails { sql.Error } {
+    validate_read_limits(limits)?
+    let probes = 0u64
+    for arm in query.arms {
+        for source in arm.sources {
+            read_reserve(mut probes, read_rows(db.tables[source.table]).len(), 4_000_000)?
+        }
+    }
+    let plan = ReadPlan {}
+    let results = Vec.new<HcResultRow>()
+    let logical_probes = 0u64
+    for arm in query.arms {
+        let rows = hc_scan(db, arm.sources, arm.predicate, path, limits, mut plan, mut logical_probes)?
+        if rows.len() > limits.rows - results.len() { fail .Usage }
+        for row in rows {
+            let vals = Vec.new<sql.Val>()
+            let bytes = 64u64
+            let before = plan.projection_bytes
+            read_reserve(mut plan.projection_bytes, bytes, limits.workspace_bytes)?
+            for item in arm.items {
+                let value = read_eval(item.expr, row, limits)?
+                let size = read_value_bytes(value)?
+                read_reserve(mut bytes, size, limits.row_bytes)?
+                read_reserve(mut plan.projection_bytes, size, limits.workspace_bytes)?
+                vals.push(move value)
+            }
+            let keys = Vec.new<sql.Val>()
+            for sort in query.sorts {
+                let slot = sort.output ?? fail sql.Error.Internal
+                read_reserve(mut plan.projection_bytes, read_value_bytes(vals[slot])?, limits.workspace_bytes)?
+                keys.push(vals[slot].clone())
+            }
+            let ordinal = results.len()
+            results.push(HcResultRow { row: sql.Record { vals }, keys, ordinal,
+                charged: plan.projection_bytes - before })
+        }
+    }
+    finish_read(move results, query.arms[0].items, query.sorts, query.limit, query.offset, limits, move plan)?
+}

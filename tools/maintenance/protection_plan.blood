@@ -1,0 +1,297 @@
+namespace hc_maintain
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Protection {
+    format: u64 = 1
+    policy: hc_schema.HistoryPolicy
+    root_id: str
+    archive: str
+    archive_id: str
+    status_file: str
+    @std.Json(omit_empty) current_window: Option<u64> = .None
+    @std.Json(omit_empty) archive_parent_id: str = ""
+    @std.Json(omit_empty) status_parent_id: str = ""
+    vault_id: str
+    @std.Json(omit_empty) replica_vault_id: str = ""
+    @std.Json(omit_empty) replica_receipts_id: str = ""
+    @std.Json(omit_empty) last_replica: str = ""
+    @std.Json(omit_empty) replica_pending: Option<bool> = .None
+    @std.Json(omit_empty) originals_id: str = ""
+    @std.Json(omit_empty) originals_pin: str = ""
+    @std.Json(omit_empty) retirement: str = ""
+    @std.Json(omit_empty) branch_book: Option<BranchBook> = .None
+    key_id: str
+    database: str
+    lineage: str
+    projects: Vec<i64> = []
+    anchor: hemocortex.HistoryReceipt
+    active: bool = true
+    next_run: i64 = 0
+    missed: i64 = 0
+    last_attempt: i64 = 0
+    last_result: str = "applied"
+    verified: i64 = 0
+    duration_ms: u64 = 0
+    pending: str = ""
+    last_unclaimed: str = ""
+    copies: Vec<SealedHistory> = []
+    retiring: Vec<SealedHistory> = []
+}
+
+priv fn protection_file(root: str) -> str { "$root/hc-protection.json" }
+
+priv fn read_protection(root: str) -> Protection needs { std.sys.Fs } fails { sql.Error } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(protection_file(root), 1_048_576) ?? fail sql.Error.Connection
+    let raw = bytes.to_str() ?? fail sql.Error.Decode
+    let state = std.json.decode<Protection>(raw) ?? fail sql.Error.Decode
+    if state.format != 1 || raw != "${std.json.encode(state)}\n" ||
+        state.next_run < 0 || state.last_attempt < 0 || state.missed < 0 || state.verified < 0 ||
+        state.copies.len() > 64 || state.copies.len() + state.retiring.len() > 65 ||
+        state.originals_id.is_empty() != state.policy.originals.is_empty() ||
+        (!state.originals_pin.is_empty() && (state.originals_id.is_empty() || !hex_id(state.originals_pin,64))) ||
+        (!state.pending.is_empty() && !hex_id(state.pending, 32)) ||
+        hc_schema.parse_history_policy(std.json.encode(state.policy)) is .None { fail .Decode }
+    if state.policy.followWindows is .Some(limit) {
+        let index = state.current_window ?? fail sql.Error.Decode
+        if index < 1 || index > limit || !hex_id(state.archive_parent_id, 64) ||
+            !hex_id(state.status_parent_id, 64) { fail .Decode }
+    } else if state.current_window is .Some(_) || !state.archive_parent_id.is_empty() ||
+        !state.status_parent_id.is_empty() { fail .Decode }
+    if !state.policy.replicaDestination.is_empty() {
+        if !hex_id(state.replica_vault_id,64) || !hex_id(state.replica_receipts_id,64) ||
+            (!state.last_replica.is_empty() && !hex_id(state.last_replica,64)) ||
+            state.replica_pending == .Some(false) ||
+            (state.replica_pending.is_some() && (state.copies.is_empty() || !state.pending.is_empty())) { fail .Decode }
+    } else if !state.replica_vault_id.is_empty() || !state.replica_receipts_id.is_empty() ||
+        !state.last_replica.is_empty() || state.replica_pending.is_some() { fail .Decode }
+    let seen = Vec.new<str>()
+    for list in [state.copies.clone(), state.retiring.clone()] {
+        for item in list {
+            if !hex_id(item.id, 32) || seen.contains(item.id) || !hex_id(item.digest, 64) ||
+                item.destination != state.policy.destination || !hc_schema.policy_alias(item.key_ref) ||
+                (item.status.lineage != state.lineage && state.policy.retainSeconds is .None) ||
+                !hex_id(item.status.lineage, 64) || item.status.database != state.database ||
+                !item.status.gap.is_empty() || !item.checks.contains("sql_reopen") || !valid_originals(item) ||
+                item.object_digest.is_empty() != state.originals_id.is_empty() { fail .Decode }
+            seen.push(item.id.clone())
+        }
+    }
+    verify_branch_book(state)?
+    if !state.retirement.is_empty() && (state.active || state.originals_pin.is_empty() ||
+        !hex_id(state.retirement,64) || !state.pending.is_empty() || !state.retiring.is_empty() ||
+        state.replica_pending.is_some() || !(state.branch_book ?? BranchBook {}).pins.is_empty()) {
+        fail .Decode
+    }
+    move state
+}
+
+priv fn save_protection(root: str, state: Protection) needs { std.sys.Fs } fails { sql.Error } {
+    let raw = "${std.json.encode(state)}\n"
+    if raw.len() > 1_048_576 { fail .Usage }
+    std.sys.write_text(protection_file(root), raw) ?? fail .Connection
+}
+
+@derive(std.Json)
+priv struct ProtectionPlan {
+    status: str = "review"
+    policy: hc_schema.HistoryPolicy
+    database: str
+    lineage: str
+    @std.Json(omit_empty) previous_lineage: str = ""
+    @std.Json(omit_empty) current_window: Option<u64> = .None
+    @std.Json(omit_empty) archive_parent_id: str = ""
+    @std.Json(omit_empty) status_parent_id: str = ""
+    sequence: u64
+    projects: Vec<i64>
+    destination_id: str
+    @std.Json(omit_empty) replica_vault_id: str = ""
+    @std.Json(omit_empty) replica_receipts_id: str = ""
+    @std.Json(omit_empty) originals_id: str = ""
+    archive_bytes: u64
+    oldest_ns: i64
+    newest_ns: i64
+    @std.Json(omit_empty) expiry_scope: str = ""
+    expires_after_export: Vec<str>
+    expires_bytes: u64
+    approval: str
+}
+
+// Read the exact tip once. A publication racing the export is eligible on
+// the next tick, and cannot change the reviewed or exported receipt.
+priv fn checked_tip(state: Protection, now: i64) -> (hemocortex.HistoryStatus, hemocortex.HistoryPlan, Vec<i64>)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let (tip, window, projects) = recorded_tip(state)?
+    if tip.receipt.utc_ns / 1_000_000_000 > now || now < state.last_attempt { fail .Constraint }
+    (move tip, move window, move projects)
+}
+
+priv fn recorded_tip(state: Protection) -> (hemocortex.HistoryStatus, hemocortex.HistoryPlan, Vec<i64>)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let archive = private_directory(state.archive)?
+    if fingerprint(archive)? != state.archive_id { fail .Constraint }
+    let tip = history_status(state.status_file)?
+    if !tip.gap.is_empty() || tip.database != state.database || tip.lineage != state.lineage { fail .Constraint }
+    let (window, projects) = hemocortex.history_scope(archive, tip.receipt, state.anchor, !state.originals_id.is_empty())?
+    if window.database != tip.database || window.lineage != tip.lineage || window.segments + 1 != tip.points { fail .Decode }
+    (move tip, move window, move projects)
+}
+
+priv fn review_protection(args: [str], now: i64) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    let apply = args[0] == "apply"
+    if args.len() != (if apply { 6u64 } else { 5u64 }) { fail .Usage }
+    let root = private_directory(args[4])?
+    let lock = policy_lock(root)?
+    defer std.sys.Fs.close_quiet(move lock)
+    if has_replica(root)? { fail .Usage }
+    let _ = hemocortex.backup_parent(args[1])?
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(args[1], 4096) ?? fail sql.Error.Usage
+    let text = bytes.to_str() ?? fail sql.Error.Usage
+    let policy = hc_schema.parse_history_policy(text) ?? fail sql.Error.Usage
+    let vault = history_vault(root, policy.destination)?
+    let archive = private_directory(args[2])?
+    let first = history_status(args[3])?
+    let path = std.sys.Fs.resolve(args[3]) ?? fail sql.Error.Connection
+    history_paths(HistoryPaths { state: root.clone(), vault: vault.clone(), archive: archive.clone(), status: path.clone() })?
+    if in_tree(path, root) { fail .Usage }
+    let key = std.crypto.Secret.new(policy_key(policy.keyRef, root, vault)?)
+    defer std.crypto.Secret.wipe(move key)
+    let state = Protection {
+        policy: policy.clone(), root_id: fingerprint(root)?, archive: archive.clone(),
+        archive_id: fingerprint(archive)?, status_file: path.clone(), vault_id: fingerprint(vault)?,
+        key_id: std.enc.hex_str(std.crypto.sha256(key.expose_bytes())),
+        database: first.database.clone(), lineage: first.lineage.clone(), anchor: first.receipt.clone()
+    }
+    let originals = originals_root(root, vault, state)?
+    if !originals.is_empty() { state.originals_id = fingerprint(originals)? }
+    let previous = ""
+    let previous_lineage = ""
+    let prior_replica = ""
+    let prior_mirror = ""
+    let prior_trust = ""
+    if std.sys.Fs.exists(protection_file(root)) ?? fail sql.Error.Connection {
+        let old = read_protection(root)?
+        if !old.retirement.is_empty() { fail .Constraint }
+        state.originals_pin = old.originals_pin.clone()
+        state.branch_book = old.branch_book.clone()
+        if policy.followWindows is .Some(_) && old.current_window is .Some(index) {
+            state.current_window = .Some(if old.lineage == state.lineage { index } else { index+1 })
+            state.archive_parent_id = old.archive_parent_id.clone()
+            state.status_parent_id = old.status_parent_id.clone()
+        }
+        if old.root_id != state.root_id ||
+            old.vault_id != state.vault_id || old.policy.destination != policy.destination ||
+            old.database != state.database || (!old.retiring.is_empty() && old.policy.replicaDestination.is_empty()) ||
+            old.originals_id != state.originals_id { fail .Constraint }
+        // After a replica outage, allow a fresh review of replacement
+        // storage without dropping the obligation to protect this batch.
+        if old.replica_pending.is_some() || !old.retiring.is_empty() {
+            let change = old.policy.clone()
+            change.replicaDestination = policy.replicaDestination.clone()
+            change.replicaReceipts = policy.replicaReceipts.clone()
+            if policy.replicaDestination.is_empty() || change != policy || old.lineage != state.lineage { fail .Constraint }
+            state.replica_pending = .Some(true)
+            state.retiring = old.retiring.clone()
+        }
+        if old.lineage != state.lineage {
+            // A handoff starts only at the verified terminal copy, never
+            // from an unexported anchor or an independent restart.
+            if policy.retainSeconds is .None || old.copies.is_empty() || old.archive_id == state.archive_id ||
+                !old.pending.is_empty() { fail .Constraint }
+            let last = old.copies[old.copies.len()-1].status
+            if last.lineage != old.lineage || last.receipt != old.anchor { fail .Constraint }
+            previous_lineage = old.lineage.clone()
+        } else {
+            if old.archive_id != state.archive_id || old.status_file != path { fail .Constraint }
+            state.anchor = old.anchor.clone()
+        }
+        if policy.retainSeconds is .None {
+            for item in old.copies { if item.status.lineage != state.lineage { fail .Constraint } }
+        }
+        if old.policy.keyRef == policy.keyRef {
+            if state.key_id != old.key_id { fail .Constraint }
+        } else {
+            for item in old.copies { if item.key_ref == policy.keyRef { fail .Constraint } }
+        }
+        previous = std.enc.hex_32(std.crypto.sha256(std.json.encode(old)))
+        if old.policy.replicaDestination == policy.replicaDestination &&
+            old.policy.replicaReceipts == policy.replicaReceipts {
+            prior_replica = old.last_replica.clone()
+            prior_mirror = old.replica_vault_id.clone()
+            prior_trust = old.replica_receipts_id.clone()
+        }
+        state.last_attempt = old.last_attempt
+        state.missed = old.missed
+        state.copies = old.copies.clone()
+        state.verified = old.verified
+        state.duration_ms = old.duration_ms
+        state.pending = old.pending.clone()
+        state.last_unclaimed = old.last_unclaimed.clone()
+    } else {
+        let listing = std.sys.Fs.list_lossless(root) ?? fail sql.Error.Connection
+        if !listing.entries.is_empty() || !listing.invalid.is_empty() { fail .Usage }
+    }
+    bind_follow(root, vault, originals, mut state)?
+    if !policy.replicaDestination.is_empty() {
+        let paths = scheduled_replica_paths(root,state)?
+        if replica_exists(owner_marker(paths.mirror))? || replica_exists(registry_file(paths))? {
+            let authority = policy_lock(paths.receipts,true)?
+            defer std.sys.Fs.close_quiet(move authority)
+            let reader = policy_lock(paths.mirror,true)?
+            defer std.sys.Fs.close_quiet(move reader)
+            let index = read_registry(paths,replica_binding(root,state,paths,policy.replicaDestination)?)?
+            let aliases = Vec.new<str>()
+            aliases.push(policy.keyRef.clone())
+            for item in state.copies { aliases.push(item.key_ref.clone()) }
+            verify_replica_aliases(root,paths,index,aliases)?
+        }
+        state.replica_vault_id = fingerprint(paths.mirror)?
+        state.replica_receipts_id = fingerprint(paths.receipts)?
+        if state.replica_vault_id == prior_mirror && state.replica_receipts_id == prior_trust {
+            state.last_replica = move prior_replica
+        }
+    }
+    let (tip, window, projects) = checked_tip(state, now)?
+    verify_handoff(root, state, tip)?
+    state.projects = projects.clone()
+    state.anchor = tip.receipt.clone()
+    let inputs: Vec<str> = ["hc-protection-1", previous, text.clone(), std.json.encode(state), std.json.encode(tip)]
+    let registration = if originals.is_empty() { "" } else { review_registration(originals,state)? }
+    if !registration.is_empty() { inputs.push(registration.clone()) }
+    let approval = std.enc.hex_32(std.crypto.sha256(std.json.encode(inputs)))
+    let expires_bytes = 0u64
+    let count = state.copies.len()
+    let recheck = count > 0 && state.copies[count-1].status.receipt == tip.receipt &&
+        state.copies[count-1].key_ref == policy.keyRef
+    let expires_after_export = retiring_ids(state, tip, !recheck)?
+    for item in state.retiring {
+        expires_after_export.push(item.id.clone())
+        let size = sealed_length(item)?
+        if size > std.u64.MAX - expires_bytes { fail .Usage }
+        expires_bytes += size
+    }
+    for candidate in state.copies {
+        if !expires_after_export.contains(candidate.id) { continue }
+        for size in [candidate.bytes, candidate.object_bytes ?? 0] {
+            if size > std.u64.MAX - expires_bytes { fail .Usage }
+            expires_bytes += size
+        }
+    }
+    let plan = ProtectionPlan { policy: policy.clone(), database: state.database.clone(), lineage: state.lineage.clone(),
+        sequence: window.sequence, destination_id: state.vault_id.clone(), archive_bytes: tip.bytes,
+        replica_vault_id: state.replica_vault_id.clone(), replica_receipts_id: state.replica_receipts_id.clone(),
+        originals_id: state.originals_id.clone(), oldest_ns: window.oldest_ns,
+        current_window: state.current_window, archive_parent_id: state.archive_parent_id.clone(),
+        status_parent_id: state.status_parent_id.clone(),
+        expiry_scope: if state.current_window is .Some(_) { "current_window_only" } else { "" },
+        newest_ns: window.newest_ns, previous_lineage, projects, expires_after_export, expires_bytes, approval }
+    if apply {
+        if args[5] != plan.approval { fail .Constraint }
+        state.next_run = now
+        if originals.is_empty() { save_protection(root,state)? }
+        else { activate_registered(root,originals,mut state,registration)? }
+        plan.status = "applied"
+    }
+    std.json.encode(plan)
+}

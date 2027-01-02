@@ -1,0 +1,110 @@
+namespace studio
+
+priv fn original_preview_post(raw: str) -> http.Response needs { http.App } {
+    import_post("/local/backup/original", [("intent","review"),("preview",raw.clone())])
+}
+
+priv fn original_preview_fixture() -> hc_schema.OriginalPreview {
+    hc_schema.OriginalPreview {
+        version: 1, review_id: std.text.repeat("cd",32), project: 7, upload: 19, object: 14, revision: 2,
+        bytes: 2359296, retired_at: 1700000000, eligible_at: 1700003600,
+        schedules: [hc_schema.OriginalWindow { destination: "offsite", protected_copy: std.text.repeat("a",32),
+            replacement: std.text.repeat("b",32), replicated: false }]
+    }
+}
+
+test "K03 owner reviews eligibility and recovery copies for one retired original without opening storage" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let path = "/local/backup/original"
+        let host = "Host: 127.0.0.1:4121"
+        assert listener_text("/local/backup/history",host).contains("href=\"$path\"")
+        let initial = http.call(.Get,path,host)
+        assert initial.status == 200 && initial.header("Cache-Control") == .Some("private, no-store")
+        let form = edit_response(initial)
+        assert import_header(form,"token")? == "fixture" && form.contains("autocomplete=\"off\"")
+        assert form.contains("maxlength=\"20480\"") && form.contains("original-space") && form.contains("original-group-space")
+        assert form.contains("vamp db protection original-preview STATE JOURNAL PROJECT UPLOAD")
+        assert form.contains("vamp db protection original-group-preview GROUP_FILE JOURNAL PROJECT UPLOAD")
+        let p = original_preview_fixture()
+        let result = original_preview_post(std.json.encode(p))
+        assert result.status == 200 && result.header("Cache-Control") == .Some("private, no-store")
+        let page = edit_response(result)
+        for label in ["Preview only.", "Object 14 · revision 2", "2359296 bytes", "Project ID</dt><dd>7",
+            "Upload ID</dt><dd>19", "Retired</dt><dd>2023-11-14 22:13:20 UTC",
+            "Eligible for removal</dt><dd>2023-11-14 23:13:20 UTC", "One backup schedule",
+            "1 · offsite", "No replica required", "Release quota only after checking", "<strong>collected</strong>"] {
+            assert page.contains(label)
+        }
+        assert page.contains(p.review_id) && !page.contains("group file order") && !page.contains("file-allocation")
+        let window = p.schedules[0]
+        assert page.contains("Protected copy</dt><dd><code>${window.protected_copy}</code>")
+        assert page.contains("Replacement copy</dt><dd><code>${window.replacement}</code>")
+        assert !page.contains("<form") && !page.contains("<button") && !page.contains("fixture")
+        assert !page.contains("original-collect") && !page.contains("original-group-collect")
+        assert listener_text(path,host) == form
+    }
+}
+
+test "K03 grouped original preview keeps all 16 schedules in file order even with repeated destination aliases" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let report = original_preview_fixture()
+        report.bytes = 1
+        report.eligible_at = std.i64.MAX
+        report.retired_at = std.i64.MAX - 1
+        for i in 1u64..16 {
+            let ids = std.enc.hex_32(std.crypto.sha256("copy-$i"))
+            report.schedules.push(hc_schema.OriginalWindow {
+                destination: "archive", protected_copy: ids[0..32].clone(), replacement: ids[32..].clone(), replicated: true
+            })
+        }
+        let response = original_preview_post(std.json.encode(report))
+        assert response.status == 200 && response.header("Cache-Control") == .Some("private, no-store")
+        let page = edit_response(response)
+        assert page.contains("1 byte</strong>") && page.contains("9223372036854775807 Unix seconds")
+        assert page.contains("16 backup schedules") && page.contains("first schedule keeps the collection receipt")
+        let cards = page.split("<article")
+        assert cards.len() == 17
+        for i in 0u64..report.schedules.len() {
+            let window = report.schedules[i]
+            let card = cards[i+1]
+            assert card.contains("${i+1} · ${window.destination}") && card.contains(window.protected_copy) && card.contains(window.replacement)
+            assert card.contains("Required replica verified") == window.replicated
+            assert card.contains("No replica required") == !window.replicated
+        }
+    }
+}
+
+test "K03 Studio refuses private collection plans, invalid copy IDs and attempts to collect without echo" {
+    let path = "/local/backup/original"
+    let host = "Host: 127.0.0.1:4121"
+    let p = original_preview_fixture()
+    let raw = std.json.encode(p)
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let plan = raw.replace("\"review_id\"","\"approval\"").replace("\"version\":1","\"status\":\"review\"")
+        for bad in [plan, raw.replace("\"version\":1","\"version\":1,\"approval\":\"private-value\""),
+            raw.replace("\"replicated\":false","\"replicated\":false,\"path\":\"/private-value\""),
+            raw.replace("offsite","/private-value"), raw.replace(p.schedules[0].replacement,p.schedules[0].protected_copy),
+            raw.replace("\"eligible_at\":1700003600","\"eligible_at\":1"), "$raw private-value"] {
+            let response = original_preview_post(bad)
+            assert response.status == 422 && response.header("Cache-Control") == .Some("private, no-store")
+            let form = edit_response(response)
+            assert form.contains("role=\"alert\"") && !form.contains("private-value") && !form.contains(p.review_id)
+            assert !form.contains(p.schedules[0].protected_copy) && !form.contains("original-review-id")
+        }
+        assert original_preview_post(std.text.repeat("x",16385)).status == 413
+        assert http.call(.Get,"$path?state=private-value",host).status == 422
+        assert import_post(path,[("intent","collect"),("preview",raw.clone())]).status == 422
+        assert import_post(path,[("intent","review"),("preview",raw.clone()),("approval","private-value")]).status == 422
+        assert import_post(path,[("intent","review"),("preview",raw.clone()),("preview",raw.clone())]).status == 422
+        let form = "$host\r\nContent-Type: application/x-www-form-urlencoded"
+        assert http.call(.Post,path,"$form\r\nOrigin: https://other.test","token=fixture").status == 403
+        assert http.call(.Post,path,"$form\r\nOrigin: http://127.0.0.1:4121","token=bad").status == 403
+    }
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "" }) } {
+        assert http.call(.Get,path,host).status == 303 && original_preview_post(raw).status == 403
+    }
+}

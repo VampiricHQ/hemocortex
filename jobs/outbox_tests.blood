@@ -1,0 +1,74 @@
+namespace hc_jobs
+
+priv fn stories() -> Scope { Scope { project: 8, handler: "story_published", version: 1 } }
+
+priv fn change(id: str, row_id: i64, due: i64 = 100) -> Event {
+    Event { event_id: id.clone(), row_id, revision: 1, created_at: 100, scheduled_at: due }
+}
+
+priv fn setup() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(SCHEMA)?
+    sql.exec_script("CREATE TABLE stories (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL)")?
+}
+
+priv fn publish(scope: Scope, job: Event, abort: bool = false) -> Cursor needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> Cursor {
+        provide { sql.InTx(tx.id()) } {
+            let _ = sql"INSERT INTO stories VALUES (${job.row_id},${job.revision})".exec()?
+        }
+        let checkpoint = enqueue(tx, scope, job)?
+        if abort { fail sql.Error.Constraint }
+        move checkpoint
+    })?
+}
+
+test "L03 outbox rolls back with the host edit and feeds scoped immutable changes after reopen" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let journal = dir.join("feed.hcx")?
+        let scope = stories()
+        let other = Scope { project: 9, handler: "story_published", version: 1 }
+        let next = Scope { project: 8, handler: "story_published", version: 2 }
+        provide { hemocortex.Open(journal) } {
+            setup()?
+            assert (try publish(scope, change("aborted", 1), true)) is .Err(.Constraint)
+            assert (try publish(scope, change("bad/id", 1))) is .Err(.Usage)
+            assert sql"SELECT COUNT(*) FROM stories".scalar<i64>()? == 0
+            assert feed(scope, .None, 1)?.items.is_empty()
+            assert publish(scope, change("first", 1, 200))?.seq == 1
+            assert publish(scope, change("second", 2))?.seq == 2
+            assert publish(other, change("first", 3))?.seq == 1
+            assert publish(next, change("first", 4))?.seq == 1
+            assert (try publish(scope, change("first", 5))) is .Err(.UniqueViolation)
+            assert sql"SELECT COUNT(*) FROM stories".scalar<i64>()? == 4
+        }
+        let worker = Worker.open(journal, scope)?
+        defer Worker.close(move worker)
+        assert !worker.active()?
+        check_feed(worker, scope, other, next)?
+    }
+}
+
+priv fn check_feed(worker: Worker, scope: Scope, other: Scope, next: Scope)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { sql.Error } {
+    provide { Local(worker) } {
+        let first = feed(scope, .None, 1)?
+        assert first.items.len() == 1 && first.items[0] == lookup(scope, "first")?
+        assert first.items[0].scheduled_at == 200 && first.items[0].row_id == 1
+        assert lookup(other, "first")?.row_id == 3 && lookup(next, "first")?.row_id == 4
+        assert (try lookup(other, "second")) is .Err(.NotFound)
+        let second = feed(scope, first.next, 1)?
+        assert second.items.len() == 1 && second.items[0].event_id == "second"
+        let end = feed(scope, second.next, MAX_PAGE)?
+        assert end.items.is_empty() && end.next == second.next
+        assert (try feed(other, first.next, 1)) is .Err(.Usage)
+        assert (try feed(next, first.next, 1)) is .Err(.Usage)
+        let bad = Cursor { scope: scope.clone(), seq: 2, event_id: "first" }
+        assert (try feed(scope, .Some(bad), 1)) is .Err(.Transaction)
+        assert (try feed(scope, .None, 0)) is .Err(.Usage)
+        assert (try feed(scope, .None, MAX_PAGE+1)) is .Err(.Usage)
+        assert activity(scope, "first")?.age(151) == 51
+        assert dead_letters(scope, 0, 5)?.is_empty()
+    }
+}

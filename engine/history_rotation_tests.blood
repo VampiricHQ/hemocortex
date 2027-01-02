@@ -1,0 +1,79 @@
+namespace hemocortex
+
+test "K02 rotation preserves the previous group, verifies overlapping bytes and resolves equal timestamps on both journals" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, PublicationClock(200) } {
+        for version in [JournalVersion.Legacy, JournalVersion.Marker] {
+            let d = std.r#test.TempDir.new()?
+            defer d.close_quiet()
+            let path = d.join("live")?
+            let a = d.join("first")?
+            let b = d.join("second")?
+            close_file(acquire(path, version)?)
+            let owner = start_trace(path, a, 1_048_576)?
+            defer HistoryOwner.close(move owner)
+            let stale = owner.status()
+            archive_updates(mut owner)?
+            let switch = owner.rotate(b, 1_048_576, 10_000_000_000)?
+            let prev = switch.previous
+            let new = switch.current
+            assert prev.receipt.sequence == 4 && prev.points == 2 && new.points == 1
+            assert new.receipt.sequence == 4 && new.receipt.utc_ns == 200 && prev.lineage != new.lineage
+            assert plan_rotated_history(a, prev, b, new, 199)?.sequence == 1
+            assert plan_rotated_history(a, prev, b, new, 200)?.lineage == new.lineage
+            assert restore_history(a, prev.receipt, 200, d.join("old")?)?.sequence == 4
+            assert restored_prefix_state(d.join("old/database.hcx")?)? == 4
+            assert restore_history(b, new.receipt, 200, d.join("copy")?)?.sequence == 4
+            assert restored_prefix_state(d.join("copy/database.hcx")?)? == 4
+            owner.exec_script("DELETE FROM stories WHERE id=2")?
+            provide { PublicationClock(300) } {
+                owner.exec_script("UPDATE stories SET score=99 WHERE id=1")?
+            }
+            let later = owner.status()
+            assert later.points == 3 && later.gap.is_empty()
+            let same = plan_rotated_history(a, prev, b, later, 200)?
+            assert same.sequence == 5 && same.lineage == new.lineage
+            assert plan_rotated_history(a, prev, b, later, 300)?.sequence == 6
+            assert (try plan_rotated_history(a, prev, b, later, 301)) is .Err(.Usage)
+            assert (try plan_rotated_history(a, prev, b, later, 99)) is .Err(.Usage)
+            assert (try plan_rotated_history(a, stale, b, later, 200)) is .Err(.Constraint)
+            assert (try plan_rotated_history(b, later, a, prev, 200)) is .Err(.Constraint)
+            std.sys.Fs.write(history_segment(a, 4), b"broken")?
+            assert (try plan_rotated_history(a, prev, b, later, 300)) is .Err(.Decode)
+            assert plan_history(b, later.receipt, 300)?.sequence == 6
+        }
+    }
+}
+
+test "K02 refused rotations leave the recorder in place and never bridge a gap or an independent restart" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, PublicationClock(200) } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let path = d.join("live")?
+        let a = d.join("first")?
+        let b = d.join("next")?
+        let before = {
+            let owner = start_trace(path, a, 1_048_576)?
+            defer HistoryOwner.close(move owner)
+            let initial = owner.status()
+            assert (try owner.rotate(a, 1_048_576, 10_000_000_000)) is .Err(.Usage)
+            assert (try owner.rotate("$a/child", 1_048_576, 10_000_000_000)) is .Err(.Usage)
+            assert (try owner.rotate("$a-small", 4097, 10_000_000_000)) is .Err(.Usage)
+            provide { PublicationClock(50) } {
+                assert (try owner.rotate(b, 1_048_576, 10_000_000_000)) is .Err(.Constraint)
+            }
+            assert owner.status().receipt == initial.receipt && !std.sys.Fs.exists(b)?
+            archive_updates(mut owner)?
+            let report = owner.status()
+            assert report.receipt.sequence == 4 && report.gap.is_empty()
+            report
+        }
+        let owner = HistoryOwner.start(Store.open(path)?, b, 1_048_576, 10_000_000_000)?
+        defer HistoryOwner.close(move owner)
+        assert (try plan_rotated_history(a, before, b, owner.status(), 200)) is .Err(.Constraint)
+        owner.limit = owner.status().bytes + 4096
+        owner.exec_script("DELETE FROM stories WHERE id=2")?
+        assert owner.status().gap == "archive_limit"
+        assert (try owner.rotate("$b-third", 1_048_576, 10_000_000_000)) is .Err(.Constraint)
+        assert !std.sys.Fs.exists("$b-third")?
+    }
+}

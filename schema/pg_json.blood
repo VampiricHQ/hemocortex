@@ -1,0 +1,136 @@
+namespace hc_schema
+
+pub const PG_JSON_BYTES: u64 = 16_384
+priv const PG_JSON_DEPTH: u64 = 16
+priv const PG_JSON_NODES: u64 = 256
+priv const PG_JSON_WIDTH: u64 = 64
+priv const PG_JSON_KEY: u64 = 256
+
+@derive(Copy, Eq)
+pub enum PgJsonMode { Json, Jsonb }
+
+@derive(Copy, Eq)
+pub enum PgJsonError { Invalid, Bounds, Number, Noncanonical, RequiresJsonb }
+
+// A bounded postorder tree keeps projection and containment independent of
+// the JSON lexer. Each child points to an earlier, already checked value.
+priv struct PgChild { key: str, index: u64 }
+priv struct PgNode {
+    kind: std.json.Kind
+    json: str
+    decoded: str = ""
+    number: Option<PgNumeric> = .None
+    children: Vec<PgChild> = []
+}
+
+/// SQL NULL has no root. JSON null is a document with one null node.
+pub struct PgJson { mode: PgJsonMode, stored: Option<str>, nodes: Vec<PgNode> }
+
+priv fn pg_key(key: str) fails { PgJsonError } {
+    if key.len() > PG_JSON_KEY { fail .Bounds }
+    if key.contains("\0") { fail .Invalid }
+}
+
+priv fn pg_child(mut list: Vec<PgChild>, mode: PgJsonMode, key: str, index: u64) {
+    if mode == .Jsonb {
+        for i in 0u64..list.len() {
+            if list[i].key == key {
+                list[i].index = index
+                return
+            }
+        }
+    }
+    list.push(PgChild { key: key.clone(), index })
+}
+
+// PostgreSQL's JSONB output orders keys by UTF-8 byte length, then bytes.
+// Preserve all array positions and the display scale of decimal numbers.
+priv fn pg_container(mut node: PgNode, nodes: [PgNode]) {
+    let object = node.kind == .Object
+    if object {
+        node.children.sort_by(|a: PgChild, b: PgChild| -> std.Ordering {
+            let size = a.key.len().cmp(b.key.len())
+            if size == .Equal { std.text.cmp(a.key, b.key) } else { size }
+        })
+    }
+    let out = if object { "{" } else { "[" }
+    for i in 0u64..node.children.len() {
+        let child = node.children[i]
+        if i != 0 { out.push(", ") }
+        if object {
+            out.push(std.json.encode(child.key))
+            out.push(": ")
+        }
+        out.push(nodes[child.index].json)
+    }
+    out.push(if object { "}" } else { "]" })
+    node.json = move out
+}
+
+priv fn pg_json_decimal(raw: str) -> PgNumeric fails { PgJsonError } {
+    let scale = 0u64
+    for i in 0u64..raw.len() {
+        if raw.byte(i) == '.' { scale = raw.len() - i - 1; break }
+    }
+    PgNumeric.parse(raw, 18, scale) ?? fail PgJsonError.Number
+}
+
+priv fn pg_load(mut nodes: Vec<PgNode>, source: std.json.DocNode, mode: PgJsonMode, depth: u64)
+    -> u64 fails { PgJsonError } {
+    if depth > PG_JSON_DEPTH || nodes.len() >= PG_JSON_NODES { fail .Bounds }
+    let node = PgNode { kind: source.kind(), json: std.bytes.to_str(source.raw_bytes()) ?? fail PgJsonError.Invalid }
+    if source.is_str() {
+        node.decoded = source.as_str() ?? fail PgJsonError.Invalid
+        if node.decoded.contains("\0") { fail .Invalid }
+        if mode == .Jsonb { node.json = std.json.encode(node.decoded) }
+    } else if source.is_number() {
+        let exact = pg_json_decimal(node.json)?
+        node.number = .Some(exact)
+        if mode == .Jsonb { node.json = exact.text() }
+    } else if source.is_object() || source.is_array() {
+        if source.len() > PG_JSON_WIDTH { fail .Bounds }
+        if source.is_object() {
+            let it = source.fields()
+            while it.next(source) is .Some(field) {
+                let key = field.key_str()
+                pg_key(key)?
+                let child = pg_load(mut nodes, field.value, mode, depth + 1)?
+                pg_child(mut node.children, mode, key, child)
+            }
+        } else {
+            let it = source.elems()
+            while it.next(source) is .Some(item) {
+                let child = pg_load(mut nodes, item, mode, depth + 1)?
+                node.children.push(PgChild { key: "", index: child })
+            }
+        }
+        if mode == .Jsonb { pg_container(mut node, nodes) }
+    }
+    let index = nodes.len()
+    if index >= PG_JSON_NODES || node.json.len() > PG_JSON_BYTES { fail .Bounds }
+    nodes.push(move node)
+    index
+}
+
+/// Explicit import. JSON retains the original text. JSONB normalizes keys,
+/// escapes, whitespace and numbers before binding the result as TEXT.
+pub fn PgJson.parse(raw: str, mode: PgJsonMode) -> PgJson fails { PgJsonError } {
+    if raw.len() > PG_JSON_BYTES { fail .Bounds }
+    let document = std.json.Doc.parse_with(raw, std.json.ParseOptions { max_depth: 32, surrogates: .Reject })
+        ?? fail PgJsonError.Invalid
+    let nodes: Vec<PgNode> = []
+    let root = pg_load(mut nodes, document.root(), mode, 0)?
+    let stored = if mode == .Json { raw.clone() } else { nodes[root].json.clone() }
+    PgJson { mode, stored: .Some(move stored), nodes }
+}
+
+/// Decode a nullable column using the same mapping that wrote it. Refuse
+/// noncanonical JSONB storage to avoid silently rewriting stored data.
+pub fn PgJson.from_sql(raw: Option<str>, mode: PgJsonMode) -> PgJson fails { PgJsonError } {
+    let .Some(value) = raw else { return PgJson { mode, stored: .None, nodes: [] } }
+    let imported = PgJson.parse(value, mode)?
+    if imported.stored != raw { fail .Noncanonical }
+    move imported
+}
+
+pub fn PgJson.sql_value(doc: PgJson) -> Option<str> { doc.stored.clone() }

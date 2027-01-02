@@ -1,0 +1,176 @@
+namespace hc_publish
+
+@derive(Eq)
+priv struct Pin {
+    choice: Selection
+    authority: Authority
+    head: Head
+    body: Option<Checked>
+}
+
+/// An opaque, process-local approval. Reconstructing a request from submitted
+/// fields never recreates a prior review. Keep the original in trusted memory.
+pub struct Review {
+    request: str
+    pins: Vec<Pin>
+}
+
+pub struct Reviewed {
+    pub choice: Selection
+    pub generation: i64
+    pub document: Option<hc_schema.RichReview>
+    pub originals: Vec<Original>
+    pub rows: Vec<RowPin>
+}
+
+pub fn Review.items(review: Review) -> Vec<Reviewed> {
+    let result: Vec<Reviewed> = []
+    for item in review.pins {
+        let copy = Reviewed { choice: item.choice.clone(), generation: item.head.generation,
+            document: .None, originals: [], rows: [] }
+        if item.body is .Some(data) {
+            copy.document = .Some(data.review.clone())
+            copy.originals = data.originals.clone()
+            copy.rows = data.rows.clone()
+        }
+        result.push(move copy)
+    }
+    move result
+}
+
+priv fn request_id(id: str) -> bool {
+    if id.len() != 32 { return false }
+    let bytes = std.enc.hex_decode_vec(id) ?? return false
+    std.enc.hex_str(bytes) == id
+}
+
+priv fn capture(tx: u64, plan: [Selection]) -> Vec<Pin> needs { sql.Db, Host } fails { sql.Error } {
+    if plan.is_empty() || plan.len() > MAX_STORIES { fail .Usage }
+    let seen: Vec<i64> = []
+    for item in plan {
+        let key = item.key
+        if key.project != plan[0].key.project || key.locale != plan[0].key.locale || seen.contains(key.id) {
+            fail .Usage
+        }
+        seen.push(key.id)
+    }
+    let pins: Vec<Pin> = []
+    for item in plan {
+        let key = item.key
+        let action = if item.change is .Publish { .. } { Permission.Publish } else { Permission.Withdraw }
+        let authority = authorize(tx, key, action)?
+        if !pins.is_empty() && authority.actor != pins[0].authority.actor { fail .NotFound }
+        let head = heads(key)?
+        if head.generation == std.i64.MAX { fail .Constraint }
+        let body: Option<Checked> = .None
+        match item.change {
+            .Publish { revision } => {
+                if revision <= 0 || head.draft != revision || head.published == revision { fail .Transaction }
+                let reader = authorize(tx, key, .Preview)?
+                if reader.actor != authority.actor || reader.epoch != authority.epoch { fail .NotFound }
+                let _ = load_revision(tx, key, .Preview, reader.field, revision, [])?
+                let data = load_revision(tx, key, action, authority.field, revision, plan)?
+                // Refuse a release whose repeated link expansion exceeds the
+                // HTML renderer budget, even if its canonical form fits.
+                let doc = hc_schema.parse_rich_text(data.review.canonical, key.project, authority.field) ??
+                    fail sql.Error.Decode
+                let _ = hc_schema.render_rich(key.project, authority.field, doc) ?? fail sql.Error.Constraint
+                body = .Some(move data)
+            },
+            .Withdraw { generation } => {
+                // Withdrawal remains possible after an asset has gone away.
+                // Neither draft content nor a public body is returned.
+                if head.published <= 0 || generation != head.generation { fail .Transaction }
+            },
+        }
+        pins.push(Pin { choice: item.clone(), authority: move authority, head, body: move body })
+    }
+    move pins
+}
+
+/// One project, one locale, up to eight distinct stories. Supply a fresh
+/// host-generated 128-bit operation ID in lowercase hexadecimal.
+pub fn review(request: str, plan: [Selection]) -> Review needs { sql.Db, Host } fails { sql.Error } {
+    if !request_id(request) { fail .Usage }
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> Review {
+        provide { sql.InTx(tx.id()) } {
+            let pins = capture(tx.id(), plan)?
+            Review { request: request.clone(), pins: move pins }
+        }
+    })?
+}
+
+@derive(Copy, Eq)
+pub enum Work { Invalidate, Export }
+
+pub fn job_scope(key: Story, kind: Work) -> hc_jobs.Scope {
+    let prefix = if kind == .Invalidate { "content_cache" } else { "content_export" }
+    hc_jobs.Scope { project: key.project, handler: "${prefix}_${key.locale}", version: 1 }
+}
+
+@derive(Copy, Eq, sql.Row)
+pub struct Publication { pub generation: i64, pub revision: i64 }
+
+/// Reconcile a lost response without publishing a second time. This is a
+/// publisher operation. A revision of zero records a withdrawal.
+pub fn receipt(key: Story, request: str) -> Publication needs { sql.Db, Host } fails { sql.Error } {
+    if !request_id(request) { fail .Usage }
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> Publication {
+        let _ = authorize(tx.id(), key, .Publish)?
+        provide { sql.InTx(tx.id()) } {
+            sql"SELECT generation,revision FROM hc_publications WHERE project=${key.project}
+                AND story_id=${key.id} AND locale=${key.locale} AND request_id=$request".query_one<Publication>()?
+        }
+    })?
+}
+
+priv fn publish_set(tx: u64, checked: Review, now: i64) -> Vec<Publication>
+    needs { sql.Db, Host } fails { sql.Error } {
+    let plan: Vec<Selection> = []
+    for pin in checked.pins { plan.push(pin.choice.clone()) }
+    let current = capture(tx, plan)?
+    if current != checked.pins { fail .Transaction }
+    let request = checked.request
+    let first = current[0]
+    let count = current.len().to_i64()
+    let _ = sql"INSERT INTO hc_releases VALUES (${first.choice.key.project},$request,
+        ${first.choice.key.locale},${first.authority.actor},$now,$count)".exec()?
+    let publications: Vec<Publication> = []
+    for item in current {
+        let key = item.choice.key
+        let generation = item.head.generation + 1
+        let published = match item.choice.change {
+            .Publish { revision } => revision,
+            .Withdraw { .. } => 0i64,
+        }
+        if sql"UPDATE hc_story_heads SET published=$published,generation=$generation
+            WHERE project=${key.project} AND story_id=${key.id} AND locale=${key.locale}
+            AND draft=${item.head.draft} AND published=${item.head.published}
+            AND generation=${item.head.generation}".exec()? != 1 { fail .Transaction }
+        let _ = sql"INSERT INTO hc_publications VALUES (${key.project},${key.id},${key.locale},
+            $generation,$request,$published)".exec()?
+        publications.push(Publication { generation, revision: published })
+    }
+    move publications
+}
+
+/// Publish all reviewed pointers and both notifications together. Never run
+/// a receiver during this transaction or automatically enable dispatch.
+pub fn publish(checked: Review) -> Vec<Publication>
+    needs { sql.Db, Host, std.sys.Clock } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> Vec<Publication> {
+        let timestamp = std.sys.Clock.wall().ns
+        if timestamp < 0 { fail sql.Error.Usage }
+        let now = timestamp / 1_000_000_000
+        let rows = provide { sql.InTx(tx.id()) } { publish_set(tx.id(), checked, now)? }
+        for i in 0u64..rows.len() {
+            let key = checked.pins[i].choice.key
+            let event = hc_jobs.Event { event_id: "${checked.request}-${key.id}", row_id: key.id,
+                revision: rows[i].generation, created_at: now, scheduled_at: now }
+            for work in [Work.Invalidate, Work.Export] {
+                let _ = hc_jobs.enqueue(tx, job_scope(key, work), event)?
+            }
+        }
+        move rows
+    })?
+}

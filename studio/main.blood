@@ -5,7 +5,7 @@ priv const STUDIO_LAUNCH: u64 = 1
 priv fn studio_capabilities() -> str {
     let version = std.json.encode(hc_server.engine_version())
     let wire = hc_client.wire.protocol_version()
-    "{\"v\":1,\"component\":\"hc_studio\",\"engine\":$version,\"wire\":$wire,\"launch\":$STUDIO_LAUNCH,\"modes\":[\"raw\",\"backend\",\"mcp\"],\"api\":1,\"schema\":1}"
+    "{\"v\":1,\"component\":\"hc_studio\",\"engine\":$version,\"wire\":$wire,\"launch\":$STUDIO_LAUNCH,\"modes\":[\"raw\",\"backend\",\"mcp\",\"sandbox\"],\"api\":1,\"schema\":1}"
 }
 
 priv struct Options {
@@ -15,6 +15,12 @@ priv struct Options {
     launch: bool = true
     mcp: bool = false
     backend: bool = false
+    sandbox: bool = false
+    sandbox_ready: bool = false
+    app_origin: str = ""
+    schema: str = ""
+    access: str = ""
+    approve_test_users: bool = false
 }
 
 priv fn options() -> Option<Options> needs { std.sys.Env } {
@@ -33,6 +39,9 @@ priv fn parse_options(args: [str]) -> Option<Options> {
         i += 1
         if name == "--no-open" { result.launch = false; continue }
         if name == "--mcp" { result.mcp = true; continue }
+        if name == "--sandbox" { result.sandbox = true; continue }
+        if name == "--sandbox-ready" { result.sandbox_ready = true; continue }
+        if name == "--approve-test-users" { result.approve_test_users = true; continue }
         if name == "--backend" {
             result.backend = true
             continue
@@ -40,15 +49,25 @@ priv fn parse_options(args: [str]) -> Option<Options> {
         if i == args.len() { return .None }
         let value = args[i]
         i += 1
+        if value.is_empty() { return .None }
         match name {
             "--require-launch" => if value != "$STUDIO_LAUNCH" { return .None },
             "--database" => result.database = value.clone(),
             "--project" => result.project = value.clone(),
             "--port" => result.port = std.num.parse_u16(value) ?? return .None,
+            "--app-origin" => result.app_origin = value.clone(),
+            "--schema" => result.schema = value.clone(),
+            "--access" => result.access = value.clone(),
             _ => return .None
         }
     }
-    if result.database.is_empty() || result.project.is_empty() || (result.backend && result.mcp) { return .None }
+    if result.sandbox {
+        if result.mcp || !result.database.is_empty() || !studio.sandbox_origin(result.app_origin) ||
+           result.schema.is_empty() != result.access.is_empty() { return .None }
+        result.backend = true
+        if result.sandbox_ready { result.launch = false }
+    } else if result.database.is_empty() || (result.backend && result.mcp) || result.approve_test_users || result.sandbox_ready ||
+              !result.app_origin.is_empty() || !result.schema.is_empty() || !result.access.is_empty() { return .None }
     .Some(move result)
 }
 
@@ -69,7 +88,7 @@ priv fn run_owner(path: str, ready: std.sync.Channel<u16>, stop: std.sync.Atomic
 }
 
 priv fn serve_mode(config: Options, port: u16, signals: Option<std.sys.SignalWatcher>) -> u8
-    needs { std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
+    needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
     match signals {
         .Some(watch) => if config.backend { serve_backend(config, port, watch) } else { serve(config, port, watch) },
         .None => serve_mcp(port)
@@ -80,6 +99,7 @@ priv fn start(config: Options, signals: Option<std.sys.SignalWatcher>) -> u8
     needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock,
             std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
     if config.database.starts_with("hc://127.0.0.1:") {
+        if config.sandbox { return report("A sandbox cannot attach to an existing listener.") }
         let endpoint = config.database.strip_prefix("hc://127.0.0.1:") ?? return report("Invalid address.")
         let port = std.num.parse_u16(endpoint) ?? return report("Expected a loopback server port.")
         if port == 0 { return report("The database port must be nonzero.") }
@@ -104,6 +124,23 @@ priv fn start(config: Options, signals: Option<std.sys.SignalWatcher>) -> u8
     }
 }
 
+// Start the usual journal owner under a fresh, private directory. Keep the
+// directory alive until HTTP, cleanup and the database owner have all exited.
+priv fn run_sandbox(config: Options, signals: Option<std.sys.SignalWatcher>) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock,
+            std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
+    if !config.database.is_empty() || !config.backend || config.mcp { return report("A sandbox needs a fresh database.") }
+    let base = std.sys.Fs.resolve(std.sys.temp_dir()) ?? return report("Cannot locate the temporary directory.")
+    let nonce = std.enc.hex_str(std.sys.Random.bytes(16) ?? return report("Cannot name the sandbox."))
+    let root = std.path.join(base, "hc-sandbox-$nonce")
+    std.sys.Fs.create_dir_mode(root, 448) ?? return report("Cannot create a private temporary directory.")
+    let local = config.clone()
+    local.database = std.path.join(root, "backend.hcx")
+    let status = start(local, signals)
+    std.sys.Fs.remove_tree(root) ?? return report("Sandbox stopped. Could not remove its temporary directory at $root.")
+    status
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock,
                            std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals } {
     if std.sys.Env.arg(0) == .Some("--version") {
@@ -117,11 +154,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys
         }
         return report("Usage: hc_studio --version [--json]")
     }
-    let config = options() ?? return report("Usage: hc_studio [--require-launch $STUDIO_LAUNCH] --database PATH.hcx|hc://127.0.0.1:PORT [--mcp | [--backend] [--project NAME] [--port PORT] [--no-open]]")
+    let config = options() ?? return report("Usage: hc_studio [--require-launch $STUDIO_LAUNCH] (--database PATH.hcx|hc://127.0.0.1:PORT [--mcp | --backend] | --sandbox --app-origin LOOPBACK_ORIGIN [--schema FILE --access FILE] [--approve-test-users]) [--project NAME] [--port PORT] [--no-open]")
     std.sys.Process.ignore_sigpipe()
     // The stdio transport stops at EOF and retains ordinary process signal handling.
     let signals: Option<std.sys.SignalWatcher> = if config.mcp { .None }
         else { .Some(std.sys.Signals.open([.Int, .Term]) ?? return report("Cannot watch for shutdown.")) }
     defer { if move signals is .Some(watch) { let _ = try watch.close() } }
-    provide { std.tasks.PoolTasks } { start(config, signals) }
+    provide { std.tasks.PoolTasks } {
+        if config.sandbox { run_sandbox(config, signals) } else { start(config, signals) }
+    }
 }

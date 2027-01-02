@@ -1,0 +1,115 @@
+namespace hc_objects
+
+test "K03 branch inventory uses the restored SQL point across projects, retirement and later publication" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let db = dir.join("db")?
+        let root = dir.join("media")?
+        let archive = dir.join("backup")?
+        let branch = dir.join("branch")?
+        std.sys.Fs.create_dir_mode(root,448)?
+        let first = ObjectRef { project: 9, id: 1, version: 1 }
+        provide { hemocortex.Open(db), Later(100) } {
+            sql.exec_script(SCHEMA)?
+            sql.exec_script(RETIREMENT_SCHEMA)?
+            assert branch_originals(root)?.is_empty()
+            provide { Local(root,9,4,40) } {
+                assert finish(upload_bytes(b"first")?)?.object == first
+                assert finish(upload_bytes(b"second",.Some(first))?)?.object.version == 2
+                assert upload_bytes(b"later")? == 3
+            }
+            // Same upload number and bytes in a different project.
+            provide { Local(root,2,8,40) } {
+                assert finish(upload_bytes(b"first")?)?.object.id == 1
+            }
+        }
+        let saved = hemocortex.backup(db,archive)?
+        let other = BranchOriginal { project: 2, upload: 1, bytes: 5 }
+        let old = BranchOriginal { project: 9, upload: 1, bytes: 5 }
+        let replacement = BranchOriginal { project: 9, upload: 2, bytes: 6 }
+        let later = BranchOriginal { project: 9, upload: 3, bytes: 5 }
+        provide { hemocortex.Open(db), Local(root,9,4,40), Later(101) } {
+            assert retire(first,0)? == 1
+            assert finish(3)?.object.id == 3
+            assert upload_bytes(b"pending")? == 4
+            assert branch_originals(root)? == [other,replacement,later]
+        }
+        assert hemocortex.restore(archive,branch)? == saved
+        let path = "$branch/database.hcx"
+        let before = std.sys.Fs.read(path)?
+        provide { hemocortex.Open(path) } {
+            {
+                let reader = original_reader(root)?
+                defer std.sys.Fs.close_quiet(move reader)
+                let holds = branch_originals(root)?
+                assert holds == [other,old,replacement]
+                assert std.json.encode(holds[0]) == r#"{"project":2,"upload":1,"bytes":5}"#
+            }
+            assert std.sys.Fs.read("$root/p9-u3.blob")? == b"later" && std.sys.Fs.read("$root/p9-u4.part")? == b"pending"
+            std.sys.Fs.rename("$root/p9-u1.blob",dir.join("retired")?)?
+            assert (try branch_originals(root)) is .Err(.Connection)
+        }
+        assert std.sys.Fs.read(path)? == before && hemocortex.verify_backup(archive)? == saved
+        provide { hemocortex.Open(db) } {
+            assert branch_originals(root)? == [other,replacement,later]
+        }
+    }
+}
+
+test "K03 branch inventory refuses collection contention, damaged bytes, links and invalid catalog digests" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("media")?
+        let blob = "$root/p1-u1.blob"
+        let hidden = dir.join("hidden")?
+        std.sys.Fs.create_dir_mode(root,448)?
+        provide { hemocortex.Open(dir.join("db")?), Local(root,1,4,100) } {
+            sql.exec_script(SCHEMA)?
+            let _ = finish(upload_bytes(b"hello")?)?
+            {
+                let writer = std.sys.Fs.open(root,.ReadNonBlockNoFollow)?
+                defer std.sys.Fs.close_quiet(move writer)
+                std.sys.Fs.lock(writer,.ExclusiveNonBlocking)?
+                assert (try branch_originals(root)) is .Err(.Busy)
+            }
+            std.sys.Fs.rename(blob,hidden)?
+            std.sys.Fs.symlink(hidden,blob)?
+            assert (try branch_originals(root)) is .Err(.Usage)
+            std.sys.Fs.remove(blob)?
+            std.sys.Fs.write(blob,b"HELLO")?
+            assert (try branch_originals(root)) is .Err(.Decode)
+            std.sys.Fs.write(blob,b"hello!")?
+            assert (try branch_originals(root)) is .Err(.Decode)
+            std.sys.Fs.remove(blob)?
+            std.sys.Fs.rename(hidden,blob)?
+            assert branch_originals(root)?.len() == 1
+            let bad = std.text.repeat("A",44)
+            assert sql"UPDATE hc_object_versions SET blocks=$bad".exec()? == 1
+            assert (try branch_originals(root)) is .Err(.Decode)
+            let writer = std.sys.Fs.open(root,.ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move writer)
+            std.sys.Fs.lock(writer,.ExclusiveNonBlocking)?
+        }
+    }
+}
+
+test "K03 branch inventory enforces the bundle byte limit before reading any payload" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("media")?
+        std.sys.Fs.create_dir_mode(root,448)?
+        provide { hemocortex.Open(dir.join("db")?), Local(root,1,4,100) } {
+            sql.exec_script(SCHEMA)?
+            for _ in 0..17 { let _ = finish(upload_bytes(b"x")?)? }
+            // Oversized metadata must be refused before a read or a digest
+            // failure. No large payloads are needed to test this bound.
+            assert sql"UPDATE hc_object_versions SET size=67108864".exec()? == 17
+            assert (try branch_originals(root)) is .Err(.Usage)
+            assert sql"UPDATE hc_object_versions SET size=1".exec()? == 17
+            assert branch_originals(root)?.len() == 17
+        }
+    }
+}

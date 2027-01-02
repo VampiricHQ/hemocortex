@@ -1,0 +1,98 @@
+namespace hc_maintain
+
+priv layer StoryOwner: hc_assets.Host needs { sql.Db } {
+    fn subject() -> hc_assets.Subject { hc_assets.Subject { project: 8, owner: 12 } }
+    fn access(tx: u64, who: hc_assets.Subject, target: hc_assets.Target, expected: Option<i64>)
+        -> hc_assets.Access fails { sql.Error } {
+        if target.table != "stories" || target.field != "cover" || who.project != 8 { fail .NotFound }
+        provide { sql.InTx(tx) } {
+            if expected is .Some(v) {
+                if sql"UPDATE stories SET revision=revision+1 WHERE owner=${who.owner}
+                    AND id=${target.row} AND revision=$v".exec()? != 1 { fail .Transaction }
+            }
+            let current = sql"SELECT revision FROM stories WHERE owner=${who.owner} AND id=${target.row}".scalar<i64>()?
+            hc_assets.Access { revision: current, field: hc_schema.AssetField { name: "cover", kind: .Image, alt_required: true } }
+        }
+    }
+}
+
+test "K01 rich text-only projects are reviewed and damaged projections prevent expiry" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        let root = "$base/state"
+        policy_fixture(base)?
+        let raw = r#"{"version":1,"blocks":[{"key":"p","kind":"paragraph","spans":[{"key":"s","text":"A story"}]}]}"#
+        provide { hemocortex.Open("$base/live") } {
+            sql.exec_script(hc_assets.SCHEMA)?
+            sql.exec_script(hc_assets.RICH_SCHEMA)?
+            assert sql"INSERT INTO hc_rich_fields VALUES
+                (8,'stories',3,'body',12,1,$raw,'A story'),(9,'stories',3,'body',15,1,$raw,'A story')".exec()? == 2
+            assert sql"DELETE FROM hc_rich_fields WHERE project=9".exec()? == 1
+        }
+        std.sys.write_text("$base/policy", DAILY.replace(":2,",":1,"))?
+        provide { PolicyEnv(base) } {
+            let plan = review_fixture(base, 100)?
+            assert plan.projects == [8i64,9]
+            apply_fixture(base, plan, 101)?
+            let saved = action(["run",root.clone()], 7200)?
+            assert saved.checks.contains("rich_fields")
+            provide { hemocortex.Open("$base/live") } {
+                assert sql"UPDATE hc_rich_fields SET plain_text='changed' WHERE project=8".exec()? == 1
+            }
+            assert (try action(["tick",root.clone()], DAY+7200)) is .Err(.Decode)
+            let state = read_state(root)?
+            assert state.receipts.len() == 1 && state.receipts[0].id == saved.id
+            assert action(["drill",root.clone(),saved.id.clone()],DAY+7201)?.checks.contains("rich_fields")
+        }
+    }
+}
+
+test "K01 C01 a sealed story reopens its pinned cover and a corrupt superseded version blocks expiry" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        policy_fixture(base)?
+        let root = "$base/state"
+        let target = hc_assets.Target { table: "stories", row: 3, field: "cover" }
+        let png = std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", .Standard)?
+        let old = provide { hemocortex.Open("$base/live"), StoryOwner } {
+            sql.exec_script(hc_assets.SCHEMA)?
+            sql.exec_script("CREATE TABLE stories(id INTEGER PRIMARY KEY, owner INTEGER NOT NULL, revision INTEGER NOT NULL);
+                INSERT INTO stories VALUES (3,12,1)")?
+            let upload = hc_assets.Upload { name: "cover.png", media_type: "image/png", bytes: png.clone() }
+            let cover = hc_assets.save(upload)?
+            let placement = hc_schema.AssetPlacement { key: "front", alt: "Moon", asset: cover.metadata.asset }
+            assert hc_assets.edit(target, 1, [placement])? == 2
+            let newer = hc_assets.save(upload, .Some(cover.metadata.asset))?
+            assert newer.metadata.asset.version == 2
+            cover.metadata.asset
+        }
+        // Even a weekly drill policy must check the new copy before
+        // expiring the last one on the second day.
+        std.sys.write_text("$base/policy", DAILY.replace(":2,",":1,"))?
+        provide { PolicyEnv(base) } {
+            let plan = review_fixture(base, 100)?
+            assert plan.projects == [8i64]
+            apply_fixture(base, plan, 101)?
+            let one = action(["run",root.clone()], 7200)?
+            assert one.checks.contains("asset_versions")
+            provide { hemocortex.Open("$base/live") } {
+                assert sql"UPDATE hc_asset_versions SET digest='changed' WHERE revision=1".exec()? == 1
+            }
+            assert (try action(["tick",root.clone()], DAY+7200)) is .Err(.Decode)
+            let state = read_state(root)?
+            assert state.receipts.len() == 1 && state.receipts[0].id == one.id
+            std.sys.Fs.remove("$base/live")?
+            let _ = action(["restore", root.clone(), one.id.clone(), "$base/restored"], DAY+7201)?
+        }
+        provide { hemocortex.Open("$base/restored/database.hcx"), StoryOwner } {
+            let field = hc_assets.expand(target)?
+            assert field.revision == 2 && field.items.len() == 1
+            assert field.items[0].placement.asset == old && field.items[0].placement.alt == "Moon"
+            assert hc_assets.download(old)? == png
+        }
+    }
+}

@@ -1,0 +1,197 @@
+namespace studio
+
+/// Supplied by the authenticated application, never by form fields. Use a
+/// separate random secret for each session. Mount GET and POST together.
+pub struct RichEditor {
+    pub host: str
+    pub secure: bool = true
+    pub secret: str
+    pub target: hc_assets.Target
+    /// Enable only when this session may take the row and asset IDs with it.
+    pub portable_export: bool = false
+}
+
+pub struct RichRowChoice { pub target: hc_schema.RichTarget, pub label: str }
+pub struct RichChoices {
+    pub rows: Vec<RichRowChoice> = []
+    pub images: Vec<hc_schema.AssetRef> = []
+}
+
+/// Check edit permission even on GET, and return only rows and exact image
+/// versions available for use on this field. Include existing references.
+/// Use sql.InTx(tx) for policy and list queries. Deny with NotFound.
+pub service RichEditorHost {
+    fn choices(tx: u64, who: hc_assets.Subject, target: hc_assets.Target) -> RichChoices fails { sql.Error }
+}
+
+priv struct RichMenu {
+    field: hc_schema.RichField
+    rows: Vec<RichRowChoice>
+    images: Vec<hc_assets.Version> = []
+}
+
+priv fn rich_menu(tx: u64, target: hc_assets.Target, opening: hc_assets.RichOpening) -> RichMenu
+    needs { RichEditorHost, hc_assets.Host, hc_assets.RichHost, sql.Db } fails { sql.Error } {
+    let who = opening.subject
+    let choices = RichEditorHost.choices(tx, who, target)?
+    if choices.rows.len() > 16 || choices.images.len() > 16 { fail .Constraint }
+    if (!choices.rows.is_empty() && !opening.field.marks.contains("row")) ||
+        (!choices.images.is_empty() && !opening.field.blocks.contains("image")) { fail .Usage }
+    let menu = RichMenu { field: opening.field.clone(), rows: [] }
+    for row in choices.rows {
+        let link = row.target
+        if link.project != who.project || link.row <= 0 || !hc_schema.identifier(link.table) ||
+            row.label.trim().is_empty() || row.label.len() > 96 { fail .NotFound }
+        for other in menu.rows { if other.target == link { fail .Usage } }
+        hc_assets.RichHost.follow(tx, who, hc_schema.RichRow {
+            key: "choice", project: who.project, table: link.table.clone(), row: link.row })?
+        menu.rows.push(row.clone())
+    }
+    for asset in choices.images {
+        if asset.project != who.project { fail .NotFound }
+        for other in menu.images { if other.metadata.asset == asset { fail .Usage } }
+        let version = provide { sql.InTx(tx) } { hc_assets.describe(asset)? }
+        if version.metadata.media_type != "image/png" { fail .NotFound }
+        menu.images.push(move version)
+    }
+    move menu
+}
+
+// Require the live allowlist for the saved value and both form snapshots.
+// Removing a choice must also prevent an undo or a last-minute overwrite.
+priv fn rich_choices_check(tx: u64, doc: hc_schema.RichText, menu: RichMenu, who: hc_assets.Subject)
+    needs { hc_assets.RichHost } fails { sql.Error } {
+    for mark in doc.marks {
+        if mark.target is .Some(link) {
+            let found = for row in menu.rows { if row.target == link { break true } } else { false }
+            if !found { fail .NotFound }
+            hc_assets.RichHost.follow(tx, who, hc_schema.RichRow { key: mark.key.clone(),
+                project: link.project, table: link.table.clone(), row: link.row })?
+        }
+    }
+    for block in doc.blocks {
+        if block.image is .Some(p) {
+            let found = for item in menu.images { if item.metadata.asset == p.asset { break true } } else { false }
+            if !found { fail .NotFound }
+        }
+    }
+}
+
+// The proof binds both snapshots to one source and subject. It never
+// substitutes for current authorization or an optimistic revision check.
+priv fn rich_proof(config: RichEditor, who: hc_assets.Subject, revision: str, draft: str, previous: str) -> str {
+    let target = config.target
+    let source = "hc-studio-body-1/${who.project}/${who.owner}/${target.table}/${target.row}/${target.field}"
+    std.enc.hex_32(std.crypto.hmac_sha256(config.secret, "$source/$revision/$draft/$previous"))
+}
+
+priv fn field_snapshot(tx: u64, encoded: str, opening: hc_assets.RichOpening, menu: RichMenu) -> LocalDraft
+    needs { hc_assets.RichHost } fails { sql.Error } {
+    let state = editor_load(encoded, opening.subject.project, opening.field) ?? fail sql.Error.Usage
+    rich_choices_check(tx, state.doc, menu, opening.subject)?
+    move state
+}
+
+priv fn field_request(req: http.Request, config: RichEditor, tx: sql.Tx) -> http.Response
+    needs { sql.Db, RichEditorHost, hc_assets.Host, hc_assets.RichHost } fails { sql.Error } {
+    let opening = hc_assets.open_rich_in(tx, config.target)?
+    let menu = rich_menu(tx.id(), config.target, opening)?
+    let project = opening.subject.project
+    let source = if opening.review is .Some(saved) {
+        hc_schema.parse_rich_text(saved.canonical, project, opening.field) ?? fail sql.Error.Decode
+    } else { hc_schema.RichText { blocks: [] } }
+    rich_choices_check(tx.id(), source, menu, opening.subject)?
+    let original = editor_draft(source, project, opening.field) ?? fail sql.Error.Constraint
+    if req.head.method == .Get {
+        return rich_field_page(config, opening, menu, original, "", false)
+    }
+    let pairs = editor_pairs(req)?
+    let revision = draft_param(pairs, "revision") ?? fail sql.Error.Usage
+    if draft_param(pairs,"intent") == .Some("export_saved") {
+        if !config.portable_export || opening.review.is_none() { fail .NotFound }
+        let _ = vamp_web.checked_fields(pairs,["revision","intent"]) ?? fail sql.Error.Usage
+        // A separate proof keeps an editing form from authorizing a download.
+        // Only the saved document selected in this read transaction is eligible.
+        let proof = rich_proof(config,opening.subject,revision,"export:saved","")
+        let download = LocalEditor { host: config.host.clone(), secure: config.secure, token: proof }
+        if !editor_allowed(req,download) { return http.Response.status(403) }
+        if revision != "${opening.revision}" { fail .Transaction }
+        for block in source.blocks {
+            if block.image is .Some(image) { let _ = hc_assets.download_in(tx,image.asset)? }
+        }
+        let raw = hc_schema.export_portable_text(project,opening.field,source) ?? fail sql.Error.Usage
+        return http.Response { status: 200, content_type: "application/json", headers: "", body: .Text(move raw) }
+            .with_header("Content-Disposition","attachment; filename=portable-text.json")
+    }
+    let draft = draft_param(pairs, "draft") ?? fail sql.Error.Usage
+    let previous = draft_param(pairs, "previous") ?? fail sql.Error.Usage
+    let proof = rich_proof(config, opening.subject, revision, draft, previous)
+    let editor = LocalEditor { host: config.host.clone(), secure: config.secure, token: proof }
+    if !editor_allowed(req, editor) { return http.Response.status(403) }
+    if revision != "${opening.revision}" { fail .Transaction }
+    let current = field_snapshot(tx.id(), draft, opening, menu)?
+    let fields = vamp_web.checked_fields(pairs, field_keys(current.doc, menu)) ?? fail sql.Error.Usage
+    if !previous.is_empty() {
+        let old = field_snapshot(tx.id(), previous, opening, menu)?
+        if fields[2] == "undo" { return rich_field_page(config, opening, menu, old, "", false) }
+    }
+    // A paste is a single preview step. Do not swallow an unrelated edit
+    // or attach a selected image as a side effect of pasting text.
+    let next = if fields[2] == "paste" {
+        if fields[4] != "paragraph" { fail .Usage }
+        let text = fields[3].clone()
+        fields[2] = "preview"
+        fields[3] = ""
+        if field_changes(current,fields,menu) != .Some(current.doc.clone()) { fail .Usage }
+        hc_schema.paste_paragraphs(project,opening.field,current.doc,text) ??
+            return http.Response.text(422, "Paste rejected. Use up to 4 KiB of plain text and check the field limits. Go back to edit.")
+    } else { field_changes(current, fields, menu) ?? fail sql.Error.Usage }
+    let edited = editor_draft(next, project, opening.field) ?? fail sql.Error.Usage
+    rich_choices_check(tx.id(), next, menu, opening.subject)?
+    if fields[2] == "save" {
+        let raw = hc_schema.encode_rich_text(project, opening.field, next) ?? fail sql.Error.Usage
+        let revision = hc_assets.edit_rich_in(tx, config.target, opening.revision, raw)?
+        let after = hc_assets.open_rich_in(tx, config.target)?
+        if after.subject != opening.subject || after.revision != revision { fail .Transaction }
+        let refreshed = rich_menu(tx.id(), config.target, after)?
+        rich_choices_check(tx.id(), next, refreshed, after.subject)?
+        return rich_field_page(config, after, refreshed, edited, "", true)
+    }
+    let undo = if edited.encoded == current.encoded { previous.clone() } else { current.encoded.clone() }
+    rich_field_page(config, opening, menu, edited, undo, false)
+}
+
+priv fn rich_field_response(req: http.Request, config: RichEditor) -> http.Response
+    needs { sql.Db, RichEditorHost, hc_assets.Host, hc_assets.RichHost } fails { sql.Error } {
+    let editor = LocalEditor { host: config.host.clone(), secure: config.secure, token: "" }
+    if config.host.is_empty() || config.secret.len() < 32 || !editor_origin(req, editor) {
+        return http.Response.status(403)
+    }
+    if (req.head.method != .Get && req.head.method != .Post) || !req.query().is_empty() ||
+        (req.head.method == .Get && !req.body_bytes().is_empty()) { fail .Usage }
+    if req.body_bytes().len() > vamp_web.MAX_FORM_BYTES { return http.Response.status(413) }
+    let write = req.head.method == .Post && draft_param(editor_pairs(req)?, "intent") == .Some("save")
+    let mode: sql.TxMode = if write { .Immediate } else { .ReadOnly }
+    sql.tx_with(mode, |mut tx: sql.Tx| -> http.Response { field_request(req, config, tx)? })?
+}
+
+/// App-mounted editor. Studio's standalone owner and API listeners never
+/// bind these services, open an app journal or infer an editing identity.
+pub fn rich_editor(req: http.Request, config: RichEditor) -> http.Response
+    needs { sql.Db, RichEditorHost, hc_assets.Host, hc_assets.RichHost } {
+    let result = match try rich_field_response(req, config) {
+        .Ok(response) => response.clone(),
+        .Err(.NotFound) => http.Response.text(404, "This field or a linked item is unavailable."),
+        .Err(.Transaction) | .Err(.UniqueViolation) =>
+            http.Response.text(409, "This row changed. Reload the field before saving."),
+        .Err(.Usage) => http.Response.text(422, "Check the block order, links, image descriptions and field rules. Go back to edit."),
+        .Err(.Constraint) => http.Response.text(422, "This field exceeds an editor limit. The stored document is unchanged."),
+        .Err(.Busy) | .Err(.Timeout) | .Err(.Connection) => http.Response.status(503),
+        .Err(_) => http.Response.status(500),
+    }
+    result.with_header("Cache-Control", "private, no-store")
+        // A form POST needs its exact Origin. Keep the editor URL private
+        // on cross-origin navigation without suppressing same-origin POSTs.
+        .with_header("Referrer-Policy", "same-origin")
+        .with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+}

@@ -1,0 +1,162 @@
+namespace hc_maintain
+
+// Rehearse every surviving recovery point before issuing an approval and
+// again before acting on it. Only the victim can be incomplete on retry.
+priv fn retained_copies(root: str, paths: ReplicaPaths, index: ReplicaRegistry, victim: str)
+    -> (Set<str>, ProtectionTimeline) needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    let keep = Set.new<str>()
+    let latest: Option<ProtectionTimeline> = .None
+    for id in index.generations {
+        if id == victim { continue }
+        let set = read_replica(indexed_directory(paths,index,id)?)?
+        for copy in set.copies { let _ = keep.insert(copy.id.clone()) }
+        latest = .Some(timeline_from_copies(root,set.copies,set.retained_seconds,"latest",false)?)
+    }
+    (move keep, latest ?? fail sql.Error.Constraint)
+}
+
+priv fn retirement_approval(index: ReplicaRegistry, report: ReplicaRetirement) -> str {
+    let fields: Vec<str> = ["hc-replica-retire-v1",index.binding.clone(),
+        std.json.encode(index.generations),std.json.encode(report)]
+    std.enc.hex_32(std.crypto.sha256(std.json.encode(fields)))
+}
+
+priv fn review_retirement(root: str, paths: ReplicaPaths, index: ReplicaRegistry, victim: str)
+    -> (ReplicaRetirement, Vec<SealedHistory>) needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    let dir = indexed_directory(paths,index,victim)?
+    let withdrawn = dir == retired_path(paths,victim)
+    let set = read_generation(dir,victim)?
+    let (keep,latest) = retained_copies(root,paths,index,victim)?
+    let last = set.copies[set.copies.len()-1]
+    let oldest = if withdrawn { (index.pending ?? fail sql.Error.Decode).oldest_ns }
+        else { timeline_from_copies(root,set.copies,set.retained_seconds,"latest",false)?.oldest_ns }
+    // A reduced interval must respect the latest generation's time target.
+    // Matching the existing lower bound is safe while history is building.
+    if latest.through_ns < last.status.receipt.utc_ns ||
+        latest.originals != last.object_bytes.is_some() ||
+        (latest.oldest_ns > oldest && latest.retained_seconds > 0 && !latest.target_met) { fail .Constraint }
+    let report = ReplicaRetirement { destination: last.destination.clone(), generation: victim.clone(),
+        replacement: index.generations[index.generations.len()-1].clone(), oldest_ns: oldest,
+        through_ns: last.status.receipt.utc_ns, replacement_oldest_ns: latest.oldest_ns,
+        replacement_through_ns: latest.through_ns, retained_generations: index.generations.len()-1 }
+    let remove = Vec.new<SealedHistory>()
+    for item in set.copies {
+        let size = sealed_length(item)?
+        if keep.contains(item.id) {
+            report.shared_files += replica_file_count(item)
+            report.shared_bytes = checked_bytes(report.shared_bytes,size)?
+        } else {
+            report.files += replica_file_count(item)
+            report.bytes = checked_bytes(report.bytes,size)?
+            report.original_bytes = checked_bytes(report.original_bytes,item.object_bytes ?? 0)?
+            remove.push(item.clone())
+        }
+    }
+    check_reclaim(paths.mirror,remove,withdrawn)?
+    report.approval = retirement_approval(index,report)
+    if index.pending is .Some(saved) && std.json.encode(saved) != std.json.encode(report) { fail .Constraint }
+    (move report,move remove)
+}
+
+// All state, receipt, vault and victim locks are held. No unlink precedes
+// durable intent and durable withdrawal of the approved recovery manifest.
+priv fn commit_retirement(root: str, state: Protection, paths: ReplicaPaths, mut index: ReplicaRegistry, mut plan: ReplicaRetirement,
+    remove: [SealedHistory]) needs { std.sys.Fs } fails { sql.Error } {
+    let id = plan.generation
+    let parent = replica_parent_id("${paths.mirror}/probe")?
+    if index.pending.is_none() {
+        index.pending = .Some(plan.clone())
+        save_registry(paths,index)?
+    }
+    let dir = indexed_directory(paths,index,id)?
+    let retired = retired_path(paths,id)
+    if dir != retired {
+        if replica_exists(retired)? { fail .Constraint }
+        std.sys.Fs.rename(dir,retired) ?? fail .Connection
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(paths.receipts)) ?? fail .Connection
+    let _ = read_generation(retired,id)?
+    if std.json.encode(read_registry(paths,index.binding)?) != std.json.encode(index) ||
+        replica_binding(root,state,paths,plan.destination)? != index.binding { fail .Constraint }
+    reclaim_files(paths.mirror,remove,.Some(parent))?
+    if replica_binding(root,state,paths,plan.destination)? != index.binding { fail .Constraint }
+    let kept = Vec.new<str>()
+    for generation in index.generations {
+        if generation != id { kept.push(generation.clone()) }
+    }
+    index.generations = move kept
+    index.pending = .None
+    plan.status = "retired"
+    index.completed = .Some(plan.clone())
+    save_registry(paths,index)?
+}
+
+priv fn retirement_command(args: [str], state: Protection, paths: ReplicaPaths, mut index: ReplicaRegistry)
+    -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random, FileAllocation } fails { sql.Error } {
+    let victim = args[4]
+    let apply = args[0] == "replica-expire"
+    if !hex_id(victim,64) || (apply && !hex_id(args[5],64)) { fail .Usage }
+    if index.pending is .Some(open) {
+        if args[0] == "replica-space" { fail .Busy }
+        if open.generation != victim || (apply && args[5] != open.approval) { fail .Constraint }
+    } else {
+        if apply && index.completed is .Some(done) && done.generation == victim && done.approval == args[5] {
+            return std.json.encode(done)
+        }
+        // A full registry can leave a new primary waiting for a slot.
+        // The last verified generation and the scheduler's current pin
+        // remain protected while the operator makes room for that retry.
+        let full = index.generations.len() == REPLICA_LIMIT && state.replica_pending.is_some()
+        if !full && (state.replica_pending.is_some() || !state.pending.is_empty() || !state.retiring.is_empty()) { fail .Busy }
+    }
+    if index.generations.len() < 2 || !index.generations.contains(victim) ||
+        index.generations[index.generations.len()-1] == victim || state.last_replica == victim { fail .Constraint }
+    let dir = indexed_directory(paths,index,victim)?
+    let lock = policy_lock(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    check_generation_files(dir,true)?
+    let root = private_directory(args[1])?
+    let (plan,remove) = review_retirement(root,paths,index,victim)?
+    if args[0] == "replica-preview" || args[0] == "replica-space" {
+        plan.status = "preview"
+        plan.approval = ""
+        let raw = std.json.encode(plan)
+        let preview = hc_schema.parse_replica_preview(raw) ?? fail sql.Error.Decode
+        if args[0] == "replica-space" { return replica_space(paths.mirror,dir,preview,remove)? }
+        return move raw
+    }
+    if apply {
+        if plan.approval != args[5] || replica_binding(root,state,paths,args[2])? != index.binding ||
+            std.json.encode(read_registry(paths,index.binding)?) != std.json.encode(index) { fail .Constraint }
+        commit_retirement(root,state,paths,mut index,mut plan,remove)?
+    }
+    std.json.encode(plan)
+}
+
+priv fn replica_management(args: [str]) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, FileAllocation } fails { sql.Error } {
+    let expected = match args[0] {
+        "replica-init" | "replica-list" => 4u64,
+        "replica-plan" | "replica-preview" | "replica-space" => 5,
+        "replica-expire" => 6,
+        _ => fail sql.Error.Usage,
+    }
+    if args.len() != expected { fail .Usage }
+    let root = private_directory(args[1])?
+    let owner = policy_lock(root)?
+    defer std.sys.Fs.close_quiet(move owner)
+    let state = read_protection(root)?
+    let paths = replica_paths(root,state,args[2],args[3])?
+    let authority = policy_lock(paths.receipts)?
+    defer std.sys.Fs.close_quiet(move authority)
+    let vault = policy_lock(paths.mirror)?
+    defer std.sys.Fs.close_quiet(move vault)
+    let binding = replica_binding(root,state,paths,args[2])?
+    if args[0] == "replica-init" { init_registry(paths,binding)? }
+    let index = read_registry(paths,binding)?
+    if !index.adding.is_empty() { fail .Busy }
+    let catalog = scan_registry(paths,index,state.database,args[2])?
+    if args[0] == "replica-init" { catalog.status = "initialized" }
+    if expected == 4 { return std.json.encode(catalog) }
+    retirement_command(args,state,paths,mut index)?
+}

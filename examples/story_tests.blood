@@ -1,0 +1,60 @@
+namespace hc_example
+
+priv fn read_story() -> i64 needs { sql.Db } fails { sql.Error } { read_edition()?.revision }
+
+test "A story reopens with its pinned cover, structured body and readable row link" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("story.hcx")?
+        provide { hemocortex.Open(path) } { create_story()? }
+        provide { hemocortex.Open(path), Editor } {
+            let cover = hc_assets.expand(story_field("cover"))?
+            assert cover.items.len() == 1 && cover.revision == 3
+            assert cover.items[0].placement.alt == "Moon"
+            let body = hc_assets.read_rich(story_field("body"))?
+            assert body.review.images.len() == 1 && body.review.images[0].alt == "Moon detail"
+            assert body.review.text == "Visit Harbor"
+            assert hc_assets.download(cover.items[0].placement.asset)?.len() == 68
+            assert read_story()? == 3
+            assert sql"UPDATE stories SET owner=9 WHERE id=4".exec()? == 1
+            assert (try read_story()) is .Err(.NotFound)
+        }
+    }
+}
+
+test "K03 old and new inline versions remain recoverable after all live uses and bytes are gone" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("story.hcx")?
+        let first = dir.join("morning")?
+        let second = dir.join("afternoon")?
+        provide { hemocortex.Open(path) } {
+            create_story()?
+            assert (try delete_story()) is .Err(.Transaction)
+            assert read_story()? == 3
+        }
+        let morning = hemocortex.backup(path, first)?
+        provide { hemocortex.Open(path) } {
+            change_cover()?
+            assert read_story()? == 4
+            assert (try change_cover()) is .Err(.Transaction)
+        }
+        let afternoon = hemocortex.backup(path, second)?
+        provide { hemocortex.Open(path) } {
+            delete_story()?
+            assert sql"SELECT COUNT(*) FROM hc_asset_versions".scalar<i64>()? == 0
+            assert sql"SELECT COUNT(*) FROM hc_asset_placements".scalar<i64>()? == 0
+            assert sql"SELECT COUNT(*) FROM hc_rich_links".scalar<i64>()? == 0
+            assert sql"SELECT COUNT(*) FROM hc_rich_fields".scalar<i64>()? == 0
+            assert sql"SELECT title FROM stories".scalar<str>()? == "Harbor"
+        }
+        let one = dir.join("first")?
+        let two = dir.join("second")?
+        assert hemocortex.restore(first, one)? == morning
+        assert hemocortex.restore(second, two)? == afternoon
+        provide { hemocortex.Open("$one/database.hcx") } { assert read_story()? == 3 }
+        provide { hemocortex.Open("$two/database.hcx") } { assert read_story()? == 4 }
+    }
+}

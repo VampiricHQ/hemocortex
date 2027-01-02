@@ -1,0 +1,151 @@
+namespace hc_maintain
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ScheduleList {
+    version: i64
+    states: Vec<str>
+}
+
+priv struct CollectionGroup {
+    roots: Vec<str>
+    file: str = ""
+    digest: str = ""
+}
+
+priv fn collection_group(path: str) -> CollectionGroup needs { std.sys.Fs } fails { sql.Error } {
+    let _ = hemocortex.backup_parent(path)?
+    let info = std.sys.Fs.lstat(path) ?? fail sql.Error.Connection
+    if info.kind != .File || info.nlink != 1 || info.mode & 63 != 0 ||
+        info.len == 0 || info.len > 65_536 { fail .Usage }
+    let file = std.sys.Fs.resolve(path) ?? fail sql.Error.Connection
+    let raw = review_input(file,65_536)?
+    let list = std.json.decode<ScheduleList>(raw) ?? fail sql.Error.Usage
+    if list.version != 1 || list.states.len() < 2 || list.states.len() > hc_schema.ORIGINAL_SCHEDULE_LIMIT { fail .Usage }
+    let roots = Vec.new<str>()
+    for root in list.states {
+        if !root.starts_with("/") || private_directory(root)? != root { fail .Usage }
+        for other in roots {
+            if in_tree(root,other) || in_tree(other,root) { fail .Usage }
+        }
+        roots.push(root.clone())
+    }
+    if info != (std.sys.Fs.lstat(path) ?? fail sql.Error.Connection) { fail .Constraint }
+    let digest = std.enc.hex_32(std.crypto.sha256("hc-original-group-1/${fingerprint(file)?}/$raw"))
+    CollectionGroup { roots, file, digest }
+}
+
+// The list order selects the receipt home. Never let a new order hide
+// a completed removal or move a pending group intent to a different home.
+// An old solo intent can be superseded after another schedule joins.
+priv fn check_other_receipts(paths: CollectionPaths, project: i64, upload: i64)
+    needs { std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    for root in paths.group.roots {
+        let group = "$root/hc-original-group-$project-$upload.json"
+        if group != paths.receipt && replica_exists(group)? { fail .Constraint }
+        let single = "$root/hc-original-$project-$upload.json"
+        if single != paths.receipt && replica_exists(single)? {
+            let binding = collection_binding(root,paths.journal,paths.media,read_protection(root)?)?
+            let prior = collection_receipt(single,binding,project,upload)?
+            if root != paths.root || prior.report.status != "review" { fail .Constraint }
+        }
+    }
+}
+
+// The complete, locked registry decides membership. A caller cannot opt
+// out of a failed, cancelled or lagging schedule by omitting its directory.
+// Compare each state both before rehearsal and after the durable intent.
+priv fn collection_schedule_digest(paths: CollectionPaths, primary: Protection, project: i64, upload: i64) -> str
+    needs { std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    let group = paths.group
+    if !group.file.is_empty() && (in_tree(group.file,paths.media) ||
+        collection_group(group.file)?.digest != group.digest) { fail .Constraint }
+    let index = original_registry(paths.media,primary,false)?
+    if registered_count(index) != group.roots.len() { fail .Constraint }
+    check_retired_receipts(paths.media,index,"$project-$upload")?
+    let proofs: Vec<str> = ["hc-original-proofs-1",registry_digest(index),group.digest.clone()]
+    let seen = Vec.new<str>()
+    for root in group.roots {
+        if has_replica(root)? || in_tree(paths.journal,root) { fail .Usage }
+        let state = read_protection(root)?
+        if state.database != index.database || state.originals_id != index.media ||
+            state.originals_pin != original_claim(index,state.root_id)? || seen.contains(state.root_id) ||
+            (root == paths.root && std.json.encode(state) != std.json.encode(primary)) { fail .Constraint }
+        check_branch_pins(state,project,upload)?
+        seen.push(state.root_id.clone())
+        proofs.push(collection_binding(root,paths.journal,paths.media,state)?)
+        proofs.push(std.enc.hex_32(std.crypto.sha256(std.json.encode(state))))
+    }
+    std.enc.hex_32(std.crypto.sha256(std.json.encode(proofs)))
+}
+
+priv fn collection_window(state: Protection, protected_copy: str) -> hc_schema.OriginalWindow {
+    hc_schema.OriginalWindow { destination: state.policy.destination.clone(), protected_copy: protected_copy.clone(),
+        replacement: state.copies[state.copies.len()-1].id.clone(),
+        replicated: !state.policy.replicaDestination.is_empty() }
+}
+
+// Only one extra scratch restore is needed at a time. Check the exact
+// authenticated retired version and that every replacement excludes it.
+priv fn additional_window(root: str, pin: hemocortex.RecoveryPin, original: hemocortex.HistoryOriginal, now: i64)
+    -> hc_schema.OriginalWindow needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    let state = read_protection(root)?
+    check_collection_schedule(root,state,now)?
+    let (other,copy) = collection_original(root,state,original.project,original.upload_id)?
+    if other != original { fail .Constraint }
+    let work = scratch_directory(root)?
+    errdefer discard_scratch(work)
+    checked_window(root,state.copies[state.copies.len()-1],work)?
+    pin.check_restore("$work/drill/database.hcx")?
+    let (retained,_) = hc_objects.retirement_paths("$work/originals",original.project,original.upload_id)?
+    if replica_exists(retained)? { fail .Constraint }
+    std.sys.Fs.remove_tree(work) ?? fail .Connection
+    collection_window(state,copy)
+}
+
+priv fn collection_windows_for(group: CollectionGroup, primary: Protection, protected_copy: str,
+    pin: hemocortex.RecoveryPin, original: hemocortex.HistoryOriginal, now: i64) -> Vec<hc_schema.OriginalWindow>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    let schedules = Vec.new<hc_schema.OriginalWindow>()
+    let ids = Vec.new<str>()
+    for i in 0u64..group.roots.len() {
+        let pair = if i == 0 { collection_window(primary,protected_copy) }
+            else { additional_window(group.roots[i],pin,original,now)? }
+        for id in [pair.protected_copy.clone(),pair.replacement.clone()] {
+            if ids.contains(id) { fail .Constraint }
+            ids.push(id.clone())
+        }
+        schedules.push(move pair)
+    }
+    move schedules
+}
+
+// At most 16 frames. Hold all nonblocking directory locks until after the
+// object unlink, directory sync and final receipt, including error paths.
+priv fn lock_collection(group: CollectionGroup, index: u64, args: [str], project: i64, upload: i64,
+    approval: str, now: i64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random, FileAllocation } fails { sql.Error } {
+    if index < group.roots.len() {
+        let lock = policy_lock(group.roots[index])?
+        defer std.sys.Fs.close_quiet(move lock)
+        return lock_collection(group,index+1,args,project,upload,approval,now)?
+    }
+    let root = group.roots[0]
+    if has_replica(root)? { fail .Usage }
+    let state = read_protection(root)?
+    if state.policy.originals.is_empty() { fail .Usage }
+    let media = originals_root(root,history_vault(root,state.policy.destination)?,state)?
+    let exclusive = policy_lock(media)?
+    defer std.sys.Fs.close_quiet(move exclusive)
+    let (blob,part) = hc_objects.retirement_paths(media,project,upload)?
+    let _ = hemocortex.backup_parent(args[2])?
+    let file = std.sys.Fs.lstat(args[2]) ?? fail sql.Error.Connection
+    if file.kind != .File || file.nlink != 1 { fail .Usage }
+    let journal = std.sys.Fs.resolve(args[2]) ?? fail sql.Error.Connection
+    if in_tree(journal,media) { fail .Usage }
+    for other in group.roots { if in_tree(journal,other) { fail .Usage } }
+    let prefix = if group.file.is_empty() { "hc-original" } else { "hc-original-group" }
+    let paths = CollectionPaths { root: root.clone(),journal,media,blob,part,group: group.clone(),
+        preview: args[0].ends_with("-preview") || args[0].ends_with("-space"), measure: args[0].ends_with("-space"),
+        receipt: "$root/$prefix-$project-$upload.json" }
+    collect_checked(paths,state,project,upload,approval,now)?
+}

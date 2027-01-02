@@ -1,0 +1,114 @@
+namespace studio
+
+priv fn gallery_can_upload(scope: Gallery, items: [hc_schema.AssetPlacement]) -> bool {
+    scope.upload_quota_bytes > 0 && items.len() < scope.field.max &&
+        scope.versions.len() < hc_schema.MAX_PLACEMENTS &&
+        (scope.field.accept.is_empty() || scope.field.accept.contains("image/png"))
+}
+
+priv fn gallery_can_add(scope: Gallery, items: [hc_schema.AssetPlacement]) -> bool {
+    (!scope.versions.is_empty() && items.len() < scope.field.max) || gallery_can_upload(scope, items)
+}
+
+priv fn gallery_keys(scope: Gallery, items: [hc_schema.AssetPlacement]) -> Vec<str> {
+    let keys: Vec<str> = ["revision", "draft", "intent", "baseline", "search"]
+    for item in items {
+        for prefix in ["version","alt","caption","meaning","left","top","width","height","focus_x","focus_y"] {
+            keys.push("${prefix}_${item.key}")
+        }
+    }
+    if gallery_can_add(scope, items) {
+        for name in ["new_image","new_alt","new_caption","new_meaning"] { keys.push(name.clone()) }
+        if gallery_can_upload(scope, items) { keys.push("png") }
+    }
+    move keys
+}
+
+priv fn gallery_coordinate(value: str) -> Option<u64> {
+    if value.is_empty() || value.len() > 5 { return .None }
+    let n = std.num.parse_u64(value) ?? return .None
+    if n > hc_schema.IMAGE_UNITS || "$n" != value { return .None }
+    .Some(n)
+}
+
+priv fn gallery_item(scope: Gallery, key: str, input: [str]) -> Option<hc_schema.AssetPlacement> {
+    let asset = for version in scope.versions {
+        if image_option(version.metadata.asset) == input[0] { break version.metadata.asset }
+    } else { return .None }
+    if input[3] != "described" && input[3] != "decorative" { return .None }
+    let item = hc_schema.AssetPlacement { key: key.clone(), asset, alt: input[1].clone(),
+        caption: input[2].clone(), decorative: input[3] == "decorative" }
+    if input.len() == 4 { return .Some(move item) }
+    if !input[4].is_empty() || !input[5].is_empty() || !input[6].is_empty() || !input[7].is_empty() {
+        item.crop = .Some(hc_schema.ImageCrop {
+            x: gallery_coordinate(input[4]) ?? return .None, y: gallery_coordinate(input[5]) ?? return .None,
+            width: gallery_coordinate(input[6]) ?? return .None, height: gallery_coordinate(input[7]) ?? return .None })
+    }
+    if !input[8].is_empty() || !input[9].is_empty() {
+        item.focal = .Some(hc_schema.ImageFocal {
+            x: gallery_coordinate(input[8]) ?? return .None, y: gallery_coordinate(input[9]) ?? return .None })
+    }
+    .Some(move item)
+}
+
+priv fn gallery_fresh(scope: Gallery, items: [hc_schema.AssetPlacement]) -> str {
+    let used = Set.new<str>()
+    for item in scope.saved { let _ = used.insert(item.key.clone()) }
+    for item in items { let _ = used.insert(item.key.clone()) }
+    let n = 1u64
+    while used.contains("image_$n") { n += 1 }
+    "image_$n"
+}
+
+// The client may only permute the signed draft, never allocate keys.
+// A 32-slot list of decimal positions and commas fits in 95 bytes.
+priv fn gallery_permutation(items: [hc_schema.AssetPlacement], raw: str) -> Option<Vec<hc_schema.AssetPlacement>> {
+    if items.len() < 2 || raw.is_empty() || raw.len() > 95 { return .None }
+    let result = Vec.new<hc_schema.AssetPlacement>()
+    let seen = Vec.filled<bool>(items.len(),false)
+    for part in raw.split(",") {
+        let slot = std.num.parse_u64(part) ?? return .None
+        if slot == 0 || slot > items.len() || "$slot" != part || seen[slot-1] { return .None }
+        seen[slot-1] = true
+        result.push(items[slot-1].clone())
+    }
+    if result.len() != items.len() { return .None }
+    .Some(move result)
+}
+
+// Apply every visible edit before moving a placement. Its pin and framing
+// travel with its stable key. A new use never takes a removed saved key.
+priv fn gallery_changes(scope: Gallery, current: [hc_schema.AssetPlacement], fields: [str], order: Option<str>)
+    -> Option<Vec<hc_schema.AssetPlacement>> {
+    let items = Vec.new<hc_schema.AssetPlacement>()
+    let intent = fields[2]
+    let at = 5u64
+    for old in current {
+        let item = gallery_item(scope, old.key, fields[at..at+10]) ?? return .None
+        items.push(move item)
+        at += 10
+    }
+    if order is .Some(raw) { items = gallery_permutation(items,raw) ?? return .None }
+    let handled = intent == "preview" || intent == "save" || intent == "search" || intent == "clear_search"
+    for i in 0u64..items.len() {
+        let key = items[i].key.clone()
+        if intent == "up:$key" && i > 0 { items.swap(i, i-1); handled = true; break }
+        if intent == "down:$key" && i+1 < items.len() { items.swap(i, i+1); handled = true; break }
+        if intent == "remove:$key" { let _ = items.remove(i) ?? return .None; handled = true; break }
+    }
+    if gallery_can_add(scope, current) {
+        if intent == "upload" {
+            if !gallery_can_upload(scope, current) || !fields[at].is_empty() { return .None }
+            handled = true
+        } else if !fields[at].is_empty() {
+            let key = gallery_fresh(scope, current)
+            let added = gallery_item(scope, key, fields[at..at+4]) ?? return .None
+            items.push(move added)
+            if intent == "add" { handled = true }
+        } else if !fields[at+1].is_empty() || !fields[at+2].is_empty() || fields[at+3] != "described" {
+            return .None
+        }
+    }
+    if !handled { return .None }
+    .Some(move items)
+}

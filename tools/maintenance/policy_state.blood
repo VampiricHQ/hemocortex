@@ -1,0 +1,174 @@
+namespace hc_maintain
+
+// The policy ledger and recovery receipts live on trusted storage independent
+// of the encrypted destination. Access requires local filesystem authority.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct Receipt {
+    id: str
+    time: i64
+    sequence: u64
+    key_ref: str
+    digest: str
+    bytes: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Drill {
+    id: str = ""
+    @std.Json(omit_empty) instance: str = ""
+    time: i64 = 0
+    duration_ms: u64 = 0
+    checks: Vec<str> = []
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PolicyState {
+    version: i64 = 1
+    policy: hc_schema.DailyPolicy
+    source: str
+    source_id: str
+    identity: u64
+    destination: str
+    destination_id: str
+    key_id: str
+    projects: Vec<i64>
+    active: bool = true
+    next_run: i64
+    missed: i64 = 0
+    last_result: str = "applied"
+    last_attempt: i64 = 0
+    last_drill: Drill = Drill {}
+    receipts: Vec<Receipt> = []
+    retiring: Vec<Receipt> = []
+}
+
+priv fn fingerprint(path: str) -> str needs { std.sys.Fs } fails { sql.Error } {
+    let info = std.sys.Fs.lstat(path) ?? fail sql.Error.Connection
+    std.enc.hex_32(std.crypto.sha256("$path/${info.dev}/${info.inode}/${info.inode_hi}"))
+}
+
+priv fn private_directory(path: str) -> str needs { std.sys.Fs } fails { sql.Error } {
+    // Also refuse a marker directory, page store or archive as scratch space.
+    let _ = hemocortex.backup_parent("$path/probe")?
+    let info = std.sys.Fs.lstat(path) ?? fail sql.Error.Connection
+    if info.kind != .Dir || (info.mode & 63) != 0 { fail .Usage }
+    std.sys.Fs.resolve(path) ?? fail .Connection
+}
+
+priv fn policy_lock(root: str, shared: bool = false) -> std.os.Fd needs { std.sys.Fs } fails { sql.Error } {
+    // Lock the directory itself. Plan never creates so much as a lock file.
+    let fd = std.sys.Fs.open(root, .ReadNonBlockNoFollow) ?? fail sql.Error.Connection
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let mode: std.os.FlockMode = if shared { .SharedNonBlocking } else { .ExclusiveNonBlocking }
+    if (try std.sys.Fs.lock(fd, mode)) is .Err(reason) {
+        if reason.kind == .WouldBlock { fail .Busy }
+        fail .Connection
+    }
+    move fd
+}
+
+priv fn in_tree(path: str, root: str) -> bool { path == root || path.starts_with("$root/") }
+
+priv fn resolve_alias(kind: str, name: str) -> str needs { std.sys.Env } fails { sql.Error } {
+    if !hc_schema.policy_alias(name) { fail .Usage }
+    let suffix = name.replace("-", "_").upper()
+    let path = std.sys.Env.var("HC_BACKUP_${kind}_$suffix") ?? fail sql.Error.Connection
+    if !path.starts_with("/") { fail .Usage }
+    move path
+}
+
+priv fn policy_key(name: str, root: str, destination: str) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    let path = resolve_alias("KEY", name)?
+    let _ = hemocortex.backup_parent(path)?
+    let info = std.sys.Fs.lstat(path) ?? fail sql.Error.Connection
+    if info.kind != .File || info.nlink != 1 || (info.mode & 63) != 0 { fail .Usage }
+    let key_path = std.sys.Fs.resolve(path) ?? fail sql.Error.Connection
+    if in_tree(key_path, root) || in_tree(key_path, destination) { fail .Usage }
+    let key = std.sys.Fs.read_regular_bounded_nofollow(path, 32) ?? fail sql.Error.Connection
+    if key.len() != 32 { fail .Usage }
+    key.into_vec()
+}
+
+priv fn destination_for(state: PolicyState) -> str needs { std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    let path = private_directory(resolve_alias("DEST", state.policy.destination)?)?
+    if path != state.destination || fingerprint(path)? != state.destination_id { fail .Constraint }
+    move path
+}
+
+priv fn hex_id(value: str, size: u64) -> bool {
+    if value.len() != size { return false }
+    for i in 0..size {
+        let c = value.byte(i)
+        if !std.text.is_ascii_digit(c) && (c < 'a' || c > 'f') { return false }
+    }
+    true
+}
+
+priv fn state_file(root: str) -> str { "$root/hc-policy.json" }
+
+priv fn read_state(root: str) -> PolicyState needs { std.sys.Fs } fails { sql.Error } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(state_file(root), 1_048_576) ?? fail sql.Error.Connection
+    let text = raw.to_str() ?? fail sql.Error.Decode
+    let state = std.json.decode<PolicyState>(text) ?? fail sql.Error.Decode
+    if state.version != 1 || text != "${std.json.encode(state)}\n" || state.receipts.len() > 366 ||
+        state.retiring.len() > 366 || state.next_run < 0 || state.last_attempt < 0 ||
+        state.last_attempt > 10_000_000_000 || state.next_run > 10_000_000_000 + DAY { fail .Decode }
+    let _ = parse_policy(std.json.encode(state.policy))?
+    let ids = Set.new<str>()
+    let prior = -1i64
+    for list in [state.retiring.clone(), state.receipts.clone()] {
+        for item in list {
+            if item.time <= prior || item.time > state.last_attempt ||
+                !hex_id(item.id, 32) || !ids.insert(item.id.clone()) ||
+                !hex_id(item.digest, 64) || !hc_schema.policy_alias(item.key_ref) { fail .Decode }
+            prior = item.time
+        }
+    }
+    // Interrupted cleanup may finish much later. Only the verified
+    // publication that authorized expiry can establish the age cutoff.
+    if !state.retiring.is_empty() {
+        if state.receipts.len() < state.policy.retainDaily { fail .Decode }
+        let latest = state.receipts[state.receipts.len()-1].time
+        if state.retiring[state.retiring.len()-1].time > daily_cutoff(state.policy,latest) { fail .Decode }
+    }
+    move state
+}
+
+priv fn save_state(root: str, state: PolicyState) needs { std.sys.Fs } fails { sql.Error } {
+    let text = "${std.json.encode(state)}\n"
+    if text.len() > 1_048_576 { fail .Usage }
+    std.sys.write_text(state_file(root), text) ?? fail .Connection
+}
+
+priv fn daily_cutoff(policy: hc_schema.DailyPolicy, at: i64) -> i64 {
+    at - (policy.retainDays ?? 0) * DAY
+}
+
+// Count the oldest consecutive copies that a verified capture at 'at'
+// could replace. Both limits protect copies. An outage never ages the
+// newest retainDaily copies out of the ledger on its own.
+priv fn expiry_count(state: PolicyState, at: i64) -> u64 {
+    expiry_prefix(state,at,0,0)
+}
+
+// In a forecast, each preceding successful slot adds one newer copy.
+// The deletion path always passes zero for both hypothetical counts.
+priv fn expiry_prefix(state: PolicyState, at: i64, added: u64, previous: u64) -> u64 {
+    let cutoff = daily_cutoff(state.policy,at)
+    let cut = previous
+    while cut < state.receipts.len() && cut + state.policy.retainDaily <= state.receipts.len() + added &&
+        state.receipts[cut].time <= cutoff { cut += 1 }
+    cut
+}
+
+priv fn expires(state: PolicyState) -> Vec<str> {
+    let ids: Vec<str> = []
+    if !state.active { return move ids }
+    let count = expiry_count(state,state.next_run)
+    for i in 0..count { ids.push(state.receipts[i].id.clone()) }
+    move ids
+}

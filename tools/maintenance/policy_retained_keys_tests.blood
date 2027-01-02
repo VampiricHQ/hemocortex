@@ -1,0 +1,96 @@
+namespace hc_maintain
+
+priv fn approve_daily_key(base: str, paged: bool, alias: str, now: i64) -> BackupPlan
+    needs { std.sys.Fs, std.sys.Env } fails { sql.Error, std.sys.IoError } {
+    std.sys.write_text("$base/policy", DAILY.replace("backup-key", alias))?
+    let args: Vec<str> = ["plan", "$base/policy", "$base/stories", "$base/state"]
+    if paged { args.push("42") }
+    let plan = std.json.decode<BackupPlan>(review_policy(args, now)?) ?? fail sql.Error.Internal
+    args[0] = "apply"
+    args.insert(4, plan.approval.clone()) ?? fail sql.Error.Internal
+    let _ = review_policy(args, now)?
+    move plan
+}
+
+test "K01 expiry and cancelled cleanup require the older survivor's exact key for journals and pages" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        for paged in [false, true] {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let base = dir.path()
+            let root = "$base/state"
+            let db = "$base/stories"
+            let restored = "$base/restored"
+            policy_fixture(base)?
+            std.sys.Fs.write("$base/third-key", std.bytes.of_str(std.text.repeat("t", 32)))?
+            let ddl = "CREATE TABLE stories(id INTEGER PRIMARY KEY, name TEXT);
+                INSERT INTO stories VALUES (7, 'Morning')"
+            if paged {
+                provide { hemocortex.Paged(db, 42, true) } { sql.exec_script(ddl)? }
+            } else {
+                provide { hemocortex.Open(db) } { sql.exec_script(ddl)? }
+            }
+            provide { PolicyEnv(base), ThirdWindowKey(base) } {
+                let at = 7200i64
+                let _ = approve_daily_key(base, paged, "backup-key", 100)?
+                let first = action(["tick", root.clone()], at)?
+                let candidate = archive_path("$base/vault", first.id)
+                let original = std.sys.Fs.read(candidate)?
+                let _ = approve_daily_key(base, paged, "rotated", at+1)?
+                let kept = action(["tick", root.clone()], at+DAY)?
+                let change = "UPDATE stories SET name='Evening' WHERE id=7"
+                if paged {
+                    provide { hemocortex.Paged(db, 42, false) } { sql.exec_script(change)? }
+                } else {
+                    provide { hemocortex.Open(db) } { sql.exec_script(change)? }
+                }
+                let now = at + 2*DAY
+                let plan = approve_daily_key(base, paged, "third", now-1)?
+                assert plan.expires == [first.id.clone()] && plan.sequence > kept.sequence
+
+                // The replacement's key and the candidate's key are still available.
+                std.sys.Fs.rename("$base/new", "$base/saved-key")?
+                if paged {
+                    std.sys.Fs.write("$base/new", std.sys.Fs.read("$base/key")?)?
+                    assert (try action(["tick", root.clone()], now)) is .Err(.Decode)
+                    std.sys.Fs.remove("$base/new")?
+                } else {
+                    assert (try action(["tick", root.clone()], now)) is .Err(.Connection)
+                }
+                let pending = read_state(root)?
+                assert pending.retiring.len() == 1 && pending.retiring[0].id == first.id
+                assert pending.receipts.len() == 2 && pending.receipts[0].id == kept.id
+                let latest = pending.receipts[1]
+                assert latest.sequence == plan.sequence && latest.key_ref == "third"
+                assert std.sys.Fs.read(candidate)? == original
+
+                let _ = policy_command(["cancel", root.clone()], now)?
+                std.sys.Fs.rename(db, "$base/offline")?
+                let cleanup: Vec<str> = ["cleanup", root.clone(), latest.id.clone()]
+                assert (try action(cleanup, now)) is .Err(.Connection)
+                assert std.sys.Fs.read(candidate)? == original
+                std.sys.Fs.write("$base/new", std.sys.Fs.read("$base/third-key")?)?
+                assert (try action(cleanup, now)) is .Err(.Decode)
+                assert std.sys.Fs.read(candidate)? == original
+                assert read_state(root)?.retiring == pending.retiring
+
+                std.sys.Fs.rename("$base/saved-key", "$base/new")?
+                assert action(cleanup, now)?.status == "cleanup_complete"
+                let done = read_state(root)?
+                assert !done.active && done.retiring.is_empty() && done.receipts == pending.receipts
+                assert !std.sys.Fs.exists(candidate)?
+                let result = action(["restore", root.clone(), kept.id.clone(), restored.clone()], now)?
+                assert result.status == "restored" && result.sequence == kept.sequence
+                if paged {
+                    provide { hemocortex.Paged(restored, 42, false) } {
+                        assert sql"SELECT name FROM stories WHERE id=7".scalar<str>()? == "Morning"
+                    }
+                } else {
+                    provide { hemocortex.Open("$restored/database.hcx") } {
+                        assert sql"SELECT name FROM stories WHERE id=7".scalar<str>()? == "Morning"
+                    }
+                }
+            }
+        }
+    }
+}

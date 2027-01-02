@@ -1,0 +1,317 @@
+namespace hc_jobs
+
+priv fn sample_build(number: i64, attempts: i64 = 2, replays: i64 = 1, timeout: i64 = 100) -> Build {
+    Build { number, destination: 17, max_attempts: attempts, max_replays: replays, max_in_flight: 1, timeout_ms: timeout }
+}
+
+priv fn deployment_store(journal: str, count: i64 = 1) needs { std.sys.Fs } fails { sql.Error } {
+    provide { hemocortex.Open(journal) } {
+        setup()?
+        sql.exec_script(DEPLOYMENT_SCHEMA)?
+        sql.exec_script("CREATE TABLE probes (build INTEGER, event_id TEXT, stage INTEGER)")?
+        verify_deployments()?
+        for i in 0i64..count { let _ = publish(stories(), change("news$i", i+1))? }
+    }
+}
+
+// These writes are independent transactions on the exact worker journal.
+// They establish that neither application call runs during the claim.
+priv fn record_probe(call: Invocation, stage: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let item = call.delivery
+            let state = activity(stories(), item.change.event_id)?
+            if state.phase != "leased" || state.attempts != item.attempt || state.replays != item.generation {
+                fail sql.Error.Transaction
+            }
+            let _ = sql"INSERT INTO probes VALUES (${call.deployment.build.number},${item.change.event_id},$stage)".exec()?
+        }
+    })?
+}
+
+priv layer FictionalApp(allowed: bool, answer: Reply, deadline_after: i64): Application needs { sql.Db, std.sim.ClockCtrl } {
+    fn authorize(call: Invocation) -> bool {
+        if call.deployment.build.destination != 17 || call.deadline_ns != 100_000_000 { return false }
+        if (try record_probe(call, 1)) is .Err { return false }
+        if deadline_after == 1 { std.sim.ClockCtrl.advance(100_000_000) }
+        allowed
+    }
+    fn deliver(call: Invocation) -> Reply {
+        if (try record_probe(call, 2)) is .Err { return .Reject }
+        if deadline_after == 2 { std.sim.ClockCtrl.advance(100_000_000) }
+        answer
+    }
+}
+
+// Monotonic time crosses the deadline exactly after the chosen callback.
+// No real sleep, external handler or timer is involved.
+priv fn call_app(worker: Worker, app: AppApproval, now: i64, allowed: bool = true,
+    answer: Reply = .Accepted, deadline_after: i64 = 0) -> Step
+    needs { std.sys.Fs } fails { sql.Error } {
+    provide { Local(worker), std.sim.SimClockStore(), std.sim.SimClock, FictionalApp(allowed, answer, deadline_after) } {
+        std.sim.ClockCtrl.set_wall_base(now*1_000_000_000)
+        app.run_one(worker)?
+    }
+}
+
+priv fn probe_count(worker: Worker, stage: i64) -> i64 needs { std.sys.Fs } fails { sql.Error } {
+    provide { Local(worker) } { sql"SELECT COUNT(*) FROM probes WHERE stage=$stage".scalar<i64>()? }
+}
+
+priv fn managed_status(worker: Worker, id: str = "news0") -> Activity needs { std.sys.Fs } fails { sql.Error } {
+    provide { Local(worker) } { activity(stories(), id)? }
+}
+
+priv fn reviewed(worker: Worker) -> Vec<Deployment> needs { std.sys.Fs } fails { sql.Error } {
+    provide { Local(worker) } {
+        verify_deployments()?
+        deployments(stories())?
+    }
+}
+
+test "L03 deploy and rollback pin the full generation and fence ordinary dispatch" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, At(100) } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let journal = dir.join("rollout.hcx")?
+        deployment_store(journal, 2)?
+        let permit = approve(journal, stories())?
+        defer Approval.close(move permit)
+        let owner = Deployer.open(journal, stories(), 41)?
+        defer Deployer.close(move owner)
+        let worker = Worker.open(journal, stories())?
+        defer Worker.close(move worker)
+        assert (try owner.deploy(worker, 0, sample_build(1, 0))) is .Err(.Usage)
+        assert (try owner.deploy(worker, 0, sample_build(1, 1, MAX_REPLAYS+1))) is .Err(.Usage)
+        assert (try owner.deploy(worker, 0, sample_build(1, 1, 0, MAX_TIMEOUT_MS+1))) is .Err(.Usage)
+        let first = owner.deploy(worker, 0, sample_build(1))?
+        let old = AppApproval.open(journal, first, .Deliver)?
+        defer AppApproval.close(move old)
+        assert call_app(worker, old, 100)? == .Disabled
+        worker.enable(permit)?
+        assert (try owner.deploy(worker, 1, sample_build(2))) is .Err(.Usage)
+        assert (try answer(worker, 100, .Accepted)) is .Err(.Usage)
+        assert managed_status(worker)?.attempts == 0
+        assert call_app(worker, old, 100)? == .Delivered
+        worker.pause()
+        assert (try owner.deploy(worker, 0, sample_build(2))) is .Err(.Transaction)
+        assert (try owner.deploy(worker, 1, sample_build(1))) is .Err(.Usage)
+        let second = owner.deploy(worker, 1, sample_build(2, 1, 0))?
+        assert (try owner.rollback(worker, 1, 1)) is .Err(.Transaction)
+        assert (try owner.rollback(worker, 2, 2)) is .Err(.Usage)
+        let reverted = owner.rollback(worker, 2, 1)?
+        assert reverted.build == first.build && reverted.generation == 3 && reverted.rollback_to == 1
+        assert reverted.actor == 41 && reverted.created_at == 100
+        let history = reviewed(worker)?
+        assert history.len() == 3 && history[0] == first && history[1] == second && history[2] == reverted
+        let wrong = AppApproval.open(journal, second, .Deliver)?
+        defer AppApproval.close(move wrong)
+        worker.enable(permit)?
+        assert (try call_app(worker, wrong, 101)) is .Err(.Transaction)
+        assert (try call_app(worker, old, 101)) is .Err(.Transaction)
+        assert managed_status(worker, "news1")?.attempts == 0
+        let restored = AppApproval.open(journal, reverted, .Deliver)?
+        defer AppApproval.close(move restored)
+        assert call_app(worker, restored, 101)? == .Delivered
+        assert call_app(worker, restored, 101)? == .Idle
+        assert probe_count(worker, 1)? == 2 && probe_count(worker, 2)? == 2
+    }
+}
+
+test "L03 application permission denies delivery and replay needs both operator and release permission" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, At(100) } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let journal = dir.join("guarded.hcx")?
+        deployment_store(journal)?
+        let permit = approve(journal, stories())?
+        defer Approval.close(move permit)
+        let owner = Deployer.open(journal, stories(), 23)?
+        defer Deployer.close(move owner)
+        let worker = Worker.open(journal, stories())?
+        defer Worker.close(move worker)
+        let first = owner.deploy(worker, 0, sample_build(1))?
+        let delivery = AppApproval.open(journal, first, .Deliver)?
+        defer AppApproval.close(move delivery)
+        worker.enable(permit)?
+        assert call_app(worker, delivery, 100, false)? == .Dead
+        assert probe_count(worker, 1)? == 1 && probe_count(worker, 2)? == 0
+        assert (try worker.replay("news0", 0, 23, .OperatorRetry)) is .Err(.Usage)
+        assert (try delivery.replay(worker, "news0", 0, 23, .OperatorRetry)) is .Err(.Usage)
+        let admin = AppApproval.open(journal, first, .DeliverAndReplay)?
+        defer AppApproval.close(move admin)
+        assert admin.replay(worker, "news0", 0, 23, .DependencyReady)? == 1
+        assert (try admin.replay(worker, "news0", 0, 23, .DependencyReady)) is .Err(.Transaction)
+        assert call_app(worker, admin, 101, true, .Retry)? == .Retrying
+        assert call_app(worker, admin, 105, true, .Retry)? == .Idle
+        assert call_app(worker, admin, 106, true, .Retry)? == .Dead
+        assert (try admin.replay(worker, "news0", 1, 23, .OperatorRetry)) is .Err(.Usage)
+        let state = managed_status(worker)?
+        assert state.attempts == 2 && state.replays == 1 && state.phase == "dead"
+        worker.pause()
+        let next = owner.deploy(worker, 1, sample_build(2, 1, 2))?
+        worker.enable(permit)?
+        assert (try admin.replay(worker, "news0", 1, 23, .OperatorRetry)) is .Err(.Transaction)
+        let elevated = AppApproval.open(journal, next, .DeliverAndReplay)?
+        defer AppApproval.close(move elevated)
+        provide { At(107) } {
+            assert elevated.replay(worker, "news0", 1, 23, .ReceiverFixed)? == 2
+        }
+        assert call_app(worker, elevated, 107)? == .Delivered
+    }
+}
+
+test "L03 expired permission and reply cannot acknowledge a lease or overrun concurrency" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, At(100) } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let journal = dir.join("late.hcx")?
+        deployment_store(journal, 2)?
+        let permit = approve(journal, stories())?
+        defer Approval.close(move permit)
+        let owner = Deployer.open(journal, stories(), 23)?
+        defer Deployer.close(move owner)
+        let worker = Worker.open(journal, stories())?
+        defer Worker.close(move worker)
+        let first = owner.deploy(worker, 0, sample_build(1, 1))?
+        let delivery = AppApproval.open(journal, first, .Deliver)?
+        defer AppApproval.close(move delivery)
+        worker.enable(permit)?
+        assert call_app(worker, delivery, 100, true, .Accepted, 1)? == .Expired
+        assert probe_count(worker, 1)? == 1 && probe_count(worker, 2)? == 0
+        assert managed_status(worker)?.phase == "leased"
+        assert call_app(worker, delivery, 129)? == .Idle
+        worker.pause()
+        assert (try owner.deploy(worker, 1, sample_build(2))) is .Err(.Transaction)
+        worker.enable(permit)?
+        assert call_app(worker, delivery, 130, true, .Accepted, 2)? == .Expired
+        assert managed_status(worker)?.phase == "dead"
+        assert probe_count(worker, 1)? == 2 && probe_count(worker, 2)? == 1
+        assert managed_status(worker, "news1")?.phase == "leased"
+        assert call_app(worker, delivery, 160)? == .Idle
+        assert managed_status(worker, "news1")?.phase == "dead"
+    }
+}
+
+test "L03 a stricter deployment retains prior attempt counts and holds ineligible replays" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, At(100) } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let journal = dir.join("budget.hcx")?
+        deployment_store(journal, 2)?
+        let permit = approve(journal, stories())?
+        defer Approval.close(move permit)
+        let owner = Deployer.open(journal, stories(), 23)?
+        defer Deployer.close(move owner)
+        let worker = Worker.open(journal, stories())?
+        defer Worker.close(move worker)
+        let first = owner.deploy(worker, 0, sample_build(1))?
+        let original = AppApproval.open(journal, first, .DeliverAndReplay)?
+        defer AppApproval.close(move original)
+        worker.enable(permit)?
+        assert call_app(worker, original, 100, true, .Retry)? == .Retrying
+        assert call_app(worker, original, 100, true, .Reject)? == .Dead
+        assert original.replay(worker, "news1", 0, 51, .ReceiverFixed)? == 1
+        worker.pause()
+        let smaller = owner.deploy(worker, 1, sample_build(2, 1, 0))?
+        let tight = AppApproval.open(journal, smaller, .DeliverAndReplay)?
+        defer AppApproval.close(move tight)
+        worker.enable(permit)?
+        assert call_app(worker, tight, 105)? == .Idle
+        assert managed_status(worker)?.phase == "dead"
+        assert managed_status(worker, "news1")?.phase == "pending"
+        assert (try tight.replay(worker, "news0", 0, 51, .OperatorRetry)) is .Err(.Usage)
+        worker.pause()
+        let restored = owner.rollback(worker, 2, 1)?
+        let rollback = AppApproval.open(journal, restored, .Deliver)?
+        defer AppApproval.close(move rollback)
+        worker.enable(permit)?
+        assert call_app(worker, rollback, 106)? == .Delivered
+        assert managed_status(worker, "news1")?.phase == "done"
+    }
+}
+
+priv fn prepare_rollback(journal: str, owner: Deployer) -> Deployment
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let worker = Worker.open(journal, stories())?
+    defer Worker.close(move worker)
+    let _ = owner.deploy(worker, 0, sample_build(1))?
+    let _ = owner.deploy(worker, 1, sample_build(2, 1, 0))?
+    owner.rollback(worker, 2, 1)?
+}
+
+priv fn restored_job(journal: str, old: Deployer, stale: AppApproval, reviewed_release: Deployment)
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { sql.Error } {
+    let permit = approve(journal, stories())?
+    defer Approval.close(move permit)
+    let worker = Worker.open(journal, stories())?
+    defer Worker.close(move worker)
+    assert !worker.active()?
+    assert call_app(worker, stale, 101)? == .Disabled
+    assert (try old.deploy(worker, 3, sample_build(3))) is .Err(.Usage)
+    worker.enable(permit)?
+    assert (try call_app(worker, stale, 101)) is .Err(.Usage)
+    assert (try answer(worker, 101, .Accepted)) is .Err(.Usage)
+    assert probe_count(worker, 1)? == 0 && managed_status(worker)?.attempts == 0
+    let fresh = AppApproval.open(journal, reviewed_release, .Deliver)?
+    defer AppApproval.close(move fresh)
+    assert call_app(worker, fresh, 102)? == .Delivered
+}
+
+test "L03 restored deployment is passive, requires new local approvals and rejects a modified rollback" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, At(100) } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("current")?
+        std.sys.Fs.create_dir_mode(root, 448)?
+        let journal = "$root/database.hcx"
+        let archive = dir.join("archive")?
+        deployment_store(journal)?
+        let owner = Deployer.open(journal, stories(), 77)?
+        defer Deployer.close(move owner)
+        let active = prepare_rollback(journal, owner)?
+        let stale = AppApproval.open(journal, active, .Deliver)?
+        defer AppApproval.close(move stale)
+        let info = hemocortex.backup(journal, archive)?
+        std.sys.Fs.rename(root, dir.join("prior")?)?
+        assert hemocortex.restore(archive, root)? == info
+        provide { hemocortex.Open(journal) } {
+            verify_deployments()?
+            assert deployments(stories())?[2] == active
+        }
+        restored_job(journal, owner, stale, active)?
+        provide { hemocortex.Open(journal) } {
+            let _ = sql"UPDATE hc_deployments SET destination=99 WHERE generation=3".exec()?
+            assert (try verify_deployments()) is .Err(.Decode)
+        }
+    }
+}
+
+test "L03 a deployment manages one scope and leaves the existing worker in another project unchanged" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, At(100) } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let journal = dir.join("mixed.hcx")?
+        deployment_store(journal)?
+        let owner = Deployer.open(journal, stories(), 77)?
+        defer Deployer.close(move owner)
+        let active = prepare_rollback(journal, owner)?
+        let managed = AppApproval.open(journal, active, .Deliver)?
+        defer AppApproval.close(move managed)
+        let other = Scope { project: 9, handler: "story_published", version: 1 }
+        provide { hemocortex.Open(journal) } {
+            let _ = publish(other, change("news0", 88))?
+        }
+        let permit = approve(journal, other)?
+        defer Approval.close(move permit)
+        let worker = Worker.open(journal, other)?
+        defer Worker.close(move worker)
+        assert (try owner.deploy(worker, 0, sample_build(3))) is .Err(.Usage)
+        worker.enable(permit)?
+        assert (try call_app(worker, managed, 101)) is .Err(.Usage)
+        assert answer(worker, 101, .Reject)? == .Dead
+        assert worker.replay("news0", 0, 33, .OperatorRetry)? == 1
+        assert answer(worker, 102, .Accepted)? == .Delivered
+        assert managed_status(worker)?.attempts == 0
+    }
+}

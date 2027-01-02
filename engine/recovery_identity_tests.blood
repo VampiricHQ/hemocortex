@@ -1,0 +1,93 @@
+namespace hemocortex
+
+// An earlier repair replaces 12 with 15. A later selection can no longer
+// see 12 in the application table, but the ledger still reserves that ID.
+test "K04 related and graph receipts reserve retired sources across later repairs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        for mode in 0u64..2 {
+            let path = related_fixture(dir.join("case-$mode")?)?
+            if mode == 0 {
+                let first = select_related_row(path,related_pick())?
+                provide { Open(path) } { sql.exec_script("DELETE FROM replies WHERE id=12")? }
+                let change = recover_related_row(path,first,4)?
+                verify_related_row(path,first,4,change)?
+            } else {
+                let first = select_recovery_graph(path,reply_graph())?
+                provide { Open(path) } { sql.exec_script("DELETE FROM replies WHERE id=12")? }
+                let change = recover_graph(path,first,4)?
+                verify_recovery_graph(path,first,4,change)?
+            }
+            let pair = related_pick()
+            pair.row = 13
+            pair.replacement = 12
+            let invalid = select_related_row(path,pair)?
+            // The first insert in this graph is legal. The second must
+            // roll it back, including its receipt, without a journal write.
+            let graph = reply_graph()
+            graph.rows[0].row = 15
+            graph.rows[0].replacement = 16
+            graph.rows.push(GraphPick { grant: pair.child.clone(), row: 13, replacement: 12 })
+            let conflict = select_recovery_graph(path,graph)?
+            graph.rows[2].replacement = 17
+            let fresh = select_recovery_graph(path,graph)?
+            provide { Open(path) } { sql.exec_script("DELETE FROM replies")? }
+            let before = std.sys.Fs.read(path)?
+            assert (try recover_related_row(path,invalid,4)) is .Err(.Constraint)
+            assert std.sys.Fs.read(path)? == before
+            assert (try recover_graph(path,conflict,4)) is .Err(.Constraint)
+            assert std.sys.Fs.read(path)? == before
+            // A previous replacement can itself be lost and restored to
+            // a new ID, preserving a continuous chain of receipts.
+            let change = recover_graph(path,fresh,4)?
+            verify_recovery_graph(path,fresh,4,change)?
+            provide { Open(path) } {
+                assert sql"SELECT COUNT(*) FROM hc_recovered_rows".scalar<i64>()? == 3
+                assert sql"SELECT COUNT(*) FROM replies WHERE id=16 AND body IS NULL".scalar<i64>()? == 1
+                assert sql"SELECT body FROM replies WHERE id=17".scalar<str>()? == "Keep"
+            }
+        }
+    }
+}
+
+test "K04 receipt source reservations are specific to project owner and table" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = related_fixture(dir.join("scopes")?,"$RELATED_PAIR;
+            INSERT INTO hc_role_members VALUES (8,7,9,4),(7,8,9,4);
+            INSERT INTO posts VALUES (8,7,11,1,'Project'),(7,8,11,1,'Owner');
+            INSERT INTO replies VALUES (8,13,7,1,'Project',11),(7,13,8,1,'Owner',11);
+            CREATE TABLE notes(project INT, id INT, owner INT, revision INT NOT NULL,
+                body TEXT, post INT NOT NULL, PRIMARY KEY(project,owner,id),
+                FOREIGN KEY(project,owner,post) REFERENCES posts);
+            INSERT INTO notes VALUES (7,13,7,1,'Table',11)")?
+        let first = select_recovery_graph(path,reply_graph())?
+        provide { Open(path) } { sql.exec_script("DELETE FROM replies WHERE id=12")? }
+        let initial = recover_graph(path,first,4)?
+        verify_recovery_graph(path,first,4,initial)?
+        for scope in 0u64..3 {
+            let pair = related_pick()
+            pair.row = 13
+            pair.replacement = 12
+            if scope == 0 { pair.project = 8 }
+            if scope == 1 { pair.owner = 8 }
+            if scope == 2 { pair.child.table = "notes" }
+            let selection = select_related_row(path,pair)?
+            provide { Open(path) } {
+                if scope == 0 { sql.exec_script("DELETE FROM replies WHERE project=8")? }
+                if scope == 1 { sql.exec_script("DELETE FROM replies WHERE owner=8")? }
+                if scope == 2 { sql.exec_script("DELETE FROM notes")? }
+            }
+            let change = recover_related_row(path,selection,4)?
+            verify_related_row(path,selection,4,change)?
+        }
+        provide { Open(path) } {
+            assert sql"SELECT COUNT(*) FROM hc_recovered_rows WHERE replacement=12".scalar<i64>()? == 3
+            assert sql"SELECT body FROM replies WHERE project=8 AND id=12".scalar<str>()? == "Project"
+            assert sql"SELECT body FROM replies WHERE owner=8 AND id=12".scalar<str>()? == "Owner"
+            assert sql"SELECT body FROM notes WHERE id=12".scalar<str>()? == "Table"
+        }
+    }
+}

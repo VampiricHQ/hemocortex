@@ -1,0 +1,66 @@
+namespace studio
+
+test "K03 Studio keeps allocation separate from file lengths and preserves exact recovery points" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let original = original_preview_fixture()
+        let report = hc_schema.SpacePreview {
+            allocated_bytes: 0, shared_allocated_bytes: 0, original: .Some(original.clone())
+        }
+        let raw = std.json.encode(report)
+        let result = original_preview_post("$raw\r\n")
+        assert result.status == 200 && result.header("Cache-Control") == .Some("private, no-store")
+        let page = edit_response(result)
+        assert page.contains("2359296 bytes") && page.contains("id=\"allocated-bytes\">0 bytes</strong>")
+        assert page.contains(original.review_id) && page.contains(original.schedules[0].protected_copy)
+        assert !page.contains("shared-allocated-bytes") && !page.contains("<form")
+        assert page.contains("512-byte units") && page.contains("does not guarantee this much free space")
+        let replica = sample_replica_preview()
+        let space = hc_schema.SpacePreview {
+            allocated_bytes: 9_223_372_036_854_776_320, shared_allocated_bytes: 8192, replica: .Some(replica.clone())
+        }
+        let text = std.json.encode(space)
+        let full = "$text${std.text.repeat(" ",hc_schema.SPACE_PREVIEW_BYTES - text.len())}"
+        let response = replica_post(full,"1700000000000000001")
+        assert response.status == 200 && response.header("Cache-Control") == .Some("private, no-store")
+        let body = edit_response(response)
+        assert body.contains("data-coverage=\"selected\"") && body.contains("1700000000000000001 ns")
+        assert body.contains("4 files · 8400 bytes") && body.contains("2 files · 4200 bytes")
+        assert body.contains("Files selected for removal") && body.contains("Files shared with retained generations")
+        assert body.contains("id=\"allocated-bytes\">9223372036854776320 bytes</strong>")
+        assert body.contains("id=\"shared-allocated-bytes\">8192 bytes</strong>")
+        assert body.contains(replica.generation) && body.contains("512-byte units") && !body.contains("<form")
+        assert replica_post("$full ").status == 413
+        assert original_preview_post("$full ").status == 413
+    }
+}
+
+test "K03 Studio rejects cross-submitted space reports, private approvals and invalid allocations without echo" {
+    let original = hc_schema.SpacePreview {
+        allocated_bytes: 4096, shared_allocated_bytes: 0, original: .Some(original_preview_fixture())
+    }
+    let replica = hc_schema.SpacePreview {
+        allocated_bytes: 4096, shared_allocated_bytes: 8192, replica: .Some(sample_replica_preview())
+    }
+    let a = std.json.encode(original)
+    let b = std.json.encode(replica)
+    let both = original.clone()
+    both.replica = replica.replica.clone()
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        assert original_preview_post(b).status == 422 && replica_post(a).status == 422
+        for bad in [std.json.encode(both),a.replace("4096","4097"),b.replace("8192","8193"),
+            a.replace("review_id","approval"),b.replace("preview","review"),
+            a.replace("\"original\":","\"approval\":\"private-token\",\"original\":"),
+            b.replace("\"destination\":","\"path\":\"private-token\",\"destination\":"),
+            a.replace("offsite","</textarea><img src=x>"),b.replace("4096","4096.0")] {
+            for response in [original_preview_post(bad),replica_post(bad)] {
+                assert response.status == 422 && response.header("Cache-Control") == .Some("private, no-store")
+                let body = edit_response(response)
+                assert body.contains("role=\"alert\"") && !body.contains("file-allocation")
+                assert !body.contains("private-token") && !body.contains("<img src=x>")
+                assert !body.contains(std.text.repeat("cd",32)) && !body.contains(std.text.repeat("a",64))
+            }
+        }
+    }
+}

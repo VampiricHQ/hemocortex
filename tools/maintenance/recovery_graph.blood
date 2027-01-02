@@ -1,0 +1,170 @@
+namespace hc_maintain
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct GraphReview {
+    version: i64 = 1
+    status: str = "review"
+    earlier: hemocortex.BackupInfo
+    current: hemocortex.BackupInfo
+    output: hemocortex.BackupInfo
+    binding: str
+    access: hemocortex.AccessReview
+    change: hemocortex.GraphChange
+    checks: Vec<str>
+    @std.Json(omit_empty) approval: str = ""
+}
+
+priv fn graph_approval(review: GraphReview) -> str {
+    std.enc.hex_32(std.crypto.sha256("hc-graph-recovery-${review.version}/${std.json.encode(review)}"))
+}
+
+priv fn graph_counts(review: GraphReview) fails { sql.Error } {
+    let restored = 0u64
+    for row in review.change.rows {
+        if row.restoring() { restored += 1 }
+    }
+    let keys = review.change.key_receipt_table_created
+    if review.version != (if keys.is_some() { 2i64 } else { 1i64 }) { fail .Decode }
+    check_recovery_totals(review.current,review.output,review.access,review.change.receipt_table_created,restored,
+        keys ?? false)?
+}
+
+// An optional variant decoded from null is indistinguishable from an
+// omitted one. Require field and exactly one explicit value in the file.
+priv fn check_key_tuple(value: std.json.Value) fails { sql.Error } {
+    let .List { items } = value else { fail sql.Error.Usage }
+    for i in 0u64..items.len() {
+        let part = items.get(i)
+        let .Object { keys, .. } = part else { fail sql.Error.Usage }
+        if keys.len() != 2 || (try part.get("field")) is .Err(_) { fail .Usage }
+    }
+}
+
+// Do not let a missing numeric replacement become an implicit decision
+// to keep an existing row. A keyed row instead supplies both tuples.
+priv fn graph_input(raw: str) -> hemocortex.GraphRequest fails { sql.Error } {
+    let r = std.json.decode<hemocortex.GraphRequest>(raw) ?? fail sql.Error.Usage
+    let fields = std.json.Value.parse(raw) ?? fail sql.Error.Usage
+    let .List { items } = fields.get("rows") ?? fail sql.Error.Usage else { fail sql.Error.Usage }
+    if items.len() != r.rows.len() || r.rows.len() > 16 { fail .Usage }
+    for i in 0u64..r.rows.len() {
+        let pick = items.get(i)
+        if r.rows[i].key.is_none() {
+            if (try pick.get("key")) is .Ok(_) || (try pick.get("replacement")) is .Err(_) { fail .Usage }
+        } else {
+            let key = pick.get("key") ?? fail sql.Error.Usage
+            check_key_tuple(key.get("source") ?? fail sql.Error.Usage)?
+            check_key_tuple(key.get("replacement") ?? fail sql.Error.Usage)?
+        }
+    }
+    move r
+}
+
+priv fn rehearse_graph(inputs: RelatedRecoveryInputs, work: str) -> GraphReview needs { std.sys.Fs } fails { sql.Error } {
+    let request = graph_input(inputs.selection)?
+    let (earlier,current) = restore_selection_source(inputs,work)?
+    let selection = hemocortex.select_recovery_graph("$work/earlier/database.hcx",request)?
+    let (journal,access,prior) = prepare_selection_target(inputs,work,current)?
+    let change = hemocortex.recover_graph(journal,selection,access.epoch)?
+    hemocortex.verify_recovery_graph(journal,selection,access.epoch,change)?
+    let checks = verify_selection_target(inputs,journal,prior,"related_graph")?
+    let output = hemocortex.backup(journal,"$work/result")?
+    checks.push("output_backup")
+    let review = GraphReview { version: request.version,earlier,current,output,binding: inputs.binding.clone(),access,change,checks }
+    graph_counts(review)?
+    review.approval = graph_approval(review)
+    move review
+}
+
+// Never pass a private name, grant, access digest or approval into Studio.
+// The same table gets the same numeric alias throughout the preview.
+priv fn graph_projection(plan: GraphReview) -> str fails { sql.Error } {
+    let names = Vec.new<str>()
+    let rows = Vec.new<hc_schema.GraphRowPreview>()
+    for item in plan.change.rows {
+        let name = item.table
+        if name.is_empty() || name.len() > 63 || !std.text.is_ascii_lower(name.byte(0)) || name.starts_with("hc_") {
+            fail .Usage
+        }
+        for i in 1u64..name.len() {
+            let b = name.byte(i)
+            if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && b != '_' { fail .Usage }
+        }
+        let table = 1u64
+        while table <= names.len() && names[table-1] != name { table += 1 }
+        if table > names.len() { names.push(name.clone()) }
+        let key: Option<hc_schema.GraphKeyPreview> = .None
+        if item.key is .Some(k) { key = .Some(hc_schema.GraphKeyPreview { columns: k.columns,restore: k.restore }) }
+        rows.push(hc_schema.GraphRowPreview { table,row: item.row,source_revision: item.source_revision,
+            replacement: item.replacement, revision: item.revision,fields: item.fields,parents: item.parents.clone(), key })
+    }
+    let graph = hc_schema.GraphPreview { project: plan.change.project, rows,
+        receipt_table_created: plan.change.receipt_table_created, key_receipt_table_created: plan.change.key_receipt_table_created }
+    let encoded = std.json.encode(hc_schema.AccessPreview {
+        version: if plan.version == 2 { 5 } else { 4 },
+        review_id: std.enc.hex_32(std.crypto.sha256("hc-graph-preview-${plan.version}/${plan.approval}")),
+        sequence: plan.current.sequence, prepared_sequence: plan.output.sequence, records: plan.current.records,
+        access: .Some(preview_access_counts(plan.access)?), cancelled_uploads: 0, checks: plan.checks.clone(),
+        earlier_sequence: .Some(plan.earlier.sequence), graph: .Some(move graph)
+    })
+    if hc_schema.parse_access_preview(encoded).is_none() { fail .Usage }
+    move encoded
+}
+
+priv fn graph_preview(path: str) -> str needs { std.sys.Fs } fails { sql.Error } {
+    let raw = saved_recovery_plan(path,16_384)?
+    let plan = std.json.decode<GraphReview>(raw) ?? fail sql.Error.Usage
+    let fields = std.json.Value.parse(raw) ?? fail sql.Error.Usage
+    if std.json.encode(fields) != std.json.encode(plan) || plan.status != "review" ||
+        !hex_id(plan.approval,64) || !hex_id(plan.binding,64) || !preview_archive(plan.earlier) ||
+        !preview_archive(plan.current) || !preview_archive(plan.output) || plan.earlier.journal != plan.current.journal ||
+        plan.earlier.journal_bytes >= plan.current.journal_bytes { fail .Usage }
+    let approval = plan.approval.clone()
+    plan.approval = ""
+    if graph_approval(plan) != approval { fail .Constraint }
+    plan.approval = move approval
+    graph_counts(plan)?
+    graph_projection(plan)?
+}
+
+priv fn graph_command(args: [str]) -> str needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    if args[0] == "graph-incoming" || args[0] == "graph-outgoing" ||
+        args[0] == "graph-incoming-keys" || args[0] == "graph-outgoing-keys" { return graph_search(args)? }
+    if args.len() == 2 && args[0] == "graph-preview" { return graph_preview(args[1])? }
+    let apply = args[0] == "graph-apply"
+    if (apply && (args.len() != 7 || !hex_id(args[6],64))) ||
+        (!apply && (args[0] != "graph-plan" || args.len() != 6)) { fail .Usage }
+    let inputs = related_recovery_inputs(args,apply)?
+    let work = scratch_directory(inputs.current.parent)?
+    errdefer discard_scratch(work)
+    let review = rehearse_graph(inputs,work)?
+    if apply && review.approval != args[6] { fail .Constraint }
+    if std.json.encode(review).len() >= 16_384 { fail .Usage }
+    let _ = graph_projection(review)?
+    review.status = publish_selection(inputs,work,args,apply,review.earlier,review.current,review.output)?
+    if apply { review.approval = "" }
+    std.sys.Fs.remove_tree(work) ?? fail .Connection
+    std.json.encode(review)
+}
+
+priv fn recovery_graph_error(reason: sql.Error) -> u8 needs { std.sys.Stdio } {
+    if reason == .Usage {
+        std.sys.Stdio.eprintln("HC_GRAPH_INPUT Supply private access and search or selection files.")
+        std.sys.Stdio.eprintln("hc_maintain recovery graph-incoming EARLIER CURRENT ACCESS_FILE SEARCH_FILE")
+        std.sys.Stdio.eprintln("hc_maintain recovery graph-outgoing EARLIER CURRENT ACCESS_FILE SEARCH_FILE")
+        std.sys.Stdio.eprintln("hc_maintain recovery graph-incoming-keys EARLIER CURRENT ACCESS_FILE SEARCH_FILE NEW_DIRECTORY")
+        std.sys.Stdio.eprintln("hc_maintain recovery graph-outgoing-keys EARLIER CURRENT ACCESS_FILE SEARCH_FILE NEW_DIRECTORY")
+        std.sys.Stdio.eprintln("hc_maintain recovery graph-plan EARLIER CURRENT NEW_DIRECTORY ACCESS_FILE SELECTION_FILE")
+        std.sys.Stdio.eprintln("hc_maintain recovery graph-preview PRIVATE_PLAN_FILE")
+        std.sys.Stdio.eprintln("hc_maintain recovery graph-apply EARLIER CURRENT NEW_DIRECTORY ACCESS_FILE SELECTION_FILE APPROVAL")
+        return 2
+    }
+    if reason == .Constraint || reason == .Transaction || reason == .NotFound ||
+        reason == .ForeignKeyViolation || reason == .UniqueViolation {
+        std.sys.Stdio.eprintln("HC_GRAPH_REVIEW Check ancestry, authority, references, reserved IDs and approval. Review a fresh plan.")
+        return 2
+    }
+    std.sys.Stdio.eprintln("HC_GRAPH_FAILED Check backup integrity, private paths and free space. Isolate any incomplete output.")
+    1
+}

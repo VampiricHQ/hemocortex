@@ -1,0 +1,164 @@
+namespace studio
+
+priv fn scoped_logout(client: i64, second: i64, signed: str, stranger: str, guest: str)
+    needs { sql.Db, http.App, std.sys.Random, std.sys.Clock, std.r#test.Asserts } fails { sql.Error } {
+    let root = "/api/v1/2/auth"
+    let path = "$root/sessions"
+    let email = "mira@field.test"
+    let same = listener_auth(2, client, email)?
+    let phone = listener_auth(2, second, email)?.replace("localhost:4711", "localhost:4712")
+    let profile = listener_text("$root/user", signed)
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let pending = backend_start(2, second, email, now)?
+    let recovery = backend_start(2, client, email, now, true)?
+    backend_approve(2, pending.id, now)?
+    backend_approve(2, recovery.id, now, true)?
+    assert http.call(.Options, path, guest).status == 204
+    assert http.call(.Get, path, guest).status == 404
+    assert http.call(.Get, "$path?owner=1", signed).status == 422
+    let response = http.call(.Get, path, signed)
+    assert response.status == 200 && response.headers.contains("private, no-store")
+    let body = listener_text(path, signed)
+    let list = std.json.decode<ActiveAppSessions>(body) ?? fail sql.Error.Decode
+    assert list.sessions.len() == 3 && std.json.encode(list) == body
+    let calling = 0i64
+    let foreign = 0i64
+    for item in list.sessions {
+        assert item.expires > now
+        if item.current { calling += 1; assert item.client == client && item.name == "Notebook" }
+        if item.client == second { foreign += 1; assert !item.current && item.name == "Other" }
+    }
+    assert calling == 1 && foreign == 1
+    for op in ["logout-others", "logout-all"] {
+        assert http.call(.Options, "$root/$op", guest).status == 204
+        assert http.call(.Post, "$root/$op", guest).status == 404
+        assert http.call(.Post, "$root/$op", signed, r#"{"owner":1}"#).status == 422
+    }
+    assert http.call(.Post, "$root/logout-others", signed, "{}").status == 204
+    assert listener_text("$root/user", signed) == profile
+    assert http.call(.Get, path, same).status == 404
+    assert http.call(.Get, path, phone).status == 404
+    assert http.call(.Post, "$root/logout-all", phone).status == 404
+    assert (try backend_exchange(2, second, pending.ticket, now)) is .Err(.NotFound)
+    assert (try backend_exchange(2, client, recovery.ticket, now)) is .Err(.NotFound)
+    assert http.call(.Post, "$root/logout-others", signed).status == 204
+    let another = listener_auth(2, client, email)?
+    assert http.call(.Post, "$root/logout-all", another, "{}").status == 204
+    assert http.call(.Get, path, another).status == 404
+    assert http.call(.Get, path, signed).status == 404
+    assert http.call(.Get, path, stranger).status == 200
+}
+
+priv fn connection_contract(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.r#test.Asserts } fails { sql.Error } {
+    provide { hc_client.Open(port), ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        prepare()?
+        let client = backend_register(2, "Notebook", "http://localhost:4711")?
+        let path = "/api/v1/2/connect"
+        let host = "Host: 127.0.0.1:4121"
+        let origin = "http://localhost:4711"
+        let headers = "$host\r\nX-Client-Id: $client"
+        let valid = "$headers\r\nOrigin: $origin"
+        let panel = listener_text("/backends/2/clients", host)
+        let command = "vamp db connect --origin http://127.0.0.1:4121 --project 2 --client $client --app-origin $origin"
+        for kind in ["nextjs", "javascript", "rails"] {
+            assert panel.contains("$command --setup $kind --dry-run</pre>")
+        }
+        assert panel.contains("draw :hemocortex") && panel.contains("config/routes.rb")
+        assert panel.contains("--from-env</code> to leave environment files untouched")
+        assert panel.contains("--app-origin $origin --output .env.local")
+        assert panel.contains("--types typescript --output database.ts")
+        assert panel.contains("--types ruby --output app/models/hemocortex_schema.rb")
+        assert panel.contains("vamp db connect --from-env --types typescript --check database.ts")
+        assert panel.contains("vamp db connect --from-env --types ruby --check app/models/hemocortex_schema.rb")
+        let second = backend_register(2, "Other", "http://localhost:4712")?
+        let user = "/api/v1/2/auth/user"
+        let signed = listener_auth(2, client, "mira@field.test")?
+        let other = listener_auth(2, client, "iris@field.test")?
+        assert listener_text("/api/v1/2/openapi.json", host).contains("/auth/user")
+        assert http.call(.Options, user, "$host\r\nOrigin: $origin").status == 204
+        assert http.call(.Get, user, valid).status == 404
+        assert http.call(.Get, "$user?user=2", signed).status == 422
+        let first = http.call(.Get, user, signed)
+        assert first.status == 200 && first.headers.contains("private, no-store")
+        let body = listener_text(user, signed)
+        let profile = std.json.decode<CurrentAppUser>(body) ?? fail sql.Error.Decode
+        assert profile.email == "mira@field.test" && profile.expires > 0
+        assert body == std.json.encode(profile) && !body.contains("token")
+        assert !listener_text(user, other).contains("mira")
+        let foreign = signed.replace("localhost:4711", "localhost:4712").replace("X-Client-Id: 1", "X-Client-Id: 2")
+        assert http.call(.Get, user, foreign).status == 404
+        let refresh = http.call(.Post, "/api/v1/2/auth/refresh", signed, "{}")
+        assert refresh.status == 200 && http.call(.Get, user, signed).status == 404
+        let fresh = std.json.decode<BackendSession>(std.bytes.to_str(refresh.body.as_bytes()) ?? "") ?? fail sql.Error.Decode
+        let renewed = "$valid\r\nAuthorization: Bearer ${fresh.token}"
+        let current = std.json.decode<CurrentAppUser>(listener_text(user, renewed)) ?? fail sql.Error.Decode
+        assert current.user == profile.user && current.expires == fresh.expires
+        scoped_logout(client, second, "$renewed\r\nContent-Type: application/json", other, valid)?
+        let after = listener_auth(2, client, "mira@field.test")?
+        backend_signout(2, current.user)?
+        assert http.call(.Get, user, after).status == 404
+        assert http.call(.Get, user, renewed).status == 404
+        assert listener_text(user, other).contains("iris@field.test")
+        assert http.call(.Options, path, "$host\r\nOrigin: $origin").status == 204
+        assert http.call(.Get, path, headers).status == 422
+        assert http.call(.Get, path, "$valid\r\nAuthorization: Bearer unused").status == 422
+        assert http.call(.Get, path, "$headers\r\nOrigin: http://localhost:4712").status == 403
+        assert http.call(.Get, "$path?bad=1", valid).status == 422
+        assert listener_text(path, valid) == "{\"project\":2,\"client\":$client,\"origin\":\"$origin\"}"
+        assert listener_text("/api/v1/2/openapi.json", host).contains("checkConnection")
+        let schema = "/api/v1/2/schema"
+        assert listener_text("/api/v1/2/openapi.json", host).contains("appSchema")
+        assert http.call(.Options, schema, "$host\r\nOrigin: $origin").status == 204
+        assert http.call(.Get, schema, headers).status == 422
+        assert http.call(.Get, schema, "$valid\r\nAuthorization: Bearer unused").status == 422
+        assert http.call(.Get, schema, "$headers\r\nOrigin: http://localhost:4712").status == 403
+        assert listener_text(schema, valid).contains("\"tables\":[]")
+        let notes = backend_create_table(2, "notes", "text", "owner")?
+        let _ = backend_create_table(2, "scores", "number", "public")?
+        let _ = backend_create_table(2, "vault", "text", "closed")?
+        let column = field_add(2, notes, "done", "boolean")?
+        let _ = field_add(2, notes, "secret", "text")?
+        field_expose(2, notes, column, true)?
+        let exported = listener_text(schema, valid)
+        assert exported.contains("notes") && exported.contains("scores") && exported.contains("done")
+        assert !exported.contains("secret") && !exported.contains("vault")
+        let download = listener_text("/backends/2/export/app-schema", host)
+        assert hc_schema.parse(download) is .Some(_)
+        assert exported.contains(download)
+        assert listener_text("/backends/2/export/schema", host).contains("secret")
+        field_expose(2, notes, column, false)?
+        assert !listener_text(schema, valid).contains("done")
+        backend_policy(2, notes, "closed")?
+        assert !listener_text(schema, valid).contains("notes")
+        backend_revoke(2, client)?
+        assert http.call(.Get, user, other).status == 403
+        assert http.call(.Get, path, valid).status == 403
+        assert http.call(.Get, schema, valid).status == 403
+    }
+}
+
+test "connection checks require a current client and matching app origin" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("connect.hcx")?
+        let ready = std.sync.Channel.new<u16>(1)
+        defer ready.release()
+        let stop = std.sync.Atomic.new<bool>(false)
+        scope {
+            let owner = fork {
+                let served: Option<()> = try hc_server.serve_managed(path, ready, stop)
+                served is .Some(_)
+            }
+            let result: Result<(), sql.Error> = match ready.recv_timeout(5_000_000_000) {
+                .Ok(port) => try connection_contract(port),
+                .Err(_) => .Err(sql.Error.Timeout),
+            }
+            stop.store(true, .SeqCst)
+            assert std.tasks.Task.join_ok(move owner)
+            result?
+        }
+    }
+}

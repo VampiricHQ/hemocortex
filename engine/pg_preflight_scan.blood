@@ -1,0 +1,174 @@
+namespace hemocortex
+
+// This scanner only finds statement boundaries, structural keywords and
+// object names. Never put a literal, comment or function body in a token.
+priv struct PgToken {
+    at: u64 = 0
+    line: u64 = 1
+    column: u64 = 1
+    kind: HcTokenKind = .End
+    text: str = ""
+    slot: u64 = 0
+}
+
+@derive(Copy)
+priv struct PgScanner {
+    at: u64 = 0
+    line: u64 = 1
+    line_start: u64 = 0
+    tokens: u64 = 0
+}
+
+priv fn pg_point(scan: PgScanner) -> PgToken {
+    PgToken { at: scan.at, line: scan.line, column: scan.at - scan.line_start + 1 }
+}
+
+priv fn pg_advance(mut scan: PgScanner, source: str, end: u64) {
+    while scan.at < end {
+        if source.byte(scan.at) == 10 {
+            scan.line += 1
+            scan.line_start = scan.at + 1
+        }
+        scan.at += 1
+    }
+}
+
+priv fn pg_block(source: str, at: u64) -> u64 fails { sql.Error } {
+    let depth = 1u64
+    let i = at + 2
+    while i+1 < source.len() {
+        let a = source.byte(i)
+        let b = source.byte(i+1)
+        if a == 47 && b == 42 { depth += 1; i += 2 }
+        else if a == 42 && b == 47 {
+            i += 2
+            depth -= 1
+            if depth == 0 { return i }
+        } else { i += 1 }
+    }
+    fail .Syntax { at }
+}
+
+priv fn pg_dollar(source: str, at: u64) -> u64 fails { sql.Error } {
+    let end = at+1
+    while end < source.len() && source.byte(end) != 36 {
+        if end-at > 63 || (!hc_word_byte(source.byte(end)) && !std.text.is_ascii_digit(source.byte(end))) {
+            fail .Syntax { at }
+        }
+        end += 1
+    }
+    if end == source.len() { fail .Syntax { at } }
+    let tag = source[at..end+1]
+    let i = end+1
+    while i < source.len() {
+        if source.byte(i) == 36 && source[i..source.len()].starts_with(tag) { return i + tag.len() }
+        i += 1
+    }
+    fail .Syntax { at }
+}
+
+priv fn pg_string(source: str, at: u64, escaped: bool) -> u64 fails { sql.Error } {
+    let i = at+1
+    while i < source.len() {
+        let c = source.byte(i)
+        i += 1
+        if c == 92 && i < source.len() {
+            if escaped { i += 1 }
+            // Do not guess standard_conforming_strings for ambiguous input.
+            else if source.byte(i) == 39 { fail .Syntax { at } }
+        } else if c == 39 {
+            if i == source.len() || source.byte(i) != 39 { return i }
+            i += 1
+        }
+    }
+    fail .Syntax { at }
+}
+
+priv fn pg_next(mut scan: PgScanner, source: str) -> PgToken fails { sql.Error } {
+    while scan.at < source.len() {
+        let at = scan.at
+        let c = source.byte(at)
+        let i = at+1
+        if std.text.is_ascii_space(c) {
+            pg_advance(mut scan, source, i)
+            continue
+        }
+        if i < source.len() && c == 45 && source.byte(i) == 45 {
+            while i < source.len() && source.byte(i) != 10 { i += 1 }
+            pg_advance(mut scan, source, i)
+            continue
+        }
+        if i < source.len() && c == 47 && source.byte(i) == 42 {
+            pg_advance(mut scan, source, pg_block(source, at)?)
+            continue
+        }
+        if scan.tokens >= PG_TOKENS { fail .Usage }
+        scan.tokens += 1
+        let token = pg_point(scan)
+        if c == 34 {
+            let (end, name) = hc_quote(source, at)?
+            if name.is_empty() || name.len() > 63 { fail .Syntax { at } }
+            token.kind = .Quoted
+            token.text = move name
+            i = end
+        } else if c == 39 {
+            i = pg_string(source, at, false)?
+            token.kind = .String
+        } else if (c == 69 || c == 101) && i < source.len() && source.byte(i) == 39 {
+            i = pg_string(source, i, true)?
+            token.kind = .String
+        } else if hc_word_byte(c) {
+            while i < source.len() {
+                let b = source.byte(i)
+                if !hc_word_byte(b) && !std.text.is_ascii_digit(b) && b != 36 { break }
+                i += 1
+            }
+            if i-at > 63 { fail .Usage }
+            token.kind = .Word
+            let name = source[at..i].clone()
+            token.text = std.text.ascii_lower_str(name)
+        } else if std.text.is_ascii_digit(c) {
+            token.kind = .Number
+            i = hc_digits(source, i)
+        } else if c == 36 && i < source.len() && std.text.is_ascii_digit(source.byte(i)) {
+            token.kind = .Bind
+            i = hc_digits(source, i)
+            token.slot = std.num.parse_u64(source[at+1..i]) ?? fail sql.Error.Usage
+            if token.slot == 0 || token.slot > PG_PARAMS { fail .Usage }
+        } else if c == 36 {
+            token.kind = .String
+            i = pg_dollar(source, at)?
+        } else {
+            token.kind = .Symbol
+            token.text = source[at..i].clone()
+        }
+        pg_advance(mut scan, source, i)
+        return move token
+    }
+    pg_point(scan)
+}
+
+priv fn pg_is(tokens: [PgToken], at: u64, word: str) -> bool {
+    at < tokens.len() && (tokens[at].kind == .Word || tokens[at].kind == .Symbol) && tokens[at].text == word
+}
+
+priv fn pg_named(tokens: [PgToken], at: u64) -> bool {
+    at < tokens.len() && (tokens[at].kind == .Word || tokens[at].kind == .Quoted)
+}
+
+priv fn pg_name(tokens: [PgToken], at: u64) -> str {
+    if !pg_named(tokens, at) { return "" }
+    let name = tokens[at].text.clone()
+    if pg_is(tokens, at+1, ".") && pg_named(tokens, at+2) {
+        name.push(".")
+        name.push(tokens[at+2].text)
+    }
+    move name
+}
+
+priv fn pg_after(tokens: [PgToken], word: str) -> str {
+    for i in 0u64..tokens.len() {
+        if pg_is(tokens, i, word) { return pg_name(tokens, i+1) }
+    }
+    ""
+}

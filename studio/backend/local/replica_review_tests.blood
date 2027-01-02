@@ -1,0 +1,108 @@
+namespace studio
+
+priv fn sample_replica_preview() -> hc_schema.ReplicaPreview {
+    hc_schema.ReplicaPreview {
+        status: "preview", destination: "mirror", generation: std.text.repeat("a", 64),
+        replacement: std.text.repeat("b", 64), oldest_ns: 1_700_000_000_000_000_001,
+        through_ns: 1_700_000_000_000_000_003, replacement_oldest_ns: 1_700_000_000_000_000_002,
+        replacement_through_ns: 1_700_000_000_000_000_004, retained_generations: 2,
+        files: 4, bytes: 8400, original_bytes: 7000, shared_files: 2, shared_bytes: 4200
+    }
+}
+
+priv fn replica_post(raw: str, point: str = "") -> http.Response needs { http.App } {
+    import_post("/local/backup/replica", [("intent", "review"), ("report", raw.clone()), ("point", point.clone())])
+}
+
+test "K03 Studio compares replica intervals, exact UTC points and exclusive storage without a database" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let path = "/local/backup/replica"
+        let host = "Host: 127.0.0.1:4121"
+        assert listener_text("/local/backup/history", host).contains("href=\"$path\"")
+        let form = http.call(.Get, path, host)
+        assert form.status == 200 && form.header("Cache-Control") == .Some("private, no-store")
+        let body = edit_response(form)
+        assert body.contains("hc_maintain protection replica-preview STATE DESTINATION RECEIPTS GENERATION")
+        assert body.contains("replica-space") && body.contains("maxlength=\"20480\"")
+        assert body.contains("name=\"point\"") && body.contains("Review coverage") && import_header(body, "token")? == "fixture"
+        let report = sample_replica_preview()
+        let raw = std.json.encode(report)
+        let answer = import_post(path, [("intent", "review"), ("report", "$raw\n")])
+        assert answer.status == 200 && answer.header("Cache-Control") == .Some("private, no-store")
+        let summary = edit_response(answer)
+        assert summary.contains("Replica retirement preview") && !summary.contains("id=\"replica-coverage\"")
+        assert !summary.contains("file-allocation")
+        assert summary.contains(report.generation) && summary.contains(report.replacement)
+        assert summary.contains("mirror") && summary.contains("2 generations would remain")
+        assert summary.contains("The replacement starts later") && summary.contains("id=\"replica-warning\"")
+        assert summary.contains("2023-11-14 22:13:20.000000001 UTC") && summary.contains("1700000000000000004 ns")
+        assert summary.contains("4 files · 8400 bytes") && summary.contains("7000 bytes of original assets")
+        assert summary.contains("2 files · 4200 bytes") && summary.contains("current storage health")
+        assert !summary.contains("<form") && !summary.contains("fixture") && !summary.contains("replica-expire")
+        for (point, expected) in [("1700000000000000000", "neither"), ("1700000000000000001", "selected"),
+            ("1700000000000000002", "both"), ("1700000000000000003", "both"),
+            ("1700000000000000004", "replacement"), ("1700000000000000005", "neither")] {
+            let result = replica_post(raw, point)
+            assert result.status == 200
+            let text = edit_response(result)
+            assert text.contains("data-coverage=\"$expected\"") && text.contains("$point ns")
+            assert text.contains("Verify a separate recovery source") == (expected == "selected" || expected == "neither")
+        }
+        report.replacement_oldest_ns = 0
+        report.replacement_through_ns = std.i64.MAX
+        report.retained_generations = 1
+        report.files = 0
+        report.bytes = 0
+        report.original_bytes = 0
+        let wide = std.json.encode(report)
+        for point in ["0", "9223372036854775807"] {
+            let result = edit_response(replica_post(wide, point))
+            assert result.contains("data-coverage=\"replacement\"") && result.contains("One generation would remain")
+            assert !result.contains("role=\"alert\"") && result.contains("0 files · 0 bytes")
+            assert result.contains("1970-01-01 00:00:00.000000000 UTC") && result.contains("2262-04-11 23:47:16.854775807 UTC")
+        }
+        assert listener_text(path, host) == body
+    }
+}
+
+test "K03 owner replica reviews reject cross-origin posts, malformed points, extra data and expiration approvals" {
+    let host = "127.0.0.1:4121"
+    let path = "/local/backup/replica"
+    let raw = std.json.encode(sample_replica_preview())
+    for route in app_routes(false).routes { assert route.info.pattern != path }
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase } {
+        provide { ListenerTest(LocalEditor { host: host.clone(), token: "" }) } {
+            assert http.call(.Get, path, "Host: $host").status == 303
+            assert replica_post(raw).status == 403
+        }
+        provide { ListenerTest(LocalEditor { host: host.clone(), token: "fixture" }) } {
+            let form = "Host: $host\r\nContent-Type: application/x-www-form-urlencoded"
+            let fields = "token=fixture&intent=review&report=%7B%7D"
+            assert http.call(.Get, path, "Host: other.test").status == 403
+            assert http.call(.Get, "$path?report=private", "Host: $host").status == 422
+            assert http.call(.Post, path, "$form\r\nOrigin: https://other.test", fields).status == 403
+            for body in ["intent=review", fields.replace("fixture", "wrong"), "$fields&token=fixture"] {
+                assert http.call(.Post, path, "$form\r\nOrigin: http://$host", body).status == 403
+            }
+            assert import_post(path, [("intent", "expire"), ("report", raw.clone())]).status == 422
+            assert import_post(path, [("intent", "review"), ("report", raw.clone()), ("approval", "private")]).status == 422
+            assert import_post(path, [("intent", "review"), ("report", raw.clone()), ("point", "0"), ("point", "1")]).status == 422
+            for point in ["-1", "+1", " 1", "1 ", "1.0", "1e1", "９", "9223372036854775808", "18446744073709551616"] {
+                let denied = replica_post(raw, point)
+                assert denied.status == 422 && edit_response(denied).contains("Use digits only")
+            }
+            for bad in ["{}", raw.replace("preview", "review"), raw.replace("mirror", "</textarea><img src=x>"),
+                raw.replace("}", ",\"approval\":\"private-token\"}"), raw.replace("}", ",\"path\":\"private-token\"}")] {
+                let denied = replica_post(bad)
+                assert denied.status == 422 && denied.header("Cache-Control") == .Some("private, no-store")
+                let text = edit_response(denied)
+                assert text.contains("role=\"alert\"") && !text.contains("private-token") && !text.contains("<img src=x>")
+                assert !text.contains(std.text.repeat("a", 64)) && !text.contains("id=\"replica-storage\"")
+            }
+            let full = "$raw${std.text.repeat(" ", 4096 - raw.len())}"
+            assert replica_post(full).status == 200
+            assert replica_post("$full ").status == 413
+        }
+    }
+}

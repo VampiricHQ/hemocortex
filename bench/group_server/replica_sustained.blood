@@ -1,0 +1,153 @@
+namespace hc_group_server
+
+priv const SUSTAINED_MODE: str = "--replica-sustained-load-timer"
+priv const SUSTAINED_COUNT: u64 = (1+6*PACE_HALF)*WIDTH
+// 257 positions per window, including the base. Even if all 5,768 inserts
+// commit separately the 32-window budget can cover the entire trial.
+priv const SUSTAINED_WINDOWS: u64 = 32
+
+@derive(std.Json)
+priv struct SustainedCapture {
+    window: u64
+    timing: PaceTiming
+    through_ns: i64
+    missing_at_exit: u64
+    lag_at_exit_ns: u64
+    restored: ReplicaSample
+}
+
+@derive(std.Json)
+priv struct SustainedRun {
+    clients: u64
+    bursts: u64
+    elapsed_ns: u64
+    largest_pause_ns: u64
+    write_p95_ns: u64
+    write_max_ns: u64
+    final_tick_ns: u64
+    windows: u64
+    replica_files: u64
+    replica_bytes: u64
+    captures: Vec<SustainedCapture>
+    lag_caught_up: hc_schema.ProtectionLag
+    final: ReplicaSample
+    window: RetainedWindow
+    acknowledged_by_cutoff: u64
+    cutoff: ReplicaSample
+}
+
+priv fn sustained_status(status: TrialStatus, due: i64, prior: u64) fails { sql.Error } {
+    if due < 0 || due > 9_000_000_000 || status.last_attempt != due || status.next_run != due+60 ||
+        status.missed != 0 || status.last_result != "verified" || status.status != "active" ||
+        status.current_window < prior || status.current_window > SUSTAINED_WINDOWS ||
+        status.replica_pending.is_some() || !trial_hex(status.last_replica,64) { fail .Decode }
+}
+
+priv fn sustained_run(trial: ReplicaTrial) -> SustainedRun
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs }
+    fails { sql.Error, std.sys.IoError } {
+    let root = trial.root
+    let child = paced_owner(trial,257)?
+    defer child.abort()
+    let port = ready(mut child)?
+    let client = RepeatClient { port, pid: child.pid(), path: "$root/observer/acks.json", timed: true }
+    let trace = Vec.with_capacity<Ack>(SUSTAINED_COUNT)
+    let clocks = Vec.with_capacity<BurstClocks>(SUSTAINED_COUNT/WIDTH)
+    let (start,seed) = paced_opening(trial,client,mut trace,mut clocks,6)?
+    let ticks = Vec.new<PaceTiming>()
+    let captures = Vec.new<TrialStatus>()
+    let ids = Set.new<str>()
+    let _ = ids.insert(seed.last_replica.clone())
+    let window = seed.current_window
+    for minute in 0u64..5u64 {
+        let tick = start.clone()
+        tick.first_due += minute.to_i64()*60
+        let count = PACE_PRIOR+minute*PACE_HALF*WIDTH
+        let status = paced_capture(trial,client,mut trace,mut tick,mut clocks,count)?
+        sustained_status(status,tick.first_due,window)?
+        if !ids.insert(status.last_replica.clone()) { fail sql.Error.Decode }
+        window = status.current_window
+        ticks.push(move tick)
+        captures.push(move status)
+    }
+    pace_wait(start.final_due*1_000_000_000)?
+    let stopped = std.sys.Clock.now()
+    let last = tick_trial(trial,false)?
+    let finished = std.sys.Clock.now()
+    for i in 0u64..ticks.len() {
+        ticks[i].stopped_ns = stopped
+        ticks[i].final_done_ns = finished
+    }
+    std.sys.write_text("$root/observer/timing.json","${std.json.encode(ticks)}\n")?
+    save_deadlines("$root/observer",ticks[0],trace)?
+    save_paced_stages("$root/observer",ticks[0],trace,clocks)?
+    sustained_status(last,start.final_due,window)?
+    if !ids.insert(last.last_replica.clone()) || last.current_window < 3 { fail sql.Error.Decode }
+    let inventory = burst_inventory(trial,false)?
+    let lag = trial_lag(trial,trace,last.current_window,false,false)?
+    take_primary_offline(root,mut child)?
+    if std.sys.Fs.exists("$root/primary")? { fail sql.Error.Decode }
+
+    // Reopen every scheduled export with the primary unavailable. Perform
+    // the restore checks even when the timing diagnostics recorded a miss.
+    let rows = Vec.new<SustainedCapture>()
+    let previous = finished
+    let earlier = trace[trace.len()-1].utc_ns
+    for i in 0u64..captures.len() {
+        let generation = captures[i].last_replica
+        let point = trial_window(trial,generation,"latest")?
+        let sample = sample_replica(trial,generation,"$root/minute-${i+1}",trace,true)?
+        let tick = ticks[i]
+        check_repeat_sample(sample,SUSTAINED_COUNT,PACE_PRIOR+i*PACE_HALF*WIDTH,tick.observed_acks,previous,earlier)?
+        paced_point(point,sample)?
+        let oldest = first_missing_reply(trace,sample,point.through_ns,tick.observed_ns,tick.observed_acks)?
+        let missing = tick.observed_acks-sample.recovered
+        previous = sample.sample_ns
+        earlier = sample.sample_utc_ns
+        rows.push(SustainedCapture { window: captures[i].current_window, timing: tick.clone(),
+            through_ns: point.through_ns, missing_at_exit: missing,
+            lag_at_exit_ns: if missing == 0 { 0u64 } else { tick.observed_ns-oldest }, restored: move sample })
+    }
+    let generation = last.last_replica
+    let latest = trial_window(trial,generation,"latest")?
+    let edge = retention_edge(latest)?
+    let current = sample_replica(trial,generation,"$root/final",trace,true)?
+    check_repeat_sample(current,SUSTAINED_COUNT,SUSTAINED_COUNT,SUSTAINED_COUNT,previous,earlier)?
+    lag_restored(lag,current,latest.through_ns)?
+    let at = trial_window(trial,generation,"$edge")?
+    let past = sample_replica(trial,generation,"$root/cutoff",trace,true,"$edge")?
+    let known = verify_retention(latest,at,trace,current,past)?
+    let (elapsed,pause) = sustained_trace(ticks,trace,clocks)?
+    let (p95,maximum) = burst_latency(trace)?
+    SustainedRun { clients: WIDTH, bursts: trace.len()/WIDTH, elapsed_ns: elapsed, largest_pause_ns: pause,
+        write_p95_ns: p95, write_max_ns: maximum, final_tick_ns: finished-stopped, windows: last.current_window,
+        replica_files: inventory.unique_files, replica_bytes: inventory.unique_bytes, captures: move rows,
+        lag_caught_up: move lag, final: move current, window: at, acknowledged_by_cutoff: known, cutoff: move past }
+}
+
+priv fn sustained_trace(ticks: [PaceTiming], trace: [Ack], clocks: [BurstClocks]) -> (u64,u64) fails { sql.Error } {
+    if ticks.len() != 5 || trace.len() != SUSTAINED_COUNT || clocks.len() != SUSTAINED_COUNT/WIDTH {
+        fail .Decode
+    }
+    let first = ticks[0]
+    let deadlines = pace_deadlines(first,trace)?
+    if deadlines.missed != 0 || deadlines.largest_pause_ns > 1_000_000_000 ||
+        first.final_due != first.first_due+300 || first.final_done_ns <= first.stopped_ns ||
+        first.stopped_ns < first.pace_start_ns+359_900_000_000 ||
+        first.stopped_ns > first.pace_start_ns+360_250_000_000 { fail .Decode }
+    for i in 0u64..ticks.len() {
+        let t = ticks[i]
+        let prior = PACE_PRIOR+i*PACE_HALF*WIDTH
+        check_overlap(t,trace,prior)?
+        if t.first_due != first.first_due+i.to_i64()*60 || t.final_due != first.final_due ||
+            t.pace_start_ns != first.pace_start_ns || t.stopped_ns != first.stopped_ns ||
+            t.final_done_ns != first.final_done_ns || clocks[prior/WIDTH-1].published_ns > t.spawned_ns ||
+            clocks[prior/WIDTH].began_ns < t.spawned_ns ||
+            clocks[(prior+t.overlap_acks)/WIDTH-1].published_ns > t.last_running_ns {
+            fail .Decode
+        }
+    }
+    let (elapsed,pause) = repeat_times(trace)?
+    if elapsed < 360_000_000_000 || elapsed > 361_000_000_000 { fail .Decode }
+    (elapsed,pause)
+}

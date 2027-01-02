@@ -1,0 +1,43 @@
+namespace hemocortex
+
+/// Opt in once on a newly opened Archived owner at ARCHIVES/1, before
+/// serving. The base counts as the first point. Every threshold publication
+/// is reported on the original chain before the next full base is reported.
+pub service ArchiveControl {
+    fn configure(points: u64, windows: u64) fails { sql.Error }
+}
+
+priv struct ArchiveSchedule {
+    parent: str
+    anchor: std.sys.FileId
+    points: u64
+    windows: u64
+    number: u64
+    pin_ns: u64
+}
+
+priv fn configure_windows(mut owner: HistoryOwner, points: u64, windows: u64, pin_ns: u64)
+    needs { std.sys.Fs } fails { sql.Error } {
+    if owner.rolling is .Some(_) || owner.report.points != 1 || !owner.report.gap.is_empty() ||
+        points < 2 || points > HISTORY_LIMIT || windows < 2 || windows > 64 ||
+        (std.path.file_name(owner.root) ?? fail sql.Error.Usage) != "1" { fail .Usage }
+    let parent = maintenance_parent(owner.root)?
+    let path = std.sys.Fs.resolve(parent) ?? fail sql.Error.Connection
+    let info = std.sys.Fs.lstat(path) ?? fail sql.Error.Connection
+    if info.kind != .Dir || (info.mode & 63) != 0 { fail .Usage }
+    let anchor = info.file_id() ?? fail sql.Error.Connection
+    owner.rolling = .Some(ArchiveSchedule { parent: path, anchor, points, windows, number: 1, pin_ns })
+}
+
+priv fn roll_window(mut owner: HistoryOwner, schedule: ArchiveSchedule)
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let info = std.sys.Fs.lstat(schedule.parent) ?? fail sql.Error.Connection
+    if info.kind != .Dir || info.file_id() != .Some(schedule.anchor) || (info.mode & 63) != 0 {
+        fail .Constraint
+    }
+    let next = schedule.clone()
+    next.number += 1
+    let limit = owner.limit
+    let _ = owner.rotate("${next.parent}/${next.number}", limit, next.pin_ns)?
+    owner.rolling = .Some(move next)
+}

@@ -1,0 +1,85 @@
+namespace hemocortex
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ReadEstimate {
+    pub shape: str
+    pub access: str
+    pub source_rows: u64
+    pub candidate_upper_bound: u64
+    pub equality_columns: u64
+    pub grouped: bool
+    pub distinct: bool
+}
+
+/// Bind and select an access path without evaluating predicates, reading
+/// result rows or running expressions. For a ranked or grouped CTE, preview the
+/// first definition's stored source. The bound applies to that access
+/// alone. Subsequent scans and join probes require execution.
+pub fn Catalog.explain(db: Catalog, scope: DiagnosticScope, statement: str, params: [sql.Val],
+    limits: ReadLimits) -> ReadEstimate fails { sql.Error } {
+    if scope.project <= 0 || scope.role <= 0 { fail .Usage }
+    validate_read_limits(limits)?
+    let (shape,parser) = read_shape(scope, statement, params.len())?
+    let bound = diagnostic_query(db,move parser,params)?
+    let query = match move bound {
+        .Simple(q) => move q,
+        .With(cte) => cte.stages.swap_remove(0) ?? fail sql.Error.Internal,
+    }
+    if query.sources.len() != 1 || !query.sorts.is_empty() { fail .Usage }
+    let table = db.tables[query.sources[0].table]
+    let n = read_rows(table).len()
+    let seek = if n > 4_000_000 { Option<IndexSeek>.None }
+        else { choose_seek(table, query.predicate, [], 64, .Automatic, limits)? }
+    let source = describe_source(db, table, seek)
+    let unique = source.access == .UniquePoint || source.access == .PrimaryPoint
+    ReadEstimate { shape, access: access_label(source.access), source_rows: n,
+        candidate_upper_bound: if unique { std.num.min(1u64, n) } else { n },
+        equality_columns: source.equality_columns, grouped: query.grouped, distinct: query.distinct }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BackupExplanation {
+    pub sequence: u64
+    @std.Json(omit_empty) pub estimate: Option<ReadEstimate> = .None
+    @std.Json(omit_empty) pub measured: Option<ReadTrace> = .None
+}
+
+// Release the file locks only after verifying and replaying the same bytes.
+// Everything after this point uses the owned catalog, never the live DB.
+priv fn diagnostic_snapshot(source: str) -> (u64, Catalog) needs { std.sys.Fs } fails { sql.Error } {
+    let _ = copy_parent(source)?
+    if (std.sys.Fs.lstat(source) ?? fail sql.Error.Connection).kind != .Dir { fail .Usage }
+    let image = backup_input("$source/checkpoint.bin")?
+    defer close_file(move image)
+    lock_owner(image)?
+    let wal = backup_input("$source/committed.wal")?
+    defer close_file(move wal)
+    let (tip, expected) = check_archive(source, wal, image)?
+    let snapshot = backup_replay(wal, tip, false)?
+    (expected.sequence, move snapshot.db)
+}
+
+priv fn operator_read_limits() -> ReadLimits {
+    ReadLimits { rows: 4096, row_bytes: 131_072, workspace_bytes: 4_194_304, result_bytes: 1_048_576 }
+}
+
+// Operator-only. This command has access to the entire verified journal.
+// It cannot share counters with another archive or a live application.
+pub fn explain_backup(source: str, statement: str, analyze: bool) -> BackupExplanation
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if statement.len() > 16_384 { fail .Usage }
+    let (sequence, db) = diagnostic_snapshot(source)?
+    let scope = DiagnosticScope { project: 1, role: 1 }
+    let limits = operator_read_limits()
+    let output = BackupExplanation { sequence }
+    if analyze {
+        let meter = ReadMeter.open(scope, 1)?
+        let (_, trace) = meter.measure(scope, db, statement, [], limits)?
+        output.measured = .Some(move trace)
+    } else {
+        output.estimate = .Some(db.explain(scope, statement, [], limits)?)
+    }
+    move output
+}

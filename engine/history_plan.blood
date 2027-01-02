@@ -1,0 +1,111 @@
+namespace hemocortex
+
+@derive(std.Json)
+pub struct HistoryPlan {
+    pub database: str
+    pub lineage: str
+    pub journal: u64
+    pub oldest_ns: i64
+    pub newest_ns: i64
+    pub target_ns: i64
+    pub selected_ns: i64
+    pub sequence: u64
+    pub journal_bytes: u64
+    pub segments: u64
+}
+
+priv fn history_index(root: str, trusted: HistoryReceipt, at: i64, anchor: Option<HistoryReceipt> = .None)
+    -> (HistoryIndex, HistoryPlan) needs { std.sys.Fs } fails { sql.Error } {
+    let _ = copy_parent("$root/base")?
+    if root.is_empty() || at < 0 || at > trusted.utc_ns { fail .Usage }
+    let newest = history_read(root, trusted)?
+    let descending: Vec<HistoryPoint> = []
+    let entry = newest
+    let anchored = anchor is .None || anchor == .Some(trusted.clone())
+    // Walk the immutable receipts back to their own full base. A later
+    // snapshot, a directory listing and file dates cannot fill a gap.
+    while true {
+        if descending.len() >= HISTORY_LIMIT { fail .Decode }
+        descending.push(entry.point.clone())
+        let .Some(prior) = entry.prior else { break }
+        if anchor == .Some(prior.clone()) { anchored = true }
+        if entry.base is .Some(_) || prior.sequence >= entry.point.sequence ||
+            entry.point.sequence - prior.sequence > MAX_GROUP || prior.utc_ns > entry.point.utc_ns { fail .Decode }
+        let older = history_read(root, prior)?
+        if older.database != entry.database || older.lineage != entry.lineage ||
+            older.journal != entry.journal || older.point.offset >= entry.point.offset { fail .Decode }
+        entry = move older
+    }
+    if !anchored { fail .Constraint }
+    let .Some(base) = entry.base else { fail sql.Error.Decode }
+    let first = entry.point
+    if base.journal != entry.journal || base.sequence != first.sequence || base.journal_bytes != first.offset ||
+        base.journal_sha256 != first.digest || base.format != 1 { fail .Decode }
+    if at < first.utc_ns { fail .Usage }
+    let points: Vec<HistoryPoint> = []
+    for i in 0u64..descending.len() {
+        let point = descending[descending.len() - 1 - i]
+        if point.utc_ns > at { break }
+        points.push(point.clone())
+    }
+    let selected = points[points.len() - 1]
+    let plan = HistoryPlan { database: entry.database.clone(), lineage: entry.lineage.clone(), journal: base.journal,
+        oldest_ns: first.utc_ns, newest_ns: trusted.utc_ns, target_ns: at, selected_ns: selected.utc_ns,
+        sequence: selected.sequence, journal_bytes: selected.offset, segments: points.len() - 1 }
+    (HistoryIndex { base: base.clone(), points }, move plan)
+}
+
+priv fn verified_history(root: str, trusted: HistoryReceipt, at: i64, anchor: Option<HistoryReceipt> = .None)
+    -> (HistoryIndex, HistoryPlan) needs { std.sys.Fs } fails { sql.Error } {
+    let (index, plan) = history_index(root, trusted, at, anchor)?
+    if verify_backup("$root/base")? != index.base { fail .Decode }
+    for i in 1u64..index.points.len() {
+        let point = index.points[i]
+        let length = point.offset - index.points[i - 1].offset
+        let fd = backup_input(history_segment(root, point.sequence))?
+        defer close_file(move fd)
+        if (std.sys.Fs.size(fd) ?? fail sql.Error.Connection) != length ||
+            backup_digest(fd, length)? != point.digest { fail .Decode }
+    }
+    (move index, move plan)
+}
+
+/// Resolve a UTC time in nanoseconds using an independently held receipt.
+/// Include every publication at the target timestamp, even if the clock tied.
+pub fn plan_history(root: str, trusted: HistoryReceipt, at: i64)
+    -> HistoryPlan needs { std.sys.Fs } fails { sql.Error } {
+    let (_, plan) = verified_history(root, trusted, at)?
+    move plan
+}
+
+@derive(std.Json, Copy)
+pub struct RecoveryTime {
+    pub utc_ns: i64
+    pub sequence: u64
+    pub journal_bytes: u64
+}
+
+/// List only selectable recovery points. Tied timestamps resolve to the
+/// last complete publication. Never suggest a sequence inside a group.
+/// When supplied, the anchor must be an exact authenticated ancestor or
+/// the tip itself. A sequence number alone cannot establish continuity.
+pub fn history_times(root: str, trusted: HistoryReceipt, anchor: Option<HistoryReceipt> = .None)
+    -> (HistoryPlan, Vec<RecoveryTime>)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let (index, plan) = verified_history(root, trusted, trusted.utc_ns, anchor)?
+    let options = Vec.new<RecoveryTime>()
+    for i in 0u64..index.points.len() {
+        let point = index.points[i]
+        if i + 1 < index.points.len() && index.points[i+1].utc_ns == point.utc_ns { continue }
+        options.push(RecoveryTime { utc_ns: point.utc_ns, sequence: point.sequence, journal_bytes: point.offset })
+    }
+    (move plan, move options)
+}
+
+/// Replay through one whole publication in a new directory. No owner or
+/// live database is needed. The caller must supply the same trusted receipt.
+pub fn restore_history(root: str, trusted: HistoryReceipt, at: i64, target: str)
+    -> BackupInfo needs { std.sys.Fs } fails { sql.Error } {
+    let (index, plan) = history_index(root, trusted, at)?
+    restore_history_prefix(root, index, plan.segments, target)?
+}

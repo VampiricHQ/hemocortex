@@ -1,5 +1,11 @@
 namespace hc_maintain
 
+priv fn review_input(path: str, limit: u64) -> str needs { std.sys.Fs } fails { sql.Error } {
+    let _ = hemocortex.backup_parent(path)?
+    let input = std.sys.Fs.read_regular_bounded_nofollow(path, limit) ?? fail sql.Error.Connection
+    (input.to_str() ?? fail sql.Error.Decode).clone()
+}
+
 priv fn execute(args: [str]) -> str needs { std.sys.Fs } fails { sql.Error } {
     if args.len() == 2 && args[0] == "verify" {
         return std.json.encode(hemocortex.verify_backup(args[1])?)
@@ -26,10 +32,356 @@ priv fn execute(args: [str]) -> str needs { std.sys.Fs } fails { sql.Error } {
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+priv fn policy_error(reason: sql.Error) -> u8 needs { std.sys.Stdio } {
+    let message = match reason {
+        .Usage => "Expected policy plan FILE SOURCE STATE [PAGE_ID], apply FILE SOURCE STATE APPROVAL [PAGE_ID], run|tick|cancel|status STATE, cleanup|drill STATE ID or restore STATE ID NEW_DIRECTORY. Check daily policy fields, scope and private paths.",
+        .Busy => "The database or schedule has another owner. Check status before retrying.",
+        .Timeout => "Missed the offline window. Review status and run manually when the database is closed.",
+        .Constraint => "The approved inputs changed. Review a fresh plan.",
+        .Decode => "Archive, database, receipt or restore checks failed. Keep the original.",
+        _ => "Check destination, key availability, permissions and storage space. Preserve all prior receipts.",
+    }
+    std.sys.Stdio.eprintln("${backup_failure(reason)} $message")
+    if reason == .Usage || reason == .Constraint { 2 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError } {
     let args = std.os.args()
+    if args == ["recovery","--version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} recovery_access=1\n")?
+        return 0
+    }
+    if args == ["recovery","--preview-version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} recovery_access_preview=1\n")?
+        return 0
+    }
+    if args == ["recovery","--row-version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} recovery_row=1\n")?
+        return 0
+    }
+    if args == ["recovery","--list-version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} recovery_row_list=1\n")?
+        return 0
+    }
+    if args == ["recovery","--outgoing-version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} recovery_outgoing=1\n")?
+        return 0
+    }
+    if args == ["recovery","--incoming-version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} recovery_incoming=1\n")?
+        return 0
+    }
+    if args == ["recovery","--key-types-version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} recovery_key_types=1\n")?
+        return 0
+    }
+    if args == ["recovery","--key-search-version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} recovery_key_search=1\n")?
+        return 0
+    }
+    if args == ["recovery","--graph-key-version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} recovery_graph_key=1\n")?
+        return 0
+    }
+    if args == ["recovery","--graph-version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} recovery_graph=1\n")?
+        return 0
+    }
+    if args == ["recovery","--related-version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} recovery_related=1\n")?
+        return 0
+    }
+    if !args.is_empty() && args[0] == "recovery" {
+        return match try recovery_command(args[1..args.len()]) {
+            .Ok(report) => {
+                std.sys.Stdio.write_out("$report\n")?
+                0
+            },
+            .Err(reason) => {
+                if args.len() > 1 && args[1].starts_with("row-") {
+                    return recovery_row_error(reason)
+                }
+                if args.len() > 1 && args[1].starts_with("graph-") {
+                    return recovery_graph_error(reason)
+                }
+                if args.len() > 1 && args[1].starts_with("related-") {
+                    return recovery_related_error(reason)
+                }
+                if reason == .Usage {
+                    std.sys.Stdio.eprintln("HC_RECOVERY_INPUT Expected a verified journal backup, private paths, and studio or a current access file.")
+                    std.sys.Stdio.eprintln("hc_maintain recovery plan BACKUP NEW_DIRECTORY studio|ACCESS_FILE [ORIGINALS]")
+                    std.sys.Stdio.eprintln("hc_maintain recovery preview PRIVATE_PLAN_FILE")
+                    std.sys.Stdio.eprintln("hc_maintain recovery apply BACKUP NEW_DIRECTORY studio|ACCESS_FILE APPROVAL [ORIGINALS]")
+                    return 2
+                }
+                if reason == .Constraint || reason == .Transaction {
+                    std.sys.Stdio.eprintln("HC_RECOVERY_REVIEW Check the current authority, epoch, catalog and approval. Review a new plan.")
+                    return 2
+                }
+                std.sys.Stdio.eprintln("HC_RECOVERY_FAILED Check receipts, originals, catalog and storage. Keep the source and discard incomplete targets.")
+                1
+            },
+        }
+    }
+    if args == ["worker", "--version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} worker_activity=1\n")?
+        return 0
+    }
+    if !args.is_empty() && args[0] == "worker" {
+        return match try worker_activity(args[1..args.len()], std.sys.Clock.wall().ns / 1_000_000_000) {
+            .Ok(report) => {
+                std.sys.Stdio.write_out("$report\n")?
+                0
+            },
+            .Err(reason) => {
+                if reason == .Usage {
+                    std.sys.Stdio.eprintln("HC_WORKER_INPUT Expected worker activity JOURNAL_BACKUP PROJECT HANDLER VERSION under a private parent.")
+                    return 2
+                }
+                std.sys.Stdio.eprintln("HC_WORKER_FAILED Check the backup, outbox schema, permissions and scratch space.")
+                1
+            },
+        }
+    }
+    if args == ["content", "--version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} content=1\n")?
+        return 0
+    }
+    if !args.is_empty() && args[0] == "content" {
+        return match try content_command(args[1..args.len()]) {
+            .Ok(report) => {
+                std.sys.Stdio.write_out("$report\n")?
+                0
+            },
+            .Err(_) => {
+                std.sys.Stdio.eprintln("HC_CONTENT_INPUT Check the v2 schema, field, project and local UTF-8 files up to 40 KiB.")
+                std.sys.Stdio.eprintln("hc_maintain content review SCHEMA_FILE")
+                std.sys.Stdio.eprintln("hc_maintain content validate SCHEMA_FILE TABLE FIELD PROJECT VALUE_FILE")
+                2
+            },
+        }
+    }
+    if args == ["explain", "--trial-version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} explain_trial=1\n")?
+        return 0
+    }
+    if args == ["explain", "--version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} explain=1\n")?
+        return 0
+    }
+    if !args.is_empty() && args[0] == "explain" {
+        let trial = args.len() == 5 && args[1] == "trial"
+        if !trial && (args.len() != 4 || (args[1] != "plan" && args[1] != "analyze")) {
+            std.sys.Stdio.eprintln("hc_maintain explain plan|analyze JOURNAL_BACKUP SELECT_FILE")
+            std.sys.Stdio.eprintln("hc_maintain explain trial JOURNAL_BACKUP SELECT_FILE INDEX_FILE")
+            return 2
+        }
+        let statement = review_input(args[3], 16_384) ?? {
+            std.sys.Stdio.eprintln("HC_EXPLAIN_INPUT Expected a local UTF-8 query file up to 16 KiB.")
+            return 2
+        }
+        if trial {
+            let proposal = review_input(args[4], 16_384) ?? {
+                std.sys.Stdio.eprintln("HC_EXPLAIN_INPUT Expected a local UTF-8 index file up to 16 KiB.")
+                return 2
+            }
+            return match try hemocortex.trial_index(args[2], statement, proposal) {
+                .Ok(report) => {
+                    std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+                    0
+                },
+                .Err(_) => {
+                    std.sys.Stdio.eprintln("HC_EXPLAIN_FAILED Check the backup, one-table SELECT, new nonunique index and trial limits.")
+                    1
+                },
+            }
+        }
+        return match try hemocortex.explain_backup(args[2], statement, args[1] == "analyze") {
+            .Ok(report) => {
+                std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+                0
+            },
+            .Err(_) => {
+                std.sys.Stdio.eprintln("HC_EXPLAIN_FAILED Verify the journal backup and check SELECT shape and read budgets.")
+                1
+            },
+        }
+    }
+    if !args.is_empty() && args[0] == "pg" {
+        return match try pg_command(args[1..args.len()]) {
+            .Ok((report, code)) => {
+                std.sys.Stdio.write_out("$report\n")?
+                code
+            },
+            .Err(reason) => {
+                if reason == .Constraint {
+                    std.sys.Stdio.eprintln("HC_PG_STALE Source, capabilities or findings changed. Review a new preflight.")
+                } else {
+                    std.sys.Stdio.eprintln("HC_PG_INPUT Expected pg capabilities, pg preflight FILE or pg verify FILE REPORT. Check file size, UTF-8 and paths.")
+                }
+                2
+            },
+        }
+    }
+    if args == ["history", "--retention-version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} history_retention=1\n")?
+        return 0
+    }
+    if args == ["history", "--locate-version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} history_locate=1\n")?
+        return 0
+    }
+    if args == ["history", "--sealed-version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} history_sealed=1\n")?
+        return 0
+    }
+    if args == ["history", "--version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} history=1\n")?
+        return 0
+    }
+    if !args.is_empty() && args[0] == "history" {
+        let sealed = args.len() >= 2 && (args[1] == "seal" || args[1] == "inspect" || args[1] == "recover" ||
+            args[1] == "locate" || args[1] == "retention")
+        let outcome = if sealed { try sealed_history_command(args[1..args.len()]) }
+            else { try history_command(args[1..args.len()]) }
+        return match outcome {
+            .Ok(report) => {
+                std.sys.Stdio.write_out("$report\n")?
+                0
+            },
+            .Err(reason) => {
+                std.sys.Stdio.eprintln("HC_HISTORY_FAILED ($reason). Check the trusted status, time range, segments and fresh destination.")
+                if reason == .Usage {
+                    std.sys.Stdio.eprintln("hc_maintain history list ARCHIVE STATUS_JSON")
+                    std.sys.Stdio.eprintln("hc_maintain history plan ARCHIVE STATUS_JSON UTC_NS|latest")
+                    std.sys.Stdio.eprintln("hc_maintain history restore ARCHIVE STATUS_JSON UTC_NS|latest NEW_DIRECTORY")
+                    std.sys.Stdio.eprintln("hc_maintain history seal ARCHIVE STATUS_JSON STATE DESTINATION_ALIAS KEY_ALIAS")
+                    std.sys.Stdio.eprintln("hc_maintain history inspect STATE ID")
+                    std.sys.Stdio.eprintln("hc_maintain history locate FIRST_STATE FIRST_ID SECOND_STATE SECOND_ID UTC_NS|latest")
+                    std.sys.Stdio.eprintln("hc_maintain history retention FIRST_STATE FIRST_ID SECOND_STATE SECOND_ID FROM_UTC_NS|latest")
+                    std.sys.Stdio.eprintln("hc_maintain history recover STATE ID UTC_NS|latest NEW_DIRECTORY")
+                    2
+                } else { 1 }
+            },
+        }
+    }
+    if args == ["policy", "--cleanup-version"] || args == ["protection", "--cleanup-version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} ${args[0]}_cleanup=1\n")?
+        return 0
+    }
+    if args == ["protection", "--replica-version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} protection_replica=1\n")?
+        return 0
+    }
+    if args == ["protection", "--replica-head-version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} protection_replica_head=1\n")?
+        return 0
+    }
+    if args == ["protection", "--replica-retention-version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} protection_replica_retention=1\n")?
+        return 0
+    }
+    if args == ["protection", "--space-version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} protection_space=1\n")?
+        return 0
+    }
+    if args == ["protection", "--schedule-version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} protection_schedule=1\n")?
+        return 0
+    }
+    if args == ["protection", "--branch-version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} protection_branch=1\n")?
+        return 0
+    }
+    if args == ["protection", "--branch-lease-version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} protection_branch_lease=1\n")?
+        return 0
+    }
+    if args == ["protection", "--original-retention-version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} protection_original_retention=1\n")?
+        return 0
+    }
+    if args == ["protection", "--original-group-version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} protection_original_group=1\n")?
+        return 0
+    }
+    if args == ["protection", "--original-preview-version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} protection_original_preview=1\n")?
+        return 0
+    }
+    if args == ["protection", "--timeline-version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} protection_timeline=1\n")?
+        return 0
+    }
+    if args == ["protection", "--lag-version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} protection_lag=1\n")?
+        return 0
+    }
+    if args == ["protection", "--drill-version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} protection_drill=1\n")?
+        return 0
+    }
+    if args == ["protection", "--version"] {
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} protection=1\n")?
+        return 0
+    }
+    if !args.is_empty() && args[0] == "protection" {
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        let result = if args.len() > 1 && args[1].ends_with("-space") {
+            provide { std.os.Libc } { try space_command(args[1..args.len()],now) }
+        } else { try protection_command(args[1..args.len()],now) }
+        return match result {
+            .Ok(report) => {
+                std.sys.Stdio.write_out("$report\n")?
+                0
+            },
+            .Err(reason) => {
+                std.sys.Stdio.eprintln("HC_PROTECTION_FAILED ($reason). Check status, history continuity, private storage and key aliases.")
+                if reason == .Usage {
+                    std.sys.Stdio.eprintln("hc_maintain protection plan FILE ARCHIVE STATUS_JSON STATE")
+                    std.sys.Stdio.eprintln("hc_maintain protection apply FILE ARCHIVE STATUS_JSON STATE APPROVAL")
+                    std.sys.Stdio.eprintln("hc_maintain protection tick|status|cancel STATE")
+                    std.sys.Stdio.eprintln("hc_maintain protection cleanup STATE LATEST_ID")
+                    std.sys.Stdio.eprintln("hc_maintain protection timeline STATE UTC_NS|latest")
+                    std.sys.Stdio.eprintln("hc_maintain protection replicate STATE DESTINATION RECEIPTS")
+                    std.sys.Stdio.eprintln("hc_maintain protection replica-head RECEIPTS DESTINATION KNOWN_GENERATION")
+                    std.sys.Stdio.eprintln("hc_maintain protection replica-init|replica-list STATE DESTINATION RECEIPTS")
+                    std.sys.Stdio.eprintln("hc_maintain protection replica-space|replica-preview|replica-plan STATE DESTINATION RECEIPTS GENERATION")
+                    std.sys.Stdio.eprintln("hc_maintain protection replica-expire STATE DESTINATION RECEIPTS GENERATION APPROVAL")
+                    std.sys.Stdio.eprintln("hc_maintain protection schedule-plan GROUP_FILE JOURNAL STATE")
+                    std.sys.Stdio.eprintln("hc_maintain protection schedule-retire GROUP_FILE JOURNAL STATE APPROVAL")
+                    std.sys.Stdio.eprintln("hc_maintain protection branch-list STATE")
+                    std.sys.Stdio.eprintln("hc_maintain protection branch-plan STATE BRANCH UTC_NS")
+                    std.sys.Stdio.eprintln("hc_maintain protection branch-hold STATE BRANCH UTC_NS APPROVAL")
+                    std.sys.Stdio.eprintln("hc_maintain protection branch-lease-plan STATE BRANCH UTC_NS EXPIRES_AT")
+                    std.sys.Stdio.eprintln("hc_maintain protection branch-lease STATE BRANCH UTC_NS EXPIRES_AT APPROVAL")
+                    std.sys.Stdio.eprintln("hc_maintain protection branch-reap STATE")
+                    std.sys.Stdio.eprintln("hc_maintain protection branch-release-plan STATE BRANCH")
+                    std.sys.Stdio.eprintln("hc_maintain protection branch-release STATE BRANCH APPROVAL")
+                    std.sys.Stdio.eprintln("hc_maintain protection original-space|original-preview|original-plan STATE JOURNAL PROJECT UPLOAD")
+                    std.sys.Stdio.eprintln("hc_maintain protection original-collect STATE JOURNAL PROJECT UPLOAD APPROVAL")
+                    std.sys.Stdio.eprintln("hc_maintain protection original-group-space|original-group-preview|original-group-plan GROUP_FILE JOURNAL PROJECT UPLOAD")
+                    std.sys.Stdio.eprintln("hc_maintain protection original-group-collect GROUP_FILE JOURNAL PROJECT UPLOAD APPROVAL")
+                    std.sys.Stdio.eprintln("hc_maintain protection lag STATE GOAL_SECONDS")
+                    std.sys.Stdio.eprintln("hc_maintain protection drill STATE LAG_SECONDS RESTORE_SECONDS")
+                }
+                if reason == .Usage || reason == .Constraint { 2 } else { 1 }
+            },
+        }
+    }
+    if !args.is_empty() && args[0] == "policy" {
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        return match try policy_command(args[1..args.len()], now) {
+            .Ok(report) => {
+                std.sys.Stdio.write_out("$report\n")?
+                0
+            },
+            .Err(reason) => policy_error(reason),
+        }
+    }
     if args == ["--version"] {
-        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} backup=1\n")?
+        std.sys.Stdio.write_out("hemocortex ${hemocortex.version()} backup=1 policy=1\n")?
         return 0
     }
     match try execute(args.view_of()) {

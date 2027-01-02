@@ -1,0 +1,116 @@
+namespace hc_group_server
+
+// Requests are sent in ID order and observed in reverse order in each burst.
+priv fn lag_bursts(n: u64) -> Vec<Ack> {
+    let trace = Vec.with_capacity<Ack>(n)
+    for i in 0u64..n {
+        let base = 100 * (i / WIDTH)
+        let slot = i % WIDTH
+        let id = i.to_i64()
+        trace.push(Ack { id, score: 17 + 1009 * id, start_ns: base + slot,
+            ack_ns: base + 27 - slot, utc_ns: base.to_i64() + 1000 })
+    }
+    move trace
+}
+
+priv fn lag_row(id: i64) -> sql.Record {
+    sql.Record { vals: [.Int(id),.Int(17 + 1009 * id)] }
+}
+
+test "K02 every subset of the final recovered burst is valid but a later row cannot cross a hole" {
+    let trace = lag_bursts(24)
+    for mask in 0u64..256 {
+        let rows = Vec.new<sql.Record>()
+        for id in 0i64..8 { rows.push(lag_row(id)) }
+        // If all of burst two survived, burst three is the first missing.
+        // Otherwise the highest missing slot replied first.
+        let oldest = 220u64
+        for slot in 0u64..8 {
+            if mask & (1u64 << slot) != 0 { rows.push(lag_row(8 + slot.to_i64())) }
+            else { oldest = 127 - slot }
+        }
+        let count = rows.len()
+        assert burst_lag(trace,recovered_rows(rows.clone()),300)? == (count,300u64 - oldest)
+        if mask != 255 {
+            rows.push(lag_row(16))
+            assert (try burst_lag(trace,recovered_rows(move rows),300)) == .Err(.Decode)
+        }
+    }
+}
+
+test "K02 burst lag uses the oldest missing observed reply and distinguishes ties from full recovery" {
+    let trace = lag_bursts(8)
+    assert burst_lag(trace,recovered_rows([]),100)? == (0u64,80u64)
+    let sparse = recovered_rows([lag_row(0),lag_row(2),lag_row(7)])
+    assert burst_lag(trace,sparse,100)? == (3u64,79u64)
+    // Slot zero replied last at time 27. A sample at 26 misses that
+    // observation even though the highest ID already replied at time 20.
+    assert (try burst_lag(trace,sparse,26)) == .Err(.Decode)
+    let rows = Vec.new<sql.Record>()
+    for i in 1i64..8 { rows.push(lag_row(i)) }
+    assert burst_lag(trace,recovered_rows(rows.clone()),27)? == (7u64,0u64)
+    rows.insert(0,lag_row(0))?
+    assert burst_lag(trace,recovered_rows(move rows),100)? == (8u64,0u64)
+}
+
+test "K02 burst recovery rejects malformed SQL, duplicated or reordered IDs, wrong values and surplus rows" {
+    let trace = lag_bursts(8)
+    let swapped = sql.BatchOut.Rows { rows: .{ columns: ["score","id"], items: [] } }
+    let extra = Vec.new<sql.Record>()
+    for id in 0i64..9 { extra.push(lag_row(id)) }
+    for out in [swapped,sql.BatchOut.Exec { changes: 0 },recovered_rows(move extra),
+        recovered_rows([lag_row(0),lag_row(0)]),recovered_rows([lag_row(7),lag_row(2)]),
+        recovered_rows([lag_row(-1)]),recovered_rows([lag_row(8)]),
+        recovered_rows([sql.Record { vals: [.Int(2),.Int(17)] }]),
+        recovered_rows([sql.Record { vals: [.Int(0),.Text("17")] }]),
+        recovered_rows([sql.Record { vals: [.Int(0)] }]),
+        recovered_rows([sql.Record { vals: [.Int(0),.Int(17),.Null] }])] {
+        assert (try burst_lag(trace,out,100)) == .Err(.Decode)
+    }
+}
+
+priv fn refuse_burst_trace(trace: [Ack]) needs { std.r#test.Asserts } {
+    assert (try burst_latency(trace)) == .Err(.Decode)
+    assert (try burst_lag(trace,recovered_rows([]),std.u64.MAX)) == .Err(.Decode)
+}
+
+test "K02 burst timing validates complete traces, all sends before replies and common UTC observations" {
+    refuse_burst_trace([])
+    refuse_burst_trace(lag_bursts(15))
+    refuse_burst_trace(lag_bursts(ACK_ROWS + WIDTH))
+    for fault in ["id","value","starts","premature","overlap","negative","different","regressed"] {
+        let trace = lag_bursts(16)
+        if fault == "id" { trace[13].id = std.i64.MAX }
+        if fault == "value" { trace[15].score += 1 }
+        if fault == "starts" { trace[6].start_ns = 4 }
+        if fault == "premature" { trace[0].ack_ns = 6 }
+        if fault == "overlap" { trace[8].start_ns = 26 }
+        if fault == "negative" { for i in 0u64..8 { trace[i].utc_ns = -1 } }
+        if fault == "different" { trace[7].utc_ns += 1 }
+        if fault == "regressed" { for i in 8u64..16 { trace[i].utc_ns = 999 } }
+        refuse_burst_trace(trace)
+    }
+    let tied = lag_bursts(16)
+    for i in 0u64..tied.len() {
+        tied[i].start_ns = 100
+        tied[i].ack_ns = 100
+        tied[i].utc_ns = 0
+    }
+    assert burst_latency(tied)? == (0u64,0u64)
+    assert burst_lag(tied,recovered_rows([]),101)? == (0u64,1u64)
+}
+
+test "K02 burst latency uses per-request durations and nearest-rank p95 through the trace limit" {
+    // Send times differ by slot. Latencies are 27, 25, ..., 13 ns.
+    assert burst_latency(lag_bursts(8))? == (27u64,27u64)
+    for count in [8u64,24,40,ACK_ROWS] {
+        let trace = lag_bursts(count)
+        for i in 0u64..count {
+            let start = (i / WIDTH) * (count + 1)
+            trace[i].start_ns = start
+            trace[i].ack_ns = start + count - i
+        }
+        // Exactly one sample of each duration from count down to 1.
+        assert burst_latency(trace)? == (count - count / 20,count)
+    }
+}

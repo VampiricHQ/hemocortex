@@ -1,0 +1,206 @@
+namespace hemocortex
+
+// Type-check the small expression subset we can substantiate using bound
+// fields. Never evaluate an expression or use a value to choose a branch.
+priv fn pg_expression(expr: HcExpr, fields: [HcType]) -> Option<HcType> {
+    let stack = Vec.new<HcType>()
+    for step in expr.steps {
+        match step {
+            .Slot(i) if i < fields.len() => stack.push(fields[i]),
+            .Literal(.Int(_)) => stack.push(.Integer),
+            .Literal(.Text(_)) => stack.push(.Text),
+            .Literal(.Bool(_)) => stack.push(.Bool),
+            .Unary(op) => {
+                let input = stack.pop() ?? return .None
+                if op == "not" && input == .Bool { stack.push(.Bool) }
+                else if op == "isnull" || op == "notnull" { stack.push(.Bool) }
+                else { return .None }
+            },
+            .Binary(op) => {
+                let right = stack.pop() ?? return .None
+                let left = stack.pop() ?? return .None
+                if left != right { return .None }
+                if op == "and" || op == "or" {
+                    if left != .Bool { return .None }
+                } else if op != "=" && op != "<>" && op != "!=" {
+                    if left != .Integer || (op != "<" && op != "<=" && op != ">" && op != ">=") { return .None }
+                }
+                stack.push(.Bool)
+            },
+            _ => return .None,
+        }
+    }
+    if stack.len() == 1 { return .Some(stack[0]) }
+    .None
+}
+
+priv fn pg_fields(table: HcTable, mut fields: Vec<HcType>) {
+    for col in table.columns { fields.push(if col.bit { HcType.Bool } else { col.kind }) }
+}
+
+priv fn pg_query_shape(db: Catalog, query: HcQuery) -> bool {
+    let fields = Vec.new<HcType>()
+    for join in query.sources {
+        pg_fields(db.tables[join.table], mut fields)
+        if !join.predicate.steps.is_empty() && pg_expression(join.predicate, fields) != .Some(.Bool) { return false }
+    }
+    if !query.predicate.steps.is_empty() && pg_expression(query.predicate, fields) != .Some(.Bool) { return false }
+    for item in query.items {
+        if item.aggregate == "count" && item.expr.steps.is_empty() { continue }
+        if (!item.aggregate.is_empty() && item.aggregate != "count") || !(item.fallback is .Null) ||
+            pg_expression(item.expr, fields) is .None { return false }
+    }
+    for expr in query.by { if pg_expression(expr, fields) is .None { return false } }
+    for sort in query.sorts {
+        if sort.output.is_some() { continue }
+        if !sort.item.aggregate.is_empty() || pg_expression(sort.item.expr, fields) is .None { return false }
+    }
+    true
+}
+
+priv fn pg_select(mut report: PgPreflight, db: Catalog, tokens: [PgToken], text: str) {
+    let object = pg_after(tokens, "from")
+    let arity = 0u64
+    let slots = Vec.new<u64>()
+    for t in tokens {
+        if t.kind != .Bind { continue }
+        if !slots.contains(t.slot) { slots.push(t.slot) }
+        if t.slot > arity { arity = t.slot }
+    }
+    if slots.len() != arity {
+        pg_finding(mut report, tokens[0], object, "select", .Blocked, "noncontiguous_parameters")
+        return
+    }
+    let args = Vec.new<sql.Val>()
+    for _ in 0u64..arity { args.push(.Int(1)) }
+    let tree = match try hc_parse(.Query, text, args) {
+        .Ok(parsed) => move parsed,
+        .Err(e) => { pg_error(mut report, tokens, object, "select", e); return },
+    }
+    let .Select(select) = move tree else { return }
+    if select.sources.len() > PG_SOURCES || select.items.len() > PG_ITEMS {
+        pg_finding(mut report, tokens[0], object, "select", .Blocked, "projection_limit")
+        return
+    }
+    let query = match try hc_bind_select(db, move select) {
+        .Ok(bound) => move bound,
+        .Err(e) => { pg_error(mut report, tokens, object, "select", e); return },
+    }
+    if !pg_query_shape(db, query) {
+        pg_finding(mut report, tokens[0], object, "select", .Blocked, "expression_or_parameter_type")
+        return
+    }
+    pg_finding(mut report, tokens[0], object, "select", .Direct,
+        if arity == 0 { "bound_query" } else { "bound_integer_parameters" })
+}
+
+priv fn pg_existing(db: Catalog, name: str) -> bool {
+    (try hc_table(db, name)) is .Ok(_) || db.indexes.any(|index: HcIndex| index.name == name)
+}
+
+priv fn pg_index(mut report: PgPreflight, mut db: Catalog, tokens: [PgToken], move index: HcIndex) {
+    if pg_existing(db, index.name) {
+        pg_finding(mut report, tokens[0], index.name, "index", .Blocked, "duplicate_object")
+        return
+    }
+    let slot = hc_table(db, index.table) ?? {
+        pg_finding(mut report, tokens[0], index.name, "index", .Blocked, "missing_table", index.table)
+        return
+    }
+    if (try hc_slots(db.tables[slot], index.columns)) is .Err(_) {
+        pg_finding(mut report, tokens[0], index.name, "index", .Blocked, "missing_column", index.table)
+        return
+    }
+    if index.unique { db.tables[slot].keys.push(index.columns.clone()) }
+    pg_finding(mut report, tokens[0], index.name, if index.unique { "unique_index" } else { "index" },
+        .Direct, "bound_columns", index.table)
+    db.indexes.push(move index)
+}
+
+// The journal engine implicitly generates a single integer primary key.
+// PostgreSQL requires a declared generator or an explicit value instead.
+priv fn pg_declared_generator(tokens: [PgToken], at: u64) -> bool {
+    for i in at..tokens.len() {
+        if pg_is(tokens, i, ",") || pg_is(tokens, i, ")") { break }
+        if pg_is(tokens, i, "generated") { return true }
+    }
+    false
+}
+
+priv fn pg_columns(mut report: PgPreflight, table: HcTable, tokens: [PgToken]) {
+    let depth = 0u64
+    let col = 0u64
+    let object = table.name.clone()
+    for i in 0u64..tokens.len() {
+        if pg_is(tokens, i, "(") { depth += 1; continue }
+        if pg_is(tokens, i, ")") { depth -= 1; continue }
+        if depth != 1 || i == 0 { continue }
+        if pg_is(tokens, i-1, "(") || pg_is(tokens, i-1, ",") {
+            object = table.name.clone()
+            if col < table.columns.len() && tokens[i].text == table.columns[col].name {
+                object.push(".")
+                object.push(tokens[i].text)
+                let ty = tokens[i+1].text
+                let serial = ty == "serial" || ty == "bigserial"
+                let reason = if serial { "translate_sequence_as_identity" }
+                    else if table.columns[col].bit { "translate_boolean_domain" }
+                    else if ty == "integer" || ty == "int" { "preserve_int4_bounds" }
+                    else if ty == "real" { "review_float_precision" }
+                    else { "column_type" }
+                pg_finding(mut report, tokens[i+1], object, ty,
+                    if reason == "column_type" { PgDisposition.Direct } else { PgDisposition.Translation }, reason)
+                if table.columns[col].identity && !serial && !pg_declared_generator(tokens, i+2) {
+                    pg_finding(mut report, tokens[i], object, "identity", .Translation, "supply_explicit_primary_key")
+                }
+                col += 1
+            }
+        }
+        if tokens[i].kind != .Word { continue }
+        match tokens[i].text {
+            "default" if !pg_is(tokens, i-1, "by") =>
+                pg_finding(mut report, tokens[i], object, "default", .Direct, "literal_default"),
+            "primary" | "unique" | "check" | "identity" =>
+                pg_finding(mut report, tokens[i], object, tokens[i].text, .Direct, "bound_constraint"),
+            "not" if pg_is(tokens, i+1, "null") =>
+                pg_finding(mut report, tokens[i], object, "not_null", .Direct, "bound_constraint"),
+            "references" =>
+                pg_finding(mut report, tokens[i], object, "foreign_key", .Direct, "bound_constraint", pg_name(tokens, i+1)),
+            _ => {},
+        }
+    }
+}
+
+priv fn pg_table(mut report: PgPreflight, mut db: Catalog, tokens: [PgToken], move table: HcTable) {
+    let object = table.name.clone()
+    if pg_existing(db, object) || table.columns.len() > PG_COLUMNS {
+        pg_finding(mut report, tokens[0], object, "table", .Blocked,
+            if table.columns.len() > PG_COLUMNS { "column_limit" } else { "duplicate_object" })
+        return
+    }
+    for i in 0u64..tokens.len() {
+        if pg_is(tokens, i, "autoincrement") || pg_is(tokens, i, "blob") {
+            pg_finding(mut report, tokens[i], object, tokens[i].text, .Blocked, "engine_only_syntax")
+            return
+        }
+    }
+    let fields = Vec.new<HcType>()
+    pg_fields(table, mut fields)
+    for check in table.checks {
+        if pg_expression(check, fields) != .Some(.Bool) {
+            pg_finding(mut report, tokens[0], object, "check", .Blocked, "unsupported_check_expression")
+            return
+        }
+    }
+    // Declare schema only. The engine's reference validator checks the
+    // resolved column types and candidate keys, including self-references.
+    let n = db.tables.len()
+    db.tables.push(move table)
+    if (try hc_references(db, object)) is .Err(_) {
+        db.tables.truncate(n)
+        pg_finding(mut report, tokens[0], object, "foreign_key", .Blocked,
+            "unresolved_or_incompatible_key", pg_after(tokens, "references"))
+        return
+    }
+    pg_finding(mut report, tokens[0], object, "table", .Direct, "bound_declaration")
+    pg_columns(mut report, db.tables[n], tokens)
+}

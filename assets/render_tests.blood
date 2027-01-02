@@ -1,0 +1,92 @@
+namespace hc_assets
+
+priv fn deny_view(target: Target, draft: str) needs { sql.Db, Host, RichHost, std.r#test.Asserts } {
+    assert (try render_rich(target)) is .Err(.NotFound)
+    assert (try snippet(target, 1)) is .Err(.NotFound)
+    assert (try preview_rich(target, 3, draft)) is .Err(.NotFound)
+}
+
+// The target is retired by an independent writer after the host read the
+// parent and checked its image. This request must stay on its old snapshot.
+priv layer RevokeWhileFollowing: RichHost needs { RichHost, sql.Db } {
+    fn follow(tx: u64, who: Subject, link: hc_schema.RichRow) fails { sql.Error } {
+        if sql"UPDATE stories SET owner=22 WHERE project=${who.project} AND id=${link.row}
+            AND owner=${who.owner}".exec()? != 1 { fail sql.Error.Transaction }
+        RichHost.follow(tx, who, link)?
+    }
+    ..
+}
+
+test "C04 authorized render and unsaved preview round-trip markup without persisting generated HTML" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("preview.hcx")?
+        let target = field("body")
+        provide { hemocortex.Open(path), Stories(1,11,false), StoryBody(true) } {
+            let original = seed_body(target)?
+            let saved = render_rich(target)?
+            assert saved.revision == 3 && saved.content.text == "Read next"
+            assert saved.content.html.contains("data-hc-row=\"0\"") && !saved.content.html.contains("stories")
+            assert saved.content.html.contains("data-hc-image=\"0\"")
+            assert snippet(target, 30)? == hc_schema.RichSnippet { text: "Read next", html: "Read next", truncated: false }
+            assert (try snippet(target, 0)) is .Err(.Usage)
+            let draft = story_body(false, 9).replace("Read ", "<u>Go & ")
+            let preview = preview_rich(target, 3, draft)?
+            assert preview.revision == 3 && preview.content.text == "<u>Go & next"
+            assert preview.content.html.contains("&lt;u&gt;Go &amp; ") && !preview.content.html.contains("<u>")
+            assert preview.content.components[0] is .Text { key, .. } && key == "intro"
+            assert (try preview_rich(target, 2, draft)) is .Err(.Transaction)
+            assert (try preview_rich(target, 3, draft.replace("paragraph", "raw_html"))) is .Err(.Usage)
+            assert (try preview_rich(target, 3, story_body(true, 8))) is .Err(.NotFound)
+            let unknown = draft.replace("\"version\":1,\"", "\"version\":2,\"")
+            assert (try preview_rich(target, 3, unknown)) is .Err(.Usage)
+            assert (try preview_rich(target, 3, draft.replace("\"id\":1", "\"id\":404"))) is .Err(.NotFound)
+            assert read_rich(target)?.review.canonical == original && render_rich(target)?.revision == 3
+            assert edit_rich(target, 3, draft)? == 4
+            let after = render_rich(target)?
+            assert after.revision == 4 && after.content == preview.content
+            assert snippet(target, 7)? == hc_schema.RichSnippet { text: "<u>Go &", html: "&lt;u&gt;Go &amp;", truncated: true }
+            let stored = read_rich(target)?
+            assert stored.review.canonical.contains("<u>Go &") && !stored.review.canonical.contains("&lt;u&gt;")
+            assert !stored.review.canonical.contains("data-hc-")
+        }
+    }
+}
+
+test "C04 hidden rows and changed references invalidate the entire view, preview and even a one-byte snippet" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("denied.hcx")?
+        let target = field("body")
+        let draft = story_body(false, 9)
+        provide { hemocortex.Open(path) } {
+            provide { Stories(1,11,false), StoryBody(true) } { let _ = seed_body(target)? }
+            provide { Stories(1,11,false), StoryBody(false) } { deny_view(target, draft) }
+            provide { Stories(1,22,true), StoryBody(true) } { deny_view(target, draft) }
+            provide { Stories(2,11,false), StoryBody(true) } {
+                assert (try render_rich(target)) is .Err(.NotFound)
+                assert (try snippet(target, 1)) is .Err(.NotFound)
+            }
+            provide { Stories(1,11,false), StoryBody(true) } {
+                provide { RevokeWhileFollowing } {
+                    let before = render_rich(target)?
+                    assert before.revision == 3 && before.content.text == "Read next"
+                }
+                deny_view(target, draft)
+                assert sql"UPDATE stories SET owner=11 WHERE project=1 AND id=10".exec()? == 1
+                assert render_rich(target)?.content.text == "Read next"
+                assert sql"UPDATE hc_asset_versions SET media_type='text/plain' WHERE project=1 AND asset_id=1".exec()? == 1
+                assert (try render_rich(target)) is .Err(.Usage)
+                assert (try snippet(target, 1)) is .Err(.Usage)
+                assert (try preview_rich(target, 3, draft)) is .Err(.Usage)
+                assert sql"UPDATE hc_asset_versions SET media_type='image/png' WHERE project=1 AND asset_id=1".exec()? == 1
+                assert sql"UPDATE hc_rich_links SET target_row=9 WHERE target_row=10".exec()? == 1
+                assert (try render_rich(target)) is .Err(.Decode)
+                assert (try snippet(target, 1)) is .Err(.Decode)
+                assert (try preview_rich(target, 3, draft)) is .Err(.Decode)
+            }
+        }
+    }
+}

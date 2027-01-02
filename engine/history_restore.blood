@@ -1,0 +1,100 @@
+namespace hemocortex
+
+priv fn append_history_segment(root: str, wal: std.os.Fd, start: u64, point: HistoryPoint)
+    needs { std.sys.Fs } fails { sql.Error } {
+    if point.offset <= start { fail .Decode }
+    let size = point.offset - start
+    let source = backup_input(history_segment(root, point.sequence))?
+    defer close_file(move source)
+    if (std.sys.Fs.size(source) ?? fail sql.Error.Connection) != size ||
+        history_copy(source, 0, wal, start, size)? != point.digest ||
+        (std.sys.Fs.size(source) ?? fail sql.Error.Connection) != size { fail .Decode }
+}
+
+// Read back the synced ranges, including the base. One publication may
+// contain several complete frames. No frame may cross a recorded boundary.
+priv fn check_history_wal(wal: std.os.Fd, base: Position, points: [HistoryPoint]) -> Position
+    needs { std.sys.Fs } fails { sql.Error } {
+    if (std.sys.Fs.size(wal) ?? fail sql.Error.Connection) != points[points.len() - 1].offset ||
+        backup_header(wal)? != base.version { fail .Decode }
+    let pos = base
+    let start = 0u64
+    for point in points {
+        if point.offset <= start || history_digest(wal, start, point.offset - start)? != point.digest { fail .Decode }
+        while pos.offset < point.offset {
+            if next_commit(wal, mut pos, point.offset)? is .None { fail .Decode }
+        }
+        if pos.offset != point.offset || pos.sequence != point.sequence || pos.previous != point.previous {
+            fail .Decode
+        }
+        start = pos.offset
+    }
+    pos
+}
+
+// A replay must reproduce the complete schema, rows and index orders before
+// the new database can open. The witness is private scratch, never a head.
+priv fn verify_history_replay(directory: str, wal: std.os.Fd, tip: Position) -> BackupInfo
+    needs { std.sys.Fs } fails { sql.Error } {
+    let path = "$directory/.history-checkpoint"
+    let expected = {
+        let image = backup_output(path)?
+        defer close_file(move image)
+        let info = journal_checkpoint(wal, tip, image, true)?
+        if journal_checkpoint(wal, tip, image, false)? != info { fail .Decode }
+        move info
+    }
+    std.sys.Fs.remove(path) ?? fail .Connection
+    move expected
+}
+
+// 'through' selects an entry in a checked publication index, never a frame
+// number. Do not consult later segments or the original journal.
+priv fn restore_history_prefix(root: str, index: HistoryIndex, through: u64, target: str)
+    -> BackupInfo needs { std.sys.Fs } fails { sql.Error } {
+    if through >= index.points.len() { fail .Usage }
+    let base = "$root/base"
+    let _ = copy_parent(base)?
+    if (std.sys.Fs.lstat(base) ?? fail sql.Error.Connection).kind != .Dir { fail .Usage }
+    let image = backup_input("$base/checkpoint.bin")?
+    defer close_file(move image)
+    lock_owner(image)?
+    let input = backup_input("$base/committed.wal")?
+    defer close_file(move input)
+    if (std.sys.Fs.size(input) ?? fail sql.Error.Connection) != index.base.journal_bytes ||
+        (std.sys.Fs.size(image) ?? fail sql.Error.Connection) != index.base.checkpoint_bytes { fail .Decode }
+    let (first, info) = check_archive(base, input, image)?
+    let origin = index.points[0]
+    if info != index.base || origin.digest != info.journal_sha256 || origin.offset != first.offset ||
+        origin.sequence != first.sequence || origin.previous != first.previous { fail .Decode }
+
+    let parent = backup_reserve(target, root)?
+    let path = "$target/database.hcx"
+    let wal = backup_output(path)?
+    defer close_file(move wal)
+    lock_owner(wal)?
+    if history_copy(input, 0, wal, 0, first.offset)? != origin.digest { fail .Decode }
+    for i in 1u64..through+1 {
+        append_history_segment(root, wal, index.points[i - 1].offset, index.points[i])?
+    }
+    std.sys.Fs.sync(wal, .Stable) ?? fail .Connection
+    let tip = check_history_wal(wal, first, index.points[0..through+1])?
+    let verified = if through == 0 {
+        if journal_checkpoint(wal, first, image, false)? != info { fail .Decode }
+        move info
+    } else { verify_history_replay(target, wal, tip)? }
+
+    // Mirror restore's publication order for both head formats. An interrupted
+    // replay leaves a new, unheaded file that neither format can open.
+    copy_sync_dir(target)?
+    if tip.version == .Legacy {
+        publish_tip(path, tip)?
+    } else {
+        create_marker("$path.head", tip)?
+        copy_sync_dir("$path.head")?
+    }
+    copy_sync_dir(target)?
+    copy_sync_dir(parent)?
+    if committed_tip(path, tip.offset)? != tip { fail .Decode }
+    move verified
+}

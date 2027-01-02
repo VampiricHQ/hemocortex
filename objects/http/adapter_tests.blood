@@ -1,0 +1,216 @@
+namespace hc_object_http
+
+priv const CREATE_URL: str = "/hc/objects/1/uploads"
+priv const FIRST_URL: str = "/hc/objects/1/uploads/1"
+priv const VERSION_URL: str = "/hc/objects/1/versions/1/1"
+
+// Fictional local gate. The harness supplies the subject, never a header
+// or path parameter. Live membership and quota come from the host table.
+priv layer Fixture(root: str, actor: Subject): Application needs { sql.Db } {
+    fn authenticate(req: http.Request) -> Subject fails { sql.Error } {
+        if req.header("Host") != .Some("local.test") || req.header("Origin") != .Some("https://local.test") ||
+            req.header("X-Test-Session") != .Some("accepted") || req.header("X-Test-Proof") != .Some("checked") {
+            fail .NotFound
+        }
+        actor
+    }
+
+    fn access(tx: u64, who: Subject) -> hc_objects.Access fails { sql.Error } {
+        if who != actor { fail .NotFound }
+        provide { sql.InTx(tx) } {
+            let limit = sql"SELECT quota FROM members WHERE project=${who.project} AND actor=${who.owner}".scalar<i64>()?
+            hc_objects.Access { root: root.clone(), project: who.project, owner: who.owner, quota: limit }
+        }
+    }
+}
+
+priv fn initialize() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(hc_objects.SCHEMA)?
+    sql.exec_script("CREATE TABLE members(project INTEGER, actor INTEGER, quota INTEGER, PRIMARY KEY(project,actor));
+        INSERT INTO members VALUES(1,11,131072),(1,22,131072),(2,11,131072)")?
+}
+
+priv fn local(method: http.Method, url: str) -> http.TestReq {
+    http.TestReq.new(method, url).host("local.test").header("Origin", "https://local.test")
+        .header("X-Test-Session", "accepted").header("X-Test-Proof", "checked")
+        .header("Tus-Resumable", PROTOCOL)
+}
+
+priv fn begin(bytes: [u8]) -> http.TestReq {
+    local(.Post, CREATE_URL).header("Upload-Length", "${bytes.len()}")
+        .header("HC-SHA256", std.enc.hex_32(std.crypto.sha256(bytes)))
+}
+
+priv fn send(offset: i64, data: [u8], url: str = FIRST_URL) -> http.TestReq {
+    local(.Patch, url).header("Content-Type", "application/offset+octet-stream")
+        .header("Upload-Offset", "$offset").body_bytes(data)
+}
+
+priv fn get(first: i64, last: i64, url: str = VERSION_URL) -> http.TestReq {
+    local(.Get, url).header("Range", "bytes=$first-$last")
+}
+
+priv fn expect(move request: http.TestReq, status: u16) -> http.TestRes
+    needs { http.App, std.r#test.Asserts } {
+    let response = http.call_req(request)
+    assert response.error is .None
+    std.r#test.assert_eq("${request.req_target()} expected $status, got ${response.status}", response.status, status)
+    assert response.header("Cache-Control") == .Some("private, no-store")
+    assert response.header("X-Content-Type-Options") == .Some("nosniff")
+    move response
+}
+
+test "C02 HTTP resume across reopen, recover a lost finish reply and read exact prior versions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("db")?
+        let root = dir.join("files")?
+        std.sys.Fs.create_dir_mode(root, 448)?
+        let actor = Subject { project: 1, owner: 11 }
+        let payload = Vec.filled(65_540, 0xffu8)
+        payload[65_535] = 0
+        payload[65_536] = 13
+        payload[65_537] = 10
+        provide { hemocortex.Open(file), Fixture(root, actor), Adapter } {
+            initialize()?
+            let options = expect(local(.Options, CREATE_URL), 204)
+            assert options.header("HC-Chunk-Size") == .Some("65536")
+            let created = expect(begin(payload), 201)
+            assert created.header("Location") == .Some(FIRST_URL)
+            let empty = expect(local(.Head, FIRST_URL), 200)
+            assert empty.header("Upload-Offset") == .Some("0") && empty.header("Upload-Length") == .Some("65540")
+            let partial = expect(send(0, payload[0..65_536]), 204)
+            assert partial.header("Upload-Offset") == .Some("65536")
+            let _ = expect(send(0, b"retry"), 409)
+            let _ = expect(local(.Post, "$FIRST_URL/finish"), 409)
+            let _ = expect(get(0, 1), 404)
+        }
+        provide { hemocortex.Open(file), Fixture(root, actor), Adapter } {
+            let current = expect(local(.Head, FIRST_URL), 200)
+            assert current.header("Upload-Offset") == .Some("65536") && current.body.is_empty()
+            let _ = expect(send(65_536, payload[65_536..]), 204)
+            let _ = expect(local(.Post, "$FIRST_URL/finish"), 200)
+        }
+        provide { hemocortex.Open(file), Fixture(root, actor), Adapter } {
+            let result = expect(local(.Post, "$FIRST_URL/finish"), 200)
+            let info = result.json<hc_objects.Original>()?
+            assert info.object == hc_objects.ObjectRef { project: 1, id: 1, version: 1 }
+            assert info.digest == std.enc.hex_32(std.crypto.sha256(payload)) && info.size == 65_540
+            assert sql"SELECT COUNT(*) FROM hc_object_versions".scalar<i64>()? == 1
+            let range = expect(get(65_534, 65_537), 206)
+            assert range.body == payload[65_534..65_538]
+            assert range.header("Content-Range") == .Some("bytes 65534-65537/65540")
+            assert range.header("Content-Disposition") == .Some("attachment")
+            assert range.content_type() == .Some("application/octet-stream")
+            let _ = expect(begin(b"abc").header("HC-Previous-ID", "1").header("HC-Previous-Version", "1"), 201)
+            let _ = expect(send(0, b"abc", "$CREATE_URL/2"), 204)
+            let _ = expect(local(.Post, "$CREATE_URL/2/finish"), 200)
+            assert expect(get(0, 2, "/hc/objects/1/versions/1/2"), 206).body == b"abc"
+            assert expect(get(0, 2), 206).body == payload[0..3]
+            assert expect(local(.Post, "$FIRST_URL/finish"), 200).body == result.body
+            let _ = expect(local(.Delete, FIRST_URL), 409)
+        }
+    }
+}
+
+test "C02 HTTP require the host gate, reauthorize in SQL and hide inaccessible sessions and versions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("db")?
+        let root = dir.join("files")?
+        std.sys.Fs.create_dir_mode(root, 448)?
+        let actor = Subject { project: 1, owner: 11 }
+        provide { hemocortex.Open(file) } {
+            initialize()?
+            provide { Fixture(root, actor), Adapter } {
+                let _ = expect(http.TestReq.post(CREATE_URL), 403)
+                let signed = http.TestReq.post(CREATE_URL).host("local.test").header("X-Test-Session", "accepted")
+                let _ = expect(signed.clone().header("Origin", "https://local.test"), 403)
+                let _ = expect(signed.clone().header("X-Test-Proof", "checked").header("Origin", "https://other.test"), 403)
+                let _ = expect(signed.clone().header("X-Test-Proof", "checked").header("Origin", "https://local.test"), 412)
+                let _ = expect(begin(b"x").header("x-test-proof", "also"), 400)
+                let _ = expect(begin(b"x").header("X-HTTP-Method-Override", "PATCH"), 400)
+                let _ = expect(local(.Post, "$CREATE_URL?debug=1"), 400)
+                let _ = expect(begin(b"x").header("upload-length", "2"), 400)
+                let _ = expect(begin(b"x").header("HC-Previous-ID", "1"), 400)
+                assert sql"SELECT COUNT(*) FROM hc_object_uploads".scalar<i64>()? == 0
+                let _ = expect(begin(b"note"), 201)
+                let _ = expect(send(0, b"note"), 204)
+            }
+            for other in [Subject { project: 1, owner: 22 }, Subject { project: 2, owner: 11 }] {
+                provide { Fixture(root, other), Adapter } {
+                    let denied = expect(local(.Head, FIRST_URL), 404)
+                    assert !denied.has_header("Upload-Offset") && !denied.has_header("Upload-Length")
+                    let _ = expect(send(0, b"fake"), 404)
+                    let _ = expect(local(.Delete, FIRST_URL), 404)
+                    let _ = expect(local(.Post, "$FIRST_URL/finish"), 404)
+                }
+            }
+            provide { Fixture(root, actor), Adapter } {
+                let _ = expect(local(.Post, "$FIRST_URL/finish"), 200)
+                assert expect(get(0, 3), 206).body == b"note"
+                let _ = sql"DELETE FROM members WHERE project=1 AND actor=11".exec()?
+                let _ = expect(get(0, 3), 404)
+                let _ = expect(local(.Head, FIRST_URL), 404)
+                let _ = expect(local(.Post, "$FIRST_URL/finish"), 404)
+            }
+            provide { Fixture(root, Subject { project: 1, owner: 22 }), Adapter } {
+                let denied = expect(get(0, 3), 404)
+                let missing = expect(get(0, 3, "/hc/objects/1/versions/2/1"), 404)
+                assert denied.body == missing.body && !denied.has_header("Content-Range")
+            }
+        }
+    }
+}
+
+priv layer Expired: std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 2_000_000_000_000_000_000 } }
+    ..
+}
+
+test "C02 HTTP reject invalid chunks, overflow, excessive quota, expiry, digest mismatch and unbounded reads" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("db")?
+        let root = dir.join("files")?
+        std.sys.Fs.create_dir_mode(root, 448)?
+        provide { hemocortex.Open(file), Fixture(root, Subject { project: 1, owner: 11 }), Adapter } {
+            initialize()?
+            let _ = expect(local(.Post, CREATE_URL).header("Upload-Length", "67108865"), 413)
+            let _ = expect(local(.Post, CREATE_URL).header("Upload-Length", "9999999999999999999"), 400)
+            let _ = expect(begin(b"ok"), 201)
+            let _ = expect(begin(Vec.filled(131_072, 0u8)), 409)
+            let _ = expect(local(.Patch, FIRST_URL).header("Upload-Offset", "0").body_text("a"), 415)
+            let _ = expect(send(0, b""), 400)
+            let _ = expect(send(0, b"abc"), 400)
+            let _ = expect(send(-1, b"ab"), 400)
+            let _ = expect(send(0, b"ab").header("upload-offset", "1"), 400)
+            assert http.call_req(send(0, Vec.filled(65_537, 0u8))).status == 413
+            assert expect(local(.Head, FIRST_URL), 200).header("Upload-Offset") == .Some("0")
+            let _ = expect(send(0, b"no"), 204)
+            let _ = expect(local(.Post, "$FIRST_URL/finish"), 422)
+            let _ = expect(local(.Delete, FIRST_URL), 204)
+            let _ = expect(local(.Delete, FIRST_URL), 204)
+            let _ = expect(local(.Head, FIRST_URL), 404)
+            let _ = expect(begin(b"ok"), 201)
+            provide { Expired, Adapter } {
+                let _ = expect(send(0, b"ok", "$CREATE_URL/2"), 410)
+                let _ = expect(local(.Delete, "$CREATE_URL/2"), 204)
+            }
+            let _ = expect(begin(b"ok"), 201)
+            let _ = expect(send(0, b"ok", "$CREATE_URL/3"), 204)
+            let _ = expect(local(.Post, "$CREATE_URL/3/finish"), 200)
+            let url = "/hc/objects/1/versions/3/1"
+            let _ = expect(local(.Get, url), 400)
+            let _ = expect(get(0, 1, url).header("range", "bytes=0-1"), 400)
+            for raw in ["bytes=-1", "bytes=1-", "bytes=0-0,1-1", "bytes=1-0", "bytes=0-65536",
+                "bytes=0-9223372036854775807", "items=0-1", "bytes=0-2"] {
+                let _ = expect(local(.Get, url).header("Range", raw), 416)
+            }
+            assert expect(get(1, 1, url), 206).body == b"k"
+        }
+    }
+}

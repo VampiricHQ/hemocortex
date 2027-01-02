@@ -1,0 +1,162 @@
+namespace hc_schema
+
+priv fn graph_preview_example() -> AccessPreview {
+    AccessPreview {
+        version: 4, review_id: std.text.repeat("ad",32), sequence: 44, prepared_sequence: 46, records: 7,
+        access: .Some(AccessCounts { current_members: 3, current_shares: 2, current_epoch: 7,
+            members: 1, shares: 0, epoch: 8 }),
+        cancelled_uploads: 0,
+        checks: ["sql_reopen","show_columns","access_reconciled","journal_ancestor","related_graph","output_backup"],
+        earlier_sequence: .Some(28),
+        graph: .Some(GraphPreview { project: 8, receipt_table_created: true, rows: [
+            GraphRowPreview { table: 1, row: 21, source_revision: 4, replacement: 31, revision: 1, fields: 4, parents: [2,2,4] },
+            GraphRowPreview { table: 2, row: 21, source_revision: 3, replacement: 0, revision: 6, fields: 0, parents: [4] },
+            GraphRowPreview { table: 1, row: 22, source_revision: 7, replacement: 32, revision: 1, fields: 4, parents: [2,2,4] },
+            GraphRowPreview { table: 3, row: 22, source_revision: 1, replacement: 0, revision: 1, fields: 0, parents: [] }
+        ] })
+    }
+}
+
+test "K04 graph reports require embedded grants and enough records for every retained row" {
+    let p = graph_preview_example()
+    let raw = std.json.encode(p)
+    assert parse_access_preview(raw) == .Some(p.clone())
+    let limit = "$raw${std.text.repeat(" ",GRAPH_PREVIEW_BYTES-raw.len())}"
+    assert parse_access_preview(limit).is_some() && parse_access_preview("$limit ") is .None
+    for (from,to) in [
+        ("version\":4","version\":3"),("earlier_sequence\":28","earlier_sequence\":44"),
+        ("prepared_sequence\":46","prepared_sequence\":45"),("records\":7","records\":6"),
+        ("\"members\":1","\"members\":0"),("cancelled_uploads\":0","cancelled_uploads\":1"),
+        ("\"graph\":","\"originals\":0,\"graph\":"),("\"graph\":","\"related\":null,\"graph\":"),
+        ("\"graph\":","\"approval\":\"private\",\"graph\":"),("\"project\":8","\"project\":0"),
+        ("\"rows\":","\"owner\":11,\"rows\":"),("\"table\":1","\"table\":\"private\""),
+        ("\"parents\":","\"grant\":{},\"parents\":"),("related_graph","related_row"),
+        ("journal_ancestor","output_backup"),("access_reconciled","private"),
+        ("\"output_backup\"","\"output_backup\",\"related_graph\"")
+    ] {
+        let bad = raw.replace(from,to)
+        assert raw != bad && parse_access_preview(bad) is .None
+    }
+    let legacy = std.json.encode(embedded_access_example())
+    assert parse_access_preview(legacy.replace("\"access\":","\"graph\":null,\"access\":")) is .None
+    p.graph = .None
+    assert parse_access_preview(std.json.encode(p)) is .None
+}
+
+test "K04 graph previews check identity, table order, revision changes and connected acyclic references" {
+    let p = graph_preview_example()
+    p.records = 8
+    let original = p.graph ?? fail std.NotFound {}
+    for flaw in ["first","empty","single","table","gap","source","revision","kept","fields","new","negative",
+        "duplicate","same","collision","later","earlier","zero","absent","self","cycle","kept-cycle",
+        "retained-link","separate","long"] {
+        let g = original.clone()
+        match flaw {
+            "first" => {
+                g.rows[0].replacement = 0
+                g.rows[0].revision = 4
+                g.rows[0].fields = 0
+            }
+            "empty" => { g.rows.clear() }
+            "single" => { g.rows.truncate(1) }
+            "table" => { g.rows[0].table = 0 }
+            "gap" => { g.rows[1].table = 3 }
+            "source" => { g.rows[2].row = 0 }
+            "revision" => { g.rows[0].source_revision = 0 }
+            "kept" => { g.rows[1].revision = 2 }
+            "fields" => { g.rows[1].fields = 1 }
+            "new" => { g.rows[0].revision = 2 }
+            "negative" => { g.rows[2].replacement = -1 }
+            "duplicate" => { g.rows[2].row = 21 }
+            "same" => { g.rows[2].replacement = 22 }
+            "collision" => { g.rows[2].replacement = 31 }
+            "later" => { g.rows[0].replacement = 22 }
+            "earlier" => { g.rows[2].replacement = 21 }
+            "zero" => { g.rows[0].parents = [0] }
+            "absent" => { g.rows[0].parents = [5] }
+            "self" => { g.rows[0].parents.push(1) }
+            "cycle" => {
+                g.rows[2].table = 3
+                g.rows[3].table = 4
+                g.rows[0].parents = [2,2,3]
+                g.rows[2].parents = [1]
+            }
+            "kept-cycle" => { g.rows[3].parents = [2] }
+            "retained-link" => { g.rows[3].replacement = 43 }
+            "separate" => {
+                g.rows[2].table = 3
+                g.rows[3].table = 4
+                g.rows[2].parents.clear()
+            }
+            _ => {
+                g.rows[0].fields = 63
+                g.rows[2].fields = 63
+            }
+        }
+        p.graph = .Some(move g)
+        assert parse_access_preview(std.json.encode(p)) is .None
+    }
+}
+
+test "K04 repeated table entries can change target rows but must agree on foreign key order and field counts" {
+    let p = graph_preview_example()
+    p.records = 8
+    let rows = p.graph ?? fail std.NotFound {}
+    let shared = rows.clone()
+    shared.rows.push(GraphRowPreview { table: 2, row: 23, source_revision: 1,
+        replacement: 0, revision: 1, fields: 0, parents: [4] })
+    // The second child is reachable only by following a link backwards.
+    shared.rows[2].parents = [5,2,4]
+    p.graph = .Some(shared.clone())
+    assert parse_access_preview(std.json.encode(p)) == .Some(p.clone())
+    for flaw in ["order","target","count","kept-shape","fields","missing"] {
+        let g = shared.clone()
+        match flaw {
+            "order" => { g.rows[2].parents = [5,4,2] }
+            "target" => { g.rows[2].parents = [5,4,4] }
+            "count" => { g.rows[2].parents = [5,4] }
+            "kept-shape" => { g.rows[4].parents.clear() }
+            "fields" => { g.rows[2].fields = 3 }
+            _ => {
+                g.rows[0].fields = 2
+                g.rows[2].fields = 2
+            }
+        }
+        p.graph = .Some(move g)
+        assert parse_access_preview(std.json.encode(p)) is .None
+    }
+}
+
+test "K04 at most sixteen rows and sixty-four references can be restored without retained rows" {
+    let p = graph_preview_example()
+    p.records = 5
+    let graph = GraphPreview { project: 1, rows: [], receipt_table_created: false }
+    for i in 0u64..16 {
+        let row = GraphRowPreview { table: i+1, row: 17, source_revision: 1,
+            replacement: 18, revision: 1, fields: 0, parents: [] }
+        if i < 15 {
+            row.parents = [i+2]
+            row.fields = 16
+        }
+        graph.rows.push(move row)
+    }
+    for i in 0u64..3 { graph.rows[i].parents = Vec.filled(16,i+2) }
+    graph.rows[0].fields = 62
+    graph.rows[3].parents = Vec.filled(5,5u64)
+    p.graph = .Some(graph.clone())
+    assert parse_access_preview(std.json.encode(p)) == .Some(p.clone())
+    graph.rows[3].parents.push(5)
+    p.graph = .Some(graph.clone())
+    assert parse_access_preview(std.json.encode(p)) is .None
+    graph.rows[3].parents = [5]
+    graph.rows[0].parents.push(2)
+    p.graph = .Some(graph.clone())
+    assert parse_access_preview(std.json.encode(p)) is .None
+    graph.rows[0].parents = [2]
+    graph.rows[15].parents = [17]
+    graph.rows[15].fields = 1
+    graph.rows.push(GraphRowPreview { table: 17, row: 17, source_revision: 1,
+        replacement: 18, revision: 1, fields: 0, parents: [] })
+    p.graph = .Some(move graph)
+    assert parse_access_preview(std.json.encode(p)) is .None
+}

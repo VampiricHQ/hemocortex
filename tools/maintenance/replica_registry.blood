@@ -1,0 +1,169 @@
+namespace hc_maintain
+
+// A recovery manifest travels with an individual generation. The local
+// registry stays with the trusted receipts. A recovery host may inspect
+// it, but only the bound primary can publish or retire a generation.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ReplicaRetirement {
+    status: str = "review"
+    destination: str
+    generation: str
+    replacement: str
+    @std.Json(omit_empty) approval: str = ""
+    oldest_ns: i64
+    through_ns: i64
+    replacement_oldest_ns: i64
+    replacement_through_ns: i64
+    retained_generations: u64
+    files: u64 = 0
+    bytes: u64 = 0
+    original_bytes: u64 = 0
+    shared_files: u64 = 0
+    shared_bytes: u64 = 0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ReplicaRegistry {
+    format: u64 = 1
+    binding: str
+    publication: u64 = 0
+    generations: Vec<str> = []
+    @std.Json(omit_empty) adding: str = ""
+    @std.Json(omit_empty) pending: Option<ReplicaRetirement> = .None
+    @std.Json(omit_empty) completed: Option<ReplicaRetirement> = .None
+}
+
+priv const REPLICA_LIMIT: u64 = 256
+priv const REGISTRY_FILE: str = "hc-replicas.json"
+priv fn owner_marker(vault: str) -> str { "$vault/hc-replica-owner" }
+priv fn registry_file(paths: ReplicaPaths) -> str { "${paths.receipts}/$REGISTRY_FILE" }
+priv fn retired_path(paths: ReplicaPaths, id: str) -> str { "${paths.receipts}/.retired-$id" }
+
+// lstat also detects a dangling link. Never interpret an unreadable or
+// unexpected control file as permission to use an unmanaged destination.
+priv fn replica_exists(path: str) -> bool needs { std.sys.Fs } fails { sql.Error } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(_) => true,
+        .Err(e) => if e.kind == .NotFound { false } else { fail sql.Error.Connection },
+    }
+}
+
+priv fn read_control(path: str) -> str needs { std.sys.Fs } fails { sql.Error } {
+    let stat = std.sys.Fs.lstat(path) ?? fail sql.Error.Connection
+    if stat.kind != .File || stat.nlink != 1 || stat.mode & 4095 != 384 { fail .Usage }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 65_536) ?? fail sql.Error.Decode
+    (bytes.to_str() ?? fail sql.Error.Decode).clone()
+}
+
+priv fn replica_binding(root: str, state: Protection, paths: ReplicaPaths, destination: str)
+    -> str needs { std.sys.Fs } fails { sql.Error } {
+    if fingerprint(root)? != state.root_id || fingerprint(paths.vault ?? fail sql.Error.Usage)? != state.vault_id { fail .Constraint }
+    let inputs: Vec<str> = ["hemocortex-replica-v1",state.root_id.clone(),state.database.clone(),
+        state.vault_id.clone(),destination.clone(),fingerprint(paths.mirror)?,fingerprint(paths.receipts)?]
+    std.enc.hex_32(std.crypto.sha256(std.json.encode(inputs)))
+}
+
+priv fn save_registry(paths: ReplicaPaths, registry: ReplicaRegistry) needs { std.sys.Fs } fails { sql.Error } {
+    if read_control(owner_marker(paths.mirror))? != "${registry.binding}\n" { fail .Constraint }
+    let raw = "${std.json.encode(registry)}\n"
+    if raw.len() > 65_536 { fail .Usage }
+    std.sys.write_text(registry_file(paths),raw) ?? fail .Connection
+}
+
+priv fn read_registry(paths: ReplicaPaths, binding: str) -> ReplicaRegistry needs { std.sys.Fs } fails { sql.Error } {
+    if read_control(owner_marker(paths.mirror))? != "$binding\n" { fail .Constraint }
+    let raw = read_control(registry_file(paths))?
+    let index = std.json.decode<ReplicaRegistry>(raw) ?? fail sql.Error.Decode
+    if index.format != 1 || index.binding != binding || raw != "${std.json.encode(index)}\n" ||
+        index.generations.len() > REPLICA_LIMIT || index.publication < index.generations.len() ||
+        (index.publication == 0) != index.generations.is_empty() { fail .Decode }
+    let seen = Vec.new<str>()
+    for id in index.generations {
+        if !hex_id(id,64) || seen.contains(id) { fail .Decode }
+        seen.push(id.clone())
+    }
+    if !index.adding.is_empty() && (index.pending.is_some() || !hex_id(index.adding,64) ||
+        seen.contains(index.adding) || seen.len() == REPLICA_LIMIT) { fail .Decode }
+    if index.pending is .Some(plan) {
+        if plan.status != "review" || !hex_id(plan.approval,64) || seen.len() < 2 ||
+            !seen.contains(plan.generation) || plan.generation == plan.replacement ||
+            plan.replacement != seen[seen.len()-1] || plan.retained_generations != seen.len()-1 { fail .Decode }
+    }
+    if index.completed is .Some(done) {
+        if done.status != "retired" || !hex_id(done.generation,64) || seen.contains(done.generation) ||
+            !hex_id(done.approval,64) || !hex_id(done.replacement,64) { fail .Decode }
+    }
+    move index
+}
+
+// Registration never adopts pre-existing vault bytes or manifests. If
+// initialization was interrupted, only the exact owner marker may exist.
+priv fn init_registry(paths: ReplicaPaths, binding: str) needs { std.sys.Fs } fails { sql.Error } {
+    if replica_exists(registry_file(paths))? { fail .Constraint }
+    let trust = std.sys.Fs.list_lossless(paths.receipts) ?? fail sql.Error.Connection
+    let files = std.sys.Fs.list_lossless(paths.mirror) ?? fail sql.Error.Connection
+    if !trust.entries.is_empty() || !trust.invalid.is_empty() || !files.invalid.is_empty() { fail .Constraint }
+    let path = owner_marker(paths.mirror)
+    if files.entries.is_empty() {
+        let raw = "$binding\n"
+        let fd = sealed_output(path)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd,std.bytes.of_str(raw).view_of()) ?? fail .Connection
+        sealed_sync(fd,raw.len())?
+    } else if files.entries.len() != 1 || files.entries[0].name != "hc-replica-owner" ||
+        read_control(path)? != "$binding\n" { fail .Constraint }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(paths.mirror)) ?? fail .Connection
+    save_registry(paths,ReplicaRegistry { binding: binding.clone() })?
+}
+
+// The write-ahead name closes the crash window between durable manifest
+// publication and registering the pin. A missing manifest grants no rights
+// to remove orphan ciphertexts. A later transfer can reverify and reuse them.
+priv fn finish_registration(paths: ReplicaPaths, mut index: ReplicaRegistry) needs { std.sys.Fs } fails { sql.Error } {
+    if index.adding.is_empty() { return }
+    let dir = "${paths.receipts}/${index.adding}"
+    if replica_exists(dir)? {
+        if private_directory(dir)? != dir { fail .Usage }
+        if has_replica(dir)? {
+            let set = read_replica(dir)?
+            if index.publication == std.u64.MAX || set.publication != .Some(index.publication+1) { fail .Decode }
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) ?? fail .Connection
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(paths.receipts)) ?? fail .Connection
+            index.publication += 1
+            index.generations.push(index.adding.clone())
+        }
+    }
+    index.adding = ""
+    save_registry(paths,index)?
+}
+
+priv fn managed_transfer(root: str, state: Protection, paths: ReplicaPaths, destination: str, mut set: RecoverySet)
+    -> Option<ReplicaRegistry> needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    if !replica_exists(owner_marker(paths.mirror))? && !replica_exists(registry_file(paths))? { return .None }
+    let index = read_registry(paths,replica_binding(root,state,paths,destination)?)?
+    if index.pending.is_some() { fail .Busy }
+    finish_registration(paths,mut index)?
+    // A retry keeps its generation. Returning to an earlier retention
+    // setting after another publication creates a new, distinct receipt.
+    set.format = 2
+    if !index.generations.is_empty() {
+        let prior = index.generations[index.generations.len()-1]
+        set.publication = .Some(index.publication)
+        if std.enc.hex_32(std.crypto.sha256(generation_text(set))) == prior { return .Some(move index) }
+        let previous = read_replica(indexed_directory(paths,index,prior)?)?
+        if previous.publication != set.publication { fail .Decode }
+        let old = previous.copies[previous.copies.len()-1].status.receipt
+        let next = set.copies[set.copies.len()-1].status.receipt
+        if next.sequence < old.sequence || next.utc_ns < old.utc_ns { fail .Constraint }
+    }
+    if index.generations.len() >= REPLICA_LIMIT || index.publication == std.u64.MAX { fail .Constraint }
+    let aliases = Vec.new<str>()
+    for item in set.copies { aliases.push(item.key_ref.clone()) }
+    verify_replica_aliases(root,paths,index,aliases)?
+    set.publication = .Some(index.publication+1)
+    index.adding = std.enc.hex_32(std.crypto.sha256(generation_text(set)))
+    if replica_exists(retired_path(paths,index.adding))? || index.generations.contains(index.adding) { fail .Constraint }
+    .Some(move index)
+}

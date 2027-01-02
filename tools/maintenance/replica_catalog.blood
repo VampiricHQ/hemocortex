@@ -1,0 +1,106 @@
+namespace hc_maintain
+
+@derive(std.Json)
+priv struct ReplicaEntry {
+    generation: str
+    copies: u64
+    sequence: u64
+    through_ns: i64
+    bytes: u64 = 0
+    original_bytes: u64 = 0
+}
+
+@derive(std.Json)
+priv struct ReplicaCatalog {
+    status: str = "listed"
+    destination: str
+    generations: Vec<ReplicaEntry> = []
+    unique_files: u64 = 0
+    unique_bytes: u64 = 0
+    @std.Json(omit_empty) pending: Option<ReplicaRetirement> = .None
+}
+
+priv fn checked_bytes(total: u64, size: u64) -> u64 fails { sql.Error } {
+    if size > std.u64.MAX - total { fail .Decode }
+    total + size
+}
+
+priv fn replica_file_count(item: SealedHistory) -> u64 {
+    if item.object_bytes.is_some() { 2 } else { 1 }
+}
+
+// During a retry the approved victim can be on either side of the rename.
+// No other generation may be hidden, absent, duplicated or redirected.
+priv fn indexed_directory(paths: ReplicaPaths, index: ReplicaRegistry, id: str)
+    -> str needs { std.sys.Fs } fails { sql.Error } {
+    let dir = "${paths.receipts}/$id"
+    let retired = retired_path(paths,id)
+    if replica_exists(retired)? {
+        let plan = index.pending ?? fail sql.Error.Constraint
+        if plan.generation != id || replica_exists(dir)? { fail .Constraint }
+        dir = retired.clone()
+    }
+    if private_directory(dir)? != dir { fail .Usage }
+    move dir
+}
+
+priv fn check_registry_entries(paths: ReplicaPaths, index: ReplicaRegistry)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let listing = std.sys.Fs.list_lossless(paths.receipts) ?? fail sql.Error.Connection
+    if !listing.invalid.is_empty() { fail .Usage }
+    for entry in listing.entries {
+        if entry.name == REGISTRY_FILE { continue }
+        if (try entry.name.strip_prefix(".retired-")) is .Ok(id) && hex_id(id,64) { continue }
+        if !hex_id(entry.name,64) { fail .Constraint }
+        if index.generations.contains(entry.name) { continue }
+        // A crash before publication may leave a private empty directory.
+        // An unindexed manifest would make reachability unknowable.
+        let dir = "${paths.receipts}/${entry.name}"
+        if private_directory(dir)? != dir || has_replica(dir)? { fail .Constraint }
+    }
+}
+
+// Stream manifest metadata one generation at a time. Shared IDs must name
+// the exact same sealed window, paired originals and key alias every time.
+priv fn catalog_entry(mut catalog: ReplicaCatalog, mut seen: Map<str,str>, set: RecoverySet, id: str)
+    fails { sql.Error } {
+    let last = set.copies[set.copies.len()-1].status.receipt
+    let count = catalog.generations.len()
+    if count > 0 && (last.utc_ns < catalog.generations[count-1].through_ns ||
+        last.sequence < catalog.generations[count-1].sequence) { fail .Constraint }
+    let entry = ReplicaEntry { generation: id.clone(), copies: set.copies.len(),
+        sequence: last.sequence, through_ns: last.utc_ns }
+    for item in set.copies {
+        let size = sealed_length(item)?
+        entry.bytes = checked_bytes(entry.bytes,size)?
+        entry.original_bytes = checked_bytes(entry.original_bytes,item.object_bytes ?? 0)?
+        let digest = std.enc.hex_32(std.crypto.sha256(std.json.encode(item)))
+        if seen.get_view(item.id) is .Some(previous) {
+            if digest != previous { fail .Decode }
+        } else {
+            seen.insert(item.id.clone(),move digest)
+            catalog.unique_files += replica_file_count(item)
+            catalog.unique_bytes = checked_bytes(catalog.unique_bytes,size)?
+        }
+    }
+    catalog.generations.push(move entry)
+}
+
+priv fn scan_registry(paths: ReplicaPaths, index: ReplicaRegistry, database: str, destination: str)
+    -> ReplicaCatalog needs { std.sys.Fs } fails { sql.Error } {
+    check_registry_entries(paths,index)?
+    let result = ReplicaCatalog { destination: destination.clone(), pending: index.pending.clone() }
+    let seen = Map.new<str,str>()
+    let number = 0u64
+    for id in index.generations {
+        let dir = indexed_directory(paths,index,id)?
+        let set = read_generation(dir,id)?
+        let current = set.publication ?? fail sql.Error.Decode
+        if current <= number { fail .Decode }
+        number = current
+        if set.copies[0].destination != destination || set.copies[0].status.database != database { fail .Constraint }
+        catalog_entry(mut result,mut seen,set,id)?
+    }
+    if number != index.publication { fail .Decode }
+    move result
+}

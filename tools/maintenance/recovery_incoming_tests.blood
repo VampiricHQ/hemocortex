@@ -1,0 +1,83 @@
+namespace hc_maintain
+
+priv fn incoming_search() -> hemocortex.IncomingRequest {
+    let picks = graph_picks()
+    let parent = hemocortex.TableGrant { role: 1, table: "stories", visible: ["id","revision"] }
+    let child = hemocortex.TableGrant { role: 1, table: "replies", visible: ["id","revision","story_id"] }
+    hemocortex.IncomingRequest { version: 1, project: 8, owner: 12, role: 1, row: 7, parent,
+        children: [picks.rows[2].grant.clone(), child] }
+}
+
+test "K04 find incoming rows in grant order without selecting or publishing any repair" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let plan = graph_archives(base)?
+        let search = "$base/search"
+        replica_fixture_file(search,std.json.encode(incoming_search()))?
+        let earlier = hemocortex.verify_backup(plan[1])?
+        let current = hemocortex.verify_backup(plan[2])?
+        let args = ["graph-incoming",plan[1].clone(),plan[2].clone(),plan[4].clone(),search.clone()]
+        let n = std.sys.Fs.list(base)?.len()
+        let raw = recovery_command(args)?
+        let report = std.json.decode<hemocortex.IncomingReport>(raw) ?? fail sql.Error.Decode
+        assert report.version == 1 && report.project == 8 && report.row == 7 && report.revision == 3
+        assert report.child_tables == 2 && report.current_revision == 0
+        assert report.matches == [
+            hemocortex.IncomingMatch { child: 1, row: 42, revision: 4, links: [1], current_revision: 0 },
+            hemocortex.IncomingMatch { child: 2, row: 22, revision: 3, links: [1], current_revision: 0 },
+            hemocortex.IncomingMatch { child: 2, row: 23, revision: 4, links: [1], current_revision: 0 }
+        ]
+        for hidden in [base.clone(),"stories","replies","captions","Secret reply","Unselected","owner",
+            "principal","role","visible","binding","approval","digest","private_event"] {
+            assert !raw.contains(hidden)
+        }
+        assert recovery_command(args)? == raw && std.sys.Fs.list(base)?.len() == n
+        assert hemocortex.verify_backup(plan[1])? == earlier && hemocortex.verify_backup(plan[2])? == current
+        assert !std.sys.Fs.exists(plan[3])?
+        let reviewed = graph_review(plan)?
+        assert reviewed.change.rows.len() == 3 && reviewed.change.rows[0].row == 22
+        // Reply 23 is discoverable but deliberately omitted from the repair.
+        for row in reviewed.change.rows { assert row.row != 23 }
+        provide { hemocortex.Open("$base/source") } {
+            sql.exec_script("INSERT INTO stories VALUES (8,12,7,10,'Edited');
+                INSERT INTO replies VALUES (8,12,22,11,7,'Do not overwrite')")?
+        }
+        let _ = hemocortex.backup("$base/source","$base/latest")?
+        let changed = recovery_command(["graph-incoming",plan[1].clone(),"$base/latest",plan[4].clone(),search])?
+        let newer = std.json.decode<hemocortex.IncomingReport>(changed) ?? fail sql.Error.Decode
+        assert newer.current_revision == 10 && newer.matches[1].current_revision == 11
+        assert newer.matches[2].current_revision == 0 && !changed.contains("Do not overwrite")
+    }
+}
+
+test "K04 incoming search rejects withdrawn access, incomplete grants, misplaced files and reversed history" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let plan = graph_archives(base)?
+        let search = "$base/search"
+        let input = incoming_search()
+        let raw = std.json.encode(input)
+        replica_fixture_file(search,raw)?
+        let args = ["graph-incoming",plan[1].clone(),plan[2].clone(),plan[4].clone(),search.clone()]
+        let n = std.sys.Fs.list(base)?.len()
+        std.sys.write_text(plan[4],DECISIONS.replace("12","19"))?
+        assert (try recovery_command(args)) is .Err(.NotFound)
+        std.sys.write_text(plan[4],DECISIONS)?
+        input.children[1].visible = ["id","revision"]
+        std.sys.write_text(search,std.json.encode(input))?
+        assert (try recovery_command(args)) is .Err(.Usage)
+        for bad in ["", "{}", raw.replace("\"row\":7","\"row\":7,\"unknown\":0"),std.text.repeat(" ",65_537)] {
+            std.sys.write_text(search,bad)?
+            assert (try recovery_command(args)) is .Err(.Usage)
+        }
+        std.sys.write_text(search,raw)?
+        assert (try recovery_command(["graph-incoming",plan[1].clone(),plan[2].clone(),"studio",search.clone()])) is .Err(.Usage)
+        assert (try recovery_command(["graph-incoming",plan[2].clone(),plan[1].clone(),plan[4].clone(),search])) is .Err(_)
+        assert (try recovery_command(["graph-incoming"])) is .Err(.Usage)
+        assert std.sys.Fs.list(base)?.len() == n && !std.sys.Fs.exists(plan[3])?
+    }
+}

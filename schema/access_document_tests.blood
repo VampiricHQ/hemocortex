@@ -1,0 +1,119 @@
+namespace hc_schema
+
+test "access comparison distinguishes private policies and field visibility independently of order" {
+    let source = parse_access(r#"{"format":"hemocortex-access","version":1,"tables":[{"name":"staff","kind":"text","policy":"closed","columns":[{"name":"memo","kind":"text","exposed":false}]},{"name":"news","kind":"text","policy":"owner","columns":[]}]}"#) ?? fail std.NotFound {}
+    let target = source.clone()
+    target.tables = [source.tables[1].clone(), source.tables[0].clone()]
+    assert compare_access(source, target) == AccessComparison {}
+    target.tables[0].policy = "public"
+    target.tables[1].columns[0].exposed = true
+    let report = compare_access(source, target)
+    assert report.policies == [Definition { table: "news", source: "owner", target: "public" }]
+    assert report.exposures == [Definition { table: "staff", column: "memo", source: "hidden", target: "exposed" }]
+    assert report.types.is_empty() && report.source_only.is_empty() && report.target_only.is_empty()
+}
+
+test "access v1 is independent of schema v1 and requires every decision" {
+    let raw = r#"{"format":"hemocortex-access","version":1,"tables":[{"name":"notes","kind":"text","policy":"owner","columns":[{"name":"ready","kind":"boolean","exposed":false}]}]}"#
+    let file = parse_access(raw) ?? fail std.NotFound {}
+    assert encode_access(file) == .Some(raw.clone()) && !file.tables[0].columns[0].exposed
+    assert parse(raw) is .None
+    assert parse_access(r#"{"format":"hemocortex-schema","version":1,"tables":[]}"#) is .None
+    assert parse_access(r#"{"format":"hemocortex-access","version":1}"#) is .None
+    for missing in [r#""format":"hemocortex-access","#, r#""version":1,"#, r#""name":"notes","#,
+        r#""kind":"text","#, r#""policy":"owner","#, r#","columns":[{"name":"ready","kind":"boolean","exposed":false}]"#,
+        r#""name":"ready","#, r#""kind":"boolean","#, r#","exposed":false"#] {
+        assert parse_access(raw.replace(missing, "")) is .None
+    }
+    for (before, after) in [
+        ("hemocortex-access", "hemocortex-schema"), ("\"version\":1", "\"version\":2"),
+        ("owner", "private"), ("owner", "Public"), ("text", "integer"), ("boolean", "float"),
+        ("notes", "Bad"), ("ready", "owner"), ("ready", "id"), ("ready", "has space"),
+        ("false", "null"), ("false", "0"), ("false", "\"false\""),
+        ("\"tables\":", "\"extra\":0,\"tables\":"), ("\"policy\":", "\"extra\":0,\"policy\":"),
+        ("\"exposed\":", "\"extra\":0,\"exposed\":"),
+        ("\"version\":1", "\"version\":1,\"version\":1"),
+        ("\"policy\":", "\"policy\":\"closed\",\"policy\":"),
+        ("\"exposed\":", "\"exposed\":true,\"exposed\":"),
+        ("\"exposed\":", r#""\u0065xposed":false,"exposed":"#),
+    ] {
+        let bad = raw.replace(before, after)
+        assert bad != raw
+        std.r#test.assert_eq(after, parse_access(bad) is .None, true)
+    }
+    let duplicate = file.clone()
+    duplicate.tables.push(file.tables[0].clone())
+    assert encode_access(duplicate) is .None && parse_access(std.json.encode(duplicate)) is .None
+    duplicate = file.clone()
+    duplicate.tables[0].columns.push(file.tables[0].columns[0].clone())
+    assert encode_access(duplicate) is .None && parse_access(std.json.encode(duplicate)) is .None
+    file.tables[0].policy = "write"
+    assert encode_access(file) is .None
+}
+
+test "access v1 fits the largest compact export and enforces independent input limits" {
+    let file = AccessDocument { format: "hemocortex-access", version: 1, tables: [] }
+    for i in 0..32 {
+        let name = "table$i"
+        name.push(std.text.repeat("t", 48 - name.len()))
+        let table = AccessTable { name, kind: "boolean", policy: "closed", columns: [] }
+        for j in 0..12 {
+            let field = "field$j"
+            field.push(std.text.repeat("f", 48 - field.len()))
+            table.columns.push(AccessColumn { name: field, kind: "boolean", exposed: false })
+        }
+        file.tables.push(table)
+    }
+    let raw = encode_access(file) ?? fail std.NotFound {}
+    assert raw.len() == 39_189 && MAX_ACCESS_BYTES == 57_344
+    let padding = std.text.repeat(" ", MAX_ACCESS_BYTES - raw.len())
+    assert parse_access("$padding$raw") == .Some(file.clone())
+    assert parse_access(" $padding$raw") is .None
+    let long = file.clone()
+    long.tables[0].name.push("x")
+    assert encode_access(long) is .None
+    let wide = file.clone()
+    wide.tables[0].columns.push(AccessColumn { name: "extra", kind: "text", exposed: true })
+    assert encode_access(wide) is .None && parse_access(std.json.encode(wide)) is .None
+    file.tables.push(AccessTable { name: "extra", kind: "text", policy: "owner", columns: [] })
+    assert encode_access(file) is .None && parse_access(std.json.encode(file)) is .None
+}
+
+test "app projection uses schema ordering and requires an exact match even for hidden definitions" {
+    let schema = parse(r#"{"format":"hemocortex-schema","version":1,"tables":[{"name":"notes","kind":"text","columns":[{"name":"score","kind":"number"},{"name":"memo","kind":"text"},{"name":"done","kind":"boolean"}]},{"name":"drafts","kind":"number","columns":[{"name":"byline","kind":"text"}]},{"name":"feed","kind":"boolean","columns":[]}]}"#) ?? fail std.NotFound {}
+    let raw = r#"{"format":"hemocortex-access","version":1,"tables":[{"name":"feed","kind":"boolean","policy":"public","columns":[]},{"name":"drafts","kind":"number","policy":"closed","columns":[{"name":"byline","kind":"text","exposed":true}]},{"name":"notes","kind":"text","policy":"owner","columns":[{"name":"done","kind":"boolean","exposed":true},{"name":"memo","kind":"text","exposed":false},{"name":"score","kind":"number","exposed":true}]}]}"#
+    let access = parse_access(raw) ?? fail std.NotFound {}
+    let projected = app_projection(schema, access) ?? fail std.NotFound {}
+    let expected = r#"{"format":"hemocortex-schema","version":1,"tables":[{"name":"notes","kind":"text","columns":[{"name":"score","kind":"number"},{"name":"done","kind":"boolean"}]},{"name":"feed","kind":"boolean","columns":[]}]}"#
+    assert encode(projected) == .Some(expected)
+    for change in [
+        raw.replace("drafts", "other"), raw.replace("byline", "author"), raw.replace("memo", "summary"),
+        raw.replace(r#""number","policy":"closed""#, r#""text","policy":"closed""#),
+        raw.replace(r#""text","exposed":false"#, r#""number","exposed":false"#),
+        raw.replace(r#""text","exposed":true"#, r#""boolean","exposed":true"#),
+        raw.replace(r#"{"name":"memo","kind":"text","exposed":false},"#, ""),
+        raw.replace(r#""columns":[]"#, r#""columns":[{"name":"more","kind":"text","exposed":true}]"#),
+    ] {
+        let changed = parse_access(change) ?? fail std.NotFound {}
+        assert app_projection(schema, changed) is .None
+    }
+    access.tables[2].policy = "invalid"
+    assert app_projection(schema, access) is .None
+    access.tables[2].policy = "owner"
+    schema.tables[0].columns[1].name = "done"
+    assert app_projection(schema, access) is .None
+}
+
+test "empty and selective access files can be exported but only complete matches project" {
+    let empty = Document { format: "hemocortex-schema", version: 1, tables: [] }
+    let access = parse_access(r#"{"format":"hemocortex-access","version":1,"tables":[]}"#) ?? fail std.NotFound {}
+    assert (app_projection(empty, access) ?? fail std.NotFound {}).tables.is_empty()
+    let schema = empty.clone()
+    schema.tables.push(Table { name: "private", kind: "text", columns: [] })
+    assert app_projection(schema, access) is .None
+    access.tables.push(AccessTable { name: "private", kind: "text", policy: "closed", columns: [] })
+    assert encode_access(access) is .Some && app_projection(empty, access) is .None
+    assert (app_projection(schema, access) ?? fail std.NotFound {}).tables.is_empty()
+    schema.tables.push(Table { name: "notes", kind: "text", columns: [] })
+    assert app_projection(schema, access) is .None
+}

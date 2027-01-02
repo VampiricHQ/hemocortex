@@ -1,0 +1,164 @@
+namespace hc_group_server
+
+priv const PACE_PERIOD: u64 = 500_000_000
+priv const PACE_HALF: u64 = 120
+priv const PACE_PRIOR: u64 = (1+PACE_HALF)*WIDTH
+priv const PACE_COUNT: u64 = (1+2*PACE_HALF)*WIDTH
+
+// Scheduled times are UTC seconds. The other timestamps below come from
+// one monotonic clock in the client. Exit detection includes polling delay.
+@derive(std.Json)
+priv struct PaceTiming {
+    first_due: i64
+    final_due: i64
+    pace_start_ns: u64
+    spawned_ns: u64
+    last_running_ns: u64
+    observed_ns: u64
+    overlap_acks: u64
+    observed_acks: u64
+    stopped_ns: u64
+    final_done_ns: u64
+}
+
+@derive(std.Json)
+priv struct PacedRun {
+    first_window: u64 = 1
+    final_window: u64 = 1
+    replica_files: u64 = 0
+    replica_bytes: u64 = 0
+    @std.Json(omit_empty) lag_caught_up: Option<hc_schema.ProtectionLag> = .None
+    clients: u64
+    bursts: u64
+    elapsed_ns: u64
+    acks_per_second_milli: u64
+    largest_pause_ns: u64
+    write_p95_ns: u64
+    write_max_ns: u64
+    timing: PaceTiming
+    first_tick_ns: u64
+    final_tick_ns: u64
+    first_through_ns: i64
+    final_through_ns: i64
+    missing_at_first_exit: u64
+    lag_at_first_exit_ns: u64
+    missing_at_stop: u64
+    lag_at_stop_ns: u64
+    first: ReplicaSample
+    final: ReplicaSample
+}
+
+priv fn paced_status(status: TrialStatus, due: i64, after: u64 = 0) fails { sql.Error } {
+    if due < 0 || due > 9_000_000_000 || status.last_attempt != due || status.next_run != due+60 ||
+        status.missed != 0 || status.last_result != "verified" ||
+        status.current_window <= after || status.current_window > 8 || (after == 0 && status.current_window != 1) ||
+        status.replica_pending.is_some() || !trial_hex(status.last_replica,64) { fail .Decode }
+}
+
+// Both callers bound the anchor and index before computing the targets.
+// Start uses the monotonic activation anchor. Completion uses the UTC
+// observation recorded after all eight replies.
+priv fn burst_deadline(t: PaceTiming, burst: u64, first: Ack) -> (u64,i64,bool,bool) {
+    let offset = PACE_PERIOD/2+burst*PACE_PERIOD
+    let target = t.pace_start_ns+offset
+    let wall = (t.first_due-60)*1_000_000_000+offset.to_i64()
+    (target,wall,first.start_ns < target-100_000_000 || first.start_ns > target+250_000_000,
+        first.utc_ns < wall || first.utc_ns >= wall+250_000_000)
+}
+
+// The seed starts half a second before activation. Each subsequent burst
+// belongs to a separate half-second slot. Reject missed slots and catch-up
+// bursts instead of averaging a pause away in the overall rate.
+priv fn paced_trace(t: PaceTiming, trace: [Ack]) fails { sql.Error } {
+    if trace.len() != PACE_COUNT || t.first_due < 60 || t.first_due > 9_000_000_000 ||
+        t.final_due != t.first_due+60 || t.pace_start_ns > std.u64.MAX-121_000_000_000 ||
+        t.stopped_ns < t.pace_start_ns+120_000_000_000-100_000_000 ||
+        t.stopped_ns > t.pace_start_ns+120_250_000_000 || t.final_done_ns <= t.stopped_ns { fail .Decode }
+    check_burst_acks(trace,t.stopped_ns)?
+    for burst in 0u64..2*PACE_HALF {
+        let (_,_,start_missed,reply_missed) = burst_deadline(t,burst,trace[(burst+1)*WIDTH])
+        if start_missed || reply_missed { fail .Decode }
+    }
+    check_overlap(t,trace,PACE_PRIOR)?
+}
+
+priv fn check_overlap(t: PaceTiming, trace: [Ack], prior: u64) fails { sql.Error } {
+    if prior >= trace.len() || t.spawned_ns >= t.last_running_ns || t.last_running_ns >= t.observed_ns ||
+        t.observed_ns >= t.stopped_ns || t.overlap_acks == 0 || t.overlap_acks % WIDTH != 0 ||
+        t.observed_acks > trace.len() || t.observed_acks < prior || t.observed_acks % WIDTH != 0 ||
+        t.observed_acks > prior+PACE_HALF*WIDTH || t.overlap_acks > t.observed_acks-prior ||
+        t.observed_acks-prior-t.overlap_acks > WIDTH ||
+        trace[prior].start_ns < t.spawned_ns { fail .Decode }
+    for i in 0u64..trace.len() {
+        let item = trace[i]
+        if (i < prior && item.ack_ns > t.spawned_ns) ||
+            (i < prior+t.overlap_acks && item.ack_ns > t.last_running_ns) ||
+            (i == prior+t.overlap_acks && item.start_ns < t.last_running_ns) ||
+            (i < t.observed_acks && item.ack_ns > t.observed_ns) ||
+            (i >= t.observed_acks && item.start_ns < t.observed_ns) { fail .Decode }
+    }
+}
+
+priv fn paced_point(window: RetainedWindow, sample: ReplicaSample) fails { sql.Error } {
+    if window.oldest_ns < 0 || window.through_ns < window.oldest_ns ||
+        window.through_ns != window.plan.selected_ns || window.through_ns != window.plan.target_ns ||
+        window.plan.sequence != sample.sequence || window.retained_seconds != 300 ||
+        window.through_ns > sample.sample_utc_ns { fail .Decode }
+}
+
+// The two restored journals have already passed burst_lag's exact SQL
+// comparison. Use the earliest missing reply, regardless of socket order,
+// to project the first snapshot's backlog back to each observation.
+priv fn paced_report(t: PaceTiming, trace: [Ack], first: ReplicaSample, final: ReplicaSample,
+    cut: RetainedWindow, latest: RetainedWindow) -> PacedRun fails { sql.Error } {
+    paced_trace(t,trace)?
+    check_repeat_sample(first,PACE_COUNT,PACE_PRIOR,t.observed_acks,t.final_done_ns,trace[PACE_COUNT-1].utc_ns)?
+    check_repeat_sample(final,PACE_COUNT,PACE_COUNT,PACE_COUNT,first.sample_ns,first.sample_utc_ns)?
+    paced_point(cut,first)?
+    paced_point(latest,final)?
+    if first.generation == final.generation || cut.oldest_ns != latest.oldest_ns ||
+        cut.through_ns >= latest.through_ns || first.recovered >= PACE_COUNT ||
+        first.lag_ns > first.sample_ns { fail .Decode }
+    if latest.through_ns < trace[PACE_COUNT-WIDTH-1].utc_ns ||
+        latest.through_ns > trace[PACE_COUNT-1].utc_ns { fail .Decode }
+    let oldest = first_missing_reply(trace,first,cut.through_ns,t.observed_ns,t.observed_acks)?
+    let backlog = t.observed_acks-first.recovered
+    let (elapsed,pause) = repeat_times(trace)?
+    let (p95,maximum) = burst_latency(trace)?
+    if elapsed < 120_000_000_000 || elapsed > 121_000_000_000 || p95 == 0 || pause > 1_000_000_000 {
+        fail .Decode
+    }
+    PacedRun { clients: WIDTH, bursts: PACE_COUNT/WIDTH, elapsed_ns: elapsed,
+        acks_per_second_milli: PACE_COUNT*1_000_000_000_000/elapsed, largest_pause_ns: pause,
+        write_p95_ns: p95, write_max_ns: maximum, timing: t.clone(),
+        first_tick_ns: t.observed_ns-t.spawned_ns, final_tick_ns: t.final_done_ns-t.stopped_ns,
+        first_through_ns: cut.through_ns, final_through_ns: latest.through_ns,
+        missing_at_first_exit: backlog, lag_at_first_exit_ns: if backlog == 0 { 0u64 } else { t.observed_ns-oldest },
+        missing_at_stop: PACE_COUNT-first.recovered, lag_at_stop_ns: t.stopped_ns-oldest,
+        first: first.clone(), final: final.clone() }
+}
+
+// UTC is observed after all eight replies. Only the next burst may have
+// committed before its observation. Socket order need not match reply order.
+priv fn first_missing_reply(trace: [Ack], first: ReplicaSample, through: i64, observed: u64, count: u64)
+    -> u64 fails { sql.Error } {
+    if first.recovered == 0 || first.recovered >= trace.len() || first.recovered > count ||
+        first.lag_ns > first.sample_ns || trace.len()%WIDTH != 0 { fail .Decode }
+    let known = 0u64
+    for item in trace { if item.utc_ns <= through { known += 1 } }
+    if first.recovered < known || first.recovered > known+WIDTH ||
+        through > trace[first.recovered-1].utc_ns { fail .Decode }
+    let oldest = first.sample_ns-first.lag_ns
+    let begin = first.recovered/WIDTH*WIDTH
+    let before = 0u64
+    let found = false
+    for i in begin..(begin+WIDTH) {
+        if trace[i].ack_ns == oldest { found = true }
+        if trace[i].ack_ns < oldest { before += 1 }
+    }
+    if !found || before > first.recovered-begin ||
+        (count > first.recovered && oldest > observed) || (count == first.recovered && oldest < observed) {
+        fail .Decode
+    }
+    oldest
+}

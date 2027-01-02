@@ -1,0 +1,97 @@
+namespace hc_story_reader
+
+/// The host supplies the target and authenticated services. Require edit
+/// permission and any field-specific allowlist in the caller's transaction.
+/// RichHost separately enforces revision changes and follows private links.
+pub service EditorHost {
+    fn allow(tx: u64, target: hc_assets.Target, opening: hc_assets.RichOpening) fails { sql.Error }
+    /// Return only references currently permitted for insertion. Existing
+    /// hosts retain text edits and gain no new reference permissions.
+    fn choices(_tx: u64, _target: hc_assets.Target, _opening: hc_assets.RichOpening)
+        -> Choices fails { sql.Error } { Choices {} }
+}
+
+// A draft never crosses a trust boundary. The client accepts only commands
+// against stable keys and menu names, never a document, row ID or file ID.
+pub struct Draft {
+    target: hc_assets.Target
+    who: hc_assets.Subject
+    revision: i64
+    field: hc_schema.RichField
+    original: str
+    pins: Vec<str>
+    menu: Menu
+    doc: hc_schema.RichText
+    previous: Option<hc_schema.RichText> = .None
+}
+
+priv fn snapshot(tx: sql.Tx, target: hc_assets.Target, editing: bool = true) -> Draft
+    needs { sql.Db, hc_assets.Host, hc_assets.RichHost, EditorHost } fails { sql.Error } {
+    let opening = hc_assets.open_rich_in(tx,target)?
+    EditorHost.allow(tx.id(),target,opening)?
+    let menu = if editing { approved_menu(tx,target,opening)? } else { Menu {} }
+    let review = opening.review ?? {
+        if !editing { fail sql.Error.NotFound }
+        return Draft { target: target.clone(), who: opening.subject, revision: opening.revision,
+            field: opening.field, original: "", pins: [], menu, doc: hc_schema.RichText { blocks: [] } }
+    }
+    let doc = hc_schema.parse_rich_text(review.canonical,opening.subject.project,opening.field) ?? fail sql.Error.Decode
+    let pins = Vec.new<str>()
+    for image in review.images {
+        let bytes = hc_assets.download_in(tx,image.asset)?
+        pins.push("${image.key}/${image.asset.id}/${image.asset.version}/${std.enc.hex_32(std.crypto.sha256(bytes))}")
+    }
+    pins.sort()
+    Draft { target: target.clone(), who: opening.subject, revision: opening.revision, field: opening.field,
+        original: review.canonical, pins, menu, doc }
+}
+
+priv fn load(target: hc_assets.Target) -> Draft
+    needs { sql.Db, hc_assets.Host, hc_assets.RichHost, EditorHost } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> Draft { snapshot(tx,target)? })?
+}
+
+/// Open the revision the editor saw. Do not hold a transaction while the
+/// user is typing. Discard the draft if the session or database is reset.
+pub fn begin_edit(target: hc_assets.Target, revision: i64) -> Draft
+    needs { sql.Db, hc_assets.Host, hc_assets.RichHost, EditorHost } fails { sql.Error } {
+    if revision <= 0 || revision == std.i64.MAX { fail .Usage }
+    let draft = load(target)?
+    if draft.revision != revision { fail .Transaction }
+    move draft
+}
+
+/// Export only a freshly authorized saved value, never a cached draft.
+pub fn export_saved(target: hc_assets.Target) -> str
+    needs { sql.Db, hc_assets.Host, hc_assets.RichHost, EditorHost } fails { sql.Error } {
+    let current = sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> Draft { snapshot(tx,target,false)? })?
+    hc_schema.export_portable_text(current.who.project,current.field,current.doc) ?? fail sql.Error.Decode
+}
+
+priv fn check_source(draft: Draft, current: Draft) fails { sql.Error } {
+    if draft.who != current.who { fail .NotFound }
+    if draft.revision != current.revision || draft.original != current.original ||
+        draft.field != current.field || draft.pins != current.pins || draft.menu != current.menu { fail .Transaction }
+}
+
+/// Compare both before and after the edit. A changed allowlist or a lost
+/// permission at the next revision rolls back text and references together.
+pub fn save(draft: Draft) -> i64
+    needs { sql.Db, hc_assets.Host, hc_assets.RichHost, EditorHost } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> i64 {
+        let current = snapshot(tx,draft.target)?
+        check_source(draft,current)?
+        let value = hc_schema.encode_rich_text(current.who.project,current.field,draft.doc) ?? fail sql.Error.Usage
+        if value == current.original || (current.original.is_empty() && draft.doc.blocks.is_empty()) { fail sql.Error.Usage }
+        let revision = hc_assets.edit_rich_in(tx,draft.target,current.revision,value)?
+        let after = snapshot(tx,draft.target)?
+        if after.who != current.who || after.field != current.field || after.revision != revision ||
+            after.original != value || after.menu != current.menu { fail sql.Error.Transaction }
+        // New image blocks may add pins. Existing placements must keep
+        // their original key, version and bytes even after a reorder.
+        for pin in current.pins {
+            if !after.pins.contains(pin) { fail sql.Error.Transaction }
+        }
+        revision
+    })?
+}

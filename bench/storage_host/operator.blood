@@ -1,0 +1,107 @@
+namespace hc_storage_host
+
+priv struct Client { executable: str, key: str, work: str }
+
+@derive(std.Json)
+priv struct Window {
+    id: str
+    plan: hemocortex.HistoryPlan
+    originals: bool
+    windows: u64
+    oldest_ns: i64
+    through_ns: i64
+    retained_seconds: i64
+    target_met: bool
+}
+
+// No inherited source paths or alias environment. Every trial uses the
+// mirror and one external key. Never echo a subprocess diagnostic.
+priv fn invoke(client: Client, vault: str, move args: Vec<str>, refusal: str = "") -> str
+    needs { std.sys.Process } fails { sql.Error, std.sys.IoError } {
+    let cmd = std.sys.command(client.executable)
+    cmd.args = move args
+    cmd.env = .Some(["HC_BACKUP_DEST_MIRROR=${client.work}/$vault","HC_BACKUP_KEY_BACKUP_KEY=${client.key}"])
+    cmd.timeout_ns = 60_000_000_000
+    let result = std.sys.run_bytes(cmd,65_536)?
+    if result.timed_out || result.truncated || result.spawn.is_some() { fail sql.Error.Connection }
+    if !refusal.is_empty() {
+        let error = std.bytes.to_str(result.stderr) ?? fail sql.Error.Decode
+        let expected = if refusal == "Usage" { 2u8 } else { 1u8 }
+        if result.status != .Code(expected) || !result.stdout.is_empty() ||
+            !error.starts_with("HC_HISTORY_FAILED (Error.$refusal).") { fail sql.Error.Decode }
+        return ""
+    }
+    if result.status != .Code(0) || !result.stderr.is_empty() { fail sql.Error.Connection }
+    (std.bytes.to_str(result.stdout) ?? fail sql.Error.Decode).clone()
+}
+
+priv fn timeline(client: Client, generation: str, sequence: u64, at: str = "latest", limit: u64 = 8) -> Window
+    needs { std.sys.Process } fails { sql.Error, std.sys.IoError } {
+    let raw = invoke(client,"mirror",["protection","timeline","${client.work}/$generation",at.clone()])?
+    let w = std.json.decode<Window>(raw) ?? fail sql.Error.Decode
+    let target = if at == "latest" { w.through_ns } else { std.num.parse_i64(at) ?? fail sql.Error.Decode }
+    if w.retained_seconds != 300 || !hex(w.id,32) || w.originals || w.windows < 1 || w.windows > limit ||
+        w.oldest_ns < 0 || w.oldest_ns > w.plan.selected_ns || w.plan.selected_ns > target ||
+        target > w.through_ns || w.plan.target_ns != target || w.plan.sequence != sequence ||
+        (at == "latest" && w.plan.selected_ns != target) ||
+        w.target_met != (w.through_ns-w.oldest_ns >= 300_000_000_000) { fail sql.Error.Decode }
+    move w
+}
+
+priv fn recover(client: Client, generation: str, id: str, at: i64, target: str, vault: str, refusal: str = "") -> str
+    needs { std.sys.Process, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let dir = "${client.work}/$target"
+    check_new(dir)?
+    let raw = invoke(client,vault,["history","recover","${client.work}/$generation",id.clone(),"$at",dir.clone()],refusal)?
+    if !refusal.is_empty() { check_new(dir)? }
+    move raw
+}
+
+@derive(sql.Row, Copy)
+priv struct Row { id: i64, score: i64 }
+
+// A snapshot can split exactly one concurrent burst, in any commit order.
+// Once an ID is absent, a later burst must never appear.
+priv fn check_rows(rows: [Row], trace: [Ack], count: u64, width: u64) fails { sql.Error } {
+    if rows.len() != count || count > trace.len() || (width != 1 && width != 8) { fail .Decode }
+    let found = 0u64
+    for i in 0u64..trace.len() {
+        if found >= rows.len() || rows[found].id != trace[i].id { continue }
+        if rows[found].score != trace[i].score || i/width != found/width { fail .Decode }
+        found += 1
+    }
+    if found != count { fail .Decode }
+}
+
+priv fn reopen(client: Client, generation: str, w: Window, target: str, expected: str, trace: [Ack],
+    capture: Option<ExportPoint> = .None, cutoff: Option<Sample> = .None)
+    needs { std.sys.Process, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let raw = recover(client,generation,w.id,w.plan.target_ns,target,"mirror")?
+    let info = std.json.decode<hemocortex.BackupInfo>(raw) ?? fail sql.Error.Decode
+    let dir = "${client.work}/$target"
+    if info.journal != w.plan.journal || info.journal_bytes != w.plan.journal_bytes ||
+        info.sequence != w.plan.sequence || info.tables != 1 || info.records != w.plan.sequence - 1 ||
+        info.journal_sha256 != expected || journal_hash(dir)? != expected { fail sql.Error.Decode }
+    provide { hemocortex.Open("$dir/database.hcx") } {
+        let rows = sql"SELECT id,score FROM stories ORDER BY id".query_as<Row>()?
+        check_rows(rows,trace,info.records,if trace.len() == 19 { 1u64 } else { 8u64 })?
+        if capture is .Some(point) { check_missing(rows,trace,point)? }
+        if cutoff is .Some(sample) { let _ = oldest_missing(rows,trace,sample)? }
+    }
+}
+
+// Damage a disposable copy only. Retain the exported sealed files, keys,
+// and both trusted originals as read-only inputs to the whole exercise.
+priv fn refusals(client: Client, generation: str, w: Window)
+    needs { std.sys.Fs, std.sys.Process } fails { sql.Error, std.sys.IoError } {
+    let work = client.work
+    if w.through_ns == std.i64.MAX { fail sql.Error.Decode }
+    let _ = recover(client,generation,w.id,w.through_ns+1,"too-late","mirror","Usage")?
+    create_dir("$work/damaged")?
+    let _ = recover(client,generation,w.id,w.through_ns,"missing","damaged","Connection")?
+    let name = "hc-history-${w.id}.hcb"
+    let bytes = read_file("$work/mirror/$name",4_194_304)?
+    bytes[bytes.len()-1] ^= 1
+    std.sys.Fs.write("$work/damaged/$name",bytes)?
+    let _ = recover(client,generation,w.id,w.through_ns,"changed","damaged","Decode")?
+}

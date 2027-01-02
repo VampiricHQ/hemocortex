@@ -1,0 +1,215 @@
+namespace hc_objects
+
+priv fn expiry_sample() -> ExpiredUpload needs { sql.Db, Host, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let preview = expired_uploads(5, 1)?
+    if preview.more || preview.items.len() != 1 { fail .Decode }
+    preview.items.pop() ?? fail sql.Error.Decode
+}
+
+priv fn expiry_fixture() needs { sql.Db, Host, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    sql.exec_script(SCHEMA)?
+    let id = start(4, hash(b"lamp"), BINARY, 10)?
+    if id != 1 || append(id, 0, b"la")? != 2 { fail .Internal }
+}
+
+priv fn expiry_private_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { sql.Error } {
+    let fd = fresh(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    write_exact(fd, 0, bytes)?
+    std.sys.Fs.sync(fd, .Stable) ?? fail .Connection
+}
+
+test "C02 expiry binds a fileless reservation to its owner, project, private root and grace deadline" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("objects")?
+        let old = dir.join("saved")?
+        std.sys.Fs.create_dir_mode(root, 448)?
+        provide { hemocortex.Open(dir.join("database")?) } {
+            sql.exec_script(SCHEMA)?
+            // Two projects can have indistinguishable local upload numbers.
+            for project in [1i64, 2] {
+                provide { Local(root, project, 4, 4) } { assert start(4, hash(b"lamp"), BINARY, 10)? == 1 }
+            }
+            let item = provide { Local(root, 1, 4, 4), Later(15) } { expiry_sample()? }
+            assert item.upload == 1 && item.expires == 10 && item.grace_seconds == 5
+            assert item.reserved_bytes == 4 && item.received == 0 && item.staged_bytes == 0
+            provide { Local(root, 1, 4, 4), Later(14) } {
+                assert expired_uploads(5, 1)?.items.is_empty()
+                assert (try expire_upload(item)) is .Err(.Transaction)
+            }
+            let later = provide { Local(root, 1, 4, 4), Later(20) } { expiry_sample()? }
+            provide { Local(root, 1, 4, 4), Later(19) } {
+                // Still eligible by age, but the clock moved behind review.
+                assert (try expire_upload(later)) is .Err(.Transaction)
+            }
+            provide { Local(root, 1, 5, 4), Later(15) } {
+                assert expired_uploads(5, 1)?.items.is_empty()
+                assert (try expire_upload(item)) is .Err(.NotFound)
+            }
+            provide { Local(root, 2, 4, 4), Later(15) } {
+                assert (try expire_upload(item)) is .Err(.NotFound)
+                assert expiry_sample()?.upload == 1
+            }
+            provide { Local(root, 1, 4, 4), Later(15) } {
+                std.sys.Fs.rename(root, old)?
+                std.sys.Fs.create_dir_mode(root, 448)?
+                assert (try expire_upload(item)) is .Err(.Transaction)
+                assert sql"SELECT COUNT(*) FROM hc_object_uploads WHERE phase=0".scalar<i64>()? == 2
+                std.sys.Fs.remove(root)?
+                std.sys.Fs.rename(old, root)?
+                assert expire_upload(expiry_sample()?)?
+                assert sql"SELECT project FROM hc_object_uploads WHERE phase=0".scalar<i64>()? == 2
+            }
+        }
+    }
+}
+
+test "C02 stale expiry refuses a replaced inode, links and changes to staged bytes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("objects")?
+        let part = "$root/p1-u1.part"
+        let saved = dir.join("original")?
+        std.sys.Fs.create_dir_mode(root, 448)?
+        provide { hemocortex.Open(dir.join("database")?), Local(root, 1, 4, 4) } {
+            expiry_fixture()?
+            provide { Later(15) } {
+                let item = expiry_sample()?
+                std.sys.Fs.rename(part, saved)?
+                expiry_private_file(part, b"la")?
+                assert (try expire_upload(item)) is .Err(_)
+                assert std.sys.Fs.read(part)? == b"la" && std.sys.Fs.read(saved)? == b"la"
+                std.sys.Fs.remove(part)?
+                std.sys.Fs.symlink(saved, part)?
+                assert (try expire_upload(item)) is .Err(_)
+                assert std.sys.Fs.read_link(part)? == saved && std.sys.Fs.read(saved)? == b"la"
+                std.sys.Fs.remove(part)?
+                std.sys.Fs.rename(saved, part)?
+                let before_link = expiry_sample()?
+                std.sys.Fs.link_os(std.path.OsPath.from_str(part), std.path.OsPath.from_str(saved))?
+                assert (try expire_upload(before_link)) is .Err(_)
+                assert std.sys.Fs.lstat(part)?.nlink == 2
+                std.sys.Fs.remove(saved)?
+                let before_change = expiry_sample()?
+                {
+                    let fd = existing(part, true)?
+                    defer std.sys.Fs.close_quiet(move fd)
+                    write_exact(fd, 0, b"xy")?
+                    std.sys.Fs.sync(fd, .Stable)?
+                }
+                std.sys.Fs.set_times(part, .Omit, .At { value: std.time.Timestamp { ns: 1_000_000_000 } })?
+                assert (try expire_upload(before_change)) is .Err(_)
+                assert std.sys.Fs.read(part)? == b"xy"
+                assert sql"SELECT phase FROM hc_object_uploads".scalar<i64>()? == 0
+                assert (try start(1, hash(b"x"), BINARY, 1)) is .Err(.Constraint)
+            }
+        }
+    }
+}
+
+test "C02 a committed original wins a race against an earlier sealed-stage expiry preview" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("objects")?
+        std.sys.Fs.create_dir_mode(root, 448)?
+        provide { hemocortex.Open(dir.join("database")?), Local(root, 1, 4, 4) } {
+            expiry_fixture()?
+            assert append(1, 2, b"mp")? == 4
+            provide { CommitCut(false) } { assert (try finish(1)) is .Err(.Connection) }
+            let preview = provide { Later(15) } { expiry_sample()? }
+            assert preview.sealed && !preview.missing && preview.staged_bytes == 4 && preview.received == 4
+            // A writer with an earlier clock completes the original before
+            // the cleanup transaction. Neither the path nor the bytes change.
+            let committed = provide { Later(9) } { finish(1)? }
+            provide { Later(16) } {
+                assert (try expire_upload(preview)) is .Err(_)
+                assert expired_uploads(0, 64)?.items.is_empty()
+                assert read_range(committed.object, 0, 4)? == b"lamp" && verify_originals(root)? == 1
+                assert (try start(1, hash(b"x"), BINARY, 1)) is .Err(.Constraint)
+            }
+        }
+    }
+}
+
+// Lose the unlink reply after the operating system has already removed
+// the staging name. The transaction must still leave its reservation live.
+priv layer LostExpiryDelete(file: str): std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        std.sys.Fs.remove(path)?
+        if path == file { fail std.sys.io(.Invalid, "lost delete reply") }
+    }
+    ..
+}
+
+test "C02 lost delete, failed directory sync and SQL rollback require review of a now-missing prefix" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        for fault in ["delete","sync","rollback"] {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let root = dir.join("objects")?
+            let path = dir.join("database")?
+            let part = "$root/p1-u1.part"
+            std.sys.Fs.create_dir_mode(root, 448)?
+            provide { Local(root, 1, 4, 4) } {
+                let first = provide { hemocortex.Open(path) } {
+                    expiry_fixture()?
+                    provide { Later(15) } {
+                        let item = expiry_sample()?
+                        assert item.received == 2 && item.staged_bytes == 2 && !item.missing
+                        let result = match fault {
+                            "delete" => provide { LostExpiryDelete(part) } { try expire_upload(item) },
+                            "sync" => provide { FailDirectorySync } { try expire_upload(item) },
+                            _ => provide { CommitCut(false) } { try expire_upload(item) },
+                        }
+                        assert result is .Err(.Connection) && !std.sys.Fs.exists(part)?
+                        move item
+                    }
+                }
+                provide { hemocortex.Open(path), Later(16) } {
+                    assert (try expire_upload(first)) is .Err(.Transaction)
+                    assert sql"SELECT phase FROM hc_object_uploads".scalar<i64>()? == 0
+                    assert (try start(1, hash(b"z"), BINARY, 10)) is .Err(.Constraint)
+                    let fresh_review = expiry_sample()?
+                    assert fresh_review.missing && !fresh_review.sealed && fresh_review.received == 2
+                    assert fresh_review.staged_bytes == 0 && fresh_review.reserved_bytes == 4
+                    assert expire_upload(fresh_review)? && !expire_upload(fresh_review)?
+                    assert expired_uploads(0, 64)?.items.is_empty()
+                    assert start(4, hash(b"news"), BINARY, 10)? == 2
+                }
+            }
+        }
+    }
+}
+
+test "C02 a lost committed expiry reply is replayed after reopen without deleting or charging twice" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("database")?
+        let root = dir.join("objects")?
+        let part = "$root/p1-u1.part"
+        std.sys.Fs.create_dir_mode(root, 448)?
+        provide { Local(root, 1, 4, 4) } {
+            let item = provide { hemocortex.Open(path) } {
+                expiry_fixture()?
+                provide { Later(15) } {
+                    let reviewed = expiry_sample()?
+                    provide { CommitCut(true) } { assert (try expire_upload(reviewed)) is .Err(.Connection) }
+                    move reviewed
+                }
+            }
+            provide { hemocortex.Open(path), Later(16) } {
+                assert !std.sys.Fs.exists(part)? && !expire_upload(item)?
+                assert sql"SELECT phase FROM hc_object_uploads".scalar<i64>()? == 2
+                assert start(4, hash(b"news"), BINARY, 10)? == 2
+                expiry_private_file(part, b"unrelated")?
+                assert !expire_upload(item)? && std.sys.Fs.read(part)? == b"unrelated"
+                assert (try start(1, hash(b"z"), BINARY, 10)) is .Err(.Constraint)
+            }
+        }
+    }
+}

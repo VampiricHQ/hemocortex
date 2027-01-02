@@ -1,0 +1,121 @@
+namespace hc_objects
+
+// The only original is published and retired entirely within one window.
+// Its terminal SQL image is also the base of the next, empty window.
+priv fn retired_window(base: str) -> hemocortex.HistoryRotation
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { sql.Error, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode("$base/live", 448)?
+    std.sys.Fs.create_dir_mode("$base/live/media", 448)?
+    let owner = provide { Later(10) } {
+        hemocortex.HistoryOwner.start(hemocortex.Store.open("$base/live/db")?, "$base/history",
+            16_777_216, 10_000_000_000)?
+    }
+    let db = hemocortex.HistoryDb.attach(move owner)
+    defer hemocortex.HistoryDb.close(move db)
+    retire_only_original(base, db)?
+    assert db.status().gap.is_empty() && db.status().receipt.utc_ns == 40_000_000_000
+    provide { Later(41) } { db.rotate("$base/next", 16_777_216, 10_000_000_000)? }
+}
+
+priv fn retire_only_original(base: str, db: hemocortex.HistoryDb)
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { sql.Error } {
+    provide { Local("$base/live/media", 7, 23, 1000) } {
+        provide { Later(20), hemocortex.Recording(db) } {
+            sql.exec_script(SCHEMA)?
+            sql.exec_script(RETIREMENT_SCHEMA)?
+        }
+        let obj = provide { Later(30), hemocortex.Recording(db) } {
+            finish(upload_bytes(b"only")?)?.object
+        }
+        provide { Later(40), hemocortex.Recording(db) } {
+            assert retire(obj, 60)? == 1
+            assert verify_originals("$base/live/media")? == 0
+        }
+    }
+}
+
+test "K03 a retired-only history bundle restores the last live nanosecond and filters the exact retirement" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let rotation = retired_window(base)?
+        let tip = rotation.previous.receipt
+        let history = "$base/history"
+        let bundle = "$base/bundle"
+        let all = "$base/private"
+        let obj = ObjectRef { project: 7, id: 1, version: 1 }
+        let removed = hemocortex.history_retired(history, tip)?
+        assert removed.len() == 1 && removed[0].upload_id == 1 && removed[0].digest == hash(b"only")
+        provide { hemocortex.Open("$base/live/db") } {
+            assert retirement_times(removed[0])? == (40i64, 100i64)
+            // A slow commit and fractional publication must not eat into grace.
+            let delayed = removed[0].clone()
+            delayed.retirement_ns = 48_000_000_001
+            assert retirement_times(delayed)? == (49i64, 109i64)
+            delayed.retirement_ns = std.i64.MAX
+            assert retirement_times(delayed)? == (9_223_372_037i64, 9_223_372_097i64)
+            assert pack_originals("$base/live/media", "$base/point")? == 0
+            assert std.sys.Fs.read("$base/point/objects.bin")? == b"HCOBJS01"
+            assert pack_history_originals("$base/live/media", bundle, history, tip)? == 1
+            assert std.sys.Fs.read("$bundle/objects.bin")? == b"HCOBJS02only"
+        }
+
+        std.sys.Fs.remove_tree("$base/live")?
+        let before = hemocortex.restore_history(history, tip, tip.utc_ns - 1, "$base/before")?
+        let after = hemocortex.restore_history(history, tip, tip.utc_ns, "$base/after")?
+        assert before.sequence + 1 == after.sequence && after.sequence == tip.sequence
+        provide { hemocortex.Open("$base/after/database.hcx"), Local("$base/after/media", 7, 23, 1000) } {
+            assert unpack_history_originals(bundle, all, history, tip)? == 1
+            assert std.sys.Fs.read("$all/p7-u1.blob")? == b"only"
+            assert copy_originals(all, "$base/after/media")? == 0
+            assert std.sys.Fs.list("$base/after/media")?.is_empty()
+            assert (try read_range(obj, 0, 4)) is .Err(.NotFound)
+        }
+        provide { hemocortex.Open("$base/before/database.hcx"), Local("$base/before/media", 7, 23, 1000) } {
+            assert copy_originals(all, "$base/before/media")? == 1
+            assert read_range(obj, 0, 4)? == b"only"
+            provide { Local("$base/before/media", 7, 24, 1000) } {
+                assert (try read_range(obj, 0, 4)) is .Err(.NotFound)
+            }
+        }
+        assert !std.sys.Fs.exists("$base/live")?
+    }
+}
+
+test "K03 equal counts and payloads cannot substitute a point bundle for a retirement window or vice versa" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let rotation = retired_window(base)?
+        let tip = rotation.previous.receipt
+        let history = "$base/history"
+        let media = "$base/live/media"
+        let _ = hemocortex.restore_history(history, tip, tip.utc_ns - 1, "$base/before")?
+        provide { hemocortex.Open("$base/live/db") } {
+            assert pack_history_originals(media, "$base/window", history, tip)? == 1
+        }
+        provide { hemocortex.Open("$base/before/database.hcx") } {
+            assert pack_originals(media, "$base/point")? == 1
+            assert std.sys.Fs.read("$base/point/objects.bin")? == b"HCOBJS01only"
+            assert std.sys.Fs.read("$base/point/index.json")? == std.sys.Fs.read("$base/window/index.json")?
+            assert (try unpack_originals("$base/window", "$base/wrong-point")) is .Err(.Decode)
+            assert std.sys.Fs.list("$base/wrong-point")?.is_empty()
+        }
+        provide { hemocortex.Open("$base/live/db") } {
+            assert (try unpack_history_originals("$base/point", "$base/wrong-window", history, tip)) is .Err(.Decode)
+            assert std.sys.Fs.list("$base/wrong-window")?.is_empty()
+            // The successor inherits the ledger, but the retirement predates
+            // its base. Only the earlier window still requires the original.
+            std.sys.Fs.remove("$media/p7-u1.blob")?
+            let newer = rotation.current.receipt
+            assert hemocortex.history_retired("$base/next", newer)?.is_empty()
+            assert pack_history_originals(media, "$base/empty", "$base/next", newer)? == 0
+            assert std.sys.Fs.read("$base/empty/objects.bin")? == b"HCOBJS01"
+            assert unpack_originals("$base/empty", "$base/empty-point")? == 0
+            assert (try pack_history_originals(media, "$base/missing", history, tip)) is .Err(.Connection)
+            assert !std.sys.Fs.exists("$base/missing/manifest.json")?
+        }
+    }
+}

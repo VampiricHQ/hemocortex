@@ -1,0 +1,172 @@
+namespace hc_schema
+
+priv const RICH_ARTICLE: str = r#"{"version":1,"blocks":[{"key":"intro","kind":"paragraph","spans":[{"key":"first","text":"Read ","marks":["emphasis"]},{"key":"second","text":"next","marks":["next_story","emphasis"]}]},{"key":"photo","kind":"image","image":{"key":"photo","asset":{"project":8,"id":2,"version":1},"alt":"Bay"}}],"marks":[{"key":"emphasis","kind":"bold"},{"key":"next_story","kind":"row","target":{"project":8,"table":"stories","row":4}}]}"#
+
+priv const RICH_LINK: str = r#"{"version":1,"blocks":[{"key":"quote","kind":"quote","spans":[{"key":"words","text":"A guide","marks":["source"]}]}],"marks":[{"key":"source","kind":"link","href":"https://docs.example.test/a%20guide?edition=1#reading"}]}"#
+
+test "C04 a canonical story projects only visible text and keeps versioned placements and linked targets" {
+    let field = RichField {}
+    let copy = review_rich_text(RICH_ARTICLE, 8, field) ?? fail std.NotFound {}
+    assert copy.canonical == RICH_ARTICLE && copy.text == "Read next"
+    assert copy.images.len() == 1 && copy.images[0].key == "photo" && copy.images[0].alt == "Bay"
+    assert copy.images[0].asset == AssetRef { project: 8, id: 2, version: 1 }
+    assert copy.rows == [RichRow { key: "next_story", project: 8, table: "stories", row: 4 }]
+    assert review_rich_text(copy.canonical, 8, field) == .Some(copy.clone())
+    assert parse(RICH_ARTICLE) is .None
+    let doc = parse_rich_text(RICH_ARTICLE, 8, field) ?? fail std.NotFound {}
+    assert encode_rich_text(8, field, doc) == .Some(copy.canonical.clone())
+    let links = parse_rich_text(RICH_LINK, 8, field) ?? fail std.NotFound {}
+    doc.blocks.push(links.blocks[0].clone())
+    doc.marks.push(links.marks[0].clone())
+    let moved = doc.clone()
+    moved.blocks = [doc.blocks[2].clone(), doc.blocks[1].clone(), doc.blocks[0].clone()]
+    let article = project_rich_text(8, field, moved) ?? fail std.NotFound {}
+    assert article.text == "A guide\nRead next" && article.rows == copy.rows && article.images == copy.images
+    assert parse_rich_text(article.canonical, 8, field) == .Some(moved.clone())
+    let empty = review_rich_text(r#"{"version":1,"blocks":[]}"#, 8, field) ?? fail std.NotFound {}
+    assert empty.text.is_empty() && empty.images.is_empty() && empty.rows.is_empty()
+}
+
+test "C04 refuse unsupported blocks, dangling marks and mismatched targets even on typed edits" {
+    let field = RichField {}
+    for bad in [
+        RICH_ARTICLE.replace("\"version\":1,", "\"version\":2,"),
+        RICH_ARTICLE.replace("\"blocks\":", "\"blocks\":[],\"blocks\":"),
+        RICH_ARTICLE.replace("paragraph", "html"), RICH_ARTICLE.replace("bold", "unknown_mark"),
+        RICH_ARTICLE.replace("first", "second"), RICH_ARTICLE.replace("first", "intro"),
+        RICH_ARTICLE.replace("first", "emphasis"), RICH_ARTICLE.replace("intro", "photo"),
+        RICH_ARTICLE.replace("next_story", "emphasis"), RICH_ARTICLE.replace("first", "../field"),
+        RICH_ARTICLE.replace("\"next_story\",\"emphasis\"", "\"missing\",\"emphasis\""),
+        RICH_ARTICLE.replace("\"next_story\",\"emphasis\"", "\"emphasis\""),
+        RICH_ARTICLE.replace("\"next_story\",\"emphasis\"", "\"emphasis\",\"emphasis\""),
+        RICH_ARTICLE.replace("\"kind\":\"bold\"", "\"kind\":\"bold\",\"href\":\"\""),
+        RICH_ARTICLE.replace("\"kind\":\"paragraph\"", "\"kind\":\"paragraph\",\"level\":0"),
+        RICH_ARTICLE.replace("\"kind\":\"image\"", "\"kind\":\"image\",\"spans\":[]"),
+        RICH_ARTICLE.replace("\"text\":\"next\"", "\"text\":\"x\\u0000y\""),
+        RICH_ARTICLE.replace("\"text\":\"next\"", "\"text\":\"next\",\"html\":\"<a>\""),
+        RICH_ARTICLE.replace("\"table\":\"stories\"", "\"table\":\"private/notes\""),
+        RICH_ARTICLE.replace("\"row\":4", "\"row\":0"),
+        RICH_ARTICLE.replace("\"project\":8,\"table\"", "\"project\":5,\"table\""),
+        RICH_ARTICLE.replace("\"project\":8,\"id\"", "\"project\":5,\"id\""),
+        RICH_ARTICLE.replace("\"image\":{\"key\":\"photo\"", "\"image\":{\"key\":\"other\""),
+        RICH_ARTICLE.replace("\"alt\":\"Bay\"", "\"alt\":null"),
+        RICH_ARTICLE.replace("\"alt\":\"Bay\"", "\"bytes\":\"AA==\""),
+        RICH_ARTICLE.replace("\"alt\":\"Bay\"", "\"decorative\":true"),
+        RICH_ARTICLE.replace("\"alt\":\"Bay\"", "\"alt\":\"Bay\",\"focal\":{\"x\":10001,\"y\":1}")
+    ] { assert review_rich_text(bad, 8, field) is .None }
+    assert parse_rich_text(RICH_ARTICLE, 9, field) is .None
+    assert parse_rich_text(RICH_ARTICLE, 0, field) is .None
+    let doc = parse_rich_text(RICH_ARTICLE, 8, field) ?? fail std.NotFound {}
+    doc.blocks[0].spans[0].marks.push("missing")
+    assert encode_rich_text(8, field, doc) is .None
+    doc.blocks[0].spans[0].marks = []
+    doc.blocks[0].kind = "future"
+    assert project_rich_text(8, field, doc) is .None
+}
+
+test "C04 links use conservative HTTPS addresses and cannot overlap row links" {
+    let field = RichField {}
+    let url = "https://docs.example.test/a%20guide?edition=1#reading"
+    let link = review_rich_text(RICH_LINK, 8, field) ?? fail std.NotFound {}
+    assert link.text == "A guide" && !link.text.contains("example")
+    for bad in ["javascript:alert(1)", "data:text/html,test", "file:///etc/test", "http://test.example",
+                "//other.test/path", "/relative", "https:example.test", "https://", "https://other.test:8443/",
+                "https://person:pass@other.test/", "https://@other.test", "https://bad..test",
+                "https://other.test/a b", "https://other.test/%00", "https://other.test/%0A",
+                "https://other.test/%xx", "https://other.test/\\\\another.test", "https://other.test/<b>"] {
+        assert parse_rich_text(RICH_LINK.replace(url, bad), 8, field) is .None
+    }
+    let item = parse_rich_text(RICH_ARTICLE, 8, field) ?? fail std.NotFound {}
+    item.marks.push(RichMark { key: "other", kind: "link", href: url.clone() })
+    item.blocks[0].spans[1].marks.push("other")
+    assert encode_rich_text(8, field, item) is .None
+}
+
+priv fn rich_line(key: str, kind: str, level: u64, value: str) -> RichBlock {
+    RichBlock { key: key.clone(), kind: kind.clone(), level,
+        spans: [RichSpan { key: "s_$key", text: value.clone() }] }
+}
+
+test "C04 field policies constrain kinds, list depth, image alternatives and byte budgets" {
+    let field = RichField {}
+    let doc = RichText { blocks: [rich_line("headline", "heading", 2, "Packing list"),
+        rich_line("pack", "list_item", 1, "Bag"), rich_line("gear", "list_item", 2, "Map")] }
+    let result = project_rich_text(8, field, doc) ?? fail std.NotFound {}
+    assert result.text == "Packing list\nBag\nMap"
+    assert parse_rich_text(result.canonical, 8, field) == .Some(doc.clone())
+    assert parse_rich_text(result.canonical, 8, RichField { max_depth: 1 }) is .None
+    assert parse_rich_text(result.canonical, 8, RichField { blocks: ["heading"] }) is .None
+    assert parse_rich_text(RICH_LINK, 8, RichField { marks: ["italic", "row"] }) is .None
+    let decoration = RICH_ARTICLE.replace("\"alt\":\"Bay\"", "\"decorative\":true")
+    assert review_rich_text(decoration, 8, RichField { image_alt_required: false }) is .Some
+    assert !valid_rich_field(RichField { blocks: ["paragraph", "paragraph"] })
+    assert !valid_rich_field(RichField { marks: ["raw_html"] })
+    assert !valid_rich_field(RichField { max_bytes: MAX_BYTES + 1 })
+    assert !valid_rich_field(RichField { max_depth: 5 })
+    let small = RichField { max_bytes: result.canonical.len() }
+    assert encode_rich_text(8, small, doc) == .Some(result.canonical.clone())
+    assert parse_rich_text(" ${result.canonical}", 8, small) is .None
+    small.max_bytes -= 1
+    assert encode_rich_text(8, small, doc) is .None
+    doc.blocks[2].level = 3
+    assert encode_rich_text(8, field, doc) is .None
+    doc.blocks[2].level = 2
+    doc.blocks[0].level = 7
+    assert encode_rich_text(8, field, doc) is .None
+    let padding = std.text.repeat(" ", MAX_BYTES - RICH_LINK.len())
+    assert parse_rich_text("$padding$RICH_LINK", 8, field) is .Some
+    assert parse_rich_text(" $padding$RICH_LINK", 8, field) is .None
+}
+
+test "C04 row references follow first use and repeated spans do not multiply or reveal targets" {
+    let field = RichField {}
+    let doc = RichText { blocks: [RichBlock { key: "body", kind: "paragraph" }] }
+    for i in 0u64..MAX_RICH_ROWS {
+        doc.marks.push(RichMark { key: "r$i", kind: "row",
+            target: .Some(RichTarget { project: 8, table: "secret", row: i.to_i64()+1 }) })
+        let reverse = MAX_RICH_ROWS - 1 - i
+        doc.blocks[0].spans.push(RichSpan { key: "s$i", text: "x", marks: ["r$reverse"] })
+    }
+    doc.blocks[0].spans.push(RichSpan { key: "again", text: "x", marks: ["r0"] })
+    let result = project_rich_text(8, field, doc) ?? fail std.NotFound {}
+    assert result.rows.len() == 32 && result.rows[0].row == 32 && result.rows[31].row == 1
+    assert result.text == std.text.repeat("x", 33)
+    doc.marks.push(RichMark { key: "more", kind: "row",
+        target: .Some(RichTarget { project: 8, table: "secret", row: 33 }) })
+    doc.blocks[0].spans.push(RichSpan { key: "last", text: "x", marks: ["more"] })
+    assert encode_rich_text(8, field, doc) is .None
+}
+
+test "C04 cap repeated images, blocks, spans, marks and large typed documents before storage" {
+    let field = RichField {}
+    let gallery = RichText { blocks: [] }
+    let asset = AssetRef { project: 8, id: 3, version: 2 }
+    for i in 0u64..MAX_PLACEMENTS+1 {
+        let photo = AssetPlacement { key: "image$i", asset, alt: "Private", caption: "Hidden" }
+        gallery.blocks.push(RichBlock { key: photo.key.clone(), kind: "image", image: .Some(photo) })
+        if i+1 == MAX_PLACEMENTS {
+            let result = project_rich_text(8, field, gallery) ?? fail std.NotFound {}
+            assert result.images.len() == MAX_PLACEMENTS && result.text.is_empty()
+        }
+    }
+    assert project_rich_text(8, field, gallery) is .None
+    let blocks = RichText { blocks: [] }
+    for i in 0u64..MAX_RICH_BLOCKS { blocks.blocks.push(rich_line("b$i", "paragraph", 0, "item")) }
+    assert encode_rich_text(8, field, blocks) is .Some
+    blocks.blocks.push(rich_line("too_many", "quote", 0, "end"))
+    assert encode_rich_text(8, field, blocks) is .None
+    let spans = RichText { blocks: [RichBlock { key: "body", kind: "paragraph" }] }
+    for i in 0u64..MAX_RICH_SPANS { spans.blocks[0].spans.push(RichSpan { key: "s$i", text: "x" }) }
+    assert encode_rich_text(8, field, spans) is .Some
+    spans.blocks[0].spans.push(RichSpan { key: "last", text: "x" })
+    assert encode_rich_text(8, field, spans) is .None
+    let marked = RichText { blocks: [RichBlock { key: "body", kind: "paragraph" }] }
+    for i in 0u64..MAX_RICH_MARKS+1 {
+        marked.marks.push(RichMark { key: "bold$i", kind: "bold" })
+        marked.blocks[0].spans.push(RichSpan { key: "s$i", text: "x", marks: ["bold$i"] })
+        if i+1 == MAX_RICH_MARKS { assert encode_rich_text(8, field, marked) is .Some }
+    }
+    assert encode_rich_text(8, field, marked) is .None
+    let letters = RichText { blocks: [rich_line("oversize", "paragraph", 0, std.text.repeat("a", 4097))] }
+    assert encode_rich_text(8, field, letters) is .None
+}

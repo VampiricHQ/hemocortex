@@ -1,0 +1,132 @@
+namespace hc_schema
+
+// Explicit import codecs for existing TEXT and INTEGER columns. No new
+// SQL type or implicit coercion follows from opting into this mapping.
+@derive(Eq)
+pub struct PgUuid { canonical: str }
+
+/// Accept exactly the hyphenated 8-4-4-4-12 form in either case.
+pub fn PgUuid.parse(raw: str) -> Option<PgUuid> {
+    let id = std.Uuid.parse(raw) ?? return .None
+    .Some(PgUuid { canonical: id.text() })
+}
+
+/// Noncanonical stored UUIDs would break bytewise ordering and uniqueness.
+pub fn PgUuid.from_sql(raw: str) -> Option<PgUuid> {
+    let id = PgUuid.parse(raw) ?? return .None
+    if raw != id.canonical { return .None }
+    .Some(move id)
+}
+
+pub fn PgUuid.sql_value(id: PgUuid) -> str { id.canonical.clone() }
+pub fn PgUuid.text(id: PgUuid) -> str { id.canonical.clone() }
+pub fn PgUuid.compare(a: PgUuid, b: PgUuid) -> std.Ordering { std.text.cmp(a.canonical, b.canonical) }
+
+priv const PG_FIRST_DAY: i64 = -719_162
+priv const PG_LAST_DAY: i64 = 2_932_896
+priv const PG_DAY_US: i64 = 86_400_000_000
+
+@derive(Copy, Eq)
+pub struct PgDate { days: i64 }
+
+/// Calendar days from 1970-01-01 in the proleptic Gregorian calendar.
+pub fn PgDate.from_sql(days: i64) -> Option<PgDate> {
+    if days < PG_FIRST_DAY || days > PG_LAST_DAY { return .None }
+    .Some(PgDate { days })
+}
+
+pub fn PgDate.parse(raw: str) -> Option<PgDate> {
+    if raw.len() != 10 { return .None }
+    let d = std.time.parse_date(raw) ?? return .None
+    PgDate.from_sql(std.time.days_from_civil(d))
+}
+
+pub fn PgDate.sql_value(d: PgDate) -> i64 { d.days }
+pub fn PgDate.text(d: PgDate) -> str { std.time.format_date(std.time.civil_from_days(d.days)) }
+pub fn PgDate.compare(a: PgDate, b: PgDate) -> std.Ordering { a.days.cmp(b.days) }
+
+@derive(Copy, Eq)
+pub struct PgTimestamptz { micros: i64 }
+
+/// Signed UTC microseconds since 1970. Check before any arithmetic so even
+/// a corrupt SQL integer at either i64 extreme is a recoverable refusal.
+pub fn PgTimestamptz.from_sql(micros: i64) -> Option<PgTimestamptz> {
+    if micros < PG_FIRST_DAY * PG_DAY_US || micros >= (PG_LAST_DAY + 1) * PG_DAY_US { return .None }
+    .Some(PgTimestamptz { micros })
+}
+
+priv fn pg_two(raw: str, at: u64) -> Option<i64> {
+    if at + 2 > raw.len() { return .None }
+    let x = raw.byte(at)
+    let y = raw.byte(at+1)
+    if !std.text.is_ascii_digit(x) || !std.text.is_ascii_digit(y) { return .None }
+    .Some((x - '0').to_i64() * 10 + (y - '0').to_i64())
+}
+
+priv fn pg_offset(zone: str) -> Option<i64> {
+    if zone == "Z" { return .Some(0) }
+    if zone.len() != 3 && zone.len() != 6 { return .None }
+    if zone.byte(0) != '+' && zone.byte(0) != '-' { return .None }
+    let h = pg_two(zone, 1) ?? return .None
+    let m = 0i64
+    if zone.len() == 6 {
+        if zone.byte(3) != ':' { return .None }
+        m = pg_two(zone, 4) ?? return .None
+    }
+    if m >= 60 || h * 60 + m > 840 { return .None }
+    let minutes = h * 60 + m
+    .Some(if zone.byte(0) == '-' { -minutes } else { minutes })
+}
+
+/// Four-digit ISO date, T or space, HH:MM:SS, optional 1–6 fractional
+/// digits and an explicit Z, ±HH or ±HH:MM offset through 14:00.
+pub fn PgTimestamptz.parse(raw: str) -> Option<PgTimestamptz> {
+    if raw.len() < 20 || raw.len() > 32 || !std.text.is_ascii(raw) { return .None }
+    if (raw.byte(10) != 'T' && raw.byte(10) != ' ') || raw.byte(13) != ':' ||
+        raw.byte(16) != ':' { return .None }
+    let date = PgDate.parse(raw[0..10]) ?? return .None
+    let h = pg_two(raw, 11) ?? return .None
+    let m = pg_two(raw, 14) ?? return .None
+    let s = pg_two(raw, 17) ?? return .None
+    if h >= 24 || m >= 60 || s >= 60 { return .None }
+    let at = 19u64
+    let fraction = 0i64
+    if raw.byte(at) == '.' {
+        at += 1
+        let place = 100_000i64
+        while at < raw.len() && std.text.is_ascii_digit(raw.byte(at)) {
+            if place == 0 { return .None }
+            fraction += (raw.byte(at) - '0').to_i64() * place
+            place /= 10
+            at += 1
+        }
+        if at == 20 { return .None }
+    }
+    let offset = pg_offset(raw[at..raw.len()]) ?? return .None
+    let seconds = ((h * 60 + m) - offset) * 60 + s
+    PgTimestamptz.from_sql(date.days * PG_DAY_US + seconds * 1_000_000 + fraction)
+}
+
+priv fn pg_pad(n: i64, width: u64) -> str {
+    let text = "$n"
+    if text.len() >= width { return text }
+    "${std.text.repeat("0", width - text.len())}$text"
+}
+
+pub fn PgTimestamptz.sql_value(t: PgTimestamptz) -> i64 { t.micros }
+pub fn PgTimestamptz.compare(a: PgTimestamptz, b: PgTimestamptz) -> std.Ordering { a.micros.cmp(b.micros) }
+
+pub fn PgTimestamptz.text(t: PgTimestamptz) -> str {
+    let day = t.micros / PG_DAY_US
+    let us = t.micros % PG_DAY_US
+    if us < 0 {
+        day -= 1
+        us += PG_DAY_US
+    }
+    let date = std.time.format_date(std.time.civil_from_days(day))
+    let seconds = us / 1_000_000
+    let h = pg_pad(seconds / 3600, 2)
+    let m = pg_pad((seconds / 60) % 60, 2)
+    let s = pg_pad(seconds % 60, 2)
+    "${date}T$h:$m:$s.${pg_pad(us % 1_000_000, 6)}Z"
+}

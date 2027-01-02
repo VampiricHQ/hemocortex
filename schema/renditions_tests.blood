@@ -1,0 +1,89 @@
+namespace hc_schema
+
+test "C03 fixed image recipes round inward, clamp focus and never enlarge beyond the crop" {
+    let card = image_transform(600, 400, .None, .None, .Card)?
+    assert card.window == PixelWindow { x: 0, y: 0, width: 600, height: 400 }
+    assert card.width == 480 && card.height == 320 && card.format == "image/png" && card.version == 1
+    let focus: Option<ImageFocal> = .Some(ImageFocal { x: 10_000, y: 0 })
+    let hero = image_transform(640, 400, .None, focus, .Hero)?
+    assert hero.window == PixelWindow { x: 0, y: 0, width: 640, height: 360 }
+    assert hero.width == 640 && hero.height == 360
+    let tiny = image_transform(17, 10, .None, focus, .Hero)?
+    assert tiny.window == PixelWindow { x: 1, y: 0, width: 16, height: 9 }
+    assert tiny.width == 16 && tiny.height == 9
+    let middle = image_transform(101, 50, .None, .None, .Thumbnail)?
+    assert middle.window == PixelWindow { x: 25, y: 0, width: 50, height: 50 }
+    let clip = ImageCrop { x: 1, y: 1, width: 9998, height: 9998 }
+    let inset = image_transform(100, 120, .Some(clip), .Some(ImageFocal { x: 150, y: 9999 }), .Thumbnail)?
+    assert inset.window == PixelWindow { x: 1, y: 21, width: 98, height: 98 }
+    assert (try image_transform(100, 120, .Some(clip), focus, .Thumbnail)) is .Err(.Placement)
+    assert (try image_transform(1, 1, .Some(clip), .None, .Thumbnail)) is .Err(.TooSmall)
+    assert (try image_transform(15, 9, .None, .None, .Hero)) is .Err(.TooSmall)
+    assert (try image_transform(1, 200, .None, .None, .Card)) is .Err(.TooSmall)
+    assert (try image_transform(0, 1, .None, .None, .Thumbnail)) is .Err(.Bounds)
+    assert (try image_transform(513, 512, .None, .None, .Thumbnail)) is .Err(.Bounds)
+    assert (try image_transform(std.u64.MAX, 1, .None, .None, .Thumbnail)) is .Err(.Bounds)
+    clip.width = std.u64.MAX
+    assert (try image_transform(1, 1, .Some(clip), .None, .Thumbnail)) is .Err(.Placement)
+}
+
+test "C03 regional art direction falls back to language then base and cannot widen the placement" {
+    let field = AssetField { name: "cover", kind: .Image, alt_required: true }
+    let asset = AssetRef { project: 5, id: 8, version: 2 }
+    let base = AssetPlacement { key: "light", asset, alt: "Bright sky", caption: "Bay",
+        crop: .Some(ImageCrop { x: 1000, y: 0, width: 8000, height: 10_000 }) }
+    let metadata = AssetMetadata { asset, size: 1200, width: 200, height: 400, media_type: "image/png" }
+    let french = ImageLocale { locale: "fr", alt: .Some("Ciel clair"), caption: .Some("Baie"),
+        focal: .Some(ImageFocal { x: 5000, y: 10_000 }) }
+    let canada = ImageLocale { locale: "fr-CA", alt: .Some("Soleil"), credit: .Some("Nord"),
+        crop: .Some(ImageCrop { x: 2500, y: 0, width: 5000, height: 2500 }) }
+    let styles = ImageStyles { credit: "South", translations: [french.clone(), canada.clone()] }
+    let exact = image_plan(field, base, metadata, styles, "fr-CA", .Thumbnail)?
+    assert exact.alt == "Soleil" && exact.credit == "Nord" && exact.caption == "Bay" && exact.matched == "fr-CA"
+    assert exact.transform.window == PixelWindow { x: 50, y: 0, width: 100, height: 100 }
+    let language = image_plan(field, base, metadata, styles, "fr-BE", .Thumbnail)?
+    assert language.alt == "Ciel clair" && language.credit == "South" && language.caption == "Baie"
+    assert language.locale == "fr-BE" && language.matched == "fr" && language.transform.window.y == 240
+    let other = image_plan(field, base, metadata, styles, "en-US", .Thumbnail)?
+    assert other.alt == "Bright sky" && other.matched == "" && other.transform.window.y == 120
+    assert base.alt == "Bright sky" && base.focal is .None && base.crop != canada.crop
+    for invalid in ["e", "en-", "FR", "en_us", "fr-ca", "en-USA", "fr--CA", "zh-Hant", "fr/CA"] {
+        assert (try image_plan(field, base, metadata, styles, invalid, .Card)) is .Err(.Locale)
+    }
+    styles.translations.push(french.clone())
+    assert (try image_plan(field, base, metadata, styles, "", .Card)) is .Err(.Locale)
+    french.crop = .Some(ImageCrop { x: 0, y: 0, width: 10_000, height: 10_000 })
+    styles.translations = [french.clone()]
+    assert (try image_plan(field, base, metadata, styles, "en", .Card)) is .Err(.Placement)
+}
+
+test "C03 require accessible text or explicit decoration, exact PNG identity and bounded overrides" {
+    let field = AssetField { name: "cover", kind: .Image }
+    let asset = AssetRef { project: 2, id: 3, version: 4 }
+    let use = AssetPlacement { key: "square", asset }
+    let metadata = AssetMetadata { asset, size: 500, width: 128, height: 128, media_type: "image/png" }
+    let styles = ImageStyles {}
+    assert (try image_plan(field, use, metadata, styles, "", .Card)) is .Err(.Placement)
+    use.decorative = true
+    assert image_plan(field, use, metadata, styles, "", .Card)?.decorative
+    field.alt_required = true
+    assert (try image_plan(field, use, metadata, styles, "", .Card)) is .Err(.Placement)
+    use.decorative = false
+    use.alt = "A square"
+    let variant = ImageLocale { locale: "en", decorative: .Some(true) }
+    styles.translations = [variant.clone()]
+    assert (try image_plan(field, use, metadata, styles, "en", .Card)) is .Err(.Placement)
+    styles.translations = Vec.filled(9, variant.clone())
+    assert (try image_plan(field, use, metadata, styles, "", .Card)) is .Err(.Bounds)
+    styles.translations = []
+    styles.credit = std.text.repeat("a", 257)
+    assert (try image_plan(field, use, metadata, styles, "", .Card)) is .Err(.Placement)
+    styles.credit = ""
+    metadata.asset.version = 5
+    assert (try image_plan(field, use, metadata, styles, "", .Card)) is .Err(.Placement)
+    metadata.asset = asset
+    metadata.size = 32_769
+    assert (try image_plan(field, use, metadata, styles, "", .Card)) is .Err(.Bounds)
+    metadata.media_type = "image/jpeg"
+    assert (try image_plan(field, use, metadata, styles, "", .Card)) is .Err(.Unsupported)
+}

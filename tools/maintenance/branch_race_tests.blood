@@ -1,0 +1,71 @@
+namespace hc_maintain
+
+// Stall the actual ledger write after recovery verification. The schedule
+// lock excludes a grouped collector and the media reader excludes a normal
+// single-state collector that does not yet know about another schedule.
+priv layer BranchPause(root: str, ready: std.sync.Channel<bool>, resume: std.sync.Channel<bool>): std.sys.Fs
+    needs { std.sys.Fs } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        if path == protection_file(root) {
+            let _ = ready.send(true)
+            if !(resume.recv_timeout(10_000_000_000) is .Ok(true)) {
+                fail std.sys.io(.TimedOut,"waiting to publish branch hold")
+            }
+        }
+        std.sys.Fs.write(path,bytes)?
+    }
+    ..
+}
+
+test "K03 collection cannot overtake a checked branch hold before its ledger write" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        let other = "$base/second"
+        provide { PolicyEnv(base) } {
+            group_collection_fixture(base)?
+            let plan = group_collection_plan(base,100)?
+            let hold = branch_for(other,"edition",20_000_000_000)?
+            let ready = std.sync.Channel.new<bool>(1)
+            defer ready.release()
+            let resume = std.sync.Channel.new<bool>(1)
+            defer resume.release()
+            scope {
+                let work = fork {
+                    provide { BranchPause(other,ready,resume) } {
+                        try branch_for(other,"edition",hold.at_ns,hold.approval)
+                    }
+                }
+                let paused = ready.recv_timeout(10_000_000_000)
+                let group = try group_collection_apply(base,plan,100)
+                let single = try collection_plan(base,100)
+                let _ = resume.send(true)
+                let result = std.tasks.Task.join_ok(move work)
+                assert paused is .Ok(true) && group is .Err(.Busy) && single is .Err(.Busy)
+                assert result is .Ok(_)
+            }
+            assert (try group_collection_apply(base,plan,100)) is .Err(.Constraint)
+            assert std.sys.Fs.read("$base/media/p7-u1.blob")? == b"morning"
+            assert !std.sys.Fs.exists("$base/state/hc-original-group-7-1.json")?
+        }
+    }
+}
+
+test "K03 branch inventories enforce ordering and limits without summing duplicate keys" {
+    let items = Vec.new<hc_objects.BranchOriginal>()
+    for id in 1i64..4097i64 {
+        items.push(hc_objects.BranchOriginal { project: 1, upload: id, bytes: 262_144 })
+    }
+    assert branch_bytes(items)? == 1_073_741_824
+    items[0].bytes += 1
+    assert (try branch_bytes(items)) is .Err(.Decode)
+    items[0].bytes = 1
+    items.push(hc_objects.BranchOriginal { project: 2, upload: 1, bytes: 1 })
+    assert (try branch_bytes(items)) is .Err(.Decode)
+    items.truncate(2)
+    items[1].upload = 1
+    assert (try branch_bytes(items)) is .Err(.Decode)
+    items[1].project = 2
+    assert branch_bytes(items)? == 262_145
+}

@@ -1,0 +1,86 @@
+namespace hc_group_server
+
+// Cross-check the first pending time independently against the recorder's
+// selectable publications, including a possible numbered window handoff.
+@derive(std.Json, Copy)
+priv struct TrialPublication {
+    utc_ns: i64
+    sequence: u64
+}
+
+@derive(std.Json)
+priv struct TrialHistory {
+    gap: str
+    choices: Vec<TrialPublication>
+}
+
+priv fn lag_publications(root: str, trial: ReplicaTrial, first: u64, sample: hc_schema.LagSample)
+    needs { std.sys.Fs, std.sys.Process } fails { sql.Error, std.sys.IoError } {
+    let live = std.sys.Fs.list_lossless("$root/live")?
+    let last = live.entries.len()
+    if !live.invalid.is_empty() || first == 0 || first > last || last > trial.window_limit ||
+        sample.windows != last-first+1 { fail sql.Error.Decode }
+    let pending: Option<i64> = .None
+    for n in first..(last+1) {
+        let raw = trial_operator(trial,["history","list","$root/windows/$n","$root/live/$n.json"],false)?
+        let history = std.json.decode<TrialHistory>(raw) ?? fail sql.Error.Decode
+        if !history.gap.is_empty() || history.choices.is_empty() { fail sql.Error.Decode }
+        for point in history.choices {
+            if pending.is_none() && point.sequence > sample.protected_sequence {
+                pending = .Some(point.utc_ns)
+            }
+        }
+        let tip = history.choices[history.choices.len()-1]
+        if n == last && (tip.sequence != sample.latest_sequence || tip.utc_ns != sample.latest_ns) {
+            fail sql.Error.Decode
+        }
+    }
+    if pending != sample.first_pending_ns { fail sql.Error.Decode }
+}
+
+// The UTC reading follows all eight replies in a burst. The publication
+// must fall between the preceding completed burst and this observation.
+// One DDL publication precedes the observed inserts.
+priv fn lag_in_burst(trace: [Ack], ordinal: u64, utc_ns: i64) -> bool {
+    let start = ordinal/WIDTH*WIDTH
+    ordinal < trace.len() && utc_ns <= trace[ordinal].utc_ns && (start == 0 || utc_ns >= trace[start-1].utc_ns)
+}
+
+priv fn observed_lag(raw: str, trace: [Ack], pending: bool, missed: bool, begin: i64, end: i64)
+    -> hc_schema.ProtectionLag fails { sql.Error } {
+    let report = hc_schema.parse_protection_lag(raw) ?? fail sql.Error.Decode
+    let sample = report.observation ?? fail sql.Error.Decode
+    check_burst_acks(trace,std.u64.MAX)?
+    if report.target != "replica" || !report.active || report.goal_seconds != 300 ||
+        report.alert != (pending || missed) || report.replica_pending != pending ||
+        (report.status == "missed") != missed || report.sampled_ns < begin || report.sampled_ns > end ||
+        report.sampled_ns < trace[trace.len()-1].utc_ns || sample.latest_sequence != trace.len()+1 ||
+        sample.protected_sequence < WIDTH+1 || (pending && sample.protected_sequence != WIDTH+1) ||
+        !lag_in_burst(trace,sample.protected_sequence-2,sample.protected_ns) ||
+        !lag_in_burst(trace,trace.len()-1,sample.latest_ns) { fail .Decode }
+    if sample.first_pending_ns is .Some(first) {
+        if !lag_in_burst(trace,sample.protected_sequence-1,first) { fail .Decode }
+    }
+    move report
+}
+
+priv fn trial_lag(trial: ReplicaTrial, trace: Vec<Ack>, window: u64, pending: bool, missed: bool)
+    -> hc_schema.ProtectionLag needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { sql.Error, std.sys.IoError } {
+    let root = trial.root
+    check_ack_path("$root/observer/acks.json",trace)?
+    let begin = std.sys.Clock.wall().ns
+    let raw = trial_operator(trial,["protection","lag","$root/primary/state","300"],false)?
+    let report = observed_lag(raw,trace,pending,missed,begin,std.sys.Clock.wall().ns)?
+    lag_publications("$root/primary",trial,window,report.observation ?? fail sql.Error.Decode)?
+    move report
+}
+
+// A timestamp from a trusted receipt cannot establish which rows can
+// actually be recovered. Check the independently restored generation too.
+priv fn lag_restored(report: hc_schema.ProtectionLag, recovered: ReplicaSample, through: i64) fails { sql.Error } {
+    let sample = report.observation ?? fail sql.Error.Decode
+    if recovered.recovered > recovered.acknowledged || recovered.sequence != sample.protected_sequence ||
+        sample.protected_ns != through || report.sampled_ns > recovered.sample_utc_ns ||
+        sample.pending_sequences != recovered.acknowledged-recovered.recovered { fail .Decode }
+}

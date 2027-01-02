@@ -1,0 +1,244 @@
+namespace hc_objects
+
+test "C02 retirement refuses cascading attachment declarations without deleting the linked story" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("objects")?
+        std.sys.Fs.create_dir_mode(root, 448)?
+        provide { hemocortex.Open(dir.join("journal")?), Local(root, 1, 4, 3) } {
+            sql.exec_script(SCHEMA)?
+            sql.exec_script(RETIREMENT_SCHEMA)?
+            let one = finish(upload_bytes(b"one")?)?.object
+            sql.exec_script("CREATE TABLE guide_files (
+                project INTEGER, guide_id INTEGER, owner INTEGER, object_id INTEGER, revision INTEGER,
+                FOREIGN KEY(project,object_id,owner,revision)
+                    REFERENCES hc_object_versions(project,object_id,owner,revision) ON DELETE CASCADE)")?
+            assert (try retire(one, 0)) is .Err(.ForeignKeyViolation)
+            assert sql"INSERT INTO guide_files VALUES(1,7,4,1,1)".exec()? == 1
+            assert (try retire(one, 0)) is .Err(.ForeignKeyViolation)
+            assert guide_revision()? == 1 && read_range(one, 0, 3)? == b"one"
+            assert sql"SELECT COUNT(*) FROM hc_object_retirements".scalar<i64>()? == 0
+        }
+    }
+}
+
+test "C02 K03 retirement is opt-in, rolls back on a reference and keeps the file and quota until release" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("objects")?
+        let db = dir.join("journal")?
+        let blob = "$root/p1-u1.blob"
+        std.sys.Fs.create_dir_mode(root, 448)?
+        provide { Local(root, 1, 4, 3) } {
+            let object = provide { hemocortex.Open(db), Later(100) } {
+                sql.exec_script(SCHEMA)?
+                let one = finish(upload_bytes(b"one")?)?.object
+                assert (try retire(one, 5)) is .Err(_)
+                assert read_range(one, 0, 3)? == b"one"
+                sql.exec_script(RETIREMENT_SCHEMA)?
+                sql.exec_script(GUIDE_FILES)?
+                assert sql"INSERT INTO guide_files VALUES(1,7,4,1,1)".exec()? == 1
+                assert (try retire(one, 5)) is .Err(.ForeignKeyViolation)
+                assert guide_revision()? == 1 && read_range(one, 0, 3)? == b"one"
+                assert sql"SELECT COUNT(*) FROM hc_object_retirements".scalar<i64>()? == 0
+                assert sql"DELETE FROM guide_files WHERE project=1 AND guide_id=7".exec()? == 1
+                for grace in [-1i64, 31_536_001, std.i64.MAX] {
+                    assert (try retire(one, grace)) is .Err(.Usage)
+                }
+                provide { CommitCut(false) } { assert (try retire(one, 5)) is .Err(.Connection) }
+                assert sql"SELECT COUNT(*) FROM hc_object_retirements".scalar<i64>()? == 0
+                assert finish(1)?.object == one
+                provide { CommitCut(true) } { assert (try retire(one, 5)) is .Err(.Connection) }
+                one
+            }
+            provide { hemocortex.Open(db), Later(104) } {
+                assert retire(object, 5)? == 1
+                assert (try retire(object, 4)) is .Err(.Constraint)
+                let row = retired_row(1, 4, 1)?
+                assert row.retired_at == 100 && row.eligible_at == 105 && row.digest == hash(b"one")
+                assert stage(1, 4, 1)?.phase == 1 && std.sys.Fs.read(blob)? == b"one"
+                assert sql"SELECT COUNT(*) FROM hc_object_versions".scalar<i64>()? == 0
+                assert (try read_range(object, 0, 3)) is .Err(.NotFound)
+                assert (try finish(1)) is .Err(.NotFound)
+                assert (try cancel(1)) is .Err(.Constraint)
+                assert (try start(1, hash(b"x"), BINARY, 10)) is .Err(.Constraint)
+                assert (try start(1, hash(b"x"), BINARY, 10, .Some(object))) is .Err(.NotFound)
+                assert (try sql"INSERT INTO guide_files VALUES(1,7,4,1,1)".exec()) is .Err(.ForeignKeyViolation)
+                provide { Later(105) } { assert (try release_retired(1)) is .Err(.Constraint) }
+                assert std.sys.Fs.read(blob)? == b"one"
+                // Simulate operator reclamation. Absence alone cannot bypass grace.
+                std.sys.Fs.remove(blob)?
+                assert (try release_retired(1)) is .Err(.Constraint)
+            }
+            provide { hemocortex.Open(db), Later(105) } {
+                let part = "$root/p1-u1.part"
+                std.sys.Fs.write(part, b"old")?
+                assert (try release_retired(1)) is .Err(.Constraint)
+                assert std.sys.Fs.read(part)? == b"old"
+                std.sys.Fs.remove(part)?
+                std.sys.Fs.symlink(part, blob)?
+                assert (try release_retired(1)) is .Err(.Usage)
+                std.sys.Fs.remove(blob)?
+                provide { CommitCut(false) } { assert (try release_retired(1)) is .Err(.Connection) }
+                assert stage(1, 4, 1)?.phase == 1
+                assert (try start(1, hash(b"x"), BINARY, 10)) is .Err(.Constraint)
+                provide { CommitCut(true) } { assert (try release_retired(1)) is .Err(.Connection) }
+            }
+            provide { hemocortex.Open(db), Later(106) } {
+                assert !release_retired(1)? && retire(object, 5)? == 1
+                assert stage(1, 4, 1)?.phase == 2 && retired_row(1, 4, 1)?.eligible_at == 105
+                assert sql"SELECT COUNT(*) FROM hc_object_retirements".scalar<i64>()? == 1
+                assert start(3, hash(b"two"), BINARY, 10)? == 2
+                assert (try release_retired(2)) is .Err(.NotFound)
+            }
+        }
+    }
+}
+
+test "C02 retirement blocks active replacements and protects the head across earlier revision gaps" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("objects")?
+        std.sys.Fs.create_dir_mode(root, 448)?
+        provide { hemocortex.Open(dir.join("journal")?), Local(root, 1, 4, 32) } {
+            sql.exec_script(SCHEMA)?
+            sql.exec_script(RETIREMENT_SCHEMA)?
+            let one = finish(upload_bytes(b"one")?)?.object
+            let two = finish(upload_bytes(b"two", .Some(one))?)?.object
+            let three = finish(upload_bytes(b"three", .Some(two))?)?.object
+            assert (try retire(three, 0)) is .Err(.Constraint)
+            let pending = upload_bytes(b"four", .Some(three))?
+            assert (try retire(one, 0)) is .Err(.Constraint)
+            assert (try retire(two, 0)) is .Err(.Constraint)
+            assert resume(pending)? == 4
+            cancel(pending)?
+            assert retire(two, 0)? == 2
+            assert (try retire(three, 0)) is .Err(.Constraint)
+            assert read_range(one, 0, 3)? == b"one" && read_range(three, 0, 5)? == b"three"
+            let four = finish(upload_bytes(b"four", .Some(three))?)?.object
+            assert four.id == one.id && four.version == 4
+            assert retire(three, 0)? == 3
+            assert (try retire(four, 0)) is .Err(.Constraint)
+            assert retire(one, 31_536_000)? == 1
+            assert retired_row(1, 4, 1)?.eligible_at == 31_536_000
+            assert retire(four, 0)? == 5
+            assert (try start(4, hash(b"five"), BINARY, 60, .Some(four))) is .Err(.NotFound)
+            let fresh = finish(upload_bytes(b"five")?)?.object
+            assert fresh.id == 6 && fresh.version == 1 && read_range(fresh, 0, 4)? == b"five"
+            assert sql"SELECT COUNT(*) FROM hc_object_retirements".scalar<i64>()? == 4
+        }
+    }
+}
+
+// Revoke the grant between the initial access and the final check after
+// reading the entire original or syncing its reclaimed directory.
+priv layer OneRetirementGrant(marker: str): Host needs { Host, std.sys.Fs } {
+    fn access(tx: u64) -> Access fails { sql.Error } {
+        if std.sys.Fs.exists(marker) ?? fail sql.Error.Connection { fail .NotFound }
+        std.sys.Fs.write(marker, b"used") ?? fail .Connection
+        Host.access(tx)?
+    }
+}
+
+test "C02 revoke a retirement or release before commit and isolate equal upload IDs in other projects" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("objects")?
+        std.sys.Fs.create_dir_mode(root, 448)?
+        provide { hemocortex.Open(dir.join("journal")?) } {
+            sql.exec_script(SCHEMA)?
+            sql.exec_script(RETIREMENT_SCHEMA)?
+            let object = provide { Local(root, 1, 4, 3) } {
+                let one = finish(upload_bytes(b"one")?)?.object
+                provide { OneRetirementGrant(dir.join("first")?) } {
+                    assert (try retire(one, 0)) is .Err(.NotFound)
+                }
+                assert read_range(one, 0, 3)? == b"one"
+                one
+            }
+            provide { Local(root, 1, 5, 3) } {
+                assert (try retire(object, 0)) is .Err(.NotFound)
+                assert (try start(1, hash(b"x"), BINARY, 1)) is .Err(.Constraint)
+            }
+            let other = provide { Local(root, 2, 4, 3) } {
+                let two = finish(upload_bytes(b"two")?)?.object
+                assert two.id == object.id && (try retire(object, 0)) is .Err(.NotFound)
+                two
+            }
+            provide { Local(root, 1, 4, 3) } { assert retire(object, 0)? == 1 }
+            std.sys.Fs.remove("$root/p1-u1.blob")?
+            for (project, owner) in [(1i64, 5i64), (2, 4)] {
+                provide { Local(root, project, owner, 3) } {
+                    assert (try retire(object, 0)) is .Err(.NotFound)
+                    assert (try release_retired(1)) is .Err(.NotFound)
+                }
+            }
+            provide { Local(root, 1, 4, 3) } {
+                provide { OneRetirementGrant(dir.join("second")?) } {
+                    assert (try release_retired(1)) is .Err(.NotFound)
+                }
+                provide { FailDirectorySync } { assert (try release_retired(1)) is .Err(.Connection) }
+                assert stage(1, 4, 1)?.phase == 1
+                assert release_retired(1)? && !release_retired(1)?
+            }
+            provide { Local(root, 1, 5, 3) } { assert start(3, hash(b"new"), BINARY, 1)? == 2 }
+            provide { Local(root, 2, 4, 3) } {
+                assert read_range(other, 0, 3)? == b"two" && stage(2, 4, 1)?.phase == 1
+            }
+        }
+    }
+}
+
+test "K03 retirement validates sealed bytes, block digests, the upload and absence of a live reference" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("objects")?
+        let blob = "$root/p1-u1.blob"
+        std.sys.Fs.create_dir_mode(root, 448)?
+        provide { hemocortex.Open(dir.join("journal")?), Local(root, 1, 4, 3) } {
+            sql.exec_script(SCHEMA)?
+            sql.exec_script(RETIREMENT_SCHEMA)?
+            let one = finish(upload_bytes(b"one")?)?.object
+            let good = sql"SELECT blocks FROM hc_object_versions WHERE upload_id=1".scalar<str>()?
+            let wrong = std.enc.base64_str(std.crypto.sha256(b"two"), .Standard)
+            std.sys.Fs.write(blob, b"two")?
+            assert (try retire(one, 0)) is .Err(.Decode)
+            std.sys.Fs.write(blob, b"one")?
+            assert sql"UPDATE hc_object_versions SET blocks=$wrong WHERE upload_id=1".exec()? == 1
+            assert (try retire(one, 0)) is .Err(.Decode)
+            assert sql"UPDATE hc_object_versions SET blocks=$good WHERE upload_id=1".exec()? == 1
+            assert sql"UPDATE hc_object_uploads SET received=2 WHERE upload_id=1".exec()? == 1
+            assert (try retire(one, 0)) is .Err(.Decode)
+            assert sql"SELECT COUNT(*) FROM hc_object_retirements".scalar<i64>()? == 0
+            assert sql"UPDATE hc_object_uploads SET received=3 WHERE upload_id=1".exec()? == 1
+            assert retire(one, 0)? == 1
+            let saved = retired_row(1, 4, 1)?
+            let item = stage(1, 4, 1)?
+            check_retired(saved, item)?
+            let changed = saved.clone()
+            changed.blocks = wrong.clone()
+            assert (try check_retired(changed, item)) is .Err(.Decode)
+            changed.blocks = good.clone()
+            changed.eligible_at = 31_536_001
+            assert (try check_retired(changed, item)) is .Err(.Decode)
+            changed.eligible_at = 0
+            changed.retired_at = 1
+            assert (try check_retired(changed, item)) is .Err(.Decode)
+            std.sys.Fs.remove(blob)?
+            // Simulate invalid catalog writes outside the owner API.
+            assert sql"INSERT INTO hc_object_versions VALUES(1,1,4,1,1,3,${saved.digest},$BINARY,$good)".exec()? == 1
+            assert (try release_retired(1)) is .Err(.Decode)
+            assert (try retire(one, 0)) is .Err(.Decode)
+            assert sql"DELETE FROM hc_object_versions WHERE upload_id=1".exec()? == 1
+            assert sql"UPDATE hc_object_uploads SET phase=0 WHERE upload_id=1".exec()? == 1
+            assert (try release_retired(1)) is .Err(.Decode)
+            assert sql"UPDATE hc_object_uploads SET phase=1 WHERE upload_id=1".exec()? == 1
+            assert release_retired(1)? && retired_row(1, 4, 1)? == saved
+        }
+    }
+}

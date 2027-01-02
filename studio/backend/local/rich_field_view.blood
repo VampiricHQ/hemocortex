@@ -1,0 +1,160 @@
+namespace studio
+
+priv fn rich_row_select(doc: hc_schema.RichText, span: hc_schema.RichSpan, choices: RichMenu) -> html.Html {
+    let selected = if draft_mark(doc, span, "row") is .Some((i, _)) && doc.marks[i].target is .Some(row) {
+        row_option(row)
+    } else { "" }
+    let buffer = html.Buffer.new()
+    buffer.element_with("select", |mut tag: html.Tag| -> () { tag.attr("name", "row_${span.key}") },
+        |mut menu: html.Buffer| -> () {
+            draft_option(mut menu, "", "No linked row", selected)
+            for choice in choices.rows {
+                let label = "${choice.label} · ${choice.target.table} #${choice.target.row}"
+                draft_option(mut menu, row_option(choice.target), label, selected)
+            }
+        })
+    let select = html.Buffer.finish(move buffer)
+    html"<label>Link to a row$select</label>"
+}
+
+priv fn rich_image_edit(image: hc_schema.AssetPlacement) -> html.Html {
+    let locked = html.Attrs.new().flag("readonly", image.decorative)
+    let description = if image.decorative { "Decorative image" } else { "Alt text" }
+    html"""
+      <div class="vc-run">
+        <strong>Private image #${image.asset.id} · Version ${image.asset.version}</strong>
+        <label>$description<input name="alt_${image.key}" maxlength="512" value="${image.alt}" $locked></label>
+        <label>Caption<input name="caption_${image.key}" maxlength="1024" value="${image.caption}"></label>
+      </div>
+    """
+}
+
+priv fn rich_image_add(choices: RichMenu) -> html.Html {
+    if choices.images.is_empty() { return html.Html.empty() }
+    let buffer = html.Buffer.new()
+    buffer.element_with("select", |mut tag: html.Tag| -> () { tag.attr("name", "add_image") },
+        |mut menu: html.Buffer| -> () {
+            draft_option(mut menu, "", "Choose an image", "")
+            for image in choices.images {
+                let ref = image.metadata.asset
+                let label = "${image.name} · #${ref.id} · Version ${ref.version}"
+                draft_option(mut menu, image_option(ref), label, "")
+            }
+        })
+    let select = html.Buffer.finish(move buffer)
+    let alt = if choices.field.image_alt_required { "Alt text (required for images)" } else { "Alt text" }
+    html"""
+      <fieldset class="vc-panel">
+        <legend>Insert a private image</legend>
+        <label>Image version$select</label>
+        <label>$alt<input name="image_alt" maxlength="512"></label>
+        <label>Caption<input name="image_caption" maxlength="1024"></label>
+        <button name="intent" value="insert_image">Add image</button>
+      </fieldset>
+    """
+}
+
+priv fn rich_field_page(config: RichEditor, opening: hc_assets.RichOpening, menu: RichMenu,
+    current: LocalDraft, previous: str, saved: bool) -> http.Response {
+    let token = rich_proof(config, opening.subject, "${opening.revision}", current.encoded, previous)
+    let download = if config.portable_export && opening.review.is_some() {
+        let proof = rich_proof(config,opening.subject,"${opening.revision}","export:saved","")
+        html"""
+          <form method="post" autocomplete="off" class="vc-panel" aria-label="Export saved body">
+            ${cms_token(proof)}
+            <input type="hidden" name="revision" value="${opening.revision}">
+            <p>Includes row and asset IDs from saved revision ${opening.revision}. Unsaved edits stay here.</p>
+            <button name="intent" value="export_saved">Download saved Portable Text</button>
+          </form>
+        """
+    } else { html.Html.empty() }
+    let undo = html.Attrs.new().flag("disabled", previous.is_empty())
+    let choices: Option<RichMenu> = .Some(menu.clone())
+    let blocks: Vec<html.Html> = []
+    for i in 0u64..current.doc.blocks.len() { blocks.push(draft_block(current.doc, i, choices)) }
+    let field = opening.field
+    let paste = if field.blocks.contains("paragraph") {
+        html"""
+          <button name="intent" value="paste">Paste paragraphs</button>
+        """
+    } else { html.Html.empty() }
+    let guidance = if field.blocks.contains("paragraph") {
+        html"""
+          <p>For plain text, choose Paragraph and paste up to 4 KiB above.
+            Paste paragraphs previews each nonblank line as a paragraph.
+            Preview any other edits first. Undo removes the whole paste.</p>
+        """
+    } else { html.Html.empty() }
+    // Let the server reject the entire paste. HTML maxlength can silently
+    // clip the clipboard text to a valid prefix before form submission.
+    let add = if field.blocks.len() == 1 && field.blocks[0] == "image" {
+        html"""
+          <input type="hidden" name="new_text" value="">
+          <input type="hidden" name="new_style" value="paragraph">
+        """
+    } else {
+        html"""
+          <fieldset class="vc-panel">
+            <legend>Add a block or span</legend>
+            <label>Text<textarea rows="3" name="new_text" placeholder="Write a paragraph"></textarea></label>
+            <div class="vc-tools">
+              ${draft_styles("new_style", "paragraph", current.doc.blocks, choices)}
+              <button name="intent" value="add">Add text</button>
+              $paste
+            </div>
+            $guidance
+          </fieldset>
+        """
+    }
+    let notice = if saved { html"<p role=\"status\">Saved revision ${opening.revision}.</p>" }
+        else { html"<p>Preview changes before saving. Only Save changes writes to the database.</p>" }
+    let target = config.target
+    // Only the compiled stylesheet and schema-rendered body are trusted.
+    let style = html.Html.raw_trusted("<style>$LOCAL_STYLE</style>")
+    let preview = if current.doc.blocks.is_empty() { html"<p>No blocks yet.</p>" }
+        else { html.Html.raw_trusted(current.html.clone()) }
+    let page = html"""
+      <!doctype html><html lang="en">
+        <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>Edit ${target.field} · Hemocortex Studio</title>
+          $style
+        </head>
+        <body>
+          <main class="vc-wrap vc-rich">
+            <div class="vc-heading">
+              <h1>Edit ${target.field}</h1>
+              <strong>${target.table} #${target.row} · Revision ${opening.revision}</strong>
+            </div>
+            $notice
+            <div class="vc-rich-columns">
+              <form method="post" autocomplete="off">
+                ${draft_state(current, previous, token)}
+                <input type="hidden" name="revision" value="${opening.revision}">
+                <div class="vc-tools">
+                  <button name="intent" value="preview">Update preview</button>
+                  <button name="intent" value="undo" formnovalidate $undo>Undo last change</button>
+                  <button class="primary" name="intent" value="save">Save changes</button>
+                </div>
+                ${html.Html.concat(blocks)}
+                $add
+                ${rich_image_add(menu)}
+              </form>
+              <div>
+                <section class="vc-panel vc-rich-preview" aria-label="Document preview">
+                  <div class="vc-heading"><h2>Preview</h2><small>${current.doc.blocks.len()} blocks · ${current.spans} spans</small></div>
+                  <article>$preview</article>
+                </section>
+                <p>Update preview applies all typed changes, including new text and selected images.
+                  Use one link per span. Images show their text alternatives.</p>
+                <p>Up to 24 blocks, 48 spans and 8 KiB. Your application may set smaller limits.</p>
+                $download
+              </div>
+            </div>
+          </main>
+        </body>
+      </html>
+    """
+    http.Response.html(200, move page)
+}

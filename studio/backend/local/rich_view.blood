@@ -1,0 +1,190 @@
+namespace studio
+
+priv fn draft_option(mut menu: html.Buffer, value: str, title: str, selected: str) {
+    menu.element_with("option", |mut tag: html.Tag| -> () {
+        tag.attr("value", value)
+        tag.flag("selected", value == selected)
+    }, |mut body: html.Buffer| -> () { body.text(title) })
+}
+
+priv fn draft_styles(name: str, current: str, append: [hc_schema.RichBlock],
+    menu_rules: Option<RichMenu> = .None) -> html.Html {
+    // Blood HTML refuses unclassified HTML fragments inside a select.
+    // Construct each option in the select's tracked insertion context.
+    let buffer = html.Buffer.new()
+    let rules = if menu_rules is .Some(choices) { choices.field.clone() } else { draft_field() }
+    buffer.element_with("select", |mut tag: html.Tag| -> () { tag.attr("name", name) },
+        |mut menu: html.Buffer| -> () {
+            if rules.blocks.contains("paragraph") { draft_option(mut menu, "paragraph", "Paragraph", current) }
+            if rules.blocks.contains("quote") { draft_option(mut menu, "quote", "Quote", current) }
+            if rules.blocks.contains("heading") {
+                for level in 1u64..7 { draft_option(mut menu, "h$level", "Heading $level", current) }
+            }
+            if rules.blocks.contains("list_item") {
+                for level in 1u64..rules.max_depth+1 { draft_option(mut menu, "bullet$level", "Bullet · Level $level", current) }
+            }
+            for block in append {
+                if block.image is .Some { continue }
+                draft_option(mut menu, "append:${block.key}", "Append span to ${block.key}", current)
+            }
+        })
+    let select = html.Buffer.finish(move buffer)
+    html"<label>Style$select</label>"
+}
+
+priv fn draft_button(doc: hc_schema.RichText, span: hc_schema.RichSpan, kind: str, label: str) -> html.Html {
+    let state = if draft_mark(doc, span, kind) is .Some { "true" } else { "false" }
+    html"""
+      <button name="intent" value="$kind:${span.key}" aria-pressed="$state"
+        aria-label="$label for ${span.key}">$label</button>
+    """
+}
+
+priv fn draft_span(doc: hc_schema.RichText, span: hc_schema.RichSpan, removable: bool,
+    choices: Option<RichMenu> = .None) -> html.Html {
+    let href = draft_link(doc, span)
+    let remove = if removable {
+        html"""
+          <button class="danger" name="intent" value="remove_span:${span.key}"
+            aria-label="Remove span ${span.key}">Remove span</button>
+        """
+    } else { html.Html.empty() }
+    let opened = html.Attrs.new().flag("open", !href.is_empty())
+    let field = if choices is .Some(menu) { menu.field.clone() } else { draft_field() }
+    let row = if choices is .Some(menu) && !menu.rows.is_empty() { rich_row_select(doc, span, menu) }
+        else { html.Html.empty() }
+    let buttons: Vec<html.Html> = []
+    for kind in ["bold", "italic", "code"] {
+        if field.marks.contains(kind) {
+            let label = if kind == "bold" { "Bold" } else if kind == "italic" { "Italic" } else { "Code" }
+            buttons.push(draft_button(doc, span, kind, label))
+        }
+    }
+    let link = if field.marks.contains("link") {
+        html"""
+          <details $opened>
+            <summary>HTTPS link</summary>
+            <label>Link for ${span.key}
+              <input type="url" name="href_${span.key}" maxlength="2048" value="$href" placeholder="https://docs.example.test/guide">
+            </label>
+          </details>
+        """
+    } else { html"<input type=\"hidden\" name=\"href_${span.key}\" value=\"\">" }
+    html"""
+      <div class="vc-run">
+        <label>Text · ${span.key}
+          <textarea name="text_${span.key}" rows="2" maxlength="4096">${span.text}</textarea>
+        </label>
+        <div class="vc-tools">
+          ${html.Html.concat(buttons)}
+          $remove
+        </div>
+        $link$row
+      </div>
+    """
+}
+
+priv fn draft_block(doc: hc_schema.RichText, i: u64, choices: Option<RichMenu> = .None) -> html.Html {
+    let block = doc.blocks[i]
+    let up = html.Attrs.new().flag("disabled", i == 0)
+    let down = html.Attrs.new().flag("disabled", i+1 == doc.blocks.len())
+    let runs: Vec<html.Html> = []
+    for span in block.spans { runs.push(draft_span(doc, span, block.spans.len() > 1, choices)) }
+    let style = if block.image is .Some(image) {
+        runs.push(rich_image_edit(image))
+        html"<strong>Image</strong>"
+    } else { draft_styles("style_${block.key}", draft_style(block), [], choices) }
+    html"""
+      <fieldset class="vc-panel">
+        <legend>${i+1} · ${block.key}</legend>
+        <div class="vc-tools">
+          $style
+          <button name="intent" value="up:${block.key}" aria-label="Move ${block.key} up" $up>Up</button>
+          <button name="intent" value="down:${block.key}" aria-label="Move ${block.key} down" $down>Down</button>
+          <button class="danger" name="intent" value="remove:${block.key}" aria-label="Remove ${block.key}">Remove</button>
+        </div>
+        ${html.Html.concat(runs)}
+      </fieldset>
+    """
+}
+
+priv fn draft_state(current: LocalDraft, previous: str, token: str) -> html.Html {
+    html"""
+      ${cms_token(token)}
+      <input type="hidden" name="draft" value="${current.encoded}">
+      <input type="hidden" name="previous" value="$previous">
+    """
+}
+
+priv fn draft_page(project: Project, token: str, current: LocalDraft, previous: str,
+    warning: str = "", status: u16 = 200) -> http.Response {
+    let notice = if warning.is_empty() { html.Html.empty() } else { html"<p role=\"alert\">$warning</p>" }
+    let undo = html.Attrs.new().flag("disabled", previous.is_empty())
+    let blocks: Vec<html.Html> = []
+    for i in 0u64..current.doc.blocks.len() { blocks.push(draft_block(current.doc, i)) }
+    let state = draft_state(current, previous, token)
+    // Only the validated schema renderer can populate this fragment. The
+    // source, field values, keys and diagnostics use normal HTML interpolation.
+    let view = if current.doc.blocks.is_empty() { html"<p>Add a block or paste a document to begin.</p>" }
+        else { html.Html.raw_trusted(current.html.clone()) }
+    let body = html"""
+      <main class="vc-wrap vc-rich">
+        <div class="vc-heading">
+          <a href="/backends/2">Back to database</a>
+          <a href="/local/content">Review content schema</a>
+        </div>
+        <h1>Rich text</h1>
+        <p>Local draft · Download a copy before leaving. Studio never saves this page to the database.</p>
+        $notice
+        <div class="vc-rich-columns">
+          <form method="post" action="/local/rich-text" autocomplete="off">
+            $state
+            <div class="vc-heading">
+              <h2>Blocks</h2>
+              <div class="vc-tools">
+                <button class="primary" name="intent" value="preview">Update preview</button>
+                <button name="intent" value="undo" formnovalidate $undo>Undo last change</button>
+              </div>
+            </div>
+            ${html.Html.concat(blocks)}
+            <fieldset class="vc-panel">
+              <legend>Add a block or span</legend>
+              <label>Text<textarea rows="3" name="new_text" maxlength="4096" placeholder="Write a paragraph"></textarea></label>
+              <div class="vc-tools">
+                ${draft_styles("new_style", "paragraph", current.doc.blocks)}
+                <button class="primary" name="intent" value="add">Add text</button>
+              </div>
+            </fieldset>
+            <p>Each change applies all typed edits, including a new block. Use a separate block for each line.
+              Update the preview before importing or downloading.</p>
+            <div class="vc-tools">
+              <button name="intent" value="native">Download native JSON</button>
+              <button name="intent" value="portable">Download Portable Text</button>
+            </div>
+          </form>
+          <div>
+            <section class="vc-panel vc-rich-preview" aria-label="Document preview">
+              <div class="vc-heading"><h2>Preview</h2><small>${current.doc.blocks.len()} blocks · ${current.spans} spans</small></div>
+              <article>$view</article>
+            </section>
+            <form class="vc-panel" method="post" action="/local/rich-text" autocomplete="off">
+              $state
+              <h2>Import a draft</h2>
+              <p>Paste native JSON up to 8 KiB or Portable Text up to 12 KiB. Import replaces the draft.
+                You can undo once.</p>
+              <label>Document JSON<textarea name="source" rows="5" maxlength="$PASTE_BYTES" spellcheck="false" required></textarea></label>
+              <div class="vc-tools">
+                <button name="intent" value="load_native">Import native</button>
+                <button name="intent" value="load_portable">Import Portable Text</button>
+              </div>
+            </form>
+            <p>Up to 24 blocks, 48 text spans and 8 KiB of native JSON. HTTPS links only.
+              Row links and images require an application that can verify access.</p>
+          </div>
+        </div>
+      </main>
+    """
+    let response = studio_page(project, "database", body)
+    response.status = status
+    response.with_header("Cache-Control", "private, no-store")
+}

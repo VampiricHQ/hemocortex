@@ -1,0 +1,128 @@
+namespace hc_maintain
+
+priv fn archive_path(vault: str, id: str) -> str { "$vault/hc-$id.hcb" }
+
+priv fn scratch_directory(root: str) -> str needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    let token = std.enc.hex_str(std.sys.Random.bytes(16) ?? fail sql.Error.Connection)
+    let path = "$root/work-$token"
+    std.sys.Fs.create_dir_mode(path, 448) ?? fail .Connection
+    move path
+}
+
+priv fn discard_scratch(work: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(work) ?? return
+}
+
+// Never call this with the operator's database. The engine authenticates the
+// decoded layout before the restore, then compares the synced copy on disk.
+priv fn retrieve(root: str, state: PolicyState, item: Receipt, work: str, target: str)
+    needs { std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    // Restore may need a replacement mount after a disaster. Unlike a write,
+    // a read is authorized by the separately trusted receipt and key alone.
+    let vault = private_directory(resolve_alias("DEST", state.policy.destination)?)?
+    if in_tree(vault, root) || in_tree(root, vault) { fail .Usage }
+    let parent = hemocortex.backup_parent(target)?
+    let resolved = std.sys.Fs.resolve(parent) ?? fail sql.Error.Connection
+    if in_tree(resolved, vault) || (in_tree(resolved, root) && resolved != work) { fail .Usage }
+    let key = std.crypto.Secret.new(policy_key(item.key_ref, root, vault)?)
+    defer std.crypto.Secret.wipe(move key)
+    let file = archive_path(vault, item.id)
+    let plain = "$work/plain"
+    let pages = state.identity != 0
+    unseal_archive(file, plain, key.expose_bytes(), item.id, pages, item.digest)?
+    if pages {
+        if hemocortex.restore_paged(plain, state.identity, target)? != item.sequence { fail .Decode }
+    } else {
+        let verified = hemocortex.verify_backup(plain)?
+        if verified.sequence != item.sequence || hemocortex.restore(plain, target)? != verified { fail .Decode }
+    }
+}
+
+priv fn rehearsal(root: str, state: PolicyState, item: Receipt, now: i64, app: bool) -> Drill
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let begin = std.sys.Clock.now()
+    let work = scratch_directory(root)?
+    errdefer discard_scratch(work)
+    let instance = std.path.file_name(work) ?? fail sql.Error.Internal
+    let target = "$work/isolated"
+    retrieve(root, state, item, work, target)?
+    let checks: Vec<str> = ["authenticated", "restored"]
+    if app {
+        for label in drill_checks(target, state.identity)? { checks.push(label.clone()) }
+    }
+    std.sys.Fs.remove_tree(work) ?? fail .Connection
+    Drill { id: item.id.clone(), instance: instance.clone(), time: now,
+        duration_ms: (std.sys.Clock.now() - begin) / 1_000_000, checks }
+}
+
+priv fn capture(root: str, state: PolicyState, now: i64) -> (Receipt, Drill, bool)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    let vault = destination_for(state)?
+    let key = std.crypto.Secret.new(policy_key(state.policy.keyRef, root, vault)?)
+    defer std.crypto.Secret.wipe(move key)
+    if std.enc.hex_str(std.crypto.sha256(key.expose_bytes())) != state.key_id ||
+        fingerprint(state.source)? != state.source_id { fail .Constraint }
+    let work = scratch_directory(root)?
+    errdefer discard_scratch(work)
+    let plain = "$work/capture"
+    let pages = state.identity != 0
+    let sequence = if pages {
+        hemocortex.backup_paged_scoped(state.source, state.identity, plain, state.projects)?
+    } else {
+        hemocortex.backup_scoped(state.source, plain, state.projects)?.sequence
+    }
+    let id = std.enc.hex_str(std.sys.Random.bytes(16) ?? fail sql.Error.Connection)
+    let file = archive_path(vault, id)
+    let digest = seal_archive(plain, file, key.expose_bytes(), id, pages)?
+    std.sys.Fs.remove_tree(work) ?? fail .Connection
+    let size = (std.sys.Fs.lstat(file) ?? fail sql.Error.Connection).len
+    let item = Receipt { id, time: now, sequence, key_ref: state.policy.keyRef.clone(), digest, bytes: size }
+    // Every copy must be fetched back from the vault before it is eligible.
+    // Verify application data before pruning, even when the weekly drill
+    // is still days away. A short retention period can outpace that drill.
+    let app = state.policy.drill == "daily" || state.last_drill.id.is_empty() ||
+        now - state.last_drill.time >= 7 * DAY || state.receipts.is_empty() ||
+        expiry_count(state,now) != 0 ||
+        state.receipts[state.receipts.len() - 1].key_ref != item.key_ref
+    let drill = rehearsal(root, state, item, now, app)?
+    (move item, move drill, app)
+}
+
+priv fn verify_daily_bytes(root: str, vault: str, item: Receipt, survivor: Option<SealedLayout>)
+    needs { std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    let fd = sealed_input(archive_path(vault,item.id))?
+    defer std.sys.Fs.close_quiet(move fd)
+    if (std.sys.Fs.size(fd) ?? fail sql.Error.Connection) != item.bytes { fail .Decode }
+    if survivor is .Some(layout) {
+        let key = std.crypto.Secret.new(policy_key(item.key_ref, root, vault)?)
+        defer std.crypto.Secret.wipe(move key)
+        let derived = sealed_read_key(fd,item.bytes,key.expose_bytes())?
+        defer std.crypto.Secret.wipe(move derived)
+        let _ = sealed_lengths(fd,derived.expose_bytes(),sealed_context(layout,item.id),item.bytes)?
+    }
+    if sealed_hash(fd,item.bytes)? != item.digest { fail .Decode }
+}
+
+// Only a durable retiring list authorizes expiration. Never glob the vault,
+// follow a link, delete a replacement, or discard the most recent receipt.
+priv fn retire(root: str, mut state: PolicyState) needs { std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    if state.retiring.is_empty() { return }
+    if state.receipts.is_empty() { fail .Decode }
+    let vault = destination_for(state)?
+    // An older key may have been removed or changed after rotation.
+    // Check every survivor and its key before the first removal.
+    let layout: SealedLayout = if state.identity == 0 { .Journal } else { .Pages }
+    for kept in state.receipts {
+        verify_daily_bytes(root,vault,kept,.Some(layout))?
+    }
+    for item in state.retiring {
+        for retained in state.receipts { if item.id == retained.id { fail .Decode } }
+        let file = archive_path(vault, item.id)
+        if !(std.sys.Fs.exists(file) ?? fail sql.Error.Connection) { continue }
+        verify_daily_bytes(root,vault,item,.None)?
+        std.sys.Fs.remove(file) ?? fail .Connection
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(vault)) ?? fail .Connection
+    state.retiring.clear()
+    save_state(root, state)?
+}

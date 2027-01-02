@@ -1,0 +1,125 @@
+namespace hc_maintain
+
+// The snapshot includes one complete and one unfinished upload. Only the
+// complete object belongs in the newly prepared application directory.
+priv fn access_documents(base: str) -> hemocortex.BackupInfo
+    needs { std.sys.Clock, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let journal = "$base/live"
+    let media = "$base/media"
+    std.sys.Fs.create_dir_mode(media,448)?
+    recovery_fixture(journal)?
+    replica_fixture_file("$base/authority",DECISIONS)?
+    provide { hemocortex.Open(journal), hc_objects.Local(media,8,12,1_000_000) } {
+        sql.exec_script(hc_objects.SCHEMA)?
+        let _ = upload_version(b"moon")?
+        let digest = std.enc.hex_32(std.crypto.sha256(b"noon"))
+        let id = hc_objects.start(4,digest,"application/octet-stream",300)?
+        let _ = hc_objects.append(id,0,b"no")?
+    }
+    hemocortex.backup(journal,"$base/backup")?
+}
+
+test "K04 preparation requires the verified originals and cancels incomplete uploads only on the private copy" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let archive = "$base/backup"
+        let authority = "$base/authority"
+        let target = "$base/isolated"
+        let media = "$base/media"
+        let source = access_documents(base)?
+        let count = std.sys.Fs.list(base)?.len()
+        assert (try recovery_command(["plan",archive.clone(),target.clone(),authority.clone()])) is .Err(.Usage)
+        assert (try recovery_command(["plan",archive.clone(),"$media/nested",authority.clone(),media.clone()])) is .Err(.Usage)
+        let args = ["plan",archive.clone(),target.clone(),authority.clone(),media.clone()]
+        let review = recovery_summary(args)?
+        assert review.originals == .Some(1) && review.cancelled_uploads == 1 && review.checks.contains("external_originals")
+        let apply = ["apply",archive.clone(),target.clone(),authority.clone(),review.approval.clone(),media.clone()]
+        std.sys.Fs.write("$media/p8-u1.blob",b"mist")?
+        assert (try recovery_command(apply)) is .Err(.Decode)
+        assert !std.sys.Fs.exists(target)? && std.sys.Fs.list(base)?.len() == count
+        std.sys.Fs.write("$media/p8-u1.blob",b"moon")?
+        std.sys.Fs.rename(media,"$base/saved")?
+        std.sys.Fs.create_dir_mode(media,448)?
+        replica_fixture_file("$media/p8-u1.blob","moon")?
+        assert (try recovery_command(apply)) is .Err(.Constraint)
+        assert !std.sys.Fs.exists(target)?
+        std.sys.Fs.rename(media,"$base/other")?
+        std.sys.Fs.rename("$base/saved",media)?
+        let result = recovery_summary(apply)?
+        assert result.status == "prepared" && result.originals == .Some(1) && result.cancelled_uploads == 1
+        assert hemocortex.verify_backup(archive)? == source && std.sys.Fs.list("$target/objects")?.len() == 1
+        assert std.sys.Fs.read("$target/objects/p8-u1.blob")? == b"moon"
+        assert std.sys.Fs.read("$media/p8-u2.part")? == b"no"
+        provide { hemocortex.Open("$target/database.hcx"), hc_objects.Local("$target/objects",8,12,1_000_000) } {
+            let object = hc_objects.ObjectRef { project: 8, id: 1, version: 1 }
+            assert hc_objects.read_range(object,0,4)? == b"moon"
+            assert sql"SELECT phase FROM hc_object_uploads WHERE upload_id=2".scalar<i64>()? == 2
+            assert sql"SELECT reader FROM hc_read_shares".scalar<i64>()? == 34
+        }
+        provide { hemocortex.Open("$base/live") } {
+            assert sql"SELECT phase FROM hc_object_uploads WHERE upload_id=2".scalar<i64>()? == 0
+            assert sql"SELECT reader FROM hc_read_shares".scalar<i64>()? == 23
+        }
+    }
+}
+
+// Fail after each real rename. A partially published directory is never
+// recycled and nothing can open it as a completed journal before its head.
+priv layer PublicationCut(destination: str): std.sys.Fs needs { std.sys.Fs } {
+    fn rename(path: str, to: str) fails { std.sys.IoError } {
+        std.sys.Fs.rename(path,to)?
+        if to == destination { fail std.sys.io(.Invalid,"lost reply") }
+    }
+    ..
+}
+
+test "K04 publication interruptions never replace a target or publish access before verified files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let source = access_documents(base)?
+        for cut in ["objects","database.hcx","database.hcx.head"] {
+            let name = if cut == "objects" { "first" } else if cut == "database.hcx" { "second" } else { "third" }
+            let target = "$base/$name"
+            let plan = recovery_summary(["plan","$base/backup",target.clone(),"$base/authority","$base/media"])?
+            let args = ["apply","$base/backup",target.clone(),"$base/authority",plan.approval.clone(),"$base/media"]
+            provide { PublicationCut("$target/$cut") } { assert (try recovery_command(args)) is .Err(.Connection) }
+            assert (try recovery_command(args)) is .Err(.Usage)
+            assert std.sys.Fs.read("$target/objects/p8-u1.blob")? == b"moon"
+            assert std.sys.Fs.exists("$target/database.hcx")? == (cut != "objects")
+            assert std.sys.Fs.exists("$target/database.hcx.head")? == (cut == "database.hcx.head")
+            if cut == "database.hcx.head" {
+                provide { hemocortex.Open("$target/database.hcx") } {
+                    assert sql"SELECT reader FROM hc_read_shares".scalar<i64>()? == 34
+                    assert sql"SELECT COUNT(*) FROM hc_role_members WHERE epoch=17".scalar<i64>()? == 3
+                    assert hc_objects.verify_originals("$target/objects")? == 1
+                }
+            }
+            assert hemocortex.verify_backup("$base/backup")? == source
+        }
+        let final = recovery_summary(["plan","$base/backup","$base/final","$base/authority","$base/media"])?
+        assert recovery_summary(["apply","$base/backup","$base/final","$base/authority",final.approval.clone(),
+            "$base/media"])?.status == "prepared"
+    }
+}
+
+test "K04 a reserved recovery upload blocks admission until its host resolves the private intent" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let _ = access_documents(base)?
+        provide { hemocortex.Open("$base/live") } {
+            let reserved = std.i64.MAX
+            assert sql"UPDATE hc_object_uploads SET expires=$reserved WHERE upload_id=2".exec()? == 1
+        }
+        let _ = hemocortex.backup("$base/live","$base/unfinished")?
+        let count = std.sys.Fs.list(base)?.len()
+        let args = ["plan","$base/unfinished","$base/isolated","$base/authority","$base/media"]
+        assert (try recovery_command(args)) is .Err(.Constraint)
+        assert !std.sys.Fs.exists("$base/isolated")? && std.sys.Fs.list(base)?.len() == count
+    }
+}

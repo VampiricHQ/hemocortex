@@ -1,0 +1,288 @@
+namespace hc_maintain
+
+priv fn comment_request(replacement: i64 = 73) -> hemocortex.RelatedRequest {
+    hemocortex.RelatedRequest {
+        version: 1, project: 8, owner: 12, role: 1, row: 41, replacement,
+        child: hemocortex.TableGrant {
+            role: 1, table: "comments", create: true,
+            visible: ["id","revision","parent_id","note","amount","score","verified","remark","empty_value","sample"],
+            editable: ["parent_id","note","amount","score","verified","remark","empty_value","sample"]
+        },
+        parent: hemocortex.TableGrant { role: 1, table: "stories", visible: ["id","revision"] }
+    }
+}
+
+// The same parent and child IDs also belong to a different owner in this
+// project and to another project. Only the composite key identifies a row.
+priv fn comment_archives(base: str) -> Vec<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, sql.Error } {
+    let live = "$base/live"
+    recovery_fixture(live)?
+    provide { hemocortex.Open(live) } {
+        sql.exec_script("
+            INSERT INTO stories VALUES (8,23,7,2,'Other parent');
+            CREATE TABLE comments (
+                project INTEGER NOT NULL, owner INTEGER NOT NULL, id INTEGER NOT NULL, revision INTEGER NOT NULL,
+                parent_id INTEGER NOT NULL, note TEXT NOT NULL, amount BIGINT, score REAL, verified BOOLEAN,
+                remark TEXT, empty_value TEXT, sample BYTEA,
+                PRIMARY KEY(project,owner,id),
+                FOREIGN KEY(project,owner,parent_id) REFERENCES stories(project,owner,id));
+            INSERT INTO comments(project,owner,id,revision,parent_id,note)
+                VALUES (8,23,41,4,7,'Other owner'),(9,23,41,5,7,'Other project')")?
+        let _ = sql.Db.run(.Auto,.Exec,"INSERT INTO comments VALUES (8,12,41,6,7,?,?,?,?,?,?,?)",
+            [.Text("Private tide"),.Int(9007199254740993),.Real(-1.25),.Bool(false),.Null,.Text(""),.Bytes([0,255,0])],0)?
+    }
+    let _ = hemocortex.backup(live,"$base/earlier")?
+    provide { hemocortex.Open(live) } {
+        sql.exec_script("DELETE FROM comments WHERE project=8 AND owner=12 AND id=41;
+            UPDATE stories SET title='Later edition',revision=4 WHERE project=8 AND owner=12 AND id=7")?
+    }
+    let _ = hemocortex.backup(live,"$base/current")?
+    replica_fixture_file("$base/access",DECISIONS)?
+    replica_fixture_file("$base/selection",std.json.encode(comment_request()))?
+    ["related-plan","$base/earlier","$base/current","$base/output","$base/access","$base/selection"]
+}
+
+priv fn comment_review(args: [str]) -> RelatedReview
+    needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    std.json.decode<RelatedReview>(recovery_command(args)?) ?? fail sql.Error.Decode
+}
+
+priv fn check_comment_readers(journal: str) needs { std.sys.Fs, std.r#test.Asserts } fails { sql.Error } {
+    let store = hemocortex.Store.open(journal)?
+    defer hemocortex.Store.close(move store)
+    let who = hemocortex.AppPrincipal { project: 8, principal: 12, role: 1, epoch: 17 }
+    let request = comment_request()
+    let owner = store.app_session(who,[request.child,request.parent])?
+    defer hemocortex.AppSession.close(move owner)
+    let typed = store.query_as(owner,"SELECT id,revision,parent_id,note,amount,score,verified,remark,empty_value,sample
+        FROM comments",[])?
+    assert typed.items.len() == 1 && typed.items[0].vals == [
+        .Int(73),.Int(1),.Int(7),.Text("Private tide"),.Int(9007199254740993),.Real(-1.25),
+        .Bool(false),.Null,.Text(""),.Bytes([0,255,0])
+    ]
+    let grant = hemocortex.TableGrant { role: 2, table: "comments", visible: ["id","note"], shared_read: true }
+    let earlier = hemocortex.AppPrincipal { project: 8, principal: 23, role: 2, epoch: 2 }
+    assert (try issue_app_handle(store,earlier,grant)) is .Err(.NotFound)
+    let withdrawn = hemocortex.AppPrincipal { project: 8, principal: 23, role: 2, epoch: 17 }
+    let prior = store.app_session(withdrawn,[grant.clone()])?
+    defer hemocortex.AppSession.close(move prior)
+    let own = store.query_as(prior,"SELECT id,note FROM comments",[])?
+    assert own.items.len() == 1 && own.items[0].vals == [.Int(41),.Text("Other owner")]
+    let shared = hemocortex.AppPrincipal { project: 8, principal: 34, role: 2, epoch: 17 }
+    let reader = store.app_session(shared,[grant])?
+    defer hemocortex.AppSession.close(move reader)
+    let allowed = store.query_as(reader,"SELECT id,note FROM comments",[])?
+    assert allowed.items.len() == 1 && allowed.items[0].vals == [.Int(73),.Text("Private tide")]
+    assert (try store.query_as(reader,"SELECT sample FROM comments",[])) is .Err(_)
+}
+
+test "K04 related repair preserves typed bindings, a newer parent and scoped neighbors through exact retry" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let args = comment_archives(base)?
+        let live = std.sys.Fs.read("$base/live")?
+        let count = std.sys.Fs.list(base)?.len()
+        let raw = recovery_command(args)?
+        let plan = std.json.decode<RelatedReview>(raw) ?? fail sql.Error.Decode
+        assert plan.status == "review" && plan.approval.len() == 64 && std.enc.is_lower_hex(plan.approval)
+        assert plan.output.sequence == plan.current.sequence + 2 && plan.output.tables == plan.current.tables + 1
+        assert plan.access.current_epoch == 3 && plan.access.epoch == 17 && plan.access.shares == 1
+        assert plan.checks.contains("access_reconciled") && plan.checks.contains("outbox_dispatch_disabled")
+        assert plan.checks.contains("journal_ancestor") && plan.checks.contains("related_row") && plan.checks.contains("output_backup")
+        let c = plan.change
+        assert c.project == 8 && c.child == "comments" && c.row == 41 && c.source_revision == 6
+        assert c.replacement == 73 && c.fields == 8 && c.parent == "stories" && c.parent_id == 7
+        assert c.earlier_parent_revision == 3 && c.parent_revision == 4 && c.receipt_table_created
+        assert !std.sys.Fs.exists(args[3])? && std.sys.Fs.list(base)?.len() == count
+        let apply = args.clone()
+        apply[0] = "related-apply"
+        apply.push(plan.approval.clone())
+        let done = comment_review(apply)?
+        let journal = "$base/output/database.hcx"
+        let committed = std.sys.Fs.read(journal)?
+        let again = comment_review(apply)?
+        assert done.status == "prepared" && again.status == "replayed" && std.sys.Fs.read(journal)? == committed
+        assert done.change == c && again.change == c && done.output == plan.output && again.output == plan.output
+        assert done.approval.is_empty() && again.approval.is_empty()
+        for text in [raw,std.json.encode(done),std.json.encode(again)] {
+            for private in [base.clone(),"Private tide","Later edition","Other owner","9007199254740993",
+                "private_event","\"owner\":","\"principal\":","\"editable\":"] {
+                assert !text.contains(private)
+            }
+        }
+        provide { hemocortex.Open(journal) } {
+            assert sql"SELECT title FROM stories WHERE project=8 AND owner=12 AND id=7 AND revision=4".scalar<str>()? == "Later edition"
+            assert sql"SELECT note FROM comments WHERE project=9 AND owner=23 AND id=41".scalar<str>()? == "Other project"
+            assert sql"SELECT COUNT(*) FROM comments".scalar<i64>()? == 3
+            assert sql"SELECT COUNT(*) FROM hc_recovered_rows".scalar<i64>()? == 1
+            assert sql"SELECT COUNT(*) FROM hc_outbox WHERE phase='pending' AND attempts=0".scalar<i64>()? == 1
+        }
+        check_comment_readers(journal)?
+        assert hemocortex.backup(journal,"$base/repaired")? == plan.output
+        assert hemocortex.verify_backup(args[1])? == plan.earlier && hemocortex.verify_backup(args[2])? == plan.current
+        assert std.sys.Fs.read("$base/live")? == live
+
+        // A new authority and unused replacement ID must not bypass the
+        // repair receipt on a subsequent backup of the repaired copy.
+        std.sys.write_text(args[4],DECISIONS.replace("17","18"))?
+        std.sys.write_text(args[5],std.json.encode(comment_request(74)))?
+        args[2] = "$base/repaired"
+        args[3] = "$base/duplicate"
+        assert (try recovery_command(args)) is .Err(.UniqueViolation)
+        assert !std.sys.Fs.exists(args[3])? && std.sys.Fs.read(journal)? == committed
+    }
+}
+
+test "K04 the related preview hides the private selection and cannot approve publication" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let args = comment_archives(base)?
+        let plan = comment_review(args)?
+        let raw = std.json.encode(plan)
+        let file = "$base/private.json"
+        replica_fixture_file(file,raw)?
+        let preview = recovery_command(["related-preview",file.clone()])?
+        let report = hc_schema.parse_access_preview(preview) ?? fail sql.Error.Decode
+        let row = report.related ?? fail sql.Error.Decode
+        assert report.version == 3 && report.review_id != plan.approval && report.checks == plan.checks
+        assert report.earlier_sequence == .Some(plan.earlier.sequence) && report.sequence == plan.current.sequence
+        assert report.prepared_sequence == plan.output.sequence && report.access == .Some(preview_access_counts(plan.access)?)
+        assert row.parent_id == 7 && row.earlier_parent_revision == 3 && row.parent_revision == 4
+        assert row.row == 41 && row.source_revision == 6 && row.replacement == 73 && row.fields == 8
+        for private in [plan.approval.clone(),plan.binding.clone(),plan.access.authority_digest.clone(),
+            plan.earlier.journal_sha256.clone(),"stories","comments","owner","principal","note","Private tide"] {
+            assert !preview.contains(private)
+        }
+        args[0] = "related-apply"
+        args.push(report.review_id.clone())
+        assert (try recovery_command(args)) is .Err(.Constraint)
+        assert !std.sys.Fs.exists(args[3])?
+        assert (try recovery_command(["row-preview",file.clone()])) is .Err(.Usage)
+        assert (try recovery_command(["preview",file.clone()])) is .Err(.Usage)
+        std.sys.write_text(file,raw.replace("comments","notes"))?
+        assert (try recovery_command(["related-preview",file.clone()])) is .Err(.Constraint)
+        plan.approval = ""
+        plan.output.records += 1
+        plan.approval = recovery_related_approval(plan)
+        std.sys.write_text(file,std.json.encode(plan))?
+        assert (try recovery_command(["related-preview",file.clone()])) is .Err(.Decode)
+    }
+}
+
+test "K04 related approval binds the access decisions, reserved child ID, archive and destination" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let args = comment_archives(base)?
+        let plan = comment_review(args)?
+        let apply = args.clone()
+        apply[0] = "related-apply"
+        apply.push(plan.approval.clone())
+        let raw = std.json.encode(comment_request())
+        replica_fixture_file("$base/copy",raw)?
+        apply[5] = "$base/copy"
+        assert (try recovery_command(apply)) is .Err(.Constraint)
+        apply[5] = args[5].clone()
+        std.sys.write_text(args[5],"$raw\n")?
+        let spaced = comment_review(args)?
+        assert spaced.change == plan.change && spaced.output == plan.output && spaced.approval != plan.approval
+        assert (try recovery_command(apply)) is .Err(.Constraint)
+        std.sys.write_text(args[5],raw)?
+        std.sys.write_text(args[4],DECISIONS.replace("34","35"))?
+        let shifted = comment_review(args)?
+        assert shifted.change == plan.change && shifted.access.shares == plan.access.shares
+        assert shifted.approval != plan.approval && (try recovery_command(apply)) is .Err(.Constraint)
+        std.sys.write_text(args[4],DECISIONS)?
+        std.sys.write_text(args[5],std.json.encode(comment_request(74)))?
+        assert comment_review(args)?.change.replacement == 74
+        assert (try recovery_command(apply)) is .Err(.Constraint)
+        std.sys.write_text(args[5],std.json.encode(comment_request()))?
+        let fresh = comment_review(args)?
+        apply[6] = fresh.approval.clone()
+        apply[3] = "$base/other"
+        assert (try recovery_command(apply)) is .Err(.Constraint)
+        assert !std.sys.Fs.exists(apply[3])?
+        apply[3] = args[3].clone()
+        provide { hemocortex.Open("$base/live") } {
+            let _ = sql"UPDATE stories SET title='Latest edition',revision=5 WHERE project=8 AND owner=12 AND id=7".exec()?
+        }
+        std.sys.Fs.rename(args[2],"$base/original")?
+        let advanced = hemocortex.backup("$base/live",args[2])?
+        let revised = comment_review(args)?
+        assert revised.change.parent_revision == 5 && revised.approval != fresh.approval
+        assert (try recovery_command(apply)) is .Err(.Constraint)
+        assert !std.sys.Fs.exists(args[3])? && hemocortex.verify_backup(args[2])? == advanced
+        assert hemocortex.verify_backup("$base/original")? == plan.current
+    }
+}
+
+test "K04 related selection must be a separate private file with one bounded strict request" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let args = comment_archives(base)?
+        let raw = std.json.encode(comment_request())
+        let file = args[5].clone()
+        std.sys.Fs.symlink(file,"$base/link")?
+        replica_fixture_file("$base/shared",raw,420)?
+        let rejected: Vec<str> = [args[4].clone(),"$base/link",base.clone()]
+        if (std.sys.Fs.lstat("$base/shared")?.mode & 63) != 0 { rejected.push("$base/shared") }
+        for path in rejected {
+            args[5] = path.clone()
+            assert (try recovery_command(args)) is .Err(.Usage)
+        }
+        args[5] = file.clone()
+        for bad in ["","{}",raw.replace("\"row\":41","\"row\":41,\"approval\":\"forged\""),
+            raw.replace("\"create\":true","\"create\":true,\"unknown\":true"),std.text.repeat(" ",16_385)] {
+            std.sys.write_text(file,bad)?
+            assert (try recovery_command(args)) is .Err(.Usage)
+        }
+        assert (try recovery_command(["related-plan"])) is .Err(.Usage)
+        args[0] = "related-apply"
+        assert (try recovery_command(args)) is .Err(.Usage)
+        args.push("bad")
+        assert (try recovery_command(args)) is .Err(.Usage)
+        assert !std.sys.Fs.exists(args[3])?
+    }
+}
+
+test "K04 related planning refuses missing authority, incomplete grants and a parent existing only in another scope" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let args = comment_archives(base)?
+        let count = std.sys.Fs.list(base)?.len()
+        std.sys.write_text(args[4],DECISIONS.replace("12","19"))?
+        assert (try recovery_command(args)) is .Err(.NotFound)
+        std.sys.write_text(args[4],DECISIONS)?
+        let no_create = comment_request()
+        no_create.child.create = false
+        let no_parent_revision = comment_request()
+        no_parent_revision.parent.visible = ["id"]
+        let no_null_field = comment_request()
+        no_null_field.child.editable = ["parent_id","note","amount","score","verified","empty_value","sample"]
+        for request in [no_create,no_parent_revision,no_null_field] {
+            std.sys.write_text(args[5],std.json.encode(request))?
+            assert (try recovery_command(args)) is .Err(.Usage)
+        }
+        std.sys.write_text(args[5],std.json.encode(comment_request()))?
+        assert !std.sys.Fs.exists(args[3])? && std.sys.Fs.list(base)?.len() == count
+        provide { hemocortex.Open("$base/live") } {
+            assert sql"DELETE FROM stories WHERE project=8 AND owner=12 AND id=7".exec()? == 1
+            assert sql"SELECT COUNT(*) FROM stories WHERE id=7".scalar<i64>()? == 2
+        }
+        args[2] = "$base/missing"
+        let missing = hemocortex.backup("$base/live",args[2])?
+        assert (try recovery_command(args)) is .Err(.ForeignKeyViolation)
+        assert !std.sys.Fs.exists(args[3])? && std.sys.Fs.list(base)?.len() == count + 1
+        assert hemocortex.verify_backup(args[2])? == missing
+    }
+}

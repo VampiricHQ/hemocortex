@@ -1,0 +1,108 @@
+namespace studio
+
+priv fn lag_post(raw: str) -> http.Response needs { http.App } {
+    import_post("/local/backup/lag", [("intent","review"),("report",raw.clone())])
+}
+
+priv fn lag_fixture() -> hc_schema.ProtectionLag {
+    hc_schema.ProtectionLag {
+        version: 1, status: "within_goal", alert: true, reason: "none", target: "replica", active: true,
+        replica_pending: true, sampled_ns: 1_700_000_300_000_000_001, goal_seconds: 300,
+        observation: .Some(hc_schema.LagSample {
+            protected_sequence: 66, protected_ns: 1_700_000_000_000_000_001,
+            latest_sequence: 68, latest_ns: 1_700_000_000_000_000_002, windows: 2,
+            pending_sequences: 2, first_pending_ns: .Some(1_700_000_000_000_000_001), lag_ns: 300_000_000_000
+        })
+    }
+}
+
+test "K02 Studio shows protection alerts separately from the lag goal with exact journal positions" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let path = "/local/backup/lag"
+        let host = "Host: 127.0.0.1:4121"
+        assert listener_text("/local/backup/history",host).contains("href=\"$path\"")
+        let form = http.call(.Get,path,host)
+        assert form.status == 200 && form.header("Cache-Control") == .Some("private, no-store")
+        let fields = edit_response(form)
+        assert fields.contains("hc_maintain protection lag STATE 300") && fields.contains("Review lag")
+        assert import_header(fields,"token")? == "fixture" && fields.contains("maxlength=\"4096\"")
+        let r = lag_fixture()
+        let response = lag_post("${std.json.encode(r)}\n")
+        assert response.status == 200 && response.header("Cache-Control") == .Some("private, no-store")
+        let text = edit_response(response)
+        assert text.contains("Replica protection lag") && text.contains("Within goal") && text.contains("Goal 300 s")
+        assert text.contains("Replica transfer pending") && text.contains("role=\"alert\"")
+        assert text.contains("Pending sequences <strong>2</strong>") && text.contains("windows checked <strong>2</strong>")
+        assert text.contains("Sequence 66") && text.contains("Sequence 68") && text.contains("300000000000 ns")
+        assert text.contains("2023-11-14 22:13:20.000000001 UTC") && text.contains("1700000000000000002 ns")
+        assert text.contains("acknowledged to clients") && text.contains("href=\"/local/backup/drill\"")
+        assert !text.contains("<form") && !text.contains("fixture")
+        r.replica_pending = false
+        r.target = "primary"
+        r.status = "missed"
+        r.sampled_ns += 1
+        let s = r.observation.clone() ?? fail std.NotFound {}
+        s.lag_ns += 1
+        r.observation = .Some(s.clone())
+        let missed = edit_response(lag_post(std.json.encode(r)))
+        assert missed.contains("Primary protection lag") && missed.contains("Missed goal")
+        assert missed.contains("300.000000001 s") && missed.contains("300000000001 ns") && missed.contains("exceeded the goal")
+        r.status = "within_goal"
+        r.alert = false
+        s.latest_sequence = s.protected_sequence
+        s.latest_ns = s.protected_ns
+        s.pending_sequences = 0
+        s.first_pending_ns = .None
+        s.lag_ns = 0
+        r.observation = .Some(s)
+        let complete = edit_response(lag_post(std.json.encode(r)))
+        assert complete.contains("No recorded sequences") && !complete.contains("role=\"alert\"")
+        r.active = false
+        r.alert = true
+        let stopped = edit_response(lag_post(std.json.encode(r)))
+        assert stopped.contains("Within goal") && stopped.contains("schedule is inactive")
+        assert listener_text(path,host) == fields
+    }
+}
+
+test "K02 Studio explains unavailable lag without inventing a zero reading or accepting private input" {
+    let path = "/local/backup/lag"
+    let host = "127.0.0.1:4121"
+    for route in app_routes(false).routes { assert route.info.pattern != path }
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase } {
+        provide { ListenerTest(LocalEditor { host: host.clone(), token: "" }) } {
+            assert http.call(.Get,path,"Host: $host").status == 303
+            assert lag_post("{}").status == 403
+        }
+        provide { ListenerTest(LocalEditor { host: host.clone(), token: "fixture" }) } {
+            let r = lag_fixture()
+            let raw = std.json.encode(r)
+            r.status = "unmeasured"
+            r.observation = .None
+            for (reason,detail) in [("no_copy","No protected copy"),("receipt_unavailable","receipt was unavailable"),
+                ("source_unavailable","source history was unavailable"),("clock_regression","clock moved backwards")] {
+                r.reason = reason.clone()
+                let text = edit_response(lag_post(std.json.encode(r)))
+                assert text.contains("Unmeasured") && text.contains("Lag is unknown") && text.contains(detail)
+                assert text.contains("Replica transfer pending") && !text.contains("id=\"lag-observation\"")
+            }
+            let form = "Host: $host\r\nContent-Type: application/x-www-form-urlencoded"
+            let fields = "token=fixture&intent=review&report=%7B%7D"
+            assert http.call(.Post,path,"$form\r\nOrigin: https://other.test",fields).status == 403
+            assert http.call(.Post,path,"$form\r\nOrigin: http://$host",fields.replace("fixture","wrong")).status == 403
+            assert http.call(.Get,"$path?report=private","Host: $host").status == 422
+            assert import_post(path,[("intent","restore"),("report",raw.clone())]).status == 422
+            assert import_post(path,[("intent","review"),("report",raw.clone()),("approval","private")]).status == 422
+            for bad in ["{}",raw.replace("within_goal","missed"),raw.replace("replica","</textarea><img src=x>"),
+                raw.replace("}",",\"approval\":\"private-token\"}")] {
+                let denied = lag_post(bad)
+                assert denied.status == 422 && denied.header("Cache-Control") == .Some("private, no-store")
+                let text = edit_response(denied)
+                assert text.contains("role=\"alert\"") && !text.contains("private-token") && !text.contains("<img src=x>")
+            }
+            let full = "$raw${std.text.repeat(" ",4096-raw.len())}"
+            assert lag_post(full).status == 200 && lag_post("$full ").status == 413
+        }
+    }
+}

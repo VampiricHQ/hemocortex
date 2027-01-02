@@ -1,0 +1,163 @@
+namespace hemocortex
+
+/// An immutable original that an earlier point in a history window can
+/// reference. The digest and block map must still be verified against bytes.
+@derive(Eq)
+pub struct HistoryOriginal {
+    pub project: i64
+    pub upload_id: i64
+    pub owner: i64
+    pub object_id: i64
+    pub revision: i64
+    pub size: i64
+    pub digest: str
+    pub media_type: str
+    pub blocks: str
+    // Stamped from the authenticated point after matching the SQL rows.
+    pub retirement_ns: i64 = 0
+}
+
+/// Verify a full window and return only its post-base retirements in commit
+/// order. Ties within a transaction follow the retirement ledger's inserts.
+/// At most 4096 descriptors and 1 GiB of referenced content are admitted.
+/// This reads the authenticated SQL history without opening original files.
+pub fn history_retired(root: str, trusted: HistoryReceipt)
+    -> Vec<HistoryOriginal> needs { std.sys.Fs } fails { sql.Error } {
+    let (_, _, retired) = replay_history_scope(root, trusted, trusted, true)?
+    move retired
+}
+
+priv struct RetiredReplay {
+    entries: Vec<HistoryOriginal> = []
+    bytes: i64 = 0
+    pending: Map<str, u64> = Map.new<str, u64>()
+}
+
+priv const VERSIONS: str = "hc_object_versions"
+priv const RETIREMENTS: str = "hc_object_retirements"
+
+priv fn protected_original(name: str) -> bool {
+    name == VERSIONS || name == RETIREMENTS
+}
+
+priv fn check_original_tables(db: Catalog, mut ids: Map<i64, bool>) fails { sql.Error } {
+    let _ = hc_table(db, "hc_object_uploads") ?? fail sql.Error.Constraint
+    for name in [VERSIONS, RETIREMENTS] {
+        if name == RETIREMENTS && (try hc_table(db, name)) is .Err(_) { continue }
+        let id = hc_table(db, name) ?? fail sql.Error.Constraint
+        // No indirect delete may bypass the direct statement checks. The
+        // replay grammar cannot drop tables, columns or foreign keys.
+        for fk in db.tables[id].refs { if fk.cascade { fail .Constraint } }
+        if name == RETIREMENTS { project_ids(db, name, "project", mut ids)? }
+    }
+}
+
+// The ledger survives rotation. Probe both project-local unique keys using
+// the engine's ordered indexes, even for pre-base retirements. A later owner
+// or different upload must never reclaim an old version's identity.
+priv fn check_retired_reuse(db: Catalog, first: u64) fails { sql.Error } {
+    let ledger = hc_table(db, RETIREMENTS) ?? return
+    let log = db.tables[ledger]
+    if log.rows.is_empty() { return }
+    let live = db.tables[hc_table(db, VERSIONS) ?? fail sql.Error.Constraint]
+    let upload = hc_slots(live, ["project", "upload_id"]) ?? fail sql.Error.Constraint
+    let version = hc_slots(live, ["project", "object_id", "revision"]) ?? fail sql.Error.Constraint
+    let spent_upload = hc_slots(log, ["project", "upload_id"]) ?? fail sql.Error.Constraint
+    let spent_version = hc_slots(log, ["project", "object_id", "revision"]) ?? fail sql.Error.Constraint
+    for i in first..live.rows.len() {
+        let row = live.rows[i]
+        if (hc_has_parent(log, spent_upload, row, upload) ?? fail sql.Error.Constraint) ||
+            (hc_has_parent(log, spent_version, row, version) ?? fail sql.Error.Constraint) { fail .Constraint }
+    }
+}
+
+priv fn original_slots(t: HcTable) -> Vec<u64> fails { sql.Error } {
+    let fields = ["project","upload_id","owner","object_id","revision","size","digest","media_type","blocks"]
+    if t.columns.len() != (if t.name == RETIREMENTS { 11u64 } else { 9u64 }) { fail .Constraint }
+    require_order(t, ["project", "upload_id"], true) ?? fail .Constraint
+    require_order(t, ["project", "object_id", "revision"], true) ?? fail .Constraint
+    hc_slots(t, fields) ?? fail sql.Error.Constraint
+}
+
+priv fn original_row(row: sql.Record, slots: [u64]) -> HistoryOriginal fails { sql.Error } {
+    let .Int(project) = row.vals[slots[0]] else { fail .Constraint }
+    let .Int(upload_id) = row.vals[slots[1]] else { fail .Constraint }
+    let .Int(owner) = row.vals[slots[2]] else { fail .Constraint }
+    let .Int(object_id) = row.vals[slots[3]] else { fail .Constraint }
+    let .Int(revision) = row.vals[slots[4]] else { fail .Constraint }
+    let .Int(size) = row.vals[slots[5]] else { fail .Constraint }
+    let .Text(digest) = row.vals[slots[6]] else { fail .Constraint }
+    let .Text(media_type) = row.vals[slots[7]] else { fail .Constraint }
+    let .Text(blocks) = row.vals[slots[8]] else { fail .Constraint }
+    if project <= 0 || upload_id <= 0 || owner <= 0 || object_id <= 0 || revision <= 0 ||
+        (revision == 1 && object_id != upload_id) || (revision > 1 && object_id >= upload_id) ||
+        size <= 0 || size > 67_108_864 || media_type != "application/octet-stream" ||
+        digest.len() != 64 || !std.enc.is_lower_hex(digest) { fail .Constraint }
+    let count = 1 + (size.to_u64() - 1) / 65_536
+    if blocks.len() != 4 * ((count * 32 + 2) / 3) { fail .Constraint }
+    let hashes = std.enc.base64_decode_vec(blocks, .Standard) ?? fail sql.Error.Constraint
+    if hashes.len() != count * 32 || std.enc.base64_str(hashes, .Standard) != blocks ||
+        (count == 1 && std.enc.hex_str(hashes) != digest) { fail .Constraint }
+    HistoryOriginal { project, upload_id, owner, object_id, revision, size,
+        digest: digest.clone(), media_type: media_type.clone(), blocks: blocks.clone() }
+}
+
+priv fn record_retirements(t: HcTable, first: u64, mut retired: RetiredReplay) fails { sql.Error } {
+    let slots = original_slots(t)?
+    let start = hc_column(t, "retired_at") ?? fail sql.Error.Constraint
+    let end = hc_column(t, "eligible_at") ?? fail sql.Error.Constraint
+    for i in first..t.rows.len() {
+        if retired.entries.len() >= 4096 { fail .Usage }
+        let row = t.rows[i]
+        let .Int(at) = row.vals[start] else { fail .Constraint }
+        let .Int(after) = row.vals[end] else { fail .Constraint }
+        if at < 0 || at > 9_223_372_036 || after < at || after - at > 31_536_000 { fail .Constraint }
+        let item = original_row(row, slots)?
+        if item.size > 1_073_741_824 - retired.bytes { fail .Usage }
+        retired.bytes += item.size
+        retired.pending.insert("${item.project}/${item.upload_id}", retired.entries.len())
+        retired.entries.push(move item)
+    }
+}
+
+// Bind once, then inspect exactly the rows the executor will remove. No
+// recovered descriptor may vouch for a second delete or a later transaction.
+priv fn match_retirements(mut db: Catalog, move change: HcChange, mut retired: RetiredReplay) fails { sql.Error } {
+    if retired.pending.is_empty() { fail .Constraint }
+    // The owner API never retires under a cascading reference. A raw SQL
+    // pair must not certify the implicit deletion of application rows.
+    for table in db.tables {
+        for fk in table.refs { if fk.parent == VERSIONS && fk.cascade { fail .Constraint } }
+    }
+    let bound = hc_bind_change(db, move change) ?? fail sql.Error.Decode
+    let t = db.tables[bound.id]
+    let slots = original_slots(t)?
+    let before = retired.pending.len()
+    for row in t.rows {
+        if !hc_matches(bound.predicate, row)? { continue }
+        let item = original_row(row, slots)?
+        let i = retired.pending.remove("${item.project}/${item.upload_id}") ?? fail sql.Error.Constraint
+        if retired.entries[i] != item { fail .Constraint }
+    }
+    if retired.pending.len() == before { fail .Constraint }
+    let _ = apply_change(mut db, bound, true) ?? fail sql.Error.Decode
+}
+
+priv fn replay_originals(mut db: Catalog, move tree: HcStatement, mut retired: RetiredReplay) fails { sql.Error } {
+    match move tree {
+        .Update(change) if protected_original(change.name) => fail .Constraint,
+        .AddColumn(add) if protected_original(add.name) => fail .Constraint,
+        .Delete(change) if change.name == RETIREMENTS => fail .Constraint,
+        .Delete(change) if change.name == VERSIONS => match_retirements(mut db, move change, mut retired)?,
+        .Insert(insert) if protected_original(insert.name) => {
+            if insert.on_conflict is .Some(_) { fail .Constraint }
+            let id = hc_table(db, insert.name) ?? fail sql.Error.Decode
+            let first = db.tables[id].rows.len()
+            let _ = hc_insert(mut db, move insert) ?? fail sql.Error.Decode
+            if db.tables[id].name == RETIREMENTS {
+                record_retirements(db.tables[id], first, mut retired)?
+            } else { check_retired_reuse(db, first)? }
+        },
+        other => { let _ = hc_execute(mut db, move other) ?? fail sql.Error.Decode },
+    }
+}

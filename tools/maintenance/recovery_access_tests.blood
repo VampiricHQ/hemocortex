@@ -1,0 +1,135 @@
+namespace hc_maintain
+
+priv const DECISIONS: str = r#"{"version":1,"epoch":17,"members":[{"project":8,"principal":12,"role":1},{"project":8,"principal":23,"role":2},{"project":8,"principal":34,"role":2}],"shares":[{"project":8,"owner":12,"reader":34}]}"#
+
+priv fn recovery_fixture(path: str) needs { std.sys.Fs } fails { sql.Error } {
+    provide { hemocortex.Open(path) } {
+        sql.exec_script("${hemocortex.ACCESS_SCHEMA}; ${hc_jobs.SCHEMA};
+          INSERT INTO hc_role_members VALUES (8,12,1,1),(8,23,2,2),(9,23,2,3);
+          INSERT INTO hc_read_shares VALUES (8,12,23);
+          CREATE TABLE stories(project INTEGER NOT NULL, owner INTEGER NOT NULL,
+            id INTEGER NOT NULL, revision INTEGER NOT NULL, title TEXT NOT NULL,
+            PRIMARY KEY(project,owner,id));
+          INSERT INTO stories VALUES (8,12,7,3,'Private moon'),(9,23,7,1,'Private sun')")?
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            let scope = hc_jobs.Scope { project: 8, handler: "publish", version: 1 }
+            let _ = hc_jobs.enqueue(tx,scope,hc_jobs.Event { event_id: "private_event", row_id: 7, revision: 3,
+                created_at: 100, scheduled_at: 110 })?
+        })?
+    }
+}
+
+priv fn recovery_summary(args: [str]) -> RecoveryReview needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    std.json.decode<RecoveryReview>(recovery_command(args)?) ?? fail sql.Error.Decode
+}
+
+priv fn issue_app_handle(store: hemocortex.Store, who: hemocortex.AppPrincipal, grant: hemocortex.TableGrant)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let session = store.app_session(who,[grant.clone()])?
+    hemocortex.AppSession.close(move session)
+}
+
+test "K04 prepare an isolated journal from current authority and deny the captured session and share" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let live = "$base/source"
+        let archive = "$base/snapshot"
+        let target = "$base/isolated"
+        let settings = "$base/current.json"
+        let query = "SELECT title FROM stories WHERE id=7"
+        let grant = hemocortex.TableGrant { role: 2, table: "stories", visible: ["id","title"], shared_read: true }
+        let earlier = hemocortex.AppPrincipal { project: 8, principal: 23, role: 2, epoch: 2 }
+        recovery_fixture(live)?
+        let session = {
+            let store = hemocortex.Store.open(live)?
+            defer hemocortex.Store.close(move store)
+            let handle = store.app_session(earlier,[grant.clone()])?
+            errdefer hemocortex.AppSession.close(move handle)
+            assert store.query_as(handle,query,[])?.items.len() == 1
+            move handle
+        }
+        defer hemocortex.AppSession.close(move session)
+        let source = hemocortex.backup(live,archive)?
+        replica_fixture_file(settings,DECISIONS)?
+        let initial = std.sys.Fs.list(base)?.len()
+        let args = ["plan",archive.clone(),target.clone(),settings.clone()]
+        let raw = recovery_command(args)?
+        assert !raw.contains(base) && !raw.contains("Private moon") && !raw.contains("private_event") &&
+            !raw.contains("principal") && !raw.contains("reader")
+        let review = recovery_summary(args)?
+        assert raw == std.json.encode(review) && review.status == "review" && review.archive == source
+        assert review.approval.len() == 64 && review.studio.is_none() && review.originals.is_none()
+        assert review.access is .Some(r) && r.current_members == 3 && r.current_shares == 1 &&
+            r.current_epoch == 3 && r.epoch == 17 && r.shares == 1 && r.members == 3
+        assert review.checks.contains("access_reconciled") && review.checks.contains("outbox_dispatch_disabled")
+        assert !std.sys.Fs.exists(target)? && std.sys.Fs.list(base)?.len() == initial
+        let apply = ["apply",archive.clone(),target.clone(),settings.clone(),review.approval.clone()]
+        let result = recovery_summary(apply)?
+        assert result.status == "prepared" && result.approval.is_empty() && result.prepared_sequence == source.sequence+1
+        assert result.access == review.access && result.prepared_sequence == review.prepared_sequence
+        let created = hemocortex.backup_scope("$target/database.hcx",0)?
+        assert (try recovery_command(apply)) is .Err(.Usage)
+        assert created == hemocortex.backup_scope("$target/database.hcx",0)?
+        assert std.sys.Fs.list(base)?.len() == initial+1 && hemocortex.verify_backup(archive)? == source
+        provide { hemocortex.Open("$target/database.hcx") } {
+            assert sql"SELECT COUNT(*) FROM stories".scalar<i64>()? == 2
+            assert sql"SELECT COUNT(*) FROM hc_role_members WHERE project=9".scalar<i64>()? == 0
+            assert sql"SELECT COUNT(*) FROM hc_outbox WHERE phase='pending' AND attempts=0".scalar<i64>()? == 1
+        }
+        let prepared = hemocortex.Store.open("$target/database.hcx")?
+        defer hemocortex.Store.close(move prepared)
+        assert (try prepared.query_as(session,query,[])) is .Err(.Constraint)
+        assert (try issue_app_handle(prepared,earlier,grant)) is .Err(.NotFound)
+        let current = hemocortex.AppPrincipal { project: 8, principal: 23, role: 2, epoch: 17 }
+        let denied = prepared.app_session(current,[grant.clone()])?
+        defer hemocortex.AppSession.close(move denied)
+        assert prepared.query_as(denied,query,[])?.items.is_empty()
+        let added = hemocortex.AppPrincipal { project: 8, principal: 34, role: 2, epoch: 17 }
+        let allowed = prepared.app_session(added,[grant.clone()])?
+        defer hemocortex.AppSession.close(move allowed)
+        assert prepared.query_as(allowed,query,[])?.items[0].vals == [.Text("Private moon")]
+        let original = hemocortex.Store.open(live)?
+        defer hemocortex.Store.close(move original)
+        assert original.query_as(session,query,[])?.items.len() == 1
+    }
+}
+
+test "K04 approval binds the authority, physical inputs and new destination without changing the backup" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let live = "$base/source"
+        let archive = "$base/snapshot"
+        let target = "$base/isolated"
+        let settings = "$base/current.json"
+        recovery_fixture(live)?
+        let original = hemocortex.backup(live,archive)?
+        replica_fixture_file(settings,DECISIONS)?
+        let review = recovery_summary(["plan",archive.clone(),target.clone(),settings.clone()])?
+        let token = review.approval
+        assert (try recovery_command(["apply",archive.clone(),"$base/other",settings.clone(),token.clone()])) is .Err(.Constraint)
+        assert !std.sys.Fs.exists("$base/other")?
+        let apply = ["apply",archive.clone(),target.clone(),settings.clone(),token.clone()]
+        std.sys.write_text(settings,DECISIONS.replace("34","35"))?
+        assert (try recovery_command(apply)) is .Err(.Constraint)
+        std.sys.write_text(settings,DECISIONS)?
+        std.sys.Fs.rename(settings,"$base/prior")?
+        replica_fixture_file(settings,DECISIONS)?
+        assert (try recovery_command(apply)) is .Err(.Constraint)
+        let renewed = recovery_summary(["plan",archive.clone(),target.clone(),settings.clone()])?
+        std.sys.Fs.rename(archive,"$base/original")?
+        assert hemocortex.backup(live,archive)? == original
+        assert (try recovery_command(["apply",archive.clone(),target.clone(),settings.clone(),renewed.approval.clone()])) is .Err(.Constraint)
+        assert !std.sys.Fs.exists(target)? && hemocortex.verify_backup(archive)? == original
+        std.sys.Fs.symlink("missing",target)?
+        assert (try recovery_command(apply)) is .Err(.Usage)
+        std.sys.Fs.symlink(settings,"$base/link")?
+        assert (try recovery_command(["plan",archive.clone(),"$base/other","$base/link"])) is .Err(.Usage)
+        assert (try recovery_command(["plan",archive.clone(),"$base/other","studio"])) is .Err(_)
+        assert (try recovery_command(["plan",archive.clone(),"$archive/copy",settings.clone()])) is .Err(.Usage)
+        assert !std.sys.Fs.exists("$base/other")?
+    }
+}

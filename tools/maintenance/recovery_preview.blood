@@ -1,0 +1,98 @@
+namespace hc_maintain
+
+// Read only the saved operator plan. A later apply must recheck every
+// original input regardless of what the owner sees in this projection.
+priv fn saved_recovery_plan(path: str, limit: u64 = 8192) -> str needs { std.sys.Fs } fails { sql.Error } {
+    let _ = hemocortex.backup_parent(path)?
+    let file = std.sys.Fs.lstat(path) ?? fail sql.Error.Connection
+    if file.kind != .File || file.nlink != 1 || (file.mode & 63) != 0 || file.len > limit { fail .Usage }
+    review_input(path,limit)?
+}
+
+priv fn preview_archive(backup: hemocortex.BackupInfo) -> bool {
+    backup.format == 1 && (backup.journal == 1 || backup.journal == 2) &&
+        backup.tables >= 2 && backup.journal_bytes > 0 && backup.checkpoint_bytes > 0 &&
+        hex_id(backup.journal_sha256,64) && hex_id(backup.checkpoint_sha256,64)
+}
+
+priv fn preview_access_counts(a: hemocortex.AccessReview) -> hc_schema.AccessCounts fails { sql.Error } {
+    if a.version != 1 || !hex_id(a.current_digest,64) || !hex_id(a.authority_digest,64) { fail .Usage }
+    hc_schema.AccessCounts { current_members: a.current_members, current_shares: a.current_shares,
+        current_epoch: a.current_epoch, members: a.members, shares: a.shares, epoch: a.epoch }
+}
+
+priv fn recovery_preview(path: str) -> str needs { std.sys.Fs } fails { sql.Error } {
+    let raw = saved_recovery_plan(path)?
+    let plan = std.json.decode<RecoveryReview>(raw) ?? fail sql.Error.Usage
+    let fields = std.json.Value.parse(raw) ?? fail sql.Error.Usage
+    let backup = plan.archive
+    if std.json.encode(fields) != std.json.encode(plan) || plan.version != 1 || plan.status != "review" ||
+        !hex_id(plan.approval,64) || !hex_id(plan.binding,64) || !preview_archive(backup) {
+        fail .Usage
+    }
+    let approval = plan.approval.clone()
+    plan.approval = ""
+    if recovery_approval(plan) != approval { fail .Constraint }
+    let preview = hc_schema.AccessPreview {
+        version: 1, review_id: std.enc.hex_32(std.crypto.sha256("hc-recovery-preview-1/$approval")),
+        sequence: backup.sequence, prepared_sequence: plan.prepared_sequence, records: backup.records,
+        studio: plan.studio.clone(), originals: plan.originals, cancelled_uploads: plan.cancelled_uploads,
+        checks: plan.checks.clone()
+    }
+    if plan.access is .Some(a) {
+        preview.access = .Some(preview_access_counts(a)?)
+    }
+    let encoded = std.json.encode(preview)
+    if hc_schema.parse_access_preview(encoded).is_none() { fail .Usage }
+    move encoded
+}
+
+priv fn recovery_related_preview(path: str) -> str needs { std.sys.Fs } fails { sql.Error } {
+    let raw = saved_recovery_plan(path)?
+    let plan = std.json.decode<RelatedReview>(raw) ?? fail sql.Error.Usage
+    let fields = std.json.Value.parse(raw) ?? fail sql.Error.Usage
+    if std.json.encode(fields) != std.json.encode(plan) || plan.version != 1 || plan.status != "review" ||
+        !hex_id(plan.approval,64) || !hex_id(plan.binding,64) || !preview_archive(plan.earlier) ||
+        !preview_archive(plan.current) || !preview_archive(plan.output) || plan.earlier.journal != plan.current.journal ||
+        plan.earlier.journal_bytes >= plan.current.journal_bytes { fail .Usage }
+    let approval = plan.approval.clone()
+    plan.approval = ""
+    if recovery_related_approval(plan) != approval { fail .Constraint }
+    check_related_output(plan.current,plan.output,plan.access,plan.change)?
+    let c = plan.change
+    let encoded = std.json.encode(hc_schema.AccessPreview {
+        version: 3, review_id: std.enc.hex_32(std.crypto.sha256("hc-related-preview-1/$approval")),
+        sequence: plan.current.sequence, prepared_sequence: plan.output.sequence, records: plan.current.records,
+        access: .Some(preview_access_counts(plan.access)?), cancelled_uploads: 0, checks: plan.checks.clone(),
+        earlier_sequence: .Some(plan.earlier.sequence),
+        related: .Some(hc_schema.RelatedRowPreview {
+            project: c.project, row: c.row, source_revision: c.source_revision, replacement: c.replacement,
+            fields: c.fields, parent_id: c.parent_id, earlier_parent_revision: c.earlier_parent_revision,
+            parent_revision: c.parent_revision, receipt_table_created: c.receipt_table_created
+        })
+    })
+    if hc_schema.parse_access_preview(encoded).is_none() { fail .Usage }
+    move encoded
+}
+
+priv fn recovery_row_preview(path: str) -> str needs { std.sys.Fs } fails { sql.Error } {
+    let raw = saved_recovery_plan(path)?
+    let plan = std.json.decode<RowRecoveryReview>(raw) ?? fail sql.Error.Usage
+    let fields = std.json.Value.parse(raw) ?? fail sql.Error.Usage
+    if std.json.encode(fields) != std.json.encode(plan) || plan.version != 1 || plan.status != "review" ||
+        !hex_id(plan.approval,64) || !hex_id(plan.binding,64) || !preview_archive(plan.earlier) ||
+        !preview_archive(plan.current) || !preview_archive(plan.output) || plan.earlier.journal != plan.current.journal ||
+        plan.earlier.journal_bytes >= plan.current.journal_bytes || plan.current.journal != plan.output.journal ||
+        plan.current.journal_bytes >= plan.output.journal_bytes || plan.current.tables != plan.output.tables { fail .Usage }
+    let approval = plan.approval.clone()
+    plan.approval = ""
+    if recovery_row_approval(plan) != approval { fail .Constraint }
+    let encoded = std.json.encode(hc_schema.AccessPreview {
+        version: 2, review_id: std.enc.hex_32(std.crypto.sha256("hc-row-preview-1/$approval")),
+        sequence: plan.current.sequence, prepared_sequence: plan.output.sequence, records: plan.current.records,
+        studio: .Some(plan.studio), cancelled_uploads: 0, checks: plan.checks,
+        earlier_sequence: .Some(plan.earlier.sequence), change: .Some(plan.change)
+    })
+    if hc_schema.parse_access_preview(encoded).is_none() { fail .Usage }
+    move encoded
+}

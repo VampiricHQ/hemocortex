@@ -1,0 +1,82 @@
+namespace hc_jobs
+
+@derive(Eq)
+priv struct Identity { scope: Scope, path: str, origin: std.sys.FileId }
+
+/// A process-local approval pins the reviewed file so the filesystem cannot
+/// recycle its identity while the grant is usable. Never stored in SQL.
+pub linear struct Approval { identity: Identity, pin: std.os.Fd }
+
+priv fn origin(path: str) -> std.sys.FileId needs { std.sys.Fs } fails { sql.Error } {
+    let meta = std.sys.Fs.lstat(path) ?? fail sql.Error.Connection
+    if meta.kind != .File || meta.nlink != 1 { fail .Usage }
+    meta.file_id() ?? fail sql.Error.Usage
+}
+
+priv fn identity(path: str, scope: Scope) -> Identity needs { std.sys.Fs } fails { sql.Error } {
+    if !valid_scope(scope) { fail .Usage }
+    Identity { scope: scope.clone(), path: path.clone(), origin: origin(path)? }
+}
+
+pub fn approve(path: str, scope: Scope) -> Approval needs { std.sys.Fs } fails { sql.Error } {
+    let target = identity(path, scope)?
+    let pin = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail sql.Error.Connection
+    errdefer std.sys.Fs.close_quiet(move pin)
+    let info = std.sys.Fs.stat_fd(pin) ?? fail sql.Error.Connection
+    if info.file_id() != .Some(target.origin) || target.origin != origin(path)? { fail .Usage }
+    Approval { identity: move target, pin: move pin }
+}
+
+pub fn Approval.close(move permit: Approval) needs { std.sys.Fs } {
+    let Approval { pin, .. } = move permit
+    std.sys.Fs.close_quiet(move pin)
+}
+
+pub linear struct Worker {
+    db: hemocortex.Store
+    approval: Identity
+    enabled: bool = false
+}
+
+pub fn Worker.open(path: str, scope: Scope) -> Worker needs { std.sys.Fs } fails { sql.Error } {
+    let approval = identity(path, scope)?
+    let db = hemocortex.Store.open(path)?
+    errdefer hemocortex.Store.close(move db)
+    if approval.origin != origin(path)? { fail .Connection }
+    Worker { db: move db, approval: move approval }
+}
+
+pub fn Worker.close(move worker: Worker) needs { std.sys.Fs } {
+    let Worker { db, .. } = move worker
+    hemocortex.Store.close(move db)
+}
+
+pub fn Worker.enable(mut worker: Worker, permit: Approval) needs { std.sys.Fs } fails { sql.Error } {
+    worker.enabled = false
+    if permit.identity != worker.approval || permit.identity.origin != origin(worker.approval.path)? { fail .Usage }
+    worker.enabled = true
+}
+
+pub fn Worker.pause(mut worker: Worker) { worker.enabled = false }
+
+pub fn Worker.active(worker: Worker) -> bool needs { std.sys.Fs } fails { sql.Error } {
+    worker.enabled && worker.approval.origin == origin(worker.approval.path)?
+}
+
+/// Borrow the exact journal held by this worker. The host can enqueue more
+/// work through this layer while the worker is open.
+pub layer Local(worker: Worker): sql.Db needs { std.sys.Fs } {
+    fn dialect() -> sql.Dialect { .Postgres }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64)
+        -> sql.BatchOut fails { sql.Error } { worker.db.run(tx, kind, s, params)? }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        worker.db.run_batch(tx, ops)?
+    }
+    fn exec_script(s: str) fails { sql.Error } { worker.db.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { worker.db.begin(mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { worker.db.commit(tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { worker.db.rollback(tx_id)? }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        worker.db.save(tx_id, op, seq)?
+    }
+}

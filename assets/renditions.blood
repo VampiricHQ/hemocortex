@@ -1,0 +1,131 @@
+namespace hc_assets
+
+/// Callers name a placement and one recipe. They cannot supply a crop,
+/// asset ID, arbitrary dimensions or a path to an original.
+pub struct ImageRequest {
+    pub target: Target
+    pub key: str
+    pub recipe: hc_schema.ImageRecipe
+    pub locale: str = ""
+}
+
+/// Only a trusted host may supply editorial overrides. Read any stored
+/// values in sql.InTx(tx) and scope them to this exact placement version.
+pub service ImageHost {
+    fn styles(tx: u64, who: Subject, target: Target, key: str, asset: hc_schema.AssetRef)
+        -> hc_schema.ImageStyles fails { sql.Error }
+}
+
+pub layer DefaultImages: ImageHost {
+    fn styles(tx: u64, who: Subject, target: Target, key: str, asset: hc_schema.AssetRef)
+        -> hc_schema.ImageStyles { hc_schema.ImageStyles {} }
+}
+
+/// Private host data. Only the task and the optional verified original
+/// belong on the trusted worker channel. Neither is a bearer credential.
+pub struct ImageInput {
+    pub plan: hc_schema.ImagePlan
+    pub task: hc_schema.ImageTask
+    pub bytes: Option<Vec<u8>>
+}
+
+pub struct ImageResponse {
+    pub plan: hc_schema.ImagePlan
+    pub placeholder: hc_schema.ImageSwatch
+    pub png: Vec<u8>
+}
+
+@derive(std.Json)
+priv struct ImageScope {
+    audience: str
+    project: i64
+    owner: i64
+    table: str
+    row: i64
+    field: str
+    revision: i64
+    rich: bool
+    source_digest: str
+    plan: hc_schema.ImagePlan
+}
+
+priv fn prepare_image(tx: u64, a: Authorized, items: [hc_schema.AssetPlacement], rich: bool,
+    request: ImageRequest, include_original: bool) -> ImageInput
+    needs { sql.Db, ImageHost } fails { sql.Error } {
+    let selected: Option<Use> = .None
+    for p in items {
+        let version = permitted(a, p)?
+        if p.key == request.key { selected = .Some(Use { placement: p.clone(), original: move version }) }
+    }
+    let item = selected ?? fail sql.Error.NotFound
+    let version = item.original
+    if version.digest.len() != 64 || !std.enc.is_lower_hex(version.digest) { fail .Decode }
+    let styles = ImageHost.styles(tx, a.who, a.target, request.key, item.placement.asset)?
+    let plan = hc_schema.image_plan(a.field, item.placement, version.metadata, styles, request.locale,
+        request.recipe) ?? fail sql.Error.Usage
+    let scope = ImageScope { audience: "hc-owner-v1", project: a.who.project, owner: a.who.owner,
+        table: a.target.table.clone(), row: a.target.row, field: a.target.field.clone(), revision: a.revision,
+        rich, source_digest: version.digest.clone(), plan }
+    let cache_key = std.enc.hex_32(std.crypto.sha256(std.json.encode(scope)))
+    let task = hc_schema.ImageTask { cache_key, source_digest: version.digest.clone(),
+        transform: scope.plan.transform.clone() }
+    let bytes: Option<Vec<u8>> = .None
+    if include_original { bytes = .Some(verified_bytes(a.who, item.placement.asset)?) }
+    ImageInput { plan: move scope.plan, task, bytes }
+}
+
+/// Authorize and identify an ordinary placement. Request bytes only on
+/// a cache miss. The second lookup may identify a different job.
+pub fn image_input(request: ImageRequest, include_original: bool = false) -> ImageInput
+    needs { sql.Db, Host, ImageHost } fails { sql.Error } {
+    if !hc_schema.identifier(request.key) || request.locale.len() > 6 { fail .Usage }
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> ImageInput {
+        let a = authorize(tx.id(), request.target, .None)?
+        provide { sql.InTx(tx.id()) } {
+            if contains_rich(a)? { fail sql.Error.NotFound }
+            let items = links(a)?
+            prepare_image(tx.id(), a, items, false, request, include_original)?
+        }
+    })?
+}
+
+/// An inline image is readable only with the entire current document,
+/// including its linked rows and every sibling image.
+pub fn rich_image_input(request: ImageRequest, include_original: bool = false) -> ImageInput
+    needs { sql.Db, Host, RichHost, ImageHost } fails { sql.Error } {
+    if !hc_schema.identifier(request.key) || request.locale.len() > 6 { fail .Usage }
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> ImageInput {
+        let (a, field) = rich_authorize(tx.id(), request.target, .None)?
+        let review = provide { sql.InTx(tx.id()) } { stored_rich(a, field)? ?? fail sql.Error.NotFound }
+        rich_follow(tx.id(), a.who, review)?
+        provide { sql.InTx(tx.id()) } {
+            prepare_image(tx.id(), a, review.images, true, request, include_original)?
+        }
+    })?
+}
+
+priv fn checked_image(move input: ImageInput, cached: hc_schema.ImageResult)
+    -> ImageResponse fails { sql.Error } {
+    if input.task.cache_key != cached.cache_key { fail .Transaction }
+    if cached.png.is_empty() || cached.png.len() > 1_100_000 ||
+        cached.digest != std.enc.hex_32(std.crypto.sha256(cached.png)) { fail .Decode }
+    let (width, height) = png_size(cached.png) ?? fail sql.Error.Decode
+    if width.to_u64() != input.plan.transform.width || height.to_u64() != input.plan.transform.height {
+        fail .Decode
+    }
+    ImageResponse { plan: move input.plan, placeholder: cached.placeholder, png: cached.png.clone() }
+}
+
+/// Always reauthorize, even on a cache hit. Accept only results supplied
+/// by trusted workers or private storage. Discard stale entries on Transaction.
+pub fn deliver_image(request: ImageRequest, cached: hc_schema.ImageResult)
+    -> ImageResponse needs { sql.Db, Host, ImageHost } fails { sql.Error } {
+    let current = image_input(request)?
+    checked_image(move current, cached)?
+}
+
+pub fn deliver_rich_image(request: ImageRequest, cached: hc_schema.ImageResult)
+    -> ImageResponse needs { sql.Db, Host, RichHost, ImageHost } fails { sql.Error } {
+    let current = rich_image_input(request)?
+    checked_image(move current, cached)?
+}

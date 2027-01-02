@@ -1,0 +1,95 @@
+namespace hc_maintain
+
+test "K02 reverting retention can reuse encrypted files without resurrecting retired manifests or approvals" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        mirror_fixture(base)?
+        provide { PolicyEnv(base), MirrorEnv(base) } {
+            apply_live(base,review_live(base,100)?,100)?
+            let _ = manage(base,"replica-init")?
+            let first = live_tick(base,100)?
+            let file = history_copy_path("$base/mirror",first.id)
+            let before = std.sys.Fs.lstat(file)?
+            let a = inventory(base)?.generations[0].generation
+            let timed = mirrored_policy().replace("}",r#","retainSeconds":120}"#)
+            std.sys.write_text("$base/policy",timed)?
+            apply_live(base,review_live(base,160)?,160)?
+            assert live_tick(base,160)?.status == "rechecked"
+            let old = expiry_review(base,a)?
+            let b = old.replacement
+            assert old.files == 0 && old.shared_files == 1
+            std.sys.write_text("$base/policy",mirrored_policy())?
+            apply_live(base,review_live(base,220)?,220)?
+            assert live_tick(base,220)?.id == first.id
+            let c = inventory(base)?.generations[2].generation
+            assert c != a && c != b && (try expire_generation(base,old)) is .Err(.Constraint)
+            assert expire_generation(base,expiry_review(base,b)?)?.files == 0
+            std.sys.write_text("$base/policy",timed)?
+            apply_live(base,review_live(base,280)?,280)?
+            assert live_tick(base,280)?.id == first.id
+            let d = inventory(base)?.generations[2].generation
+            assert d != b && d != c && inventory(base)?.unique_files == 1
+            assert live_tick(base,340)?.id == first.id && inventory(base)?.generations.len() == 3
+            assert read_replica("$base/safe/$d")?.publication == .Some(4)
+            assert !std.sys.Fs.exists("$base/safe/$b")? && std.sys.Fs.lstat(file)? == before
+        }
+    }
+}
+
+// Populate a bounded receipt fixture with 256 distinct time policies for
+// the same verified export. Only one encrypted file is stored on the mirror.
+priv fn fill_registry(base: str) needs { std.sys.Fs, std.sys.Env } fails { sql.Error, std.sys.IoError } {
+    let root = "$base/state"
+    let state = read_protection(root)?
+    let paths = scheduled_replica_paths(root,state)?
+    let index = read_registry(paths,replica_binding(root,state,paths,"mirror")?)?
+    let set = read_replica("$base/safe/${state.last_replica}")?
+    while index.generations.len() < REPLICA_LIMIT {
+        index.publication += 1
+        set.publication = .Some(index.publication)
+        set.retained_seconds = 60 + index.publication.to_i64()
+        let raw = generation_text(set)
+        let id = std.enc.hex_32(std.crypto.sha256(raw))
+        std.sys.Fs.create_dir_mode("$base/safe/$id",448)?
+        std.sys.write_text(replica_manifest("$base/safe/$id"),raw)?
+        index.generations.push(id.clone())
+        state.last_replica = move id
+    }
+    save_registry(paths,index)?
+    save_protection(root,state)?
+}
+
+@timeout(ms: 420_000)
+test "K02 a full replica catalog leaves enough control to retire an older pin and retry the blocked slot" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        mirror_fixture(base)?
+        provide { PolicyEnv(base), MirrorEnv(base) } {
+            apply_live(base,review_live(base,100)?,100)?
+            let _ = manage(base,"replica-init")?
+            let first = live_tick(base,100)?
+            fill_registry(base)?
+            let full = inventory(base)?
+            assert full.generations.len() == 256 && full.unique_files == 1
+            std.sys.write_text("$base/policy",mirrored_policy().replace("backup-key","rotated"))?
+            apply_live(base,review_live(base,160)?,160)?
+            assert (try live_tick(base,160)) is .Err(.Constraint)
+            let stuck = read_protection("$base/state")?
+            assert stuck.replica_pending == .Some(true) && stuck.next_run == 160 && stuck.retiring.len() == 1
+            assert (try expiry_review(base,stuck.last_replica)) is .Err(.Constraint)
+            let plan = expiry_review(base,full.generations[0].generation)?
+            assert plan.retained_generations == 255 && plan.files == 0 && plan.shared_files == 1
+            assert expire_generation(base,plan)?.status == "retired"
+            assert std.sys.Fs.exists(history_copy_path("$base/vault",first.id))?
+            assert live_tick(base,161)?.id == stuck.copies[0].id
+            assert !std.sys.Fs.exists(history_copy_path("$base/vault",first.id))?
+            let final = inventory(base)?
+            assert final.generations.len() == 256 && final.unique_files == 2 && final.pending.is_none()
+            assert read_protection("$base/state")?.replica_pending.is_none()
+        }
+    }
+}

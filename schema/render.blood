@@ -1,0 +1,182 @@
+namespace hc_schema
+
+pub const MAX_RICH_HTML_BYTES: u64 = 262_144
+pub const MAX_SNIPPET_BYTES: u64 = 512
+
+@derive(Copy, Eq)
+pub enum RichStyle { Paragraph, Quote, Heading(u64), ListItem(u64) }
+
+@derive(Eq)
+pub enum RunMark {
+    Bold { key: str },
+    Italic { key: str },
+    Code { key: str },
+    Link { key: str, href: str },
+    Row { key: str, slot: u64, target: RichTarget },
+}
+
+@derive(Eq)
+pub struct RichRun { pub key: str, pub text: str, pub marks: Vec<RunMark> }
+
+@derive(Eq)
+pub enum RichComponent {
+    Text { key: str, style: RichStyle, spans: Vec<RichRun> },
+    Image { slot: u64, placement: AssetPlacement },
+}
+
+/// Native components contain authorized target metadata. The HTML fragment
+/// uses local ordinals instead of inventing a public route for private data.
+@derive(Eq)
+pub struct RichRender {
+    pub components: Vec<RichComponent>
+    pub html: str
+    pub text: str
+}
+
+@derive(Eq)
+pub struct RichSnippet { pub text: str, pub html: str, pub truncated: bool }
+
+// Only used in HTML text and double-quoted attributes. All tag names and
+// attribute names are fixed. Link values also pass the HTTPS policy.
+priv fn rich_escape(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        .replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+/// Cut visible text at a UTF-8 boundary before escaping. Hosts must authorize
+/// the entire document, including references outside the visible prefix.
+pub fn RichReview.snippet(review: RichReview, limit: u64) -> Option<RichSnippet> {
+    if limit == 0 || limit > MAX_SNIPPET_BYTES || review.text.len() > MAX_BYTES { return .None }
+    let end = std.num.min(review.text.len(), limit)
+    while end > 0 && end < review.text.len() && (review.text.byte(end) & 192) == 128 { end -= 1 }
+    let text = review.text[0..end].clone()
+    .Some(RichSnippet { html: rich_escape(text), text: move text, truncated: end < review.text.len() })
+}
+
+priv struct RenderBuilder {
+    html: str = ""
+    components: Vec<RichComponent> = []
+    depth: u64 = 0
+    images: u64 = 0
+}
+
+priv fn open_mark(mut out: RenderBuilder, mark: RichMark, rows: [RichRow]) -> Option<(RunMark, str)> {
+    let key = mark.key.clone()
+    match mark.kind {
+        "bold" => {
+            out.html.push("<strong>")
+            .Some((RunMark.Bold { key }, "</strong>"))
+        },
+        "italic" => {
+            out.html.push("<em>")
+            .Some((RunMark.Italic { key }, "</em>"))
+        },
+        "code" => {
+            out.html.push("<code>")
+            .Some((RunMark.Code { key }, "</code>"))
+        },
+        "link" => {
+            out.html.push("<a href=\"${rich_escape(mark.href)}\" rel=\"noopener noreferrer nofollow\">")
+            .Some((RunMark.Link { key, href: mark.href.clone() }, "</a>"))
+        },
+        "row" => {
+            for i in 0u64..rows.len() {
+                if rows[i].key == key {
+                    let target = mark.target.clone() ?? return .None
+                    out.html.push("<span data-hc-row=\"$i\">")
+                    return .Some((RunMark.Row { key, slot: i, target: move target }, "</span>"))
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn render_run(mut out: RenderBuilder, span: RichSpan, doc: RichText, index: Map<str, u64>, rows: [RichRow])
+    -> Option<RichRun> {
+    let marks: Vec<RunMark> = []
+    let closing: Vec<str> = []
+    for key in span.marks {
+        let i = index.get_cloned(key) ?? return .None
+        let (component, tag) = open_mark(mut out, doc.marks[i], rows) ?? return .None
+        marks.push(move component)
+        closing.push(move tag)
+    }
+    out.html.push(rich_escape(span.text))
+    let n = closing.len()
+    while n > 0 { n -= 1; out.html.push(closing[n]) }
+    if out.html.len() > MAX_RICH_HTML_BYTES { return .None }
+    .Some(RichRun { key: span.key.clone(), text: span.text.clone(), marks: move marks })
+}
+
+priv fn close_lists(mut out: RenderBuilder, depth: u64) {
+    while out.depth > depth {
+        out.html.push("</li></ul>")
+        out.depth -= 1
+    }
+}
+
+priv fn open_block(mut out: RenderBuilder, block: RichBlock) -> Option<(RichStyle, str)> {
+    if block.kind == "list_item" {
+        close_lists(mut out, block.level)
+        if block.level > out.depth {
+            out.html.push("<ul><li>")
+            out.depth += 1
+        } else { out.html.push("</li><li>") }
+        return .Some((RichStyle.ListItem(block.level), ""))
+    }
+    close_lists(mut out, 0)
+    match block.kind {
+        "paragraph" => { out.html.push("<p>"); .Some((RichStyle.Paragraph, "</p>")) },
+        "quote" => { out.html.push("<blockquote>"); .Some((RichStyle.Quote, "</blockquote>")) },
+        "heading" => {
+            out.html.push("<h${block.level}>")
+            .Some((RichStyle.Heading(block.level), "</h${block.level}>"))
+        },
+        _ => .None,
+    }
+}
+
+priv fn render_image(mut out: RenderBuilder, image: AssetPlacement) {
+    close_lists(mut out, 0)
+    let slot = out.images
+    out.images += 1
+    out.components.push(.Image { slot, placement: image.clone() })
+    out.html.push("<figure data-hc-image=\"$slot\">")
+    if image.decorative {
+        out.html.push("<span aria-hidden=\"true\"></span>")
+    } else {
+        out.html.push("<span role=\"img\" aria-label=\"${rich_escape(image.alt)}\">${rich_escape(image.alt)}</span>")
+    }
+    if !image.caption.is_empty() {
+        out.html.push("<figcaption>${rich_escape(image.caption)}</figcaption>")
+    }
+    out.html.push("</figure>")
+}
+
+/// Validate typed edits before rendering. This dependency-free function
+/// cannot authorize a row. Use hc_assets.render_rich for a stored value.
+pub fn render_rich(project: i64, field: RichField, doc: RichText) -> Option<RichRender> {
+    let review = project_rich_text(project, field, doc) ?? return .None
+    let out = RenderBuilder {}
+    let index = Map.new<str, u64>()
+    for i in 0u64..doc.marks.len() { index.insert(doc.marks[i].key.clone(), i) }
+    for block in doc.blocks {
+        if block.image is .Some(image) {
+            render_image(mut out, image)
+        } else {
+            let (style, closing) = open_block(mut out, block) ?? return .None
+            let spans: Vec<RichRun> = []
+            for s in block.spans {
+                spans.push(render_run(mut out, s, doc, index, review.rows) ?? return .None)
+            }
+            out.html.push(closing)
+            out.components.push(.Text { key: block.key.clone(), style, spans: move spans })
+        }
+        if out.html.len() > MAX_RICH_HTML_BYTES { return .None }
+    }
+    close_lists(mut out, 0)
+    if out.html.len() > MAX_RICH_HTML_BYTES { return .None }
+    .Some(RichRender { components: move out.components, html: move out.html, text: move review.text })
+}

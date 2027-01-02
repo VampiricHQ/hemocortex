@@ -1,0 +1,166 @@
+namespace hc_publish
+
+/// Install explicitly alongside hc_jobs.SCHEMA. Keep direct table access
+/// restricted to the host. No worker, trigger or network handler is installed.
+pub const SCHEMA: str = "
+    CREATE TABLE hc_revisions (
+        project INTEGER NOT NULL, story_id INTEGER NOT NULL, locale TEXT NOT NULL, revision INTEGER NOT NULL,
+        author INTEGER NOT NULL, document TEXT NOT NULL, images TEXT NOT NULL,
+        PRIMARY KEY(project,story_id,locale,revision),
+        CHECK(project>0 AND story_id>0 AND revision>0 AND author>0));
+    CREATE TABLE hc_story_heads (
+        project INTEGER NOT NULL, story_id INTEGER NOT NULL, locale TEXT NOT NULL,
+        draft INTEGER NOT NULL, published INTEGER NOT NULL, generation INTEGER NOT NULL,
+        PRIMARY KEY(project,story_id,locale),
+        FOREIGN KEY(project,story_id,locale,draft) REFERENCES hc_revisions(project,story_id,locale,revision),
+        CHECK(draft>0 AND published>=0 AND published<=draft AND generation>=0));
+    CREATE TABLE hc_releases (
+        project INTEGER NOT NULL, request_id TEXT NOT NULL, locale TEXT NOT NULL,
+        publisher INTEGER NOT NULL, released_at INTEGER NOT NULL, story_count INTEGER NOT NULL,
+        PRIMARY KEY(project,request_id), CHECK(publisher>0 AND released_at>=0 AND story_count>0 AND story_count<=8));
+    CREATE TABLE hc_publications (
+        project INTEGER NOT NULL, story_id INTEGER NOT NULL, locale TEXT NOT NULL, generation INTEGER NOT NULL,
+        request_id TEXT NOT NULL, revision INTEGER NOT NULL,
+        PRIMARY KEY(project,story_id,locale,generation), UNIQUE(project,request_id,story_id),
+        FOREIGN KEY(project,request_id) REFERENCES hc_releases(project,request_id),
+        CHECK(revision>=0 AND generation>0))"
+
+pub const MAX_STORIES: u64 = 8
+
+@derive(Eq)
+pub struct Story { pub project: i64, pub id: i64, pub locale: str }
+
+@derive(Copy, Eq)
+pub enum Permission { Edit, Preview, Publish, Withdraw, Live }
+
+/// The host changes epoch on restore or a policy/identity generation change.
+/// Only live reads can be anonymous. Permissions are never part of a draft.
+@derive(Eq)
+pub struct Authority {
+    pub actor: i64
+    pub epoch: i64
+    pub field: hc_schema.RichField
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Original { pub metadata: hc_schema.AssetMetadata, pub digest: str }
+
+/// Resolve the authenticated principal in the enclosing host. Recheck access
+/// in sql.InTx(tx), including image availability and referenced row existence.
+/// For a link into this library's stories, required is its selected or live
+/// revision during publication and live reads. Otherwise return the current
+/// authorized version. Never promote a private dependency implicitly.
+pub service Host {
+    fn authorize(tx: u64, key: Story, permission: Permission) -> Authority fails { sql.Error }
+    fn follow(tx: u64, key: Story, permission: Permission, row: hc_schema.RichRow, required: i64)
+        -> i64 fails { sql.Error }
+    fn original(tx: u64, key: Story, permission: Permission, image: hc_schema.AssetPlacement)
+        -> Original fails { sql.Error }
+}
+
+@derive(Copy, Eq)
+pub enum Change { Publish { revision: i64 }, Withdraw { generation: i64 } }
+
+@derive(Eq)
+pub struct Selection { pub key: Story, pub change: Change }
+
+@derive(Copy, Eq, sql.Row)
+priv struct Head { draft: i64, published: i64, generation: i64 }
+
+@derive(sql.Row)
+priv struct Record { document: str, images: str }
+
+priv fn language(locale: str) -> bool {
+    if locale.len() < 2 || locale.len() > 6 { return false }
+    let parts = locale.split("-")
+    if parts.len() > 2 || parts[0].len() < 2 || parts[0].len() > 3 { return false }
+    if parts.len() == 2 && parts[1].len() != 2 { return false }
+    for part in parts {
+        for i in 0..part.len() { if !std.text.is_ascii_lower(part.byte(i)) { return false } }
+    }
+    true
+}
+
+priv fn authorize(tx: u64, key: Story, permission: Permission) -> Authority needs { Host } fails { sql.Error } {
+    if key.project <= 0 || key.id <= 0 || !language(key.locale) { fail .Usage }
+    let who = Host.authorize(tx, key, permission)?
+    if who.actor < 0 || (permission != .Live && who.actor == 0) || who.epoch <= 0 ||
+        !hc_schema.valid_rich_field(who.field) { fail .NotFound }
+    move who
+}
+
+priv fn heads(key: Story) -> Head needs { sql.Db } fails { sql.Error } {
+    let found = sql"SELECT draft,published,generation FROM hc_story_heads WHERE project=${key.project}
+        AND story_id=${key.id} AND locale=${key.locale}".query_as<Head>()?
+    if found.is_empty() { return Head { draft: 0, published: 0, generation: 0 } }
+    found[0]
+}
+
+priv fn record(key: Story, revision: i64) -> Record needs { sql.Db } fails { sql.Error } {
+    sql"SELECT document,images FROM hc_revisions WHERE project=${key.project}
+        AND story_id=${key.id} AND locale=${key.locale} AND revision=$revision".query_one<Record>()?
+}
+
+priv fn required_revision(key: Story, permission: Permission, row: hc_schema.RichRow, plan: [Selection])
+    -> i64 needs { sql.Db } fails { sql.Error } {
+    if row.table != "stories" || (permission != .Live && permission != .Publish) { return 0 }
+    for item in plan {
+        if item.key.id == row.row {
+            if item.change is .Publish { revision } { return revision }
+            fail .NotFound
+        }
+    }
+    sql"SELECT published FROM hc_story_heads WHERE project=${key.project} AND story_id=${row.row}
+        AND locale=${key.locale} AND published>0".scalar_opt<i64>()? ?? fail sql.Error.NotFound
+}
+
+@derive(Eq)
+pub struct RowPin { pub link: hc_schema.RichRow, pub revision: i64 }
+
+@derive(Eq)
+priv struct Checked {
+    review: hc_schema.RichReview
+    images: str
+    originals: Vec<Original>
+    rows: Vec<RowPin>
+}
+
+priv fn matches_original(field: hc_schema.AssetField, project: i64, image: hc_schema.AssetPlacement,
+    value: Original) -> bool {
+    if !hc_schema.matches_asset(field, project, image, value.metadata) || value.digest.len() != 64 { return false }
+    let bytes = std.enc.hex_decode_vec(value.digest) ?? return false
+    std.enc.hex_str(bytes) == value.digest
+}
+
+// Immutable image versions retain their content identity even if an object
+// is replaced or retired. Row links are dynamic, and each review pins the
+// exact row versions observed for that release.
+priv fn check_body(tx: u64, key: Story, permission: Permission, field: hc_schema.RichField,
+    raw: str, plan: [Selection]) -> Checked needs { sql.Db, Host } fails { sql.Error } {
+    let review = hc_schema.review_rich_text(raw, key.project, field) ?? fail sql.Error.Usage
+    let image_field = hc_schema.rich_image_field(field)
+    let originals: Vec<Original> = []
+    for image in review.images {
+        let value = Host.original(tx, key, permission, image)?
+        if !matches_original(image_field, key.project, image, value) { fail .NotFound }
+        originals.push(move value)
+    }
+    let rows: Vec<RowPin> = []
+    for row in review.rows {
+        let required = required_revision(key, permission, row, plan)?
+        let pinned = Host.follow(tx, key, permission, row, required)?
+        if pinned <= 0 || (required > 0 && pinned != required) { fail .NotFound }
+        rows.push(RowPin { link: row.clone(), revision: pinned })
+    }
+    let images = std.json.encode(originals)
+    Checked { review: move review, images, originals: move originals, rows }
+}
+
+priv fn load_revision(tx: u64, key: Story, permission: Permission, field: hc_schema.RichField,
+    revision: i64, plan: [Selection]) -> Checked needs { sql.Db, Host } fails { sql.Error } {
+    let stored = record(key, revision)?
+    let data = check_body(tx, key, permission, field, stored.document, plan)?
+    if data.review.canonical != stored.document || data.images != stored.images { fail .Decode }
+    move data
+}

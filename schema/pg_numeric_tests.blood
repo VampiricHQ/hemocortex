@@ -1,0 +1,65 @@
+namespace hc_schema
+
+test "P02 exact decimal import preserves a fixed scale and refuses lossy or overflowing conversions" {
+    let raw = ["+0001.2", "-000.000", "00012.3400000", "999.99", "-999.99", "0.01", "4"]
+    let scaled = [120i64, 0, 1234, 99999, -99999, 1, 400]
+    let expected = ["1.20", "0.00", "12.34", "999.99", "-999.99", "0.01", "4.00"]
+    for i in 0u64..raw.len() {
+        let n = PgNumeric.parse(raw[i], 5, 2) ?? fail std.NotFound {}
+        assert n.sql_value() == scaled[i] && n.text() == expected[i]
+        let decoded = PgNumeric.from_sql(scaled[i], 5, 2) ?? fail std.NotFound {}
+        assert decoded == n && decoded.text() == expected[i]
+    }
+    for invalid in ["-1000", "1000", "999.991", "1.005", "-0.001", "0.000000001", "9223372036854775808"] {
+        assert PgNumeric.parse(invalid, 5, 2) is .None
+    }
+    for invalid in ["", ".", ".2", "-.2", "2.", "+", "-", "1.2.3", "1e-2", "1_234", "1,2", "0x01", "01+",
+        " 1", "2\n", "NaN", "Infinity", "０.１", std.text.repeat("0", 129), std.text.repeat("9", 128)] {
+        assert PgNumeric.parse(invalid, 18, 2) is .None
+        assert PgNumeric.rounded(invalid, 18, 2) is .None
+    }
+    assert PgNumeric.parse(std.text.repeat("0", 128), 1, 1) is .Some
+    assert PgNumeric.parse("1", 0, 0) is .None && PgNumeric.parse("0", 2, 3) is .None
+    assert PgNumeric.from_sql(0, 19, 0) is .None && PgNumeric.from_sql(0, 1, std.u64.MAX) is .None
+    assert PgNumeric.from_sql(std.i64.MIN, 18, 0) is .None && PgNumeric.from_sql(std.i64.MAX, 18, 0) is .None
+    assert PgNumeric.from_sql(100_000, 5, 2) is .None && PgNumeric.from_sql(-100_000, 5, 2) is .None
+}
+
+test "P02 numeric comparison aligns fractional parts across scales without overflowing signed integers" {
+    let lo = PgNumeric.parse("-999999999999999999", 18, 0) ?? fail std.NotFound {}
+    let hi = PgNumeric.parse("0.999999999999999999", 18, 18) ?? fail std.NotFound {}
+    assert lo.text() == "-999999999999999999" && hi.text() == "0.999999999999999999"
+    assert lo.sql_value() == -999_999_999_999_999_999 && hi.sql_value() == 999_999_999_999_999_999
+    let cent = PgNumeric.parse("-0.01", 2, 2) ?? fail std.NotFound {}
+    let tiny = PgNumeric.parse("-0.000000000000000001", 18, 18) ?? fail std.NotFound {}
+    let zero = PgNumeric.parse("-0", 1, 0) ?? fail std.NotFound {}
+    let x = PgNumeric.parse("1.20", 4, 2) ?? fail std.NotFound {}
+    let y = PgNumeric.parse("1.2000", 5, 4) ?? fail std.NotFound {}
+    assert x == y && x.compare(y) == .Equal && x.text() != y.text()
+    let big = PgNumeric.parse("999999999999999999", 18, 0) ?? fail std.NotFound {}
+    let sorted = [lo, cent, tiny, zero, hi, x, big]
+    for i in 0u64..sorted.len() {
+        for j in 0u64..sorted.len() { assert sorted[i].compare(sorted[j]) == i.cmp(j) }
+    }
+}
+
+test "P02 optional decimal rounding matches 20001 PostgreSQL numeric conversions including both half ties" {
+    let input = ["1.005", "-1.005", "999.994", "-0.005", "0.0049", "1.234999"]
+    let expected = ["1.01", "-1.01", "999.99", "-0.01", "0.00", "1.23"]
+    let scaled = [101i64, -101, 99_999, -1, 0, 123]
+    for i in 0u64..input.len() {
+        assert PgNumeric.parse(input[i], 5, 2) is .None
+        let n = PgNumeric.rounded(input[i], 5, 2) ?? fail std.NotFound {}
+        assert n.text() == expected[i] && n.sql_value() == scaled[i]
+    }
+    assert PgNumeric.rounded("999.995", 5, 2) is .None && PgNumeric.rounded("-999.995", 5, 2) is .None
+    assert PgNumeric.rounded("0.9999999999999999995", 18, 18) is .None
+    assert PgNumeric.rounded("-2.50", 1, 0) == PgNumeric.from_sql(-3, 1, 0)
+    let sha = std.crypto.Sha256.new()
+    for i in 0i64..20_001 {
+        let input_value = PgNumeric.from_sql(i - 10_000, 5, 3) ?? fail std.NotFound {}
+        let result = PgNumeric.rounded(input_value.text(), 5, 2) ?? fail std.NotFound {}
+        sha.update("${result.text()}\n")
+    }
+    assert std.enc.hex_32(sha.finish()) == "c693af4ca112a1d96810b68691555f913c04821acfbb7d8bad091fe53421f0dc"
+}

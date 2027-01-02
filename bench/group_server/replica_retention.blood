@@ -1,0 +1,81 @@
+namespace hc_group_server
+
+@derive(std.Json, Copy)
+priv struct RetainedPosition {
+    sequence: u64
+    selected_ns: i64
+    target_ns: i64
+}
+
+@derive(std.Json, Copy)
+priv struct RetainedWindow {
+    plan: RetainedPosition
+    oldest_ns: i64
+    through_ns: i64
+    retained_seconds: i64
+    target_met: bool
+}
+
+@derive(std.Json)
+priv struct RetentionTrial {
+    run: RepeatRun
+    window: RetainedWindow
+    acknowledged_by_cutoff: u64
+    cutoff: ReplicaSample
+}
+
+priv fn trial_window(trial: ReplicaTrial, generation: str, at: str) -> RetainedWindow
+    needs { std.sys.Process } fails { sql.Error, std.sys.IoError } {
+    let path = "${trial.root}/safe/$generation"
+    let raw = trial_operator(trial,["protection","timeline",path,at.clone()],true)?
+    std.json.decode<RetainedWindow>(raw) ?? fail sql.Error.Decode
+}
+
+priv fn retention_edge(window: RetainedWindow) -> i64 fails { sql.Error } {
+    if !window.target_met || window.retained_seconds != 300 || window.oldest_ns < 0 ||
+        window.through_ns < window.oldest_ns || window.through_ns-window.oldest_ns < 300_000_000_000 {
+        fail .Decode
+    }
+    window.through_ns - 300_000_000_000
+}
+
+// One UTC sample is taken after all eight replies. Every burst already
+// acknowledged at the cutoff must be present. At most one following burst
+// can have committed before its observation, including a partial burst.
+priv fn verify_retention(latest: RetainedWindow, window: RetainedWindow, trace: [Ack],
+    current: ReplicaSample, past: ReplicaSample) -> u64 fails { sql.Error } {
+    let edge = retention_edge(latest)?
+    if retention_edge(window)? != edge || latest.oldest_ns != window.oldest_ns || latest.plan.target_ns != latest.through_ns ||
+        latest.plan.sequence != current.sequence || latest.plan.selected_ns != latest.through_ns ||
+        window.plan.target_ns != edge || window.plan.selected_ns > edge ||
+        window.plan.selected_ns < window.oldest_ns || window.plan.sequence != past.sequence ||
+        current.generation != past.generation || past.recovered >= current.recovered {
+        fail .Decode
+    }
+    check_burst_acks(trace,current.sample_ns)?
+    check_repeat_sample(current,trace.len(),trace.len(),trace.len(),0,0)?
+    let known = 0u64
+    for item in trace {
+        if item.utc_ns <= edge { known += 1 }
+    }
+    if known == 0 { fail .Decode }
+    check_repeat_sample(past,trace.len(),known,known+WIDTH,current.sample_ns,current.sample_utc_ns)?
+    known
+}
+
+priv fn retention_trial(trial: ReplicaTrial, prolonged: bool) -> RetentionTrial
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs }
+    fails { sql.Error, std.sys.IoError } {
+    let run = repeat_run(trial,true,if prolonged { 1u64 } else { 5u64 })?
+    let root = trial.root
+    if run.elapsed_ns <= 300_000_000_000 || std.sys.Fs.exists("$root/primary")? { fail sql.Error.Decode }
+    let generation = run.caught_up.generation
+    let latest = trial_window(trial,generation,"latest")?
+    let edge = retention_edge(latest)?
+    let window = trial_window(trial,generation,"$edge")?
+    let saved = std.sys.Fs.read_regular_bounded_nofollow("$root/observer/acks.json",4_194_304)?
+    let trace = std.json.decode<Vec<Ack>>(saved.to_str() ?? fail sql.Error.Decode) ?? fail sql.Error.Decode
+    let past = sample_replica(trial,generation,"$root/cutoff",trace,true,"$edge")?
+    let known = verify_retention(latest,window,trace,run.caught_up,past)?
+    RetentionTrial { run,window,acknowledged_by_cutoff: known,cutoff: move past }
+}

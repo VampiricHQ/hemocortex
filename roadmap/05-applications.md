@@ -1,10 +1,12 @@
 # Three independent Vampiric applications
 
-[Roadmap](../ROADMAP.md) · [Demo requirements](../PLAN.md#live-demonstrations)
+[Roadmap](../ROADMAP.md) · [Demo requirements](../PLAN.md#local-demonstrations)
 
 Each app owns its schema, HTTP routes, tests and tutorial. Paths below are relative to the named repository. Follow [Vampiric’s application conventions](https://github.com/VampiricHQ/web/blob/main/roadmap/CONVENTIONS.md) and use Blood 0.0.24 throughout. After A01, the three SQLite examples and the connectors can progress in parallel. A07 brings the same journeys to all six configurations.
 
 ## A01 Make each example reproducible from a fresh checkout
+
+**Verified work.** [Independent app replays](../spec/integration.md#application-fixtures).
 
 **Requires** F02 F03
 
@@ -20,6 +22,8 @@ Each app owns its schema, HTTP routes, tests and tutorial. Paths below are relat
 
 ## A02 Rank Nightwire stories and preserve reply threads
 
+**Verified work.** [Nightwire](../spec/integration.md#concurrent-application-checks).
+
 **Requires** A01
 
 **Files** In `nightwire`, target `db/migrate/002_forum.blood`, `app/models/{story,vote,comment}.blood`, `app/controllers/stories.blood`, `app/views/stories.blood`, `config/routes.blood` and `test/stories_tests.blood`.
@@ -33,6 +37,8 @@ Each app owns its schema, HTTP routes, tests and tutorial. Paths below are relat
 **Stop** Keep ranking deterministic. Save personalized recommendations for a separate experiment.
 
 ## A03 Enforce friendship changes throughout Coven
+
+**Verified work.** [Coven](../spec/integration.md#concurrent-application-checks).
 
 **Requires** A01
 
@@ -48,6 +54,8 @@ Each app owns its schema, HTTP routes, tests and tutorial. Paths below are relat
 
 ## A04 Create a Fangmates match exactly once
 
+**Verified work.** [Fangmates](../spec/integration.md#concurrent-application-checks).
+
 **Requires** A01
 
 **Files** In `fangmates`, target `db/migrate/002_matching.blood`, `app/models/{decision,match,message}.blood`, `app/controllers/{profiles,matches}.blood`, `app/views/profiles.blood`, `config/routes.blood` and `test/matches_tests.blood`.
@@ -61,6 +69,8 @@ Each app owns its schema, HTTP routes, tests and tutorial. Paths below are relat
 **Stop** A unique match key alone cannot prevent both writers missing each other. Fail if two committed likes leave zero matches.
 
 ## A05 Prepare equivalent SQL fixtures on SQLite, PostgreSQL and MySQL
+
+**Verified work.** [Application SQL providers](../spec/integration.md#five-working-app-configurations).
 
 **Requires** A01
 
@@ -76,6 +86,8 @@ Each app owns its schema, HTTP routes, tests and tutorial. Paths below are relat
 
 ## A06 Give MongoDB native queries and atomic application updates
 
+**Verified work.** [Native MongoDB models](../spec/integration.md#native-mongodb-models).
+
 **Requires** A01
 
 **Files** In `vamp_mongodb`, target `{native,documents,queries,transactions}.blood`, `documents_tests.blood` and `package.blood`. In each app, target `app/models/mongo_store.blood`, `db/mongo_indexes.blood` and `test/mongo_store_tests.blood`.
@@ -89,6 +101,8 @@ Each app owns its schema, HTTP routes, tests and tutorial. Paths below are relat
 **Stop** Reject comparisons that replace a workflow with a key lookup, skip durability checks or hide client setup costs.
 
 ## A07 Prove all eighteen application and database combinations
+
+**Verified work.** [All eighteen app journeys](../bench/journeys/).
 
 **Requires** A02 A03 A04 A05 A06 V03 V04
 

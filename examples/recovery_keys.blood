@@ -1,0 +1,64 @@
+namespace hc_example
+
+// The comment links to the same edition twice. The integer ID changes on
+// recovery while the public (language,slug) address remains unchanged.
+priv fn edition_request() -> hemocortex.GraphRequest {
+    let r = graph_request()
+    r.rows.truncate(2)
+    r.rows[0].grant.visible = ["id","revision","story_id","language","address","body"]
+    r.rows[0].grant.editable = ["story_id","language","address","body"]
+    r.rows[1].grant.visible = ["id","revision","locale","slug","title"]
+    r.rows[1].grant.editable = ["locale","slug","title"]
+    move r
+}
+
+priv fn edition_fixture(root: str) needs { std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    private_example_root(root)?
+    std.sys.Fs.create_dir_mode(root,448)?
+    let live = "$root/live.hcx"
+    provide { hemocortex.Open(live) } {
+        sql.exec_script("${hemocortex.ACCESS_SCHEMA};
+            INSERT INTO hc_role_members VALUES (8,12,1,1),(8,23,2,2);
+            INSERT INTO hc_read_shares VALUES (8,12,23);
+            CREATE TABLE stories(project INT NOT NULL,owner INT NOT NULL,id INT NOT NULL,revision INT NOT NULL,
+                locale TEXT NOT NULL,slug TEXT NOT NULL,title TEXT NOT NULL,
+                PRIMARY KEY(owner,project,locale,slug),UNIQUE(owner,project,id));
+            CREATE TABLE comments(project INT,owner INT,id INT,revision INT NOT NULL,story_id INT NOT NULL,
+                language TEXT NOT NULL,address TEXT NOT NULL,body TEXT NOT NULL,
+                PRIMARY KEY(project,owner,id),
+                FOREIGN KEY(owner,project,story_id) REFERENCES stories(owner,project,id),
+                FOREIGN KEY(owner,project,language,address) REFERENCES stories);
+            INSERT INTO stories VALUES (8,12,7,3,'en','tide','Morning tide'),(8,12,8,2,'fr','tide','La marée');
+            INSERT INTO comments VALUES (8,12,41,4,7,'en','tide','Seen from the pier')")?
+    }
+    let _ = hemocortex.backup(live,"$root/earlier")?
+    provide { hemocortex.Open(live) } {
+        sql.exec_script("DELETE FROM hc_read_shares WHERE project=8 AND reader=23;
+            DELETE FROM comments WHERE id=41; DELETE FROM stories WHERE id=7;
+            UPDATE stories SET revision=6,title='Les marées' WHERE id=8")?
+    }
+    let _ = hemocortex.backup(live,"$root/current")?
+    graph_files(root,edition_request())?
+}
+
+priv fn check_edition_fixture(root: str) needs { std.sys.Fs } fails { sql.Error } {
+    let path = "$root/database.hcx"
+    let _ = hemocortex.backup_scope(path,0)?
+    let store = hemocortex.Store.open(path)?
+    defer hemocortex.Store.close(move store)
+    let r = edition_request()
+    let who = hemocortex.AppPrincipal { project: 8, principal: 12, role: 1, epoch: 17 }
+    let owner = store.app_session(who,[r.rows[0].grant.clone(),r.rows[1].grant.clone()])?
+    defer hemocortex.AppSession.close(move owner)
+    let links = store.query_as(owner,"SELECT c.id,s.id,s.title,c.body FROM comments c JOIN stories s
+        ON c.story_id=s.id AND c.language=s.locale AND c.address=s.slug",[])?
+    if links.items.len() != 1 ||
+        links.items[0].vals != [.Int(73),.Int(18),.Text("Morning tide"),.Text("Seen from the pier")] { fail .Decode }
+    let kept = store.query_as(owner,"SELECT id,revision,title FROM stories WHERE locale='fr' AND slug='tide'",[])?
+    if kept.items.len() != 1 || kept.items[0].vals != [.Int(8),.Int(6),.Text("Les marées")] { fail .Decode }
+    let reader = hemocortex.AppPrincipal { project: 8, principal: 23, role: 2, epoch: 17 }
+    let grant = hemocortex.TableGrant { role: 2, table: "comments", visible: ["id"], shared_read: true }
+    let prior = store.app_session(reader,[grant])?
+    defer hemocortex.AppSession.close(move prior)
+    if !store.query_as(prior,"SELECT id FROM comments",[])?.items.is_empty() { fail .Decode }
+}

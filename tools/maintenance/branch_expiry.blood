@@ -1,0 +1,39 @@
+namespace hc_maintain
+
+@derive(std.Json)
+priv struct BranchExpiry {
+    checked_at: i64
+    expired: Vec<BranchView> = []
+}
+
+// The caller holds the schedule exclusively. A job takes a shared media
+// lock before it drops its schedule reader. No new job can arrive between
+// this drain and the one durable publication of all due releases.
+priv fn reap_branches(root: str, state: Protection, now: i64) -> BranchExpiry
+    needs { std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    let report = BranchExpiry { checked_at: now }
+    let book = state.branch_book.clone() ?? return move report
+    let kept = Vec.new<BranchPin>()
+    for pin in book.pins {
+        if pin.view.lease is .Some(term) && now >= term.expires_at {
+            report.expired.push(pin.view.clone())
+        } else { kept.push(pin.clone()) }
+    }
+    if report.expired.is_empty() { return move report }
+    if now < state.last_attempt { fail .Constraint }
+    let media = originals_root(root,history_vault(root,state.policy.destination)?,state)?
+    let drain = policy_lock(media)?
+    defer std.sys.Fs.close_quiet(move drain)
+    let scope_id = branch_scope(root,media,state)?
+    for view in report.expired {
+        let term = view.lease ?? fail sql.Error.Decode
+        drain_preview(root,term.id)?
+    }
+    // Preserve a generation marker even when the last pin expires. A
+    // recreated lease cannot be opened with the old branch identifier.
+    let digest = std.enc.hex_32(std.crypto.sha256("hc-branch-expire-1/$scope_id/${std.json.encode(report)}"))
+    book.pins = move kept
+    book.released = .Some(branch_result(report.expired[report.expired.len()-1],"released",digest))
+    publish_branch(root,media,state,mut book,scope_id)?
+    move report
+}

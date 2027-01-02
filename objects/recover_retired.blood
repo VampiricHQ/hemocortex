@@ -1,0 +1,208 @@
+namespace hc_objects
+
+/// Verified, host-private reference into a separate, isolated recovery point.
+/// Reopen the point and obtain a new descriptor on process restart.
+pub struct RecoverySource {
+    root: str
+    directory: std.sys.FileId
+    file: std.sys.Stat
+    item: Stage
+    blocks: str
+}
+
+pub fn RecoverySource.metadata(source: RecoverySource) -> Original { details(source.item) }
+
+priv fn check_origin(source: RecoverySource, fd: std.os.Fd)
+    needs { std.sys.Fs } fails { sql.Error } {
+    if expiry_root(source.root)? != source.directory ||
+        (std.sys.Fs.stat_fd(fd) ?? fail sql.Error.Connection) != source.file ||
+        observed_stage(pathname(source.root, source.item, true))? != .Some(source.file) ||
+        observed_stage(pathname(source.root, source.item, false))?.is_some() { fail .Transaction }
+}
+
+// Hold the shared root lock for the entire lifetime of this descriptor.
+priv fn recovery_file(source: RecoverySource) -> std.os.Fd needs { std.sys.Fs } fails { sql.Error } {
+    let fd = existing(pathname(source.root, source.item, true))?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    check_origin(source, fd)?
+    if scan(fd, source.item)? != source.blocks { fail .Decode }
+    check_origin(source, fd)?
+    move fd
+}
+
+/// Verify the authorized published version against its receipt and every
+/// block of the restored original. No source transaction survives this call.
+pub fn recovery_source(object: ObjectRef) -> RecoverySource
+    needs { sql.Db, Host, std.sys.Fs } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> RecoverySource {
+        let who = actor(tx.id())?
+        provide { sql.InTx(tx.id()) } {
+            let row = version(who, object)?
+            let item = stage(who.project, who.owner, row.upload_id)?
+            check_link(row, item)?
+            let lock = original_reader(who.root)?
+            defer std.sys.Fs.close_quiet(move lock)
+            let directory = expiry_root(who.root)?
+            let file = observed_stage(pathname(who.root, item, true))? ?? fail sql.Error.Connection
+            let source = RecoverySource { root: who.root.clone(), directory, file, item, blocks: row.blocks }
+            let fd = recovery_file(source)?
+            defer std.sys.Fs.close_quiet(move fd)
+            recheck_retirement(tx.id(), who, directory)?
+            move source
+        }
+    })?
+}
+
+priv fn recovery_target(who: Access, source: RecoverySource)
+    -> std.sys.FileId needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if who.project != source.item.project || who.owner != source.item.owner { fail .NotFound }
+    let directory = expiry_root(who.root)?
+    let from = std.sys.Fs.resolve(source.root) ?? fail sql.Error.Connection
+    let to = std.sys.Fs.resolve(who.root) ?? fail sql.Error.Connection
+    if directory == source.directory || from == to || to.starts_with("$from/") || from.starts_with("$to/") {
+        fail .Usage
+    }
+    let row = retired_only(who, source.item.upload_id)?
+    let old = stage(who.project, who.owner, row.upload_id)?
+    check_retired(row, old)?
+    // A released charge is the only permitted receipt change.
+    let expected = source.item.clone()
+    expected.phase = old.phase
+    if old != expected || row.blocks != source.blocks { fail .Decode }
+    check_reclaimed(who.root, old)?
+    directory
+}
+
+priv fn recovery_stage(source: RecoverySource, id: i64) -> Stage {
+    Stage { project: source.item.project, upload_id: id, owner: source.item.owner,
+        object_id: id, revision: 1, size: source.item.size, digest: source.item.digest.clone(),
+        media_type: source.item.media_type.clone(), received: 0, expires: std.i64.MAX, phase: 0 }
+}
+
+priv fn latest_upload(project: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COALESCE(MAX(upload_id),0) FROM hc_object_uploads WHERE project=$project".scalar<i64>()?
+}
+
+priv fn unused_recovery_id(project: i64, id: i64) needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT COUNT(*) FROM hc_object_uploads WHERE project=$project AND
+            object_id=$id AND upload_id<>$id".scalar<i64>()? != 0 ||
+        sql"SELECT COUNT(*) FROM hc_object_versions WHERE project=$project AND
+            (object_id=$id OR upload_id=$id)".scalar<i64>()? != 0 ||
+        sql"SELECT COUNT(*) FROM hc_object_retirements WHERE project=$project AND
+            (object_id=$id OR upload_id=$id)".scalar<i64>()? != 0 { fail .Constraint }
+}
+
+priv fn recovery_access(tx: u64, who: Access, directory: std.sys.FileId, additional: i64)
+    needs { sql.Db, Host, std.sys.Fs } fails { sql.Error } {
+    let after = actor(tx)?
+    if after.project != who.project || after.owner != who.owner || after.root != who.root { fail .NotFound }
+    if expiry_root(who.root)? != directory { fail .Transaction }
+    capacity(after, additional)?
+}
+
+/// Dry run in the caller's target transaction. Pending retirements still
+/// consume quota, so the new copy must fit in addition to any old charge.
+pub fn recovery_id(tx: sql.Tx, source: RecoverySource)
+    -> i64 needs { sql.Db, Host, std.sys.Fs } fails { sql.Error } {
+    let who = actor(tx.id())?
+    provide { sql.InTx(tx.id()) } {
+        let directory = recovery_target(who, source)?
+        let prior = latest_upload(who.project)?
+        if prior == std.i64.MAX { fail sql.Error.Constraint }
+        let id = prior + 1
+        unused_recovery_id(who.project, id)?
+        let item = recovery_stage(source, id)
+        check_reclaimed(who.root, item)?
+        capacity(who, item.size)?
+        let lock = original_reader(source.root)?
+        defer std.sys.Fs.close_quiet(move lock)
+        let fd = recovery_file(source)?
+        defer std.sys.Fs.close_quiet(move fd)
+        recovery_access(tx.id(), who, directory, item.size)?
+        check_reclaimed(who.root, source.item)?
+        check_reclaimed(who.root, item)?
+        id
+    }
+}
+
+/// Commit this reservation and the host's recovery intent together in an
+/// immediate transaction, before any copy. Keep the target offline throughout.
+pub fn reserve_recovery(tx: sql.Tx, source: RecoverySource, id: i64)
+    needs { sql.Db, Host, std.sys.Fs } fails { sql.Error } {
+    if recovery_id(tx, source)? != id { fail .Transaction }
+    let item = recovery_stage(source, id)
+    provide { sql.InTx(tx.id()) } {
+        if sql"INSERT INTO hc_object_uploads VALUES
+            (${item.project},$id,${item.owner},$id,1,${item.size},${item.digest},${item.media_type},
+             0,${item.expires},0)".exec()? != 1 { fail sql.Error.Transaction }
+    }
+}
+
+// Only a verified prefix of the approved source may be resumed. This also
+// handles a short write at an arbitrary byte within a block.
+priv fn resume_recovery(input: std.os.Fd, root: str, item: Stage)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let part = pathname(root, item, false)
+    let staged = observed_stage(part)?
+    if observed_stage(pathname(root, item, true))?.is_some() {
+        if staged.is_some() { fail .Decode }
+        return
+    }
+    let output = if staged.is_some() { existing(part, true)? } else { fresh(part)? }
+    defer std.sys.Fs.close_quiet(move output)
+    let pinned = std.sys.Fs.stat_fd(output) ?? fail sql.Error.Connection
+    if staged.is_some() && staged != .Some(pinned) { fail .Transaction }
+    let size = item.size.to_u64()
+    let received = std.sys.Fs.size(output) ?? fail sql.Error.Connection
+    if received > size { fail .Decode }
+    let at = 0u64
+    while at < received {
+        let length = std.num.min(CHUNK_BYTES, received - at)
+        let bytes = fetch(input, at, length)?
+        if fetch(output, at, length)?.view_of() != bytes.view_of() { fail .Decode }
+        at += length
+    }
+    transfer(input, received, output, received, size - received)?
+    std.sys.Fs.sync(output, .Stable) ?? fail .Connection
+    let entry = observed_stage(part)? ?? fail sql.Error.Connection
+    if entry.file_id() != pinned.file_id() { fail .Transaction }
+}
+
+/// Call in a second immediate transaction on the isolated target after the
+/// reservation commits. A rollback may leave a private part or sealed file.
+/// Retry against the same intent, never expose the target until committed.
+pub fn publish_recovery(tx: sql.Tx, source: RecoverySource, id: i64)
+    -> Original needs { sql.Db, Host, std.sys.Fs } fails { sql.Error } {
+    let who = actor(tx.id())?
+    provide { sql.InTx(tx.id()) } {
+        let directory = recovery_target(who, source)?
+        let item = stage(who.project, who.owner, id)?
+        if id <= source.item.upload_id || id != latest_upload(who.project)? ||
+            item != recovery_stage(source, id) { fail sql.Error.Transaction }
+        unused_recovery_id(who.project, id)?
+        capacity(who, 0)?
+        let lock = original_reader(source.root)?
+        defer std.sys.Fs.close_quiet(move lock)
+        let input = recovery_file(source)?
+        defer std.sys.Fs.close_quiet(move input)
+        resume_recovery(input, who.root, item)?
+        let blocks = seal(who.root, item)?
+        if blocks != source.blocks { fail sql.Error.Decode }
+        let final = pathname(who.root, item, true)
+        let sealed = observed_stage(final)? ?? fail sql.Error.Connection
+        original_file(who.root, .None, item, blocks)?
+        recovery_access(tx.id(), who, directory, 0)?
+        check_origin(source, input)?
+        check_reclaimed(who.root, source.item)?
+        if observed_stage(final)? != .Some(sealed) || observed_stage(pathname(who.root, item, false))?.is_some() {
+            fail sql.Error.Transaction
+        }
+        if sql"UPDATE hc_object_uploads SET received=size,phase=1 WHERE project=${who.project}
+            AND owner=${who.owner} AND upload_id=$id AND phase=0 AND received=0
+            AND expires=${item.expires}".exec()? != 1 { fail sql.Error.Transaction }
+        if sql"INSERT INTO hc_object_versions VALUES
+            (${item.project},$id,${item.owner},1,$id,${item.size},${item.digest},${item.media_type},
+             $blocks)".exec()? != 1 { fail sql.Error.Transaction }
+        details(item)
+    }
+}

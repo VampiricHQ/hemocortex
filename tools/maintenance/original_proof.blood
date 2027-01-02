@@ -1,0 +1,49 @@
+namespace hc_maintain
+
+// A checked transfer to the configured secondary is part of the contract.
+// Rehearse its exact set again. The primary schedule lock prevents a
+// concurrent transfer, expiry or retirement from changing either ledger.
+priv fn collection_replica(root: str, state: Protection) needs { std.sys.Fs, std.sys.Env, std.sys.Random }
+    fails { sql.Error } {
+    if state.policy.replicaDestination.is_empty() { return }
+    if !hex_id(state.last_replica,64) { fail .Constraint }
+    let paths = scheduled_replica_paths(root,state)?
+    let receipt = "${paths.receipts}/${state.last_replica}"
+    let lock = policy_lock(receipt,true)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let mirror = policy_lock(paths.mirror,true)?
+    defer std.sys.Fs.close_quiet(move mirror)
+    let set = read_replica(receipt)?
+    let expected = recovery_set(root,state,paths,state.policy.replicaDestination)?
+    if std.json.encode(set.copies) != std.json.encode(expected.copies) ||
+        set.retained_seconds != expected.retained_seconds { fail .Constraint }
+    let _ = timeline_from_copies(root,set.copies,set.retained_seconds,"latest",false)?
+}
+
+// Only the terminal export of a previous lineage can release the live
+// copy. The replacement's base must already exclude it. If the old export
+// has aged out, do not infer a usable backup from the new tombstone alone.
+priv fn collection_original(root: str, state: Protection, project: i64, upload: i64)
+    -> (hemocortex.HistoryOriginal,str) needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    let i = state.copies.len() - 1
+    while i > 0 {
+        i -= 1
+        let prior = state.copies[i]
+        if prior.status.lineage == state.copies[i+1].status.lineage { continue }
+        let scratch = scratch_directory(root)?
+        errdefer discard_scratch(scratch)
+        checked_window(root,prior,scratch)?
+        let retired = hemocortex.history_retired("$scratch/history",prior.status.receipt)?
+        std.sys.Fs.remove_tree(scratch) ?? fail sql.Error.Connection
+        for row in retired {
+            if row.project == project && row.upload_id == upload { return (row.clone(),prior.id.clone()) }
+        }
+    }
+    fail .Constraint
+}
+
+priv fn check_collection_schedule(root: str, state: Protection, now: i64)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    if state.copies.len() < 2 || state.policy.retainSeconds.is_none() { fail .Constraint }
+    if current_schedule(root,state,now)?.windows < 2 { fail .Constraint }
+}

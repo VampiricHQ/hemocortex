@@ -1,0 +1,145 @@
+namespace hemocortex
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct GraphKeyPart {
+    pub field: str
+    @std.Json(omit_empty) pub text: Option<str> = .None
+    @std.Json(omit_empty) pub integer: Option<i64> = .None
+    @std.Json(omit_empty) pub boolean: Option<bool> = .None
+    @std.Json(omit_empty) pub bytes_hex: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GraphKey {
+    pub source: Vec<GraphKeyPart>
+    pub replacement: Vec<GraphKeyPart>
+}
+
+// A preview can describe the decision without exporting even a hash of
+// the private key, which may be a short and easily guessed slug.
+@derive(Copy, std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct GraphKeySummary {
+    pub columns: u64
+    pub restore: bool
+}
+
+pub fn GraphPick.restoring(pick: GraphPick) -> bool {
+    if pick.key is .Some(key) { return !key.replacement.is_empty() }
+    pick.replacement != 0
+}
+
+pub fn GraphRowChange.restoring(row: GraphRowChange) -> bool {
+    if row.key is .Some(key) { return key.restore }
+    row.replacement != 0
+}
+
+priv fn overlapping_picks(left: GraphPick, right: GraphPick) -> bool {
+    if left.key is .Some(a) {
+        let b = right.key ?? return true
+        return a.source == b.source || a.source == b.replacement || a.replacement == b.source ||
+            (!a.replacement.is_empty() && a.replacement == b.replacement)
+    }
+    right.key.is_some() || left.row == right.row || left.row == right.replacement || left.replacement == right.row ||
+        (left.replacement != 0 && left.replacement == right.replacement)
+}
+
+// Receipts digest the serialized key. Admit only one representation per
+// value, including for binary keys with a leading zero.
+priv fn key_kind(kind: HcType) -> bool {
+    kind is .Text | .Integer | .Bool | .Bytes
+}
+
+priv fn part_value(part: GraphKeyPart) -> sql.Val fails { sql.Error } {
+    let variants = 0u64
+    if part.text.is_some() { variants += 1 }
+    if part.integer.is_some() { variants += 1 }
+    if part.boolean.is_some() { variants += 1 }
+    if part.bytes_hex.is_some() { variants += 1 }
+    if variants != 1 { fail .Usage }
+    if part.text is .Some(text) {
+        if text.is_empty() || text.len() > 256 || text.contains("\0") { fail .Usage }
+        return .Text(text.clone())
+    }
+    if part.boolean is .Some(value) { return .Bool(value) }
+    if part.bytes_hex is .Some(hex) {
+        if hex.is_empty() || hex.len() > 512 || hex.len() % 2 != 0 || !std.enc.is_lower_hex(hex) { fail .Usage }
+        return .Bytes(std.enc.hex_decode_vec(hex) ?? fail sql.Error.Usage)
+    }
+    .Int(part.integer ?? fail sql.Error.Usage)
+}
+
+// Bind every field before any row lookup. Require primary-key order,
+// including when the two scope columns are interleaved with the key.
+priv fn natural_fields(t: HcTable, g: TableGrant, parts: [GraphKeyPart]) fails { sql.Error } {
+    if parts.is_empty() || parts.len() > 4 || t.primary.len() != parts.len()+2 { fail .Usage }
+    let n = 0u64
+    for name in t.primary {
+        if scope_field(name) { continue }
+        if name == "revision" || n >= parts.len() || parts[n].field != name || !g.visible.contains(name) { fail .Usage }
+        let col = t.columns[hc_column(t,name)?]
+        let value = part_value(parts[n])?
+        if !col.required || col.bit || !key_kind(col.kind) || (try hc_value(col,value)) is .Err(_) { fail .Usage }
+        n += 1
+    }
+    if n != parts.len() { fail .Usage }
+}
+
+// Discovery can validate a grant before it knows any values in the
+// referenced row. Apply the same shape and visibility rules as repair.
+priv fn natural_grant(db: Catalog, g: TableGrant, role: i64) -> u64 fails { sql.Error } {
+    let at = scoped_grant(db,g,true)?
+    let t = db.tables[at]
+    if g.role != role || !g.visible.contains("revision") || !t.primary.contains("project") ||
+        !t.primary.contains("owner") || t.primary.len() < 3 || t.primary.len() > 6 { fail .Usage }
+    for field in t.primary {
+        if scope_field(field) { continue }
+        let col = t.columns[hc_column(t,field)?]
+        if field == "revision" || !g.visible.contains(field) || !col.required || col.bit ||
+            !key_kind(col.kind) { fail .Usage }
+    }
+    // A table with an integer ID must keep using its existing ledger.
+    for col in t.columns {
+        if col.name == "id" && (col.kind == .Integer || !t.primary.contains("id")) { fail .Usage }
+    }
+    at
+}
+
+priv fn natural_table(db: Catalog, g: TableGrant, role: i64, key: GraphKey) -> u64 fails { sql.Error } {
+    let at = natural_grant(db,g,role)?
+    let t = db.tables[at]
+    natural_fields(t,g,key.source)?
+    if !key.replacement.is_empty() { natural_fields(t,g,key.replacement)? }
+    at
+}
+
+priv fn natural_slot(t: HcTable, project: i64, owner: i64, parts: [GraphKeyPart])
+    -> Option<u64> fails { sql.Error } {
+    let vals = Vec.new<sql.Val>()
+    let local = Vec.new<u64>()
+    let n = 0u64
+    for field in t.primary {
+        local.push(vals.len())
+        if field == "project" { vals.push(.Int(project)) }
+        else if field == "owner" { vals.push(.Int(owner)) }
+        else {
+            if n >= parts.len() || parts[n].field != field { fail .Usage }
+            vals.push(part_value(parts[n])?)
+            n += 1
+        }
+    }
+    if n != parts.len() { fail .Usage }
+    hc_parent_slot(t,hc_slots(t,t.primary)?,sql.Record { vals },local)?
+}
+
+priv fn graph_slot(t: HcTable, r: GraphRequest, pick: GraphPick, replacement: bool)
+    -> Option<u64> fails { sql.Error } {
+    if pick.key is .Some(key) {
+        if replacement { return natural_slot(t,r.project,r.owner,key.replacement)? }
+        return natural_slot(t,r.project,r.owner,key.source)?
+    }
+    let id = if replacement { pick.replacement } else { pick.row }
+    scoped_row_slot(t,r.project,r.owner,id)?
+}

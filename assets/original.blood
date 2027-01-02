@@ -1,0 +1,75 @@
+namespace hc_assets
+
+pub const MAX_INLINE: u64 = 32_768
+pub const MAX_PIXELS: u64 = 262_144
+
+// PNG subset with exactly IHDR, contiguous IDAT chunks and IEND. Accept
+// 8-bit grayscale or RGB, with or without alpha. Interlacing, palettes and
+// ancillary chunks (including orientation, color profiles and APNG) are out.
+priv fn png_size(data: [u8]) -> (i64, i64) fails { sql.Error } {
+    if data.len() < 57 || std.bytes.load_u32_be(data, 0) != 0x89504e47 ||
+        std.bytes.load_u32_be(data, 4) != 0x0d0a1a0a || std.bytes.load_u32_be(data, 8) != 13 ||
+        data[12..16] != b"IHDR" || std.hash.crc32(data[12..29]) != std.bytes.load_u32_be(data, 29) { fail .Usage }
+    let width = std.bytes.load_u32_be(data, 16).to_u64()
+    let height = std.bytes.load_u32_be(data, 20).to_u64()
+    if width == 0 || height == 0 || width > 4096 || height > 4096 || width * height > MAX_PIXELS ||
+        data[24] != 8 || data[26] != 0 || data[27] != 0 || data[28] != 0 { fail .Usage }
+    let channels = match data[25] {
+        0 => 1u64, 2 => 3u64, 4 => 2u64, 6 => 4u64, _ => fail sql.Error.Usage
+    }
+    let bytes = std.bytes.Bytes.new()
+    let at = 33u64
+    loop {
+        if data.len() - at < 12 { fail .Usage }
+        let n = std.bytes.load_u32_be(data, at).to_u64()
+        if n > data.len() - at - 12 { fail .Usage }
+        let end = at + 8 + n
+        if std.hash.crc32(data[at+4..end]) != std.bytes.load_u32_be(data, end) { fail .Usage }
+        if data[at+4..at+8] == b"IEND" {
+            if n != 0 || end + 4 != data.len() { fail .Usage }
+            break
+        }
+        if data[at+4..at+8] != b"IDAT" || n == 0 { fail .Usage }
+        bytes.push_bytes(data[at+8..end])
+        at = end + 4
+    }
+    let stride = 1 + width * channels
+    verify_scanlines(bytes.view_of(), stride, height)?
+    (width.to_i64(), height.to_i64())
+}
+
+priv fn verify_scanlines(stream: [u8], stride: u64, height: u64) fails { sql.Error } {
+    let n = stream.len()
+    if n < 7 || stream[0] & 15 != 8 || stream[0] > 0x78 || stream[1] & 32 != 0 ||
+        std.bytes.load_u16_be(stream, 0) % 31 != 0 { fail .Usage }
+    let window = 1u64 << (8 + (stream[0].to_u64() >> 4))
+    let expected = stride * height
+    let decoded = std.compress.deflate.inflate_consumed(stream[2..n-4],
+        .{ max_out: expected, max_blocks: 4096 }, window) ?? fail sql.Error.Usage
+    if decoded.consumed != n - 6 || decoded.bytes.len() != expected ||
+        std.compress.deflate.adler32(decoded.bytes) != std.bytes.load_u32_be(stream, n-4) { fail .Usage }
+    for row in 0..height { if decoded.bytes[row * stride] > 4 { fail .Usage } }
+}
+
+priv fn inspect(asset: hc_schema.AssetRef, upload: Upload) -> Version fails { sql.Error } {
+    let name = upload.name
+    let bytes = upload.bytes
+    if bytes.is_empty() || bytes.len() > MAX_INLINE || name.len() > 180 || name.trim().is_empty() ||
+        name == "." || name == ".." || name.contains("/") || name.contains("\\") { fail .Usage }
+    for i in 0..name.len() { if name.byte(i) < 32 || name.byte(i) == 127 { fail .Usage } }
+    let meta = hc_schema.AssetMetadata { asset, media_type: upload.media_type.clone(), size: bytes.len().to_i64() }
+    match upload.media_type {
+        "image/png" => {
+            let (width, height) = png_size(bytes)?
+            meta.width = width
+            meta.height = height
+        },
+        "text/plain" => {
+            let text = std.bytes.to_str(bytes) ?? fail sql.Error.Usage
+            if text.contains("\0") { fail .Usage }
+        },
+        "application/octet-stream" => {},
+        _ => fail sql.Error.Usage,
+    }
+    Version { metadata: meta, name: name.clone(), digest: std.enc.hex_str(std.crypto.sha256(bytes)) }
+}

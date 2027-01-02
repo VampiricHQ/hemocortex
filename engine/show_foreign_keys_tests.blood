@@ -1,0 +1,123 @@
+namespace hemocortex
+
+priv const SHOW_KEYS: str = "SHOW FOREIGN KEYS"
+priv const FK_BOOKS: str = "CREATE TABLE \"Books\" (shelf INTEGER, edition INTEGER, slug TEXT UNIQUE,
+    PRIMARY KEY(edition,shelf), UNIQUE(shelf,edition))"
+priv const FK_NOTES: str = "CREATE TABLE notes (a INTEGER, b INTEGER, link TEXT REFERENCES \"Books\"(slug),
+    FOREIGN KEY (b,a) REFERENCES \"Books\" ON DELETE CASCADE,
+    FOREIGN KEY (b,a) REFERENCES \"Books\"(shelf,edition) ON DELETE RESTRICT)"
+priv const FK_COMMENTS: str = "CREATE TABLE comments(id INTEGER PRIMARY KEY, replies INTEGER REFERENCES comments ON DELETE NO ACTION)"
+
+test "SHOW FOREIGN KEYS resolves primary key order and keeps separate references to the same columns" {
+    let db = empty_catalog()
+    let empty = hc_test_read(mut db,"show /* catalog */ foreign KEYS;",[])?
+    assert empty.items.is_empty()
+    assert empty.columns == ["table_name","key_number","position","column_name","reference_table","reference_column","delete_cascade"]
+    let _ = hc_test_exec(mut db,FK_BOOKS,[])?
+    let _ = hc_test_exec(mut db,FK_NOTES,[])?
+    let _ = hc_test_exec(mut db,FK_COMMENTS,[])?
+    let rows = hc_test_read(mut db,SHOW_KEYS,[])?
+    assert rows.columns == empty.columns
+    assert rows.items == [
+        .{ vals: [.Text("notes"),.Int(1),.Int(1),.Text("link"),.Text("Books"),.Text("slug"),.Bool(false)] },
+        .{ vals: [.Text("notes"),.Int(2),.Int(1),.Text("b"),.Text("Books"),.Text("edition"),.Bool(true)] },
+        .{ vals: [.Text("notes"),.Int(2),.Int(2),.Text("a"),.Text("Books"),.Text("shelf"),.Bool(true)] },
+        .{ vals: [.Text("notes"),.Int(3),.Int(1),.Text("b"),.Text("Books"),.Text("shelf"),.Bool(false)] },
+        .{ vals: [.Text("notes"),.Int(3),.Int(2),.Text("a"),.Text("Books"),.Text("edition"),.Bool(false)] },
+        .{ vals: [.Text("comments"),.Int(1),.Int(1),.Text("replies"),.Text("comments"),.Text("id"),.Bool(false)] }
+    ]
+    assert db.inspect(SHOW_KEYS,[])?.rows == rows
+    let _ = hc_test_exec(mut db,"ALTER TABLE notes ADD COLUMN parent INTEGER REFERENCES comments",[])?
+    let after = hc_test_read(mut db,SHOW_KEYS,[])?
+    assert after.items.len() == 7
+    assert after.items[5].vals == [.Text("notes"),.Int(4),.Int(1),.Text("parent"),.Text("comments"),.Text("id"),.Bool(false)]
+}
+
+test "SHOW FOREIGN KEYS accepts one owner query without parameters, scripts, or SQL suffixes" {
+    assert (try hc_parse(.Exec, SHOW_KEYS, [])) is .Err(.Usage)
+    assert (try hc_parse(.Returning, SHOW_KEYS, [])) is .Err(.Usage)
+    assert (try hc_parse(.Query, SHOW_KEYS, [.Int(1)])) is .Err(.Usage)
+    assert (try hc_script("CREATE TABLE hidden(id INT); SHOW FOREIGN KEYS")) is .Err(.Usage)
+    for text in ["SHOW FOREIGN KEY","SHOW FOREIGN", "SHOW FOREIGN KEYS FROM notes",
+        "SHOW FOREIGN KEYS; SELECT 1", "SHOW FOREIGN KEYS LIMIT 1"] {
+        assert (try hc_parse(.Query, text, [])) is .Err(.Syntax { .. })
+    }
+    let db = empty_catalog()
+    assert (try hc_bind_read(db,hc_parse(.Query,SHOW_KEYS,[])?)) is .Err(.Usage)
+}
+
+priv fn read_foreign_keys(tx: sql.TxScope) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    let .Rows { rows } = sql.Db.run(tx,.Query,SHOW_KEYS,[],0)? else { fail sql.Error.Internal }
+    move rows
+}
+
+priv fn foreign_key_transaction() -> sql.Rows needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    sql.exec_script(FK_BOOKS)?
+    let base = read_foreign_keys(.Auto)?
+    assert base.items.is_empty()
+    let reader = sql.Db.begin(.ReadOnly)?
+    let writer = sql.Db.begin(.Immediate)?
+    let _ = sql.Db.run(.In(writer),.Exec,"INSERT INTO \"Books\" VALUES (4,2,'private')",[],0)?
+    assert read_foreign_keys(.In(writer))? == base
+    let _ = sql.Db.run(.In(writer),.Exec,FK_NOTES,[],0)?
+    let staged = read_foreign_keys(.In(writer))?
+    assert staged.items.len() == 5 && staged.items[1].vals[6] == .Bool(true)
+    assert read_foreign_keys(.Auto)? == base
+    sql.Db.commit(writer)?
+    assert read_foreign_keys(.In(reader))? == base
+    assert read_foreign_keys(.Auto)? == staged
+    sql.Db.commit(reader)?
+    let rolled = sql.Db.begin(.Deferred)?
+    let _ = sql.Db.run(.In(rolled),.Exec,FK_COMMENTS,[],0)?
+    assert read_foreign_keys(.In(rolled))?.items.len() == 6
+    sql.Db.rollback(rolled)?
+    assert read_foreign_keys(.Auto)? == staged
+    move staged
+}
+
+test "SHOW FOREIGN KEYS respects journal and page transaction snapshots, rollback and reopen" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let journal = d.join("journal")?
+        let pages = d.join("pages")?
+        let expected = provide { Open(journal) } { foreign_key_transaction()? }
+        provide { Paged(pages,193,true) } { assert foreign_key_transaction()? == expected }
+        provide { Open(journal) } { assert read_foreign_keys(.Auto)? == expected }
+        provide { Paged(pages,193,false) } { assert read_foreign_keys(.Auto)? == expected }
+        let store = TreeStore.attach(PageTree.open(pages,193)?)?
+        defer TreeStore.close(move store)
+        let id = store.begin()?
+        let trace = store.inspect(id,SHOW_KEYS,[])?
+        assert trace.rows == expected && trace.plan.pages_read.is_some() && trace.plan.sources.is_empty()
+        store.rollback(id)?
+    }
+}
+
+test "SHOW FOREIGN KEYS binds typed labels and refuses partial results at each read limit" {
+    let tx = PageCatalog.from_entries([],1,96)?
+    let prior = tx.bind(SHOW_KEYS,[])?
+    assert prior.columns == foreign_key_columns()
+    assert prior.types == [.Text,.Integer,.Integer,.Text,.Text,.Text,.Bool]
+    assert tx.read(SHOW_KEYS,[],.Automatic,ReadLimits { result_bytes: 532 })?.items.is_empty()
+    assert (try tx.read(SHOW_KEYS,[],.Automatic,ReadLimits { result_bytes: 531 })) is .Err(.Usage)
+    let _ = tx.run(.Exec,"CREATE TABLE p(a INT,b INT,PRIMARY KEY(a,b))",[])?
+    let _ = tx.run(.Exec,"CREATE TABLE c(x INT,y INT,FOREIGN KEY(x,y) REFERENCES p)",[])?
+    assert (try tx.query(prior)) is .Err(.Transaction)
+    assert (try tx.inspect(prior)) is .Err(.Transaction)
+    let binding = tx.bind(SHOW_KEYS,[])?
+    let expected = tx.run(.Query,SHOW_KEYS,[])?
+    assert tx.query(binding)? == expected
+    // Seven labels cost 532 bytes. Two rows each cost 64 + 7*64 + 4.
+    let exact = ReadLimits { rows: 2, row_bytes: 516, workspace_bytes: 1032, result_bytes: 1564 }
+    for path in [ReadPath.Automatic, .Reference] {
+        let result = tx.inspect(binding,path,exact)?
+        assert result.rows.items.len() == 2 && result.plan.projection_bytes == 1032
+        assert result.rows == tx.read(SHOW_KEYS,[],path,exact)?
+        assert result.plan.rows_visited == 0 && result.plan.sources.is_empty()
+        for limit in [ReadLimits { rows: 1 },ReadLimits { row_bytes: 515 },
+            ReadLimits { workspace_bytes: 1031 }, ReadLimits { result_bytes: 1563 }] {
+            assert (try tx.read(SHOW_KEYS,[],path,limit)) is .Err(.Usage)
+        }
+    }
+}

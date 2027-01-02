@@ -1,0 +1,190 @@
+namespace hc_schema
+
+@derive(Copy, Eq, std.Json)
+pub enum ImageRecipe { Thumbnail, Card, Hero }
+
+@derive(Copy, Eq)
+pub enum ImageProblem { Unsupported, Bounds, Placement, Locale, TooSmall, Integrity, Codec }
+
+/// Integer pixel coordinates with an exclusive right and bottom edge.
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PixelWindow { pub x: u64, pub y: u64, pub width: u64, pub height: u64 }
+
+/// A worker must recompute the transform before accepting a requested size.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ImageTransform {
+    pub version: u64
+    pub recipe: ImageRecipe
+    pub format: str
+    pub source_width: u64
+    pub source_height: u64
+    pub crop: Option<ImageCrop>
+    pub focal: Option<ImageFocal>
+    pub window: PixelWindow
+    pub width: u64
+    pub height: u64
+}
+
+// The base placement stays on the ordinary table or rich field. A host
+// may supply a separate, current set of localized editorial overrides.
+pub struct ImageLocale {
+    pub locale: str
+    pub alt: Option<str> = .None
+    pub decorative: Option<bool> = .None
+    pub caption: Option<str> = .None
+    pub credit: Option<str> = .None
+    pub crop: Option<ImageCrop> = .None
+    pub focal: Option<ImageFocal> = .None
+}
+
+pub struct ImageStyles {
+    pub credit: str = ""
+    pub translations: Vec<ImageLocale> = []
+}
+
+@derive(Eq, std.Json)
+pub struct ImagePlan {
+    pub asset: AssetRef
+    pub key: str
+    pub locale: str
+    pub matched: str
+    pub alt: str
+    pub decorative: bool
+    pub caption: str
+    pub credit: str
+    pub transform: ImageTransform
+}
+
+/// The worker sees the original and this descriptor only. Captions,
+/// identity details, database access and private URLs stay with the host.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ImageTask {
+    pub cache_key: str
+    pub source_digest: str
+    pub transform: ImageTransform
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct ImageSwatch { pub r: u8, pub g: u8, pub b: u8, pub a: u8 }
+
+pub struct ImageResult {
+    pub cache_key: str
+    pub digest: str
+    pub placeholder: ImageSwatch
+    pub png: Vec<u8>
+}
+
+priv fn image_box(crop: Option<ImageCrop>, focal: Option<ImageFocal>) -> ImageCrop fails { ImageProblem } {
+    let box = crop ?? ImageCrop { x: 0, y: 0, width: IMAGE_UNITS, height: IMAGE_UNITS }
+    if box.x >= IMAGE_UNITS || box.y >= IMAGE_UNITS || box.width == 0 || box.height == 0 ||
+        box.width > IMAGE_UNITS - box.x || box.height > IMAGE_UNITS - box.y { fail .Placement }
+    if focal is .Some(p) && (p.x < box.x || p.x > box.x + box.width ||
+        p.y < box.y || p.y > box.y + box.height) { fail .Placement }
+    box
+}
+
+// Round the selected region inward. A crop is a hard limit, so even a
+// fractional edge cannot expose a pixel partly outside that selection.
+priv fn inward(pixel_count: u64, start: u64, length: u64) -> (u64, u64) fails { ImageProblem } {
+    let left = (start * pixel_count + IMAGE_UNITS - 1) / IMAGE_UNITS
+    let right = (start + length) * pixel_count / IMAGE_UNITS
+    if left >= right { fail .TooSmall }
+    (left, right)
+}
+
+priv fn focus_start(low: u64, high: u64, size: u64, twice_center: u64) -> u64 {
+    if twice_center <= low * 2 + size { return low }
+    std.num.min((twice_center - size) / 2, high - size)
+}
+
+/// Lossless PNG, cover fit, no enlargement. Thumbnail fits 128x128, card
+/// 480x320 and hero 640x360. Require at least one exact aspect-ratio unit.
+pub fn image_transform(width: u64, height: u64, crop: Option<ImageCrop>,
+    focal: Option<ImageFocal>, recipe: ImageRecipe) -> ImageTransform fails { ImageProblem } {
+    if width == 0 || height == 0 || width > 4096 || height > 4096 || width * height > 262_144 {
+        fail .Bounds
+    }
+    let box = image_box(crop, focal)?
+    let (left, right) = inward(width, box.x, box.width)?
+    let (top, bottom) = inward(height, box.y, box.height)?
+    let (rw, rh, max_scale) = match recipe {
+        .Thumbnail => (1u64, 1u64, 128u64),
+        .Card => (3u64, 2u64, 160u64),
+        .Hero => (16u64, 9u64, 40u64),
+    }
+    let scale = std.num.min((right-left) / rw, (bottom-top) / rh)
+    if scale == 0 { fail .TooSmall }
+    let x2 = left + right
+    let y2 = top + bottom
+    if focal is .Some(p) {
+        x2 = 2 * p.x * width / IMAGE_UNITS
+        y2 = 2 * p.y * height / IMAGE_UNITS
+    }
+    let area = PixelWindow { x: focus_start(left, right, scale*rw, x2),
+        y: focus_start(top, bottom, scale*rh, y2), width: scale*rw, height: scale*rh }
+    let output = std.num.min(scale, max_scale)
+    ImageTransform { version: 1, recipe, format: "image/png", source_width: width, source_height: height,
+        crop, focal, window: area, width: output*rw, height: output*rh }
+}
+
+priv fn image_language(locale: str) -> str fails { ImageProblem } {
+    if locale.len() > 6 { fail .Locale }
+    let parts = locale.split("-")
+    if parts.is_empty() || parts.len() > 2 || parts[0].len() < 2 || parts[0].len() > 3 { fail .Locale }
+    for i in 0u64..parts[0].len() { if !std.text.is_ascii_lower(parts[0].byte(i)) { fail .Locale } }
+    if parts.len() == 2 && (parts[1].len() != 2 || !std.text.is_ascii_upper(parts[1].byte(0)) ||
+        !std.text.is_ascii_upper(parts[1].byte(1))) { fail .Locale }
+    parts[0].clone()
+}
+
+priv fn image_translation(field: AssetField, base: AssetPlacement, variant: ImageLocale)
+    -> AssetPlacement fails { ImageProblem } {
+    let p = base.clone()
+    if variant.alt is .Some(text) { p.alt = text.clone() }
+    if variant.decorative is .Some(flag) { p.decorative = flag }
+    if variant.caption is .Some(text) { p.caption = text.clone() }
+    if variant.credit is .Some(text) && !placement_text(text, 256) { fail .Placement }
+    if variant.crop is .Some(box) { p.crop = .Some(box) }
+    if variant.focal is .Some(point) { p.focal = .Some(point) }
+    if !valid_placement(base.asset.project, field, p) { fail .Placement }
+    let outer = image_box(base.crop, base.focal)?
+    let inner = image_box(p.crop, p.focal)?
+    if inner.x < outer.x || inner.y < outer.y || inner.x + inner.width > outer.x + outer.width ||
+        inner.y + inner.height > outer.y + outer.height { fail .Placement }
+    move p
+}
+
+/// Resolve an exact tag, its language, then the base. Apply one complete
+/// override to the base, without inheriting from unrelated translations.
+pub fn image_plan(field: AssetField, base: AssetPlacement, metadata: AssetMetadata,
+    styles: ImageStyles, locale: str, recipe: ImageRecipe) -> ImagePlan fails { ImageProblem } {
+    if field.kind != .Image || metadata.media_type != "image/png" { fail .Unsupported }
+    if !matches_asset(field, base.asset.project, base, metadata) || !placement_text(styles.credit, 256) {
+        fail .Placement
+    }
+    if styles.translations.len() > 8 || metadata.size > 32_768 { fail .Bounds }
+    let language = if locale.is_empty() { "" } else { image_language(locale)? }
+    let selected = base.clone()
+    let matched = ""
+    let credit = styles.credit.clone()
+    let seen: Vec<str> = []
+    for variant in styles.translations {
+        let _ = image_language(variant.locale)?
+        if seen.contains(variant.locale) { fail .Locale }
+        seen.push(variant.locale.clone())
+        let p = image_translation(field, base, variant)?
+        if variant.locale == locale || (matched.is_empty() && variant.locale == language) {
+            matched = variant.locale.clone()
+            selected = move p
+            credit = variant.credit.clone() ?? styles.credit.clone()
+        }
+    }
+    if selected.alt.is_empty() && !selected.decorative { fail .Placement }
+    let transform = image_transform(metadata.width.to_u64(), metadata.height.to_u64(),
+        selected.crop, selected.focal, recipe)?
+    ImagePlan { asset: base.asset, key: base.key.clone(), locale: locale.clone(), matched, credit,
+        alt: move selected.alt, caption: move selected.caption, decorative: selected.decorative, transform }
+}

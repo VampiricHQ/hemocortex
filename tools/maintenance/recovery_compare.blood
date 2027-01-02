@@ -1,0 +1,132 @@
+namespace hc_maintain
+
+// A comparison binds a pair of immutable journal tips to one table. Title
+// filtering changes which rows are shown, never the scope or authorization.
+priv fn row_comparison_id(earlier: hemocortex.BackupInfo, current: hemocortex.BackupInfo, project: i64, table: i64)
+    -> str {
+    std.enc.hex_32(std.crypto.sha256(
+        "hc-row-comparison-1/${earlier.journal_sha256}/${current.journal_sha256}/$project/$table"))
+}
+
+priv struct ComparisonTable {
+    project: i64
+    table: i64
+    shape: StudioRowShape
+    rows: Vec<StudioSelection>
+}
+
+// Limit both sides to the Studio table quota. Validate even a hidden cell
+// before using it to classify a change. The caller holds a read transaction.
+priv fn comparison_table(project: i64, table: i64) -> ComparisonTable needs { sql.Db } fails { sql.Error } {
+    let shape = studio_row_shape(project,table)?
+    let ids = sql"SELECT id FROM api_rows WHERE project=$project AND collection=$table ORDER BY id LIMIT 101"
+        .query_as<StudioRowId>()?
+    if ids.len() > 100 { fail .Decode }
+    let rows: Vec<StudioSelection> = []
+    for item in ids {
+        let pick = hc_schema.StudioPick { project, table, row: item.id }
+        rows.push(read_studio_record(pick,shape)?)
+    }
+    ComparisonTable { project, table, shape, rows }
+}
+
+priv fn earlier_table(project: i64, name: str) -> ComparisonTable needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> ComparisonTable {
+        provide { sql.InTx(tx.id()) } {
+            require_studio_catalog()?
+            let table = if hc_schema.identifier(name) {
+                sql"SELECT id FROM api_tables WHERE project=$project AND name=$name".scalar<i64>()?
+            } else { recovery_row_id(name)? }
+            comparison_table(project,table)?
+        }
+    })?
+}
+
+// Walk both ordered ID lists once. The totals describe the table, including
+// deleted rows hidden by a title filter. Equal titles never merge identities.
+priv fn compare_studio_rows(before: ComparisonTable, after: ComparisonTable, title: str,
+    mut report: hc_schema.RowComparison) needs { sql.Db } fails { sql.Error } {
+    report.earlier_rows = before.rows.len()
+    report.current_rows = after.rows.len()
+    report.policy = after.shape.table.policy.clone()
+    report.schema_changed = before.shape != after.shape
+    let at = 0u64
+    for old in before.rows {
+        while at < after.rows.len() && after.rows[at].pick.row < old.pick.row {
+            at += 1
+            report.added += 1
+        }
+        if at < after.rows.len() && after.rows[at].pick.row == old.pick.row {
+            let now = after.rows[at]
+            if old.data != now.data || old.cells != now.cells { report.changed += 1 }
+            at += 1
+            continue
+        }
+        report.deleted += 1
+        let status = studio_row_status(old,after.shape,after.rows.len())?
+        if !title.is_empty() && old.data.title != title { continue }
+        report.entries.push(hc_schema.DeletedRow {
+            row: old.pick.row, source_version: old.data.version, app_owned: old.data.owner > 0,
+            cells: old.cells.len(), exposed_cells: studio_exposed_cells(old)?, status
+        })
+    }
+    report.added += after.rows.len() - at
+}
+
+priv fn current_comparison(before: ComparisonTable, earlier: hemocortex.BackupInfo, current: hemocortex.BackupInfo,
+    title: str) -> hc_schema.RowComparison needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> hc_schema.RowComparison {
+        provide { sql.InTx(tx.id()) } {
+            require_studio_catalog()?
+            let after = comparison_table(before.project,before.table)?
+            let report = hc_schema.RowComparison {
+                version: 1, comparison_id: row_comparison_id(earlier,current,before.project,before.table),
+                earlier_sequence: earlier.sequence, sequence: current.sequence, project: before.project, table: before.table,
+                policy: "", schema_changed: false, filtered: !title.is_empty(), earlier_rows: 0, current_rows: 0,
+                added: 0, changed: 0, deleted: 0, entries: []
+            }
+            compare_studio_rows(before,after,title,mut report)?
+            move report
+        }
+    })?
+}
+
+priv fn comparison_title(file: str, earlier: str, current: str) -> str needs { std.sys.Fs } fails { sql.Error } {
+    let _ = hemocortex.backup_parent(file)?
+    let info = std.sys.Fs.lstat(file) ?? fail sql.Error.Connection
+    if info.kind != .File || info.nlink != 1 || (info.mode & 63) != 0 || info.len == 0 || info.len > 160 { fail .Usage }
+    let path = std.sys.Fs.resolve(file) ?? fail sql.Error.Connection
+    if in_tree(path,earlier) || in_tree(path,current) { fail .Usage }
+    let title = review_input(path,160)?
+    if title.trim().is_empty() || title.ends_with("\n") || title.ends_with("\r") || title.contains("\0") { fail .Usage }
+    move title
+}
+
+// As with worker inspection, private scratch lives alongside the backup.
+// No Studio session, worker, API client or application is started.
+priv fn compare_row_archives(args: [str]) -> str needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    if args.len() != 5 && args.len() != 6 { fail .Usage }
+    let project = recovery_row_id(args[3])?
+    if project < 2 { fail .Usage }
+    let source = private_recovery_archive(args[1])?
+    let latest = private_recovery_archive(args[2])?
+    let root = private_directory(hemocortex.backup_parent(latest)?)?
+    if in_tree(source,latest) || in_tree(latest,source) { fail .Usage }
+    let title = if args.len() == 6 { comparison_title(args[5],source,latest)? } else { "" }
+    let (earlier,current) = hemocortex.verify_backup_ancestor(source,latest)?
+    let work = scratch_directory(root)?
+    errdefer discard_scratch(work)
+    if hemocortex.restore(source,"$work/first")? != earlier { fail .Constraint }
+    let before = provide { hemocortex.Open("$work/first/database.hcx") } { earlier_table(project,args[4])? }
+    std.sys.Fs.remove_tree("$work/first") ?? fail .Connection
+    if hemocortex.restore(latest,"$work/last")? != current { fail .Constraint }
+    let report = provide { hemocortex.Open("$work/last/database.hcx") } {
+        current_comparison(before,earlier,current,title)?
+    }
+    if (args.len() == 6 && comparison_title(args[5],source,latest)? != title) ||
+        hemocortex.verify_backup(source)? != earlier || hemocortex.verify_backup(latest)? != current { fail .Constraint }
+    let encoded = std.json.encode(report)
+    if hc_schema.parse_row_comparison(encoded).is_none() { fail .Decode }
+    std.sys.Fs.remove_tree(work) ?? fail .Connection
+    move encoded
+}

@@ -1,0 +1,45 @@
+namespace hemocortex
+
+// Application sessions use hc_bind_read directly. Catalog metadata must
+// remain unavailable even when a session can read every visible column.
+priv fn bind_owner_read(db: Catalog, move tree: HcStatement) -> HcBoundRead fails { sql.Error } {
+    if tree is .ShowForeignKeys { return .ForeignKeys }
+    hc_bind_read(db, move tree)?
+}
+
+priv fn foreign_key_columns() -> Vec<str> {
+    ["table_name", "key_number", "position", "column_name", "reference_table", "reference_column", "delete_cascade"]
+}
+
+priv fn foreign_key_types() -> Vec<CatalogType> {
+    [.Text, .Integer, .Integer, .Text, .Text, .Text, .Bool]
+}
+
+// A foreign key is an ordered pairing. Keep distinct constraints separate
+// even when they overlap or have identical columns. Never inspect table data.
+priv fn show_foreign_keys(db: Catalog, limits: ReadLimits) -> InspectedRead fails { sql.Error } {
+    validate_read_limits(limits)?
+    let rows = sql.Rows { columns: foreign_key_columns(), items: [] }
+    let used = 0u64
+    for label in rows.columns { read_reserve(mut used, 64 + label.len(), limits.result_bytes)? }
+    let plan = ReadPlan {}
+    for table in db.tables {
+        for key in 0u64..table.refs.len() {
+            let fk = table.refs[key]
+            let remote = if fk.remote.is_empty() { db.tables[hc_table(db, fk.parent)?].primary } else { fk.remote }
+            if fk.local.is_empty() || fk.local.len() != remote.len() { fail .ForeignKeyViolation }
+            if fk.local.len() > limits.rows - rows.items.len() { fail .Usage }
+            for i in 0u64..fk.local.len() {
+                let record = sql.Record { vals: [
+                    .Text(table.name.clone()), .Int((key + 1).to_i64()), .Int((i + 1).to_i64()),
+                    .Text(fk.local[i].clone()), .Text(fk.parent.clone()), .Text(remote[i].clone()), .Bool(fk.cascade),
+                ] }
+                let size = read_row_bytes(record, limits)?
+                read_reserve(mut plan.projection_bytes, size, limits.workspace_bytes)?
+                read_reserve(mut used, size, limits.result_bytes)?
+                rows.items.push(move record)
+            }
+        }
+    }
+    InspectedRead { rows, plan }
+}

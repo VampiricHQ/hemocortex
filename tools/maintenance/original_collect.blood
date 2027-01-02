@@ -1,0 +1,203 @@
+namespace hc_maintain
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OriginalCollection {
+    status: str = "review"
+    project: i64
+    upload: i64
+    object: i64
+    revision: i64
+    bytes: u64
+    retired_at: i64
+    eligible_at: i64
+    @std.Json(omit_empty) protected_copy: str = ""
+    @std.Json(omit_empty) replacement: str = ""
+    @std.Json(omit_empty) schedules: Vec<hc_schema.OriginalWindow> = []
+    approval: str = ""
+}
+
+// One durable intent per immutable upload. Only the trusted state directory
+// holds this record. Never take a pathname from it or the caller's approval.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CollectionRecord {
+    format: u64 = 1
+    binding: str
+    schedule: str
+    file: str
+    @std.Json(omit_empty) group: str = ""
+    report: OriginalCollection
+}
+
+priv fn collection_approval(record: CollectionRecord) -> str {
+    let plan = record.report.clone()
+    plan.status = "review"
+    plan.approval = ""
+    let inputs: Vec<str> = ["hc-collect-original-1",record.binding.clone(),record.schedule.clone(),
+        record.file.clone(),std.json.encode(plan)]
+    if !record.group.is_empty() { inputs.push(record.group.clone()) }
+    std.enc.hex_32(std.crypto.sha256(std.json.encode(inputs)))
+}
+
+priv fn collection_binding(root: str, journal: str, media: str, state: Protection) -> str
+    needs { std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    let vault = history_vault(root,state.policy.destination)?
+    if state.root_id != fingerprint(root)? || state.vault_id != fingerprint(vault)? ||
+        state.originals_id != fingerprint(media)? || originals_root(root,vault,state)? != media { fail .Constraint }
+    let inputs: Vec<str> = [state.database.clone(),state.root_id.clone(),state.vault_id.clone(),
+        state.originals_id.clone(),fingerprint(journal)?]
+    std.enc.hex_32(std.crypto.sha256(std.json.encode(inputs)))
+}
+
+priv fn collection_file(path: str, original: hemocortex.HistoryOriginal, measure: bool)
+    -> (str,u64) needs { std.sys.Fs, FileAllocation } fails { sql.Error } {
+    let fd = sealed_input(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd) ?? fail sql.Error.Connection
+    if info.mode & 4095 != 384 || info.nlink != 1 || info.kind != .File ||
+        info.file_id().is_none() || info.len != original.size.to_u64() ||
+        sealed_hash(fd,info.len)? != original.digest ||
+        info != (std.sys.Fs.stat_fd(fd) ?? fail sql.Error.Connection) ||
+        info != (std.sys.Fs.lstat(path) ?? fail sql.Error.Connection) { fail .Constraint }
+    let stamp = "${info.dev}/${info.inode}/${info.inode_hi}/${info.changed.ns}/${info.modified.ns}"
+    let allocation = if measure { FileAllocation.bytes(fd,info)? } else { 0u64 }
+    (std.enc.hex_32(std.crypto.sha256("$stamp/${original.digest}")),allocation)
+}
+
+priv fn collection_receipt(path: str, binding: str, project: i64, upload: i64) -> CollectionRecord
+    needs { std.sys.Fs } fails { sql.Error } {
+    let raw = read_control(path)?
+    let record = std.json.decode<CollectionRecord>(raw) ?? fail sql.Error.Decode
+    let plan = record.report
+    if record.format != 1 || raw != "${std.json.encode(record)}\n" || record.binding != binding ||
+        !hex_id(record.file,64) || !hex_id(record.schedule,64) ||
+        (!record.group.is_empty() && !hex_id(record.group,64)) ||
+        (plan.status != "review" && plan.status != "collected") || plan.project != project || plan.upload != upload ||
+        plan.approval != collection_approval(record) { fail .Decode }
+    move record
+}
+
+priv fn save_collection(path: str, record: CollectionRecord) needs { std.sys.Fs } fails { sql.Error } {
+    std.sys.write_text(path,"${std.json.encode(record)}\n") ?? fail .Connection
+}
+
+priv struct CollectionPaths {
+    root: str
+    journal: str
+    media: str
+    blob: str
+    part: str
+    receipt: str
+    group: CollectionGroup
+    preview: bool
+    measure: bool
+}
+
+priv fn collection_preview(report: OriginalCollection, primary: Protection) -> str fails { sql.Error } {
+    let schedules = if report.schedules.is_empty() {
+        let single: Vec<hc_schema.OriginalWindow> = [collection_window(primary,report.protected_copy)]
+        move single
+    } else { report.schedules.clone() }
+    let result = std.json.encode(hc_schema.OriginalPreview {
+        version: 1, review_id: std.enc.hex_32(std.crypto.sha256("hc-original-review-1/${report.approval}")),
+        project: report.project, upload: report.upload, object: report.object, revision: report.revision,
+        bytes: report.bytes, retired_at: report.retired_at, eligible_at: report.eligible_at, schedules
+    })
+    if hc_schema.parse_original_preview(result).is_none() { fail .Decode }
+    move result
+}
+
+priv fn finish_collection(paths: CollectionPaths, state: Protection, mut record: CollectionRecord)
+    -> str needs { std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    if collection_binding(paths.root,paths.journal,paths.media,state)? != record.binding ||
+        replica_exists(paths.blob)? || replica_exists(paths.part)? { fail .Constraint }
+    // A lost unlink or sync reply is retried against the same missing file.
+    // This path never removes a replacement, even after a completed receipt.
+    if record.report.status == "review" {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(paths.media)) ?? fail .Connection
+        if collection_binding(paths.root,paths.journal,paths.media,state)? != record.binding ||
+            replica_exists(paths.blob)? || replica_exists(paths.part)? { fail .Constraint }
+        record.report.status = "collected"
+        save_collection(paths.receipt,record)?
+    }
+    std.json.encode(record.report)
+}
+
+priv fn collect_checked(paths: CollectionPaths, state: Protection, project: i64, upload: i64, approval: str, now: i64)
+    -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random, FileAllocation } fails { sql.Error } {
+    let binding = collection_binding(paths.root,paths.journal,paths.media,state)?
+    if replica_exists(paths.part)? { fail .Constraint }
+    check_other_receipts(paths,project,upload)?
+    if replica_exists(paths.receipt)? {
+        let saved = collection_receipt(paths.receipt,binding,project,upload)?
+        if !replica_exists(paths.blob)? {
+            if paths.preview || saved.group != paths.group.digest { fail .Constraint }
+            if approval.is_empty() && saved.report.status == "review" { return std.json.encode(saved.report) }
+            if approval != saved.report.approval { fail .Constraint }
+            return finish_collection(paths,state,mut saved)?
+        }
+        if saved.report.status == "collected" { fail .Constraint }
+    }
+    let schedule = collection_schedule_digest(paths,state,project,upload)?
+    check_collection_schedule(paths.root,state,now)?
+    let (original,protected_copy) = collection_original(paths.root,state,project,upload)?
+    let last = state.copies[state.copies.len()-1]
+    let work = scratch_directory(paths.root)?
+    errdefer discard_scratch(work)
+    checked_window(paths.root,last,work)?
+    let target = "$work/drill/database.hcx"
+    let pin = hemocortex.RecoveryPin.acquire(paths.journal,state.database,target)?
+    defer hemocortex.RecoveryPin.close(move pin)
+    let (retired_at,eligible_at) = provide { hemocortex.Open(target) } { hc_objects.retirement_times(original)? }
+    let (retained,_) = hc_objects.retirement_paths("$work/originals",project,upload)?
+    if now < eligible_at || replica_exists(retained)? { fail .Constraint }
+    let (file,allocation) = collection_file(paths.blob,original,paths.measure)?
+    std.sys.Fs.remove_tree(work) ?? fail sql.Error.Connection
+    let report = OriginalCollection { project,upload,object: original.object_id,revision: original.revision,
+        bytes: original.size.to_u64(),retired_at,eligible_at }
+    if paths.group.file.is_empty() {
+        report.protected_copy = protected_copy.clone()
+        report.replacement = last.id.clone()
+    } else {
+        report.schedules = collection_windows_for(paths.group,state,protected_copy,pin,original,now)?
+    }
+    if collection_schedule_digest(paths,state,project,upload)? != schedule { fail .Constraint }
+    let record = CollectionRecord { binding, schedule, file, group: paths.group.digest.clone(), report }
+    record.report.approval = collection_approval(record)
+    if paths.preview {
+        let preview = collection_preview(record.report,state)?
+        if !paths.measure { return move preview }
+        let checked = hc_schema.parse_original_preview(preview) ?? fail sql.Error.Decode
+        return space_preview(hc_schema.SpacePreview { allocated_bytes: allocation, shared_allocated_bytes: 0,
+            original: .Some(move checked) })?
+    }
+    if approval.is_empty() { return std.json.encode(record.report) }
+    if approval != record.report.approval { fail .Constraint }
+    save_collection(paths.receipt,record)?
+    // Confirm every name and the closed journal after recording intent.
+    // No normal writer or backup reader can acquire either lock until sync.
+    pin.check()?
+    check_other_receipts(paths,project,upload)?
+    if collection_binding(paths.root,paths.journal,paths.media,state)? != record.binding ||
+        collection_schedule_digest(paths,state,project,upload)? != record.schedule ||
+        std.json.encode(collection_receipt(paths.receipt,record.binding,project,upload)?) != std.json.encode(record) ||
+        replica_exists(paths.part)? { fail .Constraint }
+    let (current,_) = collection_file(paths.blob,original,false)?
+    if current != record.file { fail .Constraint }
+    std.sys.Fs.remove(paths.blob) ?? fail .Connection
+    finish_collection(paths,state,mut record)?
+}
+
+priv fn original_command(args: [str], now: i64) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, FileAllocation } fails { sql.Error } {
+    let apply = args[0] == "original-collect" || args[0] == "original-group-collect"
+    if args.len() != (if apply { 6u64 } else { 5u64 }) { fail .Usage }
+    let project = std.num.parse_i64(args[3]) ?? fail sql.Error.Usage
+    let upload = std.num.parse_i64(args[4]) ?? fail sql.Error.Usage
+    if project <= 0 || upload <= 0 || "$project" != args[3] || "$upload" != args[4] ||
+        (apply && !hex_id(args[5],64)) { fail .Usage }
+    let group = if args[0].starts_with("original-group-") { collection_group(args[1])? }
+        else { CollectionGroup { roots: [private_directory(args[1])?] } }
+    lock_collection(group,0,args,project,upload,if apply { args[5].clone() } else { "" },now)?
+}

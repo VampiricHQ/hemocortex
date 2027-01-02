@@ -1,0 +1,116 @@
+namespace studio
+
+test "K04 preview keeps the operator approval outside Studio and binds the displayed review ID to submitted fields" {
+    let path = "/local/backup/repair"
+    let host = "Host: 127.0.0.1:4121"
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        assert listener_text("/local/backup/history", host).contains("href=\"$path\"")
+        let form = listener_text(path, host)
+        assert form.contains("story-preview") && import_header(form,"token")? == "fixture"
+        let p = hc_schema.RepairPreview {
+            version: 1, project: 8, story: 3, selected_revision: 4, deleted_revision: 6,
+            title: "Moonrise", text: "Visit <em>Harbor</em>", cover_alt: "Moon",
+            linked_story: 4, linked_revision: 2, original_asset: 1, new_asset: 2,
+            cover_version: 2, inline_version: 1,
+            attachment: .Some(hc_schema.RepairFile { id: 1, revision: 2, size: 1114112 }),
+            source_digest: std.text.repeat("a",64), target_digest: std.text.repeat("b",64)
+        }
+        let raw = std.json.encode(p)
+        let response = import_post(path, [("intent","review"),("selection",raw.clone())])
+        assert response.status == 200 && response.header("Cache-Control") == .Some("private, no-store")
+        let page = edit_response(response)
+        assert page.contains(p.review_id()) && page.contains("new image ID 2") && page.contains("1114112 bytes")
+        assert page.contains("Relink the verified file") && !page.contains("bytes of quota")
+        assert page.contains("Keep current revision 2") && page.contains("Visit &lt;em&gt;Harbor")
+        assert !page.contains("<em>Harbor") && !page.contains("story-apply") && !page.contains(p.source_digest)
+        p.attachment = .None
+        let plain = edit_response(import_post(path, [("intent","review"),("selection",std.json.encode(p))]))
+        assert plain.contains(p.review_id()) && !plain.contains("Download") && !page.contains(p.review_id())
+        assert !plain.contains("story_recovered") && !page.contains("story_recovered")
+        p.version = 2
+        p.attachment = .Some(hc_schema.RepairFile { id: 1, revision: 2, size: 1114112, new_id: .Some(7) })
+        let copy = std.json.encode(p)
+        let review = import_post(path, [("intent","review"),("selection",copy.clone())])
+        assert review.status == 200 && review.header("Cache-Control") == .Some("private, no-store")
+        let fresh = edit_response(review)
+        assert !page.contains("Gallery order") && !fresh.contains("Gallery order")
+        assert fresh.contains("File 1, version 2 · 1114112 bytes") && fresh.contains("Copy to file 7, version 1.")
+        assert fresh.contains("1114112 bytes of quota") && fresh.contains("File ID 1 stays retired.")
+        assert fresh.contains("queue one new <code>story_recovered</code> event")
+        assert fresh.contains("Workers stay paused until you approve them separately.")
+        assert fresh.contains(p.review_id()) && !page.contains(p.review_id()) && !fresh.contains("Relink")
+        assert !fresh.contains("story-apply") && !fresh.contains(p.source_digest) && !fresh.contains(p.target_digest)
+        assert import_post(path, [("intent","apply"),("selection",copy.clone())]).status == 422
+        for bad in [raw.replace("1114112","-1"), raw.replace("\"new_asset\":2","\"new_asset\":1"),
+            copy.replace("\"new_id\":7","\"new_id\":1"), copy.replace("\"version\":2","\"version\":1"),
+            raw.replace("}",",\"approval\":\"never-show-this\"}")] {
+            let error = import_post(path, [("intent","review"),("selection",bad.clone())])
+            assert error.status == 422 && !edit_response(error).contains("never-show-this")
+        }
+        assert import_post(path, [("intent","apply"),("selection",raw.clone())]).status == 422
+        assert import_post(path, [("intent","review"),("selection",std.text.repeat("x",8193))]).status == 413
+        assert http.call(.Get, "$path?path=private", host).status == 422
+        assert http.call(.Post, path, "$host\r\nOrigin: https://other.test", "token=fixture").status == 403
+    }
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "" }) } {
+        assert http.call(.Get, path, host).status == 303
+        assert import_post(path, [("intent","review"),("selection","{}")]).status == 403
+    }
+}
+
+test "K04 a gallery review shows each image use without trusting markup, private fields or commands" {
+    let path = "/local/backup/repair"
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let image = hc_schema.AssetPlacement { key: "harbor",
+            asset: hc_schema.AssetRef { project: 8, id: 2, version: 1 }, alt: "<img src=hidden>",
+            caption: "<script>hidden()</script>", crop: .Some(hc_schema.ImageCrop {
+                x: 0, y: 100, width: 8000, height: 7500 }), focal: .Some(hc_schema.ImageFocal { x: 2000, y: 4000 }) }
+        let p = hc_schema.RepairPreview {
+            version: 3, project: 8, story: 3, selected_revision: 6, deleted_revision: 9,
+            title: "Moonrise", text: "Visit Harbor", cover_alt: "Moon",
+            linked_story: 4, linked_revision: 2, original_asset: 1, new_asset: 3,
+            cover_version: 2, inline_version: 1,
+            attachment: .Some(hc_schema.RepairFile { id: 1, revision: 2, size: 1114112, new_id: .Some(3) }),
+            source_digest: std.text.repeat("a",64), target_digest: std.text.repeat("b",64),
+            gallery: [hc_schema.repair_placement(image,4)]
+        }
+        let raw = std.json.encode(p)
+        let response = import_post(path, [("intent","review"),("selection",raw.clone())])
+        assert response.status == 200 && response.header("Cache-Control") == .Some("private, no-store")
+        let page = edit_response(response)
+        assert page.contains(p.review_id()) && page.contains("1 · harbor")
+        assert page.contains("Image 2 → 4") && page.contains("Keep version 1")
+        assert page.contains("Alt text · &lt;img") && page.contains("Caption · &lt;script&gt;")
+        assert page.contains("Crop · (0, 100), 8000 × 7500") && page.contains("Focal point · (2000, 4000)")
+        assert page.contains("story_recovered") && page.contains("Workers stay paused")
+        assert !page.contains("<img src=hidden") && !page.contains("<script>hidden") && !page.contains("story-apply")
+        assert !page.contains(p.source_digest) && !page.contains(p.target_digest)
+        assert import_post(path, [("intent","apply"),("selection",raw.clone())]).status == 422
+        p.linked_revision = 3
+        p.gallery = [hc_schema.repair_placement(image,2,.Some(2))]
+        let shared = std.json.encode(p)
+        let review = import_post(path, [("intent","review"),("selection",shared.clone())])
+        assert review.status == 200 && review.header("Cache-Control") == .Some("private, no-store")
+        let kept = edit_response(review)
+        assert kept.contains("Reuse image 2, version 1") && kept.contains("Keep latest version 2")
+        assert kept.contains("Keep current revision 3 and its edits.")
+        assert !kept.contains("Image 2 →") && kept.contains("Use new image ID 3")
+        assert kept.contains(p.review_id()) && !page.contains(p.review_id())
+        assert kept.contains("Alt text · &lt;img") && !kept.contains("<script>hidden")
+        assert !kept.contains("story-apply") && !kept.contains(p.source_digest) && !kept.contains(p.target_digest)
+        assert import_post(path, [("intent","apply"),("selection",shared.clone())]).status == 422
+        for bad in [raw.replace("\"key\":","\"path\":\"private-name\",\"key\":"),
+                    raw.replace("\"key\":","\"live_version\":null,\"key\":"),
+                    shared.replace("\"new_id\":2","\"new_id\":4"),
+                    raw.replace("\"new_id\":4","\"new_id\":3"),raw.replace("\"version\":3","\"version\":2")] {
+            let error = import_post(path, [("intent","review"),("selection",bad.clone())])
+            assert error.status == 422 && !edit_response(error).contains("private-name")
+        }
+        let padding = std.text.repeat(" ",hc_schema.REPAIR_GALLERY_BYTES - raw.len())
+        assert import_post(path, [("intent","review"),("selection","$raw$padding")]).status == 200
+        assert import_post(path, [("intent","review"),("selection","$raw$padding ")]).status == 413
+    }
+}

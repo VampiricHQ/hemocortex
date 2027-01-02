@@ -1,0 +1,229 @@
+namespace hc_maintain
+
+// Exercise only the row transaction on a small project. The real operator
+// separately pins both Studio catalogs, checks ancestry and resets access.
+priv fn row_fixture() -> hc_schema.StudioPick needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("
+        CREATE TABLE projects (id INTEGER PRIMARY KEY, owner_id INTEGER, archived INTEGER, kind TEXT);
+        CREATE TABLE api_users (id INTEGER PRIMARY KEY, project INTEGER, email TEXT);
+        CREATE TABLE api_tables (id INTEGER PRIMARY KEY, project INTEGER, name TEXT, kind TEXT, policy TEXT, feed_epoch INTEGER);
+        CREATE TABLE api_columns (id INTEGER PRIMARY KEY, project INTEGER, collection INTEGER, name TEXT, kind TEXT, exposed INTEGER);
+        CREATE TABLE api_rows (id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER, collection INTEGER, owner INTEGER,
+            title TEXT, body TEXT, version INTEGER);
+        CREATE TABLE api_cells (project INTEGER, collection INTEGER, row_id INTEGER REFERENCES api_rows(id) ON DELETE CASCADE,
+            field_id INTEGER, content TEXT, PRIMARY KEY(project,collection,row_id,field_id));
+        CREATE TABLE api_changes (project INTEGER, collection INTEGER, audience INTEGER, position INTEGER,
+            row_id INTEGER, version INTEGER, operation TEXT, PRIMARY KEY(project,collection,audience,position));
+        CREATE TABLE activity (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER, actor INTEGER, action TEXT, revision INTEGER);
+        INSERT INTO projects VALUES (3,11,0,'backend');
+        INSERT INTO api_users VALUES (73,3,'reader@harbor.test');
+        INSERT INTO api_tables VALUES (9,3,'logbook','number','owner',5);
+        INSERT INTO api_columns VALUES (11,3,9,'memo','text',0),(12,3,9,'rating','number',1),
+            (13,3,9,'listed','boolean',1),(14,3,9,'optional','text',1);
+        INSERT INTO api_rows VALUES (14,3,9,73,'Quiet harbor','-1234',6),(16,3,9,0,'Neighbor','10',1),
+            (19,3,9,0,'Removed later','1',1);
+        INSERT INTO api_cells VALUES (3,9,14,11,''),(3,9,14,12,'-18'),(3,9,14,13,'true')")?
+    hc_schema.StudioPick { project: 3, table: 9, row: 14 }
+}
+
+priv fn delete_fixture_rows() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("DELETE FROM api_rows WHERE id=14 OR id=19;
+        UPDATE api_rows SET title='Neighbor edited',version=2 WHERE id=16")?
+}
+
+priv fn full_fixture_history() needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            for i in 1i64..65 {
+                let _ = sql"INSERT INTO api_changes VALUES (3,9,73,$i,14,$i,'upsert')".exec()?
+            }
+            let _ = sql"INSERT INTO api_changes VALUES (3,9,82,1,16,1,'upsert')".exec()?
+        }
+    })?
+}
+
+test "K04 one deleted Studio row keeps exact fields, uses a fresh identity and only advances its owner's feed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("staging")?
+        let (selection, change) = provide { hemocortex.Open(path) } {
+            let pick = row_fixture()?
+            let source = read_studio_row(pick)?
+            assert (try restore_studio_row(source)) is .Err(.Transaction)
+            delete_fixture_rows()?
+            full_fixture_history()?
+            let repaired = restore_studio_row(source)?
+            assert repaired == hc_schema.StudioRowChange { pick, source_version: 6, new_id: 20, policy: "owner", app_owned: true,
+                columns: 4, cells: 3, exposed_cells: 2, notified: true }
+            let redacted = std.json.encode(repaired)
+            for value in ["Quiet harbor","logbook","reader@harbor.test","73","memo","-1234","-18"] {
+                assert !redacted.contains(value)
+            }
+            (move source, move repaired)
+        }
+        provide { hemocortex.Open(path) } {
+            verify_studio_row(selection, change)?
+            assert sql"SELECT title FROM api_rows WHERE id=16 AND version=2".scalar<str>()? == "Neighbor edited"
+            assert sql"SELECT title FROM api_rows WHERE id=20 AND owner=73 AND version=1".scalar<str>()? == "Quiet harbor"
+            assert sql"SELECT content FROM api_cells WHERE row_id=20 AND field_id=11".scalar<str>()? == ""
+            assert sql"SELECT COUNT(*) FROM api_cells WHERE field_id=14".scalar<i64>()? == 0
+            assert sql"SELECT COUNT(*) FROM api_changes WHERE audience=73".scalar<i64>()? == 64
+            assert sql"SELECT audience FROM api_changes WHERE position=1".scalar<i64>()? == 82
+            assert sql"SELECT position FROM api_changes WHERE row_id=20 AND audience=73".scalar<i64>()? == 65
+            assert sql"SELECT action FROM activity WHERE project_id=3 AND actor=11 AND revision=20".scalar<str>()?
+                == "Recovered row 14 in table 9"
+            let _ = sql"UPDATE api_cells SET content='altered' WHERE field_id=11".exec()?
+            assert (try verify_studio_row(selection, change)) is .Err(.Decode)
+            let _ = sql"DELETE FROM api_rows WHERE id=20".exec()?
+            assert (try restore_studio_row(selection)) is .Err(.Transaction)
+            assert sql"SELECT COUNT(*) FROM activity".scalar<i64>()? == 1
+        }
+    }
+}
+
+test "K04 public Studio rows notify everyone while closed and dashboard-only private rows stay silent" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        for (policy, owner) in [("public",0i64),("owner",0i64),("closed",73i64)] {
+            provide { hemocortex.Open(dir.join(policy)?) } {
+                let pick = row_fixture()?
+                let _ = sql"UPDATE api_tables SET policy=$policy".exec()?
+                let _ = sql"UPDATE api_rows SET owner=$owner WHERE id=14".exec()?
+                let selection = read_studio_row(pick)?
+                delete_fixture_rows()?
+                let change = restore_studio_row(selection)?
+                verify_studio_row(selection, change)?
+                assert change.app_owned == (owner > 0) && change.notified == (policy == "public")
+                if policy == "public" {
+                    assert sql"SELECT audience FROM api_changes WHERE row_id=20".scalar<i64>()? == 0
+                    let _ = sql"UPDATE api_changes SET audience=73".exec()?
+                    assert (try verify_studio_row(selection, change)) is .Err(_)
+                } else {
+                    assert sql"SELECT COUNT(*) FROM api_changes".scalar<i64>()? == 0
+                    let _ = sql"UPDATE activity SET revision=14".exec()?
+                    assert (try verify_studio_row(selection, change)) is .Err(.Decode)
+                }
+            }
+        }
+    }
+}
+
+test "K04 reject changed project, owner, table, feed or field identity without importing a row or access" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { hemocortex.Open(dir.join("changed")?) } {
+            let selected = read_studio_row(row_fixture()?)?
+            delete_fixture_rows()?
+            for (alter, undo) in [
+                ("UPDATE projects SET archived=1", "UPDATE projects SET archived=0"),
+                ("UPDATE projects SET owner_id=12", "UPDATE projects SET owner_id=11"),
+                ("UPDATE api_users SET email='different@harbor.test'", "UPDATE api_users SET email='reader@harbor.test'"),
+                ("DELETE FROM api_users", "INSERT INTO api_users VALUES (73,3,'reader@harbor.test')"),
+                ("UPDATE api_tables SET name='elsewhere'", "UPDATE api_tables SET name='logbook'"),
+                ("UPDATE api_tables SET kind='text'", "UPDATE api_tables SET kind='number'"),
+                ("UPDATE api_tables SET policy='public'", "UPDATE api_tables SET policy='owner'"),
+                ("UPDATE api_tables SET feed_epoch=6", "UPDATE api_tables SET feed_epoch=5"),
+                ("UPDATE api_columns SET exposed=1 WHERE id=11", "UPDATE api_columns SET exposed=0 WHERE id=11"),
+                ("UPDATE api_columns SET kind='text' WHERE id=13", "UPDATE api_columns SET kind='boolean' WHERE id=13"),
+                ("UPDATE api_columns SET name='other' WHERE id=14", "UPDATE api_columns SET name='optional' WHERE id=14"),
+                ("DELETE FROM api_columns WHERE id=14", "INSERT INTO api_columns VALUES (14,3,9,'optional','text',1)"),
+                ("INSERT INTO api_columns VALUES (15,3,9,'more','text',0)", "DELETE FROM api_columns WHERE id=15"),
+            ] {
+                sql.exec_script(alter)?
+                assert (try restore_studio_row(selected)) is .Err(_)
+                sql.exec_script(undo)?
+            }
+            assert sql"SELECT COUNT(*) FROM api_rows".scalar<i64>()? == 1
+            assert sql"SELECT COUNT(*) FROM activity".scalar<i64>()? == 0
+            assert sql"SELECT COUNT(*) FROM api_changes".scalar<i64>()? == 0
+            assert restore_studio_row(selected)?.new_id == 20
+        }
+    }
+}
+
+test "K04 source selection validates the body, hidden cells and every parent scope before repair" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { hemocortex.Open(dir.join("invalid")?) } {
+            let pick = row_fixture()?
+            for (alter, undo) in [
+                ("UPDATE api_rows SET title=' ' WHERE id=14", "UPDATE api_rows SET title='Quiet harbor' WHERE id=14"),
+                ("UPDATE api_rows SET version=0 WHERE id=14", "UPDATE api_rows SET version=6 WHERE id=14"),
+                ("UPDATE api_rows SET body='01' WHERE id=14", "UPDATE api_rows SET body='-1234' WHERE id=14"),
+                ("UPDATE api_cells SET content='1e3' WHERE field_id=12", "UPDATE api_cells SET content='-18' WHERE field_id=12"),
+                ("UPDATE api_cells SET content='True' WHERE field_id=13", "UPDATE api_cells SET content='true' WHERE field_id=13"),
+                ("UPDATE api_cells SET project=4 WHERE field_id=11", "UPDATE api_cells SET project=3 WHERE field_id=11"),
+                ("UPDATE api_cells SET collection=8 WHERE field_id=11", "UPDATE api_cells SET collection=9 WHERE field_id=11"),
+                ("UPDATE api_columns SET project=4 WHERE id=11", "UPDATE api_columns SET project=3 WHERE id=11"),
+                ("UPDATE api_columns SET name='id' WHERE id=11", "UPDATE api_columns SET name='memo' WHERE id=11"),
+                ("UPDATE api_columns SET exposed=2 WHERE id=11", "UPDATE api_columns SET exposed=0 WHERE id=11"),
+                ("INSERT INTO api_cells VALUES (3,9,14,18,'orphan')", "DELETE FROM api_cells WHERE field_id=18"),
+            ] {
+                sql.exec_script(alter)?
+                assert (try read_studio_row(pick)) is .Err(.Decode)
+                sql.exec_script(undo)?
+            }
+            let long = std.text.repeat("x",513)
+            let _ = sql"UPDATE api_cells SET content=$long WHERE field_id=11".exec()?
+            assert (try read_studio_row(pick)) is .Err(.Decode)
+            let valid = std.text.repeat("x",512)
+            let _ = sql"UPDATE api_cells SET content=$valid WHERE field_id=11".exec()?
+            let _ = read_studio_row(pick)?
+            assert !studio_row_value("text",std.text.repeat("a",4097),4096)
+            assert studio_row_value("text",std.text.repeat("a",4096),4096)
+        }
+    }
+}
+
+test "K04 a failed audit rolls back the new row, hidden cells, notification and history eviction" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("collision")?
+        provide { hemocortex.Open(path) } {
+            let selection = read_studio_row(row_fixture()?)?
+            delete_fixture_rows()?
+            full_fixture_history()?
+            // Inject a failure at the final audit insert, after the feed write.
+            sql.exec_script("CREATE UNIQUE INDEX fail_audit ON activity(revision);
+                INSERT INTO activity(project_id,actor,action,revision) VALUES (3,11,'prior event',20)")?
+            assert (try restore_studio_row(selection)) is .Err(.UniqueViolation)
+        }
+        provide { hemocortex.Open(path) } {
+            assert sql"SELECT title FROM api_rows".scalar<str>()? == "Neighbor edited"
+            assert sql"SELECT COUNT(*) FROM api_cells".scalar<i64>()? == 0
+            assert sql"SELECT COUNT(*) FROM api_changes WHERE position=1".scalar<i64>()? == 2
+            assert sql"SELECT COUNT(*) FROM api_changes WHERE position=65".scalar<i64>()? == 0
+            assert sql"SELECT action FROM activity".scalar<str>()? == "prior event"
+        }
+    }
+}
+
+test "K04 a deleted row cannot exceed the 100-row limit of its own table" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { hemocortex.Open(dir.join("limit")?) } {
+            let selection = read_studio_row(row_fixture()?)?
+            delete_fixture_rows()?
+            sql.tx_with(.Immediate, |mut tx: sql.Tx| -> () {
+                provide { sql.InTx(tx.id()) } {
+                    for _ in 0..99 {
+                        let _ = sql"INSERT INTO api_rows(project,collection,owner,title,body,version)
+                            VALUES (3,9,0,'Neighbor','1',1)".exec()?
+                    }
+                }
+            })?
+            assert (try restore_studio_row(selection)) is .Err(.Constraint)
+            assert sql"SELECT COUNT(*) FROM activity".scalar<i64>()? == 0
+            let _ = sql"DELETE FROM api_rows WHERE id=16".exec()?
+            let change = restore_studio_row(selection)?
+            verify_studio_row(selection, change)?
+            assert sql"SELECT COUNT(*) FROM api_rows".scalar<i64>()? == 100
+        }
+    }
+}

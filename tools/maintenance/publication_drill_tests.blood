@@ -1,0 +1,42 @@
+namespace hc_maintain
+
+test "K02 C05 include draft-only projects and keep the last good copy when a draft no longer decodes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        let root = "$base/state"
+        policy_fixture(base)?
+        std.sys.write_text("$base/policy", FREQUENT)?
+        let owner = provide { WindowClock(100) } {
+            hemocortex.HistoryOwner.start(hemocortex.Store.open("$base/events")?, "$base/archive", 2_097_152, 10_000_000_000)?
+        }
+        defer hemocortex.HistoryOwner.close(move owner)
+        let raw = r#"{"version":1,"blocks":[{"key":"p","kind":"paragraph","spans":[{"key":"s","text":"New chapter"}]}]}"#
+        provide { PolicyEnv(base), WindowClock(200) } {
+            owner.exec_script(hc_jobs.SCHEMA)?
+            owner.exec_script(hc_publish.SCHEMA)?
+            owner.exec_script("INSERT INTO hc_revisions VALUES (12,4,'en',1,5,'$raw','[]');
+                INSERT INTO hc_story_heads VALUES (12,4,'en',1,0,0)")?
+            std.sys.write_text("$base/status.json", std.json.encode(owner.status()))?
+            let plan = review_live(base, 10)?
+            assert plan.projects == [12i64]
+            apply_live(base, plan, 10)?
+            let saved = live_tick(base, 10)?
+            assert saved.checks.contains("publishing_catalog") && saved.checks.contains("outbox_dispatch_disabled")
+            owner.exec_script("UPDATE hc_revisions SET document='{}' WHERE project=12")?
+            std.sys.write_text("$base/status.json", std.json.encode(owner.status()))?
+            assert (try live_tick(base, 70)) is .Err(.Decode)
+            let state = read_protection(root)?
+            assert state.copies.len() == 1 && state.copies[0].id == saved.id && state.retiring.is_empty()
+            let time = "${state.copies[0].status.receipt.utc_ns}"
+            let _ = sealed_history_command(["recover",root.clone(),saved.id.clone(),time.clone(),"$base/previous"])?
+            provide { hemocortex.Open("$base/previous/database.hcx") } {
+                hc_publish.verify_catalog()?
+                assert sql"SELECT document FROM hc_revisions".scalar<str>()? == raw
+                assert sql"SELECT published FROM hc_story_heads".scalar<i64>()? == 0
+                assert sql"SELECT COUNT(*) FROM hc_outbox".scalar<i64>()? == 0
+            }
+        }
+    }
+}

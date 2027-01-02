@@ -1,0 +1,147 @@
+namespace hemocortex
+
+priv const PG_INPUT: u64 = 1_048_576
+priv const PG_TOKENS: u64 = 32_768
+priv const PG_STATEMENTS: u64 = 512
+priv const PG_WIDTH: u64 = 4_096
+priv const PG_PARAMS: u64 = 64
+priv const PG_FINDINGS: u64 = 4_096
+priv const PG_COLUMNS: u64 = 128
+priv const PG_SOURCES: u64 = 8
+priv const PG_ITEMS: u64 = 128
+
+/// Versioned scope of the static review. The PostgreSQL pin describes the
+/// Q06 comparison fixture, not the version of an unknown input server.
+@derive(std.Json, Eq)
+pub struct PgCapabilities {
+    pub version: u64 = 1
+    pub engine: str
+    pub reference: str = "PostgreSQL 18.6 Q06"
+    pub catalog: u64 = 1
+    pub wire: u64 = 1
+    pub journals: Vec<u64> = [1u64, 2]
+    pub extensions: Vec<str> = []
+    pub max_input_bytes: u64 = PG_INPUT
+    pub max_tokens: u64 = PG_TOKENS
+    pub max_statement_tokens: u64 = PG_WIDTH
+    pub max_statements: u64 = PG_STATEMENTS
+    pub max_parameters: u64 = PG_PARAMS
+    pub max_findings: u64 = PG_FINDINGS
+    pub max_columns: u64 = PG_COLUMNS
+    pub max_sources: u64 = PG_SOURCES
+    pub max_projection_items: u64 = PG_ITEMS
+    pub parameter_type: str = "integer"
+    pub statements: Vec<str> = ["create_table", "create_index", "select"]
+}
+
+pub fn pg_capabilities() -> PgCapabilities { PgCapabilities { engine: version() } }
+
+/// Statements, lines and byte columns start at one. Offsets start at zero.
+@derive(std.Json, Eq)
+pub struct PgFinding {
+    pub statement: u64
+    pub offset: u64
+    pub line: u64
+    pub column: u64
+    pub object: str
+    pub feature: str
+    pub status: str
+    pub reason: str
+    pub dependency: str
+}
+
+@derive(std.Json, Eq)
+pub struct PgPreflight {
+    pub version: u64 = 1
+    pub engine: str
+    pub capabilities: str
+    pub source_sha256: str
+    pub statements: u64 = 0
+    pub blocked: u64 = 0
+    pub translations: u64 = 0
+    pub direct: u64 = 0
+    pub findings: Vec<PgFinding> = []
+}
+
+@derive(Copy)
+priv enum PgDisposition { Direct, Translation, Blocked }
+
+priv fn pg_finding(mut report: PgPreflight, point: PgToken, object: str, feature: str,
+    status: PgDisposition, reason: str, dependency: str = "") {
+    if report.findings.len() >= PG_FINDINGS { return }
+    // Reserve one final diagnostic so truncation can never imply success.
+    let full = report.findings.len()+1 == PG_FINDINGS
+    let decision = if full { PgDisposition.Blocked } else { status }
+    let disposition = match decision {
+        .Blocked => { report.blocked += 1; "blocked" },
+        .Translation => { report.translations += 1; "translation" },
+        .Direct => { report.direct += 1; "direct" },
+    }
+    report.findings.push(PgFinding { statement: report.statements, offset: point.at,
+        line: point.line, column: point.column, object: object.clone(),
+        feature: if full { "input" } else { feature.clone() }, status: move disposition,
+        reason: if full { "finding_limit" } else { reason.clone() }, dependency: dependency.clone() })
+}
+
+priv fn pg_reject(mut report: PgPreflight, point: PgToken, reason: str) {
+    report.statements += 1
+    pg_finding(mut report, point, "", "input", .Blocked, reason)
+}
+
+/// Analyze bounded SQL text with no file, database or network capability.
+/// The only catalog is a set of local declarations. No statement is run.
+/// Counts cover findings. Direct means in the checked static subset, not
+/// proof of runtime behavior for every input or a successful migration.
+pub fn pg_preflight(source: str) -> PgPreflight {
+    let digest = if source.len() > PG_INPUT { "" } else { std.enc.hex_32(std.crypto.sha256(source)) }
+    let report = PgPreflight { engine: version(), source_sha256: move digest,
+        capabilities: std.enc.hex_32(std.crypto.sha256(std.json.encode(pg_capabilities()))) }
+    if source.len() > PG_INPUT || source.contains("\0") {
+        pg_reject(mut report, PgToken {}, if source.len() > PG_INPUT { "input_limit" } else { "invalid_text" })
+        return move report
+    }
+    let catalog = empty_catalog()
+    let scan = PgScanner {}
+    let tokens = Vec.new<PgToken>()
+    loop {
+        let token = match try pg_next(mut scan, source) {
+            .Ok(next) => move next,
+            .Err(e) => {
+                let reason = if e is .Usage { "token_or_parameter_limit" } else { "invalid_token_or_quote" }
+                pg_reject(mut report, pg_point(scan), reason)
+                break
+            },
+        }
+        if token.kind == .End || (token.kind == .Symbol && token.text == ";") {
+            if !tokens.is_empty() {
+                report.statements += 1
+                pg_statement(mut report, mut catalog, tokens, source[tokens[0].at..token.at])
+                tokens.truncate(0)
+            }
+            if token.kind == .End || report.findings.len() >= PG_FINDINGS { break }
+            continue
+        }
+        if tokens.len() >= PG_WIDTH || report.statements >= PG_STATEMENTS {
+            pg_reject(mut report, token, "statement_limit")
+            break
+        }
+        // COPY data and psql commands are not SQL. Never tokenize a payload
+        // or an included file as subsequent schema statements.
+        if token.kind == .Symbol && token.text == "\\" {
+            pg_reject(mut report, token, "psql_command")
+            break
+        }
+        if tokens.is_empty() && token.kind == .Word && token.text == "copy" {
+            pg_reject(mut report, token, "copy_data")
+            break
+        }
+        tokens.push(move token)
+    }
+    if report.statements == 0 { pg_reject(mut report, PgToken {}, "empty_input") }
+    move report
+}
+
+/// A digest alone cannot bind a modified finding to a reviewed input.
+pub fn pg_review_matches(report: PgPreflight, source: str) -> bool {
+    source.len() <= PG_INPUT && report == pg_preflight(source)
+}

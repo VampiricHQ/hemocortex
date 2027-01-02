@@ -1,0 +1,105 @@
+namespace hc_search
+
+test "X03 interrupted jobs are derived again and restored revisions never mix new text with old vectors" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let history = dir.join("history")?
+        let db = block_catalog(dir.join("db")?,history)?
+        defer hemocortex.HistoryDb.close(move db)
+        let space = block_space()?
+        let worker = block_worker(db,reader(1),vector_grants(),space)?
+        defer BlockWorker.close(move worker)
+        let calls = std.sync.Atomic.new<u64>(0)
+        let first = block_jobs(db,worker)?
+        provide { At(150) } {
+            assert (try test_refresh(db,worker,first[0],calls,2)) is .Err(.Connection)
+        }
+        assert calls.load(.SeqCst) == 2 && block_jobs(db,worker)? == first
+        assert db.status().points == 1 && nearest_blocks_history(db,worker.session,space,vector_query())?.is_empty()
+        provide { At(200) } { assert test_refresh(db,worker,first[0],calls)? }
+        let edit = hemocortex.AppChange { table: "stories", id: 1, expected: 1, operation: .Update,
+            fields: [("title",.Text("Storm"))] }
+        provide { At(300) } { let _ = db.change_as(worker.session,edit)? }
+        let pending = block_jobs(db,worker)?
+        assert pending.len() == 1 && pending[0].changed == 1
+        provide { At(350) } {
+            assert (try test_refresh(db,worker,pending[0],calls,6)) is .Err(.Connection)
+        }
+        let status = db.status()
+        assert status.gap.is_empty() && status.points == 3
+        let complete = dir.join("complete")?
+        let _ = hemocortex.restore_history(history,status.receipt,200,complete)?
+        let before = hemocortex.Store.open("$complete/database.hcx")?
+        defer hemocortex.Store.close(move before)
+        let q = vector_query()
+        assert (try nearest_blocks(before,worker.session,space,q)) is .Err(.Constraint)
+        let allowed = before.app_session(reader(2),vector_grants())?
+        defer hemocortex.AppSession.close(move allowed)
+        assert block_order(nearest_blocks(before,allowed,space,q)?) == [5u64,1,2,4,6]
+
+        let interrupted = dir.join("interrupted")?
+        let _ = hemocortex.restore_history(history,status.receipt,300,interrupted)?
+        let branch = provide { At(400) } {
+            hemocortex.HistoryOwner.start(hemocortex.Store.open("$interrupted/database.hcx")?,
+                dir.join("branch")?,1_048_576,10_000_000_000)?
+        }
+        let restored = hemocortex.HistoryDb.attach(move branch)
+        defer hemocortex.HistoryDb.close(move restored)
+        assert (try block_jobs(restored,worker)) is .Err(.Constraint)
+        let fresh = block_worker(restored,reader(1),vector_grants(),space)?
+        defer BlockWorker.close(move fresh)
+        let jobs = block_jobs(restored,fresh)?
+        assert jobs == pending && nearest_blocks_history(restored,fresh.session,space,q)?.is_empty()
+        provide { At(500) } { assert test_refresh(restored,fresh,jobs[0],calls)? }
+        assert calls.load(.SeqCst) == 7 && block_jobs(restored,fresh)?.is_empty()
+        let result = nearest_blocks_history(restored,fresh.session,space,q)?
+        assert block_order(result) == [5u64,2,4,6,1]
+        assert result[4].hit.source.revision == 2 && result[4].hit.distance == .Some(2.0)
+        assert block_jobs(db,worker)? == pending
+    }
+}
+
+priv layer MalformedEncoder(width: u64): LocalEmbedder {
+    fn provider() -> str { "fixture" }
+    fn embed(_model: str, _dimensions: u64, _text: str) -> Vec<f32> fails { sql.Error } {
+        Vec.filled<f32>(width,std.f32.NAN)
+    }
+}
+
+test "X03 block bounds, invalid embeddings, altered jobs and damaged bundles fail closed" {
+    assert (try block_space("bad/provider")) is .Err(.Usage)
+    assert split_blocks("",std.text.repeat("A\n",32))?.len() == 32
+    assert (try split_blocks("title",std.text.repeat("A\n",32))) is .Err(.Usage)
+    assert split_blocks("","\n\n")?.is_empty()
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let db = block_catalog(dir.join("db")?,dir.join("history")?)?
+        defer hemocortex.HistoryDb.close(move db)
+        let space = block_space()?
+        let worker = block_worker(db,reader(1),vector_grants(),space)?
+        defer BlockWorker.close(move worker)
+        let jobs = block_jobs(db,worker)?
+        for width in [0u64,2,3,4] {
+            provide { MalformedEncoder(width) } {
+                assert (try refresh_blocks(db,worker,jobs[0])) is .Err(.Constraint)
+            }
+        }
+        assert db.status().points == 1
+        let changed = jobs[0]
+        changed.changed = 0
+        let calls = std.sync.Atomic.new<u64>(0)
+        provide { At(200) } {
+            assert (try test_refresh(db,worker,changed,calls)) is .Err(.Transaction)
+            assert test_refresh(db,worker,jobs[0],calls)?
+        }
+        let rows = db.query_as(worker.session,"SELECT embedding FROM story_vectors",[])?
+        let .Bytes(data) = rows.items[0].vals[0] else { fail sql.Error.Decode }
+        assert data.len() == 100 + 3 * (32 + 12)
+        data[110] = data[110] ^ 1
+        block_change(db,300,"UPDATE story_vectors SET embedding=?",[.Bytes(data.clone())])?
+        assert (try nearest_blocks_history(db,worker.session,space,vector_query())) is .Err(.Decode)
+        assert (try block_jobs(db,worker)) is .Err(.Decode)
+    }
+}

@@ -1,0 +1,162 @@
+namespace hc_jobs
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Scope { pub project: i64, pub handler: str, pub version: i64 }
+
+priv fn token(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+/// Validate the shape of an owner-supplied scope before opening a journal.
+/// The host must authorize the selected project and handler separately.
+pub fn valid_scope(scope: Scope) -> bool {
+    scope.project > 0 && scope.version > 0 && scope.version <= 65535 && token(scope.handler)
+}
+
+pub const MAX_EVENTS: i64 = 4096
+pub const MAX_PAGE: i64 = 64
+pub const MAX_REPLAYS: i64 = 3
+pub const MAX_ATTEMPTS: i64 = 4
+pub const MAX_IN_FLIGHT: i64 = 2
+pub const LEASE_SECONDS: i64 = 30
+priv const LAST_TIME: i64 = 253402300799
+
+/// Install once on a fresh journal. Event identity and payload columns
+/// never change. Delivery state and the replay log commit independently.
+pub const SCHEMA: str = "
+    CREATE TABLE hc_outbox (
+        project INTEGER NOT NULL, handler TEXT NOT NULL, handler_version INTEGER NOT NULL,
+        seq INTEGER NOT NULL, event_id TEXT NOT NULL, row_id INTEGER NOT NULL, revision INTEGER NOT NULL,
+        created_at INTEGER NOT NULL, scheduled_at INTEGER NOT NULL, phase TEXT NOT NULL,
+        attempts INTEGER NOT NULL, replays INTEGER NOT NULL, next_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+        PRIMARY KEY(project,handler,handler_version,seq),
+        UNIQUE(project,handler,handler_version,event_id),
+        CHECK(project>0 AND handler_version>0 AND handler_version<=65535 AND seq>0 AND seq<=4096),
+        CHECK(row_id>0 AND revision>0 AND created_at>=0 AND scheduled_at>=created_at),
+        CHECK(attempts>=0 AND attempts<=4 AND replays>=0 AND replays<=3),
+        CHECK(next_at>=0 AND expires_at>=0),
+        CHECK(phase='pending' OR phase='leased' OR phase='done' OR phase='dead'));
+    CREATE INDEX hc_outbox_due ON hc_outbox(project,handler,handler_version,phase,next_at,seq);
+    CREATE TABLE hc_replays (
+        project INTEGER NOT NULL, handler TEXT NOT NULL, handler_version INTEGER NOT NULL,
+        event_id TEXT NOT NULL, generation INTEGER NOT NULL,
+        operator_id INTEGER NOT NULL, requested_at INTEGER NOT NULL, reason TEXT NOT NULL, prior_attempts INTEGER NOT NULL,
+        PRIMARY KEY(project,handler,handler_version,event_id,generation),
+        FOREIGN KEY(project,handler,handler_version,event_id)
+            REFERENCES hc_outbox(project,handler,handler_version,event_id),
+        CHECK(generation>0 AND generation<=3 AND operator_id>0 AND requested_at>=0 AND prior_attempts>0))"
+
+/// Fixed row-change envelope. No URLs, arbitrary body or credentials.
+@derive(Eq)
+pub struct Event {
+    pub event_id: str
+    pub row_id: i64
+    pub revision: i64
+    pub created_at: i64
+    pub scheduled_at: i64
+}
+
+@derive(Eq, sql.Row)
+pub struct Change {
+    pub seq: i64
+    pub event_id: str
+    pub row_id: i64
+    pub revision: i64
+    pub created_at: i64
+    pub scheduled_at: i64
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Cursor { pub scope: Scope, pub seq: i64, pub event_id: str }
+
+pub struct Feed { pub items: Vec<Change>, pub next: Option<Cursor> }
+
+priv fn valid_event(e: Event) -> bool {
+    token(e.event_id) && e.row_id > 0 && e.revision > 0 && e.created_at >= 0 &&
+        e.scheduled_at >= e.created_at && e.scheduled_at <= LAST_TIME
+}
+
+/// Use the same immediate transaction and sql.Db as the application edit.
+/// Propagate every error so that a duplicate ID rolls the entire edit back.
+pub fn enqueue(tx: sql.Tx, scope: Scope, event: Event) -> Cursor needs { sql.Db } fails { sql.Error } {
+    if !valid_scope(scope) || !valid_event(event) { fail .Usage }
+    provide { sql.InTx(tx.id()) } {
+        let last = sql"SELECT seq FROM hc_outbox WHERE project=${scope.project} AND handler=${scope.handler}
+            AND handler_version=${scope.version} ORDER BY seq DESC LIMIT 1".scalar_opt<i64>()? ?? 0
+        if last >= MAX_EVENTS { fail .Constraint }
+        let seq = last + 1
+        let _ = sql"INSERT INTO hc_outbox VALUES (${scope.project},${scope.handler},${scope.version},$seq,
+            ${event.event_id},${event.row_id},${event.revision},${event.created_at},${event.scheduled_at},
+            'pending',0,0,${event.scheduled_at},0)".exec()?
+        Cursor { scope: scope.clone(), seq, event_id: event.event_id.clone() }
+    }
+}
+
+/// Reconcile an uncertain commit by ID before repeating a business change.
+pub fn lookup(scope: Scope, id: str) -> Change needs { sql.Db } fails { sql.Error } {
+    if !valid_scope(scope) || !token(id) { fail .Usage }
+    sql"SELECT seq,event_id,row_id,revision,created_at,scheduled_at FROM hc_outbox
+        WHERE project=${scope.project} AND handler=${scope.handler} AND handler_version=${scope.version}
+        AND event_id=$id".query_one<Change>()?
+}
+
+pub fn feed(scope: Scope, after: Option<Cursor>, limit: i64) -> Feed needs { sql.Db } fails { sql.Error } {
+    if !valid_scope(scope) || limit < 1 || limit > MAX_PAGE { fail .Usage }
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> Feed {
+        provide { sql.InTx(tx.id()) } {
+            let offset = 0i64
+            let next = after.clone()
+            if after is .Some(cursor) {
+                if cursor.scope != scope || cursor.seq <= 0 || !token(cursor.event_id) { fail sql.Error.Usage }
+                if lookup(scope, cursor.event_id)?.seq != cursor.seq { fail sql.Error.Transaction }
+                offset = cursor.seq
+            }
+            let items = sql"SELECT seq,event_id,row_id,revision,created_at,scheduled_at FROM hc_outbox
+                WHERE project=${scope.project} AND handler=${scope.handler} AND handler_version=${scope.version}
+                AND seq>$offset ORDER BY seq LIMIT $limit".query_as<Change>()?
+            for row in items {
+                if row.seq != offset+1 { fail sql.Error.Decode }
+                offset = row.seq
+                next = .Some(Cursor { scope: scope.clone(), seq: row.seq, event_id: row.event_id.clone() })
+            }
+            Feed { items: move items, next: move next }
+        }
+    })?
+}
+
+@derive(Eq, sql.Row)
+pub struct Activity {
+    pub seq: i64
+    pub event_id: str
+    pub created_at: i64
+    pub phase: str
+    pub attempts: i64
+    pub replays: i64
+    pub next_at: i64
+    pub expires_at: i64
+}
+
+pub fn Activity.age(item: Activity, now: i64) -> i64 {
+    if now < item.created_at || item.created_at < 0 { 0 } else { now - item.created_at }
+}
+
+pub fn activity(scope: Scope, id: str) -> Activity needs { sql.Db } fails { sql.Error } {
+    if !valid_scope(scope) || !token(id) { fail .Usage }
+    sql"SELECT seq,event_id,created_at,phase,attempts,replays,next_at,expires_at FROM hc_outbox
+        WHERE project=${scope.project} AND handler=${scope.handler} AND handler_version=${scope.version}
+        AND event_id=$id".query_one<Activity>()?
+}
+
+pub fn dead_letters(scope: Scope, after: i64, limit: i64) -> Vec<Activity> needs { sql.Db } fails { sql.Error } {
+    if !valid_scope(scope) || after < 0 || limit < 1 || limit > MAX_PAGE { fail .Usage }
+    sql"SELECT seq,event_id,created_at,phase,attempts,replays,next_at,expires_at FROM hc_outbox
+        WHERE project=${scope.project} AND handler=${scope.handler} AND handler_version=${scope.version}
+        AND phase='dead' AND seq>$after ORDER BY seq LIMIT $limit".query_as<Activity>()?
+}

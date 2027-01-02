@@ -1,0 +1,101 @@
+namespace studio
+
+priv const DAILY_REPORT_LIMIT: u64 = 24_576
+
+priv fn daily_expiry_form(project: Project, token: str, status: u16 = 200) -> http.Response {
+    let warning = if status == 413 { "The report exceeds 24 KiB. Export a smaller slice." }
+        else { "Paste 1 to 128 consecutive entries from the retention array. Keep their original order." }
+    let alert = if status == 200 { html.Html.empty() } else { html"<p role=\"alert\">$warning</p>" }
+    let operator = "hc_maintain policy status STATE | jq -c '.retention[:128]'"
+    let cli = "vamp db backup status STATE --json | jq -c '.data.backup.retention[:128]'"
+    let body = html"""
+      <main class="vc-wrap vc-recovery vc-selection">
+        <a href="/local/backup">Daily backup policy</a>
+        <h1>Review Daily expiry</h1>
+        <p>On the operator host, export the first 128 retained copies in capture order.</p>
+        <code class="vc-command">$operator</code>
+        <details>
+          <summary>Use Vamp CLI</summary>
+          <code class="vc-command">$cli</code>
+        </details>
+        <p>For the next group, change <code>[:128]</code> to <code>[128:256]</code>.
+          An empty array means there are no copies in that slice.</p>
+        <form class="vc-panel" method="post" action="/local/backup/expiry" autocomplete="off">
+          ${cms_token(token)}
+          $alert
+          <label for="daily-report">Daily retention JSON</label>
+          <p id="daily-help">Paste the array only, up to 24 KiB. Keep the full status, paths and keys private.
+            Studio checks the figures in memory without opening the database or saving the report.</p>
+          <textarea id="daily-report" name="report" rows="8" maxlength="$DAILY_REPORT_LIMIT" spellcheck="false"
+            aria-describedby="daily-help" required></textarea>
+          <button class="primary" name="intent" value="review">Review expiry</button>
+        </form>
+      </main>
+    """
+    let response = studio_page(project, "database", body)
+    response.status = status
+    response.with_header("Cache-Control", "private, no-store")
+}
+
+priv fn daily_expiry_summary(rows: [hc_schema.DailyRetention]) -> html.Html {
+    let entries = Vec.new<html.Html>()
+    let missing = false
+    for row in rows {
+        let age = if row.age_floor_at is .Some(at) { worker_stamp(at) } else { "No minimum age" }
+        let forecast = if row.projected_expiry is .Some(at) { worker_stamp(at) } else {
+            missing = true
+            "No forecast"
+        }
+        entries.push(html"""
+          <article class="vc-panel" data-copy="${row.id}">
+            <h2><code>${row.id}</code></h2>
+            <div class="vc-heading">
+              <p>Newer copies · <strong data-newer="${row.newer_copies}">${row.newer_copies}</strong></p>
+              <p>Additional copies needed · <strong data-additional="${row.additional_copies}">${row.additional_copies}</strong></p>
+            </div>
+            <div class="vc-heading">
+              <div>Minimum age reached<br><strong data-age="utc">$age</strong></div>
+              <div>Projected expiry<br><strong data-expiry="utc">$forecast</strong></div>
+            </div>
+          </article>
+        """)
+    }
+    let notice = if missing {
+        html"""
+          <p><strong>No forecast</strong> means the operator could not project a date. Check the schedule,
+            recent runs and pending cleanup on the operator host.</p>
+        """
+    } else { html.Html.empty() }
+    let count = if rows.len() == 1 { "1 retained copy" } else { "${rows.len()} retained copies" }
+    html"""
+      <main class="vc-wrap vc-recovery">
+        <div class="vc-heading">
+          <a href="/local/backup">Daily backup policy</a>
+          <a href="/local/backup/expiry">Review another report</a>
+        </div>
+        <h1>Daily expiry forecast</h1>
+        <p><strong>$count</strong> in this report, in capture order. Newer copies include any outside this slice.</p>
+        <p>Projections assume successful replacements at every scheduled run. Missed backups can delay expiry.
+          Even when no additional copies are needed, a copy can expire only after its minimum age passes
+          and a fresh replacement passes verification.</p>
+        $notice
+        <p>Studio cannot verify the report’s origin, approve expiry or prune copies.</p>
+        <section id="daily-forecast" aria-label="Retained copies">${html.Html.concat(entries)}</section>
+      </main>
+    """
+}
+
+priv fn local_daily_expiry(req: http.Request, name: str, token: str) -> http.Response {
+    let title = if name.is_empty() { "Local database" } else { name.clone() }
+    let project = Project { id: 2, name: move title, kind: "backend" }
+    if !req.query().is_empty() { return daily_expiry_form(project, token, 422) }
+    if req.head.method == .Get {
+        if !req.body_bytes().is_empty() { return daily_expiry_form(project, token, 422) }
+        return daily_expiry_form(project, token)
+    }
+    let fields = form_fields(req, ["report","intent"]) ?? return daily_expiry_form(project, token, 422)
+    if fields[1] != "review" { return daily_expiry_form(project, token, 422) }
+    if fields[0].len() > DAILY_REPORT_LIMIT { return daily_expiry_form(project, token, 413) }
+    let rows = hc_schema.parse_daily_retention(fields[0]) ?? return daily_expiry_form(project, token, 422)
+    studio_page(project, "database", daily_expiry_summary(rows)).with_header("Cache-Control", "private, no-store")
+}

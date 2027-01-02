@@ -1,0 +1,263 @@
+namespace hemocortex
+
+// Keep the engine independent of the optional object package. The two
+// project-local unique keys are needed even on a catalog without file I/O.
+priv fn retired_schema(cascade: bool = false) -> (str,str) {
+    let fields = "project INTEGER NOT NULL, object_id INTEGER NOT NULL, owner INTEGER NOT NULL,
+        revision INTEGER NOT NULL, upload_id INTEGER NOT NULL, size INTEGER NOT NULL,
+        digest TEXT NOT NULL, media_type TEXT NOT NULL, blocks TEXT NOT NULL"
+    let keys = "PRIMARY KEY(project,object_id,owner,revision), UNIQUE(project,object_id,revision),
+        UNIQUE(project,upload_id)"
+    let fk = if cascade { ", FOREIGN KEY(project,upload_id) REFERENCES hc_object_uploads(project,upload_id) ON DELETE CASCADE" } else { "" }
+    let base = "CREATE TABLE hc_object_uploads(project INTEGER, upload_id INTEGER, PRIMARY KEY(project,upload_id));
+     INSERT INTO hc_object_uploads VALUES (7,1),(7,2),(9,1);
+     CREATE TABLE hc_object_versions($fields,$keys$fk)"
+    (move base,"CREATE TABLE hc_object_retirements($fields,retired_at INTEGER NOT NULL,eligible_at INTEGER NOT NULL,$keys)")
+}
+
+priv fn retired_fixture(cascade: bool = false) -> str {
+    let (base, ledger) = retired_schema(cascade)
+    "$base; $ledger"
+}
+
+priv fn retired_item(project: i64, upload: i64, body: str) -> HistoryOriginal {
+    let hash = std.crypto.sha256(body)
+    HistoryOriginal { project, upload_id: upload, owner: 23, object_id: 1, revision: upload,
+        size: body.len().to_i64(), digest: std.enc.hex_str(hash),
+        media_type: "application/octet-stream", blocks: std.enc.base64_str(hash, .Standard) }
+}
+
+priv fn retired_values(v: HistoryOriginal) -> str {
+    "${v.project},${v.object_id},${v.owner},${v.revision},${v.upload_id},${v.size},'${v.digest}','${v.media_type}','${v.blocks}'"
+}
+
+priv fn retired_record(v: HistoryOriginal) -> str {
+    "INSERT INTO hc_object_retirements VALUES (${retired_values(v)},10,70)"
+}
+
+priv fn retired_delete(v: HistoryOriginal) -> str {
+    "DELETE FROM hc_object_versions WHERE project=${v.project} AND upload_id=${v.upload_id}"
+}
+
+priv fn seed_retired(live: str, cascade: bool = false) needs { std.sys.Fs } fails { sql.Error } {
+    let a = retired_values(retired_item(7,1,"first"))
+    let b = retired_values(retired_item(7,2,"second"))
+    let c = retired_values(retired_item(9,1,"third"))
+    provide { Open(live) } {
+        sql.exec_script("${retired_fixture(cascade)}; INSERT INTO hc_object_versions VALUES ($a),($b),($c)")?
+    }
+}
+
+test "K03 replay returns only this window's exact retired versions in commit order and restores prior objects" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, PublicationClock(100) } {
+        for format in [JournalVersion.Legacy, JournalVersion.Marker] {
+            let d = std.r#test.TempDir.new()?
+            defer d.close_quiet()
+            let live = d.join("live")?
+            let root = d.join("old")?
+            let fresh = d.join("new")?
+            close_file(acquire(live, format)?)
+            seed_retired(live)?
+            let a = retired_item(7,1,"first")
+            let b = retired_item(7,2,"second")
+            let c = retired_item(9,1,"third")
+            let owner = HistoryOwner.start(Store.open(live)?, root, 1_048_576, 10_000_000_000)?
+            defer HistoryOwner.close(move owner)
+            let start = owner.status().receipt
+            provide { PublicationClock(200) } {
+                owner.exec_script("${retired_record(c)}; ${retired_delete(c)}")?
+            }
+            let mid = owner.status().receipt
+            provide { PublicationClock(200) } {
+                owner.exec_script("${retired_record(a)}; ${retired_delete(a)}")?
+            }
+            let tip = owner.status().receipt
+            assert tip.sequence == start.sequence + 2 && owner.status().gap.is_empty()
+            c.retirement_ns = 200
+            a.retirement_ns = 200
+            b.retirement_ns = 300
+            assert history_retired(root,start)?.is_empty()
+            assert history_retired(root,mid)? == [c.clone()]
+            assert history_retired(root,tip)? == [c.clone(),a.clone()]
+            let (_, projects) = history_scope(root,tip,mid,true)?
+            assert projects == [7i64,9]
+            let target = d.join("before")?
+            assert restore_history(root,tip,100,target)?.sequence == start.sequence
+            provide { Open("$target/database.hcx") } {
+                assert sql"SELECT COUNT(*) FROM hc_object_versions".scalar<i64>()? == 3
+            }
+            provide { PublicationClock(300) } {
+                let rotated = owner.rotate(fresh, 1_048_576, 10_000_000_000)?
+                assert history_retired(fresh,rotated.current.receipt)?.is_empty()
+                owner.exec_script("${retired_record(b)}; ${retired_delete(b)}")?
+                assert history_retired(fresh,owner.status().receipt)? == [b.clone()]
+                owner.exec_script("INSERT INTO hc_object_versions VALUES (${retired_values(a)})")?
+                assert (try history_retired(fresh,owner.status().receipt)) is .Err(.Constraint)
+            }
+            std.sys.Fs.write(history_segment(root,mid.sequence), b"changed")?
+            assert (try history_retired(root,tip)) is .Err(.Decode)
+            assert history_retired(root,start)?.is_empty()
+        }
+    }
+}
+
+test "K03 one SQL commit may retire several versions in ledger order independent of DELETE scan order" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, PublicationClock(100) } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let live = d.join("live")?
+        let root = d.join("history")?
+        seed_retired(live)?
+        let a = retired_item(7,1,"first")
+        let c = retired_item(9,1,"third")
+        let tip = {
+            let owner = HistoryOwner.start(Store.open(live)?,root,1_048_576,10_000_000_000)?
+            defer HistoryOwner.close(move owner)
+            owner.exec_script("INSERT INTO hc_object_retirements VALUES
+                (${retired_values(c)},0,0),(${retired_values(a)},9223372036,9254908036);
+                DELETE FROM hc_object_versions AS v WHERE v.upload_id=1")?
+            owner.status().receipt
+        }
+        std.sys.Fs.remove(live)?
+        c.retirement_ns = 100
+        a.retirement_ns = 100
+        assert history_retired(root,tip)? == [c.clone(),a.clone()]
+    }
+}
+
+test "K03 a publication containing two commits cannot pair a log insert with the next frame's delete" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, PublicationClock(100) } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let live = d.join("live")?
+        let root = d.join("history")?
+        seed_retired(live)?
+        let owner = HistoryOwner.start(Store.open(live)?,root,1_048_576,10_000_000_000)?
+        defer HistoryOwner.close(move owner)
+        let start = owner.status().receipt
+        let a = retired_item(7,1,"first")
+        owner.live.exec_script(retired_record(a))?
+        owner.live.exec_script(retired_delete(a))?
+        observe_publication(mut owner)
+        let tip = owner.status().receipt
+        assert tip.sequence == start.sequence + 2 && owner.status().points == 2
+        assert (try history_scope(root,tip,start,true)) is .Err(.Constraint)
+        assert (try history_retired(root,tip)) is .Err(.Constraint)
+        let (_, projects) = history_scope(root,tip,start,false)?
+        assert projects == [7i64,9]
+    }
+}
+
+priv fn refuse_retired(script: str, cascade: bool = false)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    let d = std.r#test.TempDir.new()?
+    defer d.close_quiet()
+    let live = d.join("live")?
+    let root = d.join("history")?
+    seed_retired(live,cascade)?
+    let owner = HistoryOwner.start(Store.open(live)?,root,1_048_576,10_000_000_000)?
+    defer HistoryOwner.close(move owner)
+    let start = owner.status().receipt
+    owner.exec_script(script)?
+    let tip = owner.status().receipt
+    assert tip.sequence == start.sequence + 1
+    assert (try history_scope(root,tip,start,true)) is .Err(.Constraint)
+    assert (try history_retired(root,tip)) is .Err(.Constraint)
+    let (_, projects) = history_scope(root,tip,start,false)?
+    assert projects == [7i64,9]
+}
+
+test "K03 replay refuses raw deletes, mismatched metadata, unpaired logs and invalid delays" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, PublicationClock(100) } {
+        let a = retired_item(7,1,"first")
+        let c = retired_item(9,1,"third")
+        let log = retired_record(a)
+        let remove = retired_delete(a)
+        let changed = retired_item(7,1,"other")
+        let owner = a.clone()
+        owner.owner = 24
+        for sql_text in [
+            remove.clone(), log.clone(), "$remove; $log",
+            "${retired_record(changed)}; $remove", "${retired_record(owner)}; $remove",
+            "$log; ${retired_delete(c)}", "$log; DELETE FROM hc_object_versions WHERE upload_id=1",
+            "$log; ${retired_record(c)}; $remove", "$log; DELETE FROM hc_object_versions WHERE upload_id=10",
+            "INSERT INTO hc_object_retirements VALUES (${retired_values(a)},3,2); $remove",
+            "INSERT INTO hc_object_retirements VALUES (${retired_values(a)},0,31536001); $remove",
+        ] { refuse_retired(sql_text)? }
+        refuse_retired("DELETE FROM hc_object_uploads WHERE project=7 AND upload_id=1",true)?
+        refuse_retired("CREATE TABLE attachments(project INTEGER, upload_id INTEGER,
+            FOREIGN KEY(project,upload_id) REFERENCES hc_object_versions(project,upload_id) ON DELETE CASCADE);
+            INSERT INTO attachments VALUES(7,1); $log; $remove")?
+    }
+}
+
+test "K03 no-op edits, conflict handlers, retired ledger mutation and reuse of either key fail closed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, PublicationClock(100) } {
+        let a = retired_item(7,1,"first")
+        let b = retired_item(7,2,"second")
+        let retire = "${retired_record(b)}; ${retired_delete(b)}"
+        let other = retired_item(7,3,"new")
+        other.revision = 2
+        other.owner = 51
+        let alias = b.clone()
+        alias.revision = 3
+        for sql_text in [
+            "UPDATE hc_object_versions SET owner=23 WHERE project=7",
+            "INSERT INTO hc_object_versions VALUES (${retired_values(a)}) ON CONFLICT DO NOTHING",
+            "$retire; UPDATE hc_object_retirements SET owner=23",
+            "$retire; ${retired_record(b)} ON CONFLICT DO NOTHING",
+            "$retire; DELETE FROM hc_object_retirements",
+            "$retire; INSERT INTO hc_object_versions VALUES (${retired_values(b)})",
+            "$retire; INSERT INTO hc_object_versions VALUES (${retired_values(other)})",
+            "$retire; INSERT INTO hc_object_versions VALUES (${retired_values(alias)})",
+        ] { refuse_retired(sql_text)? }
+    }
+}
+
+test "K03 post-base retirement descriptor and byte ceilings are inclusive and independent" {
+    let a = retired_item(7,1,"first")
+    let b = retired_item(7,2,"second")
+    let db = empty_catalog()
+    for step in move hc_script("${retired_fixture()}; ${retired_record(a)}")? {
+        let _ = hc_execute(mut db,move step.tree)?
+    }
+    let id = hc_table(db,RETIREMENTS)?
+    let bytes = RetiredReplay { bytes: 1_073_741_824 - a.size }
+    let entries = RetiredReplay { entries: Vec.filled<HistoryOriginal>(4095,a.clone()) }
+    record_retirements(db.tables[id],0,mut bytes)?
+    record_retirements(db.tables[id],0,mut entries)?
+    assert bytes.bytes == 1_073_741_824 && entries.entries.len() == 4096
+    let _ = evaluate(mut db,.Exec,retired_record(b),[])?
+    assert (try record_retirements(db.tables[id],1,mut bytes)) is .Err(.Usage)
+    assert (try record_retirements(db.tables[id],1,mut entries)) is .Err(.Usage)
+}
+
+test "K03 a legacy object window can opt in after its base and retire a multiblock publication" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, PublicationClock(100) } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let live = d.join("live")?
+        let root = d.join("history")?
+        let (base, ledger) = retired_schema()
+        provide { Open(live) } { sql.exec_script(base)? }
+        let owner = HistoryOwner.start(Store.open(live)?,root,1_048_576,10_000_000_000)?
+        defer HistoryOwner.close(move owner)
+        let start = owner.status().receipt
+        let first = std.text.repeat("a",65_536)
+        let a = retired_item(7,1,"${first}b")
+        let hashes = std.bytes.Bytes.new()
+        hashes.push_bytes(std.crypto.sha256(first))
+        hashes.push_bytes(std.crypto.sha256("b"))
+        a.blocks = std.enc.base64_str(hashes.view_of(),.Standard)
+        owner.exec_script("INSERT INTO hc_object_versions VALUES (${retired_values(a)})")?
+        let mid = owner.status().receipt
+        assert history_retired(root,mid)?.is_empty()
+        owner.exec_script(ledger)?
+        owner.exec_script("${retired_record(a)}; ${retired_delete(a)}")?
+        let tip = owner.status().receipt
+        a.retirement_ns = 100
+        assert history_retired(root,tip)? == [a.clone()]
+        let (plan,projects) = history_scope(root,tip,start,true)?
+        assert plan.sequence == tip.sequence && projects == [7i64,9]
+    }
+}

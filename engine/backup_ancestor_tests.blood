@@ -1,0 +1,104 @@
+namespace hemocortex
+
+test "K04 ancestry requires a later committed transaction in the same journal format" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        for legacy in [true, false] {
+            let version = if legacy { JournalVersion.Legacy } else { JournalVersion.Marker }
+            let path = "$root/db-$legacy"
+            let first = "$root/first-$legacy"
+            let same = "$root/same-$legacy"
+            let last = "$root/last-$legacy"
+            recovery_setup(path, version)?
+            let a = backup(path, first)?
+            provide { Open(path) } {
+                let tx = sql.Db.begin(.Immediate)?
+                let _ = sql.Db.run(.In(tx), .Exec, "UPDATE members SET age=41 WHERE id=11", [], 0)?
+                sql.Db.rollback(tx)?
+            }
+            assert backup(path, same)? == a
+            assert (try verify_backup_ancestor(first, same)) is .Err(.Constraint)
+            assert submit_sol(path)?
+            let b = backup(path, last)?
+            assert b.sequence == a.sequence + 1
+            let (older, newer) = verify_backup_ancestor(first, last)?
+            assert older == a && newer == b
+            assert (try verify_backup_ancestor(last, first)) is .Err(.Constraint)
+        }
+        assert (try verify_backup_ancestor("$root/first-true", "$root/last-false")) is .Err(.Constraint)
+        assert (try verify_backup_ancestor("$root/first-false", "$root/last-true")) is .Err(.Constraint)
+    }
+}
+
+test "K04 divergent commits after a shared multi-block prefix fail despite converging rows" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let live = "$root/live"
+        let large = std.text.repeat("archived", 10_000)
+        provide { Open(live) } {
+            sql.exec_script("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT);
+                INSERT INTO notes VALUES (1,'$large')")?
+        }
+        let common = backup(live, "$root/base")?
+        assert common.journal_bytes > 65_536
+        assert restore("$root/base", "$root/fork")? == common
+        let fork = "$root/fork/database.hcx"
+        provide { Open(live) } { sql.exec_script("INSERT INTO notes VALUES (2,'east')")? }
+        let earlier = backup(live, "$root/earlier")?
+        provide { Open(fork) } {
+            sql.exec_script("INSERT INTO notes VALUES (2,'west')")?
+            sql.exec_script("UPDATE notes SET body='east' WHERE id=2")?
+        }
+        let later = backup(fork, "$root/later")?
+        assert later.sequence > earlier.sequence && later.journal_bytes > earlier.journal_bytes
+        let (base, branch) = verify_backup_ancestor("$root/base", "$root/later")?
+        assert base == common && branch == later
+        assert (try verify_backup_ancestor("$root/earlier", "$root/later")) is .Err(.Constraint)
+        assert verify_backup("$root/earlier")? == earlier && verify_backup("$root/later")? == later
+    }
+}
+
+test "K04 both backup owners must be available and every archive file intact and unaliased" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let source = "$root/db"
+        let first = "$root/first"
+        let last = "$root/last"
+        recovery_setup(source)?
+        let a = backup(source, first)?
+        assert submit_sol(source)?
+        let b = backup(source, last)?
+        assert (try verify_backup_ancestor(first, "$root/./first")) is .Err(.Usage)
+        std.sys.Fs.symlink(last, "$root/alias")?
+        assert (try verify_backup_ancestor(first, "$root/alias")) is .Err(.Usage)
+        for archive in [first.clone(), last.clone()] {
+            for name in ["checkpoint.bin", "committed.wal"] {
+                let held = backup_input("$archive/$name")?
+                defer close_file(move held)
+                lock_owner(held)?
+                assert (try verify_backup_ancestor(first, last)) is .Err(.Busy)
+            }
+            for name in ["checkpoint.bin", "committed.wal", "manifest.json"] {
+                let file = "$archive/$name"
+                let data = std.sys.Fs.read(file)?
+                let short = data.clone()
+                short.truncate(data.len() - 1)
+                std.sys.Fs.write(file, short)?
+                assert (try verify_backup_ancestor(first, last)) is .Err(_)
+                assert std.sys.Fs.read(file)? == short
+                std.sys.Fs.write(file, data)?
+                std.sys.Fs.link_os(std.path.OsPath.from_str(file), std.path.OsPath.from_str("$root/linked"))?
+                assert (try verify_backup_ancestor(first, last)) is .Err(.Usage)
+                std.sys.Fs.remove("$root/linked")?
+            }
+        }
+        let (older, newer) = verify_backup_ancestor(first, last)?
+        assert older == a && newer == b
+    }
+}

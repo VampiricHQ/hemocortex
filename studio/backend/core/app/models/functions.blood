@@ -10,6 +10,53 @@ priv struct FunctionRun { id: i64, file: i64, revision: i64, source: str, size: 
 @derive(sql.Row, std.Json)
 priv struct FunctionResult { file: i64, revision: i64, source: str, size: i64, kind: str, checksum: str }
 
+priv struct PendingMetadata {
+    files: Vec<BackendFile> = []
+    bytes: i64 = 0
+    approval: str = ""
+}
+
+// At most 32 files and two revisions per file. Read one version at a time
+// and keep file contents out of the page and the activity log.
+priv fn pending_metadata(project: Project, config: FunctionConfig, runs: [FunctionRun])
+    -> PendingMetadata needs { sql.Db } fails { sql.Error } {
+    let pending = PendingMetadata {}
+    if config.revision == 0 { return pending }
+    let scope = studio_file_scope(project)?
+    let measured: Vec<i64> = []
+    for run in runs {
+        if run.revision == config.revision { measured.push(run.file) }
+    }
+    let versions: Vec<StudioFilePick> = []
+    for file in backend_files(project.id)? {
+        if measured.contains(file.id) { continue }
+        let state = backend_file_state(project.id, file.owner, file.id)?
+        versions.push(StudioFilePick { id: file.id, version: studio_file_version(scope, state) })
+        pending.files.push(file.clone())
+        pending.bytes += file.size
+    }
+    pending.approval = backend_digest("$scope/metadata/${config.generation}/${config.revision}/${std.json.encode(versions)}")
+    pending
+}
+
+// The host holds an immediate transaction from project authorization through
+// the final receipt. A repeated submission never picks up new arrivals.
+priv fn process_pending_metadata(project: Project, approval: str) needs { sql.Db } fails { sql.Error } {
+    if !file_digest_valid(approval) { fail .Usage }
+    let id = project.id
+    let scope = studio_file_scope(project)?
+    let receipt = backend_digest("$scope/metadata/receipt/$approval")
+    let event = "Processed missing file metadata · $receipt"
+    if sql"SELECT count(*) FROM activity WHERE project_id=$id AND actor=${project.actor}
+        AND action=$event".scalar<i64>()? == 1 { return }
+    let pending = pending_metadata(project, function_config(id)?, function_runs(id)?)?
+    if pending.files.is_empty() || pending.approval != approval { fail .Transaction }
+    for file in pending.files {
+        let _ = function_invoke(id, file.owner, file.id)?
+    }
+    audit(id, event, pending.files.len().to_i64(), project.actor)?
+}
+
 priv fn function_config(project: i64) -> FunctionConfig needs { sql.Db } fails { sql.Error } {
     sql"SELECT revision,previous,generation FROM api_function_config WHERE project=$project"
         .query_opt<FunctionConfig>()? ?? FunctionConfig {}

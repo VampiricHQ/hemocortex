@@ -1,0 +1,125 @@
+namespace hc_schema
+
+priv const COVER: str = r#"{"name":"cover","kind":"image","alt":"required"}"#
+priv const GALLERY: str = r#"{"name":"gallery","kind":"image","many":true,"max":12}"#
+priv const DOWNLOAD: str = r#"{"name":"download","kind":"file","accept":["application/pdf"]}"#
+
+test "C01 proposed asset columns round-trip without extending schema v1" {
+    for raw in [COVER, GALLERY, DOWNLOAD] {
+        let field = parse_asset_field(raw) ?? fail std.NotFound {}
+        assert encode_asset_field(field) == .Some(raw.clone())
+        let padding = std.text.repeat(" ", MAX_ASSET_FIELD_BYTES - raw.len())
+        assert parse_asset_field("$padding$raw") == .Some(field.clone())
+        assert parse_asset_field(" $padding$raw") is .None
+    }
+    let v1 = r#"{"format":"hemocortex-schema","version":1,"tables":[{"name":"stories","kind":"text","columns":[{"name":"cover","kind":"text"}]}]}"#
+    assert parse(v1) is .Some
+    assert parse(v1.replace(r#"{"name":"cover","kind":"text"}"#, COVER)) is .None
+    assert parse(v1.replace("\"version\":1", "\"version\":2")) is .None
+    for name in ["id", "title", "body", "owner", "version", "fields", "project", "collection", "Upper", "a/b"] {
+        assert parse(v1.replace("cover", name)) is .None
+        assert parse_asset_field(COVER.replace("cover", name)) is .None
+    }
+    for raw in [
+        COVER.replace("image", "file"), COVER.replace("image", "rich_text"), COVER.replace("required", "maybe"),
+        GALLERY.replace("12", "0"), GALLERY.replace("12", "33"), GALLERY.replace("true", "false"),
+        GALLERY.replace(",\"max\":12", ""), GALLERY.replace("true", "null"),
+        DOWNLOAD.replace("file", "image"), DOWNLOAD.replace("application/pdf", "*/*"),
+        DOWNLOAD.replace("application/pdf", "private/export"),
+        DOWNLOAD.replace("application/pdf", "application/pdf; charset=utf8"),
+        DOWNLOAD.replace("application/pdf", "https://example.test/asset"),
+        DOWNLOAD.replace("\"application/pdf\"", ""), DOWNLOAD.replace("application/pdf", "image/png\",\"image/png"),
+        r#"{"name":"art","kind":"image","accept":["image/svg+xml"]}"#,
+        r#"{"name":"art","kind":"image","kind":"file"}"#,
+        r#"{"name":"art","kind":"image","token":"private"}"#
+    ] { assert parse_asset_field(raw) is .None }
+    assert encode_asset_field(AssetField { name: "files", kind: .File, max: 10 }) is .None
+    assert encode_asset_field(AssetField { name: "pdf", kind: .File, alt_required: true }) is .None
+}
+
+priv const TWO_USES: str = r#"[{"key":"lead","asset":{"project":3,"id":7,"version":2},"alt":"Harbour","crop":{"x":500,"y":400,"width":9000,"height":7000},"focal":{"x":500,"y":7400}},{"key":"detail","asset":{"project":3,"id":7,"version":2},"caption":"Low tide","decorative":true}]"#
+
+test "C01 reorder, replace one use, detach and keep independent metadata on a repeated version" {
+    let gallery = parse_asset_field(GALLERY) ?? fail std.NotFound {}
+    let cover = parse_asset_field(COVER) ?? fail std.NotFound {}
+    let uses = parse_placements(TWO_USES, 3, gallery) ?? fail std.NotFound {}
+    assert encode_placements(3, gallery, uses) == .Some(TWO_USES.clone())
+    assert uses[0].asset == uses[1].asset && uses[0].key != uses[1].key
+    assert uses[0].focal == .Some(ImageFocal { x: 500, y: 7400 }) && uses[1].crop is .None
+    let changed = [uses[1].clone(), uses[0].clone()]
+    changed[0].asset.version = 3
+    let raw = encode_placements(3, gallery, changed) ?? fail std.NotFound {}
+    let saved = parse_placements(raw, 3, gallery) ?? fail std.NotFound {}
+    assert saved[0].key == "detail" && saved[0].asset.version == 3 && saved[0].decorative
+    assert saved[1] == uses[0] && uses[1].asset.version == 2
+    assert parse_placements(TWO_USES, 3, cover) is .None
+    assert encode_placements(3, cover, [uses[0].clone()]) is .Some
+    assert encode_placements(3, cover, [uses[1].clone()]) is .None
+    assert encode_placements(3, cover, []) == .Some("[]")
+    assert parse_placements("[]", 0, gallery) is .None
+    assert parse_placements(TWO_USES, 4, gallery) is .None
+    assert encode_placements(4, gallery, uses) is .None
+    let padding = std.text.repeat(" ", MAX_BYTES - TWO_USES.len())
+    assert parse_placements("$padding$TWO_USES", 3, gallery) is .Some
+    assert parse_placements(" $padding$TWO_USES", 3, gallery) is .None
+}
+
+test "C01 placements reject stale shapes, ambiguous keys, invalid alt text, crop overflow and out-of-crop focus" {
+    let gallery = parse_asset_field(GALLERY) ?? fail std.NotFound {}
+    for invalid in [
+        TWO_USES.replace("detail", "lead"), TWO_USES.replace("lead", "../one"),
+        TWO_USES.replace("\"project\":3", "\"project\":4"), TWO_USES.replace("\"id\":7", "\"id\":0"),
+        TWO_USES.replace("\"version\":2", "\"version\":-1"), TWO_USES.replace(",\"version\":2", ""),
+        TWO_USES.replace("\"id\":7", "\"id\":7,\"id\":7"),
+        TWO_USES.replace("\"id\":7", "\"id\":\"legacy-digest\""),
+        TWO_USES.replace("Harbour", "   "), TWO_USES.replace("Harbour", "x\\u0000y"),
+        TWO_USES.replace("Harbour", std.text.repeat("é", 257)),
+        TWO_USES.replace("Low tide", std.text.repeat("a", 1025)),
+        TWO_USES.replace("\"decorative\":true", "\"decorative\":true,\"alt\":\"Also visible\""),
+        TWO_USES.replace("9000", "0"), TWO_USES.replace("9000", "9501"),
+        TWO_USES.replace("7000", "18446744073709551615"), TWO_USES.replace("7400", "7401"),
+        TWO_USES.replace("\"focal\":{\"x\":500", "\"focal\":{\"x\":499"),
+        TWO_USES.replace("\"focal\":{\"x\":500", "\"focal\":{\"x\":500,\"z\":4"),
+        TWO_USES.replace("\"decorative\":true", "\"crop\":null"),
+        TWO_USES.replace("\"decorative\":true", "\"bytes\":\"ZmFrZQ==\""),
+        TWO_USES.replace("\"version\":2", "\"version\":2,\"token\":\"private\"")
+    ] { assert parse_placements(invalid, 3, gallery) is .None }
+    let photos: Vec<AssetPlacement> = []
+    let full = AssetField { name: "gallery", kind: .Image, many: true, max: MAX_PLACEMENTS }
+    for i in 0u64..MAX_PLACEMENTS {
+        photos.push(AssetPlacement { key: "item$i", asset: AssetRef { project: 3, id: 1, version: 1 },
+            alt: std.text.repeat("a", 512), caption: std.text.repeat("c", 1024) })
+    }
+    assert !valid_placements(3, gallery, photos)
+    assert encode_placements(3, full, photos) is .None
+}
+
+test "C01 trusted catalog facts are checked separately from client references" {
+    let pdf = parse_asset_field(DOWNLOAD) ?? fail std.NotFound {}
+    let raw = r#"[{"key":"guide","asset":{"project":3,"id":7,"version":2},"caption":"Walk map"}]"#
+    let files = parse_placements(raw, 3, pdf) ?? fail std.NotFound {}
+    assert encode_placements(3, pdf, files) == .Some(raw.clone())
+    for extra in ["\"alt\":\"\"", "\"decorative\":false", "\"media_type\":\"application/pdf\"",
+                  "\"size\":22", "\"url\":\"https://example.test\"", "\"focal\":{\"x\":0,\"y\":0}"] {
+        assert parse_placements(raw.replace("\"caption\"", "$extra,\"caption\""), 3, pdf) is .None
+    }
+    let file = files[0]
+    let trusted = AssetMetadata { asset: file.asset, media_type: "application/pdf", size: 423 }
+    assert matches_asset(pdf, 3, file, trusted)
+    let image = parse_asset_field(COVER) ?? fail std.NotFound {}
+    let lead = AssetPlacement { key: "cover", asset: file.asset, alt: "Trail" }
+    assert !matches_asset(image, 3, lead, trusted)
+    trusted.media_type = "image/png"
+    assert !matches_asset(pdf, 3, file, trusted) && !matches_asset(image, 3, lead, trusted)
+    trusted.width = 640
+    trusted.height = 480
+    assert matches_asset(image, 3, lead, trusted)
+    trusted.asset.project = 9
+    assert !matches_asset(image, 3, lead, trusted)
+    trusted.asset.project = 3
+    trusted.asset.version = 3
+    assert !matches_asset(image, 3, lead, trusted)
+    trusted.asset.version = 2
+    trusted.size = -1
+    assert !matches_asset(image, 3, lead, trusted)
+}

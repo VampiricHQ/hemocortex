@@ -1,0 +1,146 @@
+namespace hc_objects
+
+// Plaintext transport for the maintenance sealer. No file paths or SQL
+// statements are ever read from the transport. Even the empty set has a
+// nonempty payload so that every file gets its own authenticated record.
+priv const PACK_LIMIT: i64 = 4096
+priv const PACK_BYTES: u64 = 1_073_741_824
+
+@derive(std.Json)
+priv struct Entry {
+    project: i64, owner: i64, upload: i64, id: i64, version: i64,
+    offset: u64, size: i64, digest: str
+}
+
+@derive(std.Json)
+priv struct Manifest { format: u64, objects: u64, bytes: u64, index_sha256: str }
+
+priv fn record(path: str, expected: str, unpack: bool) needs { std.sys.Fs } fails { sql.Error } {
+    let fd = if unpack { existing(path)? } else { fresh(path)? }
+    defer std.sys.Fs.close_quiet(move fd)
+    if !unpack {
+        write_exact(fd, 0, expected)?
+        std.sys.Fs.sync(fd, .Stable) ?? fail .Connection
+    }
+    if (std.sys.Fs.size(fd) ?? fail sql.Error.Connection) != expected.len() ||
+        (fetch(fd, 0, expected.len())?.to_str() ?? fail sql.Error.Decode) != expected { fail .Decode }
+}
+
+priv fn copy_entry(root: str, payload: std.os.Fd, offset: u64, item: Stage, blocks: str, unpack: bool)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let path = pathname(root, item, true)
+    let size = item.size.to_u64()
+    if unpack {
+        let output = fresh(path)?
+        defer std.sys.Fs.close_quiet(move output)
+        transfer(payload, offset, output, 0, size)?
+        std.sys.Fs.sync(output, .Stable) ?? fail .Connection
+        if scan(output, item)? != blocks { fail .Decode }
+    } else {
+        let input = existing(path)?
+        defer std.sys.Fs.close_quiet(move input)
+        if (std.sys.Fs.size(input) ?? fail sql.Error.Connection) != size { fail .Decode }
+        transfer(input, 0, payload, offset, size)?
+    }
+}
+
+priv fn bundle_records(directory: str, entries: Vec<Entry>, bytes: u64, unpack: bool, format: u64)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let index = "${std.json.encode(entries)}\n"
+    let manifest = Manifest { format, objects: entries.len(), bytes,
+        index_sha256: std.enc.hex_32(std.crypto.sha256(index)) }
+    record("$directory/index.json", index, unpack)?
+    record("$directory/manifest.json", "${std.json.encode(manifest)}\n", unpack)?
+}
+
+// Recompute every byte of index and manifest from the authoritative SQL
+// snapshot. There is no parser for untrusted IDs, counts, offsets or paths.
+priv fn transport(root: str, directory: str, unpack: bool, retired: [hemocortex.HistoryOriginal]) -> u64
+    needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let count = original_count()?
+    if count < 0 || count > PACK_LIMIT || retired.len() > (PACK_LIMIT - count).to_u64() { fail .Usage }
+    let format = if retired.is_empty() { 1u64 } else { 2u64 }
+    let magic = if format == 1 { "HCOBJS01" } else { "HCOBJS02" }
+    let path = "$directory/objects.bin"
+    if unpack {
+        let files = std.sys.Fs.list_lossless(directory) ?? fail sql.Error.Connection
+        if !files.invalid.is_empty() || files.entries.len() != 3 { fail .Decode }
+    }
+    let fd = if unpack { existing(path)? } else { fresh(path)? }
+    defer std.sys.Fs.close_quiet(move fd)
+    // Materialize bounded descriptors only. At most 1 GiB of content
+    // split over <=4096 files needs less than 1 MiB of block digests.
+    let entries: Vec<Entry> = []
+    let items: Vec<(Stage, str)> = []
+    let at = 8u64
+    // Format 2 appends a bounded list of versions retired in this window.
+    // The complete list and order come from replay, never the receiver's disk.
+    for i in 0u64..count.to_u64()+retired.len() {
+        let (item, blocks) = if i < count.to_u64() { original_at(i.to_i64())? }
+            else { historical_entry(retired[i-count.to_u64()])? }
+        if item.size.to_u64() > PACK_BYTES + 8 - at { fail .Usage }
+        entries.push(Entry { project: item.project, owner: item.owner, upload: item.upload_id,
+            id: item.object_id, version: item.revision, offset: at, size: item.size, digest: item.digest.clone() })
+        at += item.size.to_u64()
+        items.push((move item, move blocks))
+    }
+    if unpack {
+        // Wrong SQL tip, descriptor or layout must fail before extraction.
+        if (std.sys.Fs.size(fd) ?? fail sql.Error.Connection) != at ||
+            (fetch(fd, 0, 8)?.to_str() ?? fail sql.Error.Decode) != magic { fail .Decode }
+        bundle_records(directory, entries, at, true, format)?
+    } else { write_exact(fd, 0, magic)? }
+    for i in 0u64..items.len() {
+        let (item, blocks) = items[i]
+        copy_entry(root, fd, entries[i].offset, item, blocks, unpack)?
+    }
+    if !unpack {
+        std.sys.Fs.sync(fd, .Stable) ?? fail .Connection
+        if (std.sys.Fs.size(fd) ?? fail sql.Error.Connection) != at ||
+            (fetch(fd, 0, 8)?.to_str() ?? fail sql.Error.Decode) != magic { fail .Decode }
+        for i in 0u64..items.len() {
+            let (item, blocks) = items[i]
+            if scan_region(fd, item, entries[i].offset)? != blocks { fail .Decode }
+        }
+        bundle_records(directory, entries, at, false, format)?
+    }
+    entries.len()
+}
+
+/// Operator-only. For one SQL point. Use pack_history_originals for a window.
+/// The private plaintext bundle is limited to 4096 originals and 1 GiB of
+/// content. A failed operation can leave an unusable, partial directory.
+pub fn pack_originals(root: str, destination: str) -> u64 needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    pack_set(root,destination,[])?
+}
+
+priv fn pack_set(root: str, destination: str, retired: [hemocortex.HistoryOriginal]) -> u64
+    needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let reader = original_reader(root)?
+    defer std.sys.Fs.close_quiet(move reader)
+    let parent = reserve(root, destination)?
+    let count = sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> u64 {
+        provide { sql.InTx(tx.id()) } { transport(root, destination, false, retired)? }
+    })?
+    sync_root(destination)?
+    sync_root(parent)?
+    count
+}
+
+/// Operator-only. Supply the trusted tip database and a new private root.
+/// Do not expose this directory until all three transport files verify.
+/// Use unpack_history_originals for a window containing retirements.
+pub fn unpack_originals(source: str, destination: str) -> u64 needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    unpack_set(source,destination,[])?
+}
+
+priv fn unpack_set(source: str, destination: str, retired: [hemocortex.HistoryOriginal]) -> u64
+    needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let parent = reserve(source, destination)?
+    let count = sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> u64 {
+        provide { sql.InTx(tx.id()) } { transport(destination, source, true, retired)? }
+    })?
+    sync_root(destination)?
+    sync_root(parent)?
+    count
+}

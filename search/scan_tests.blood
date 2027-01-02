@@ -1,0 +1,109 @@
+namespace hc_search
+
+priv fn reader(id: i64) -> hemocortex.AppPrincipal {
+    hemocortex.AppPrincipal { project: 8, principal: id, role: 3, epoch: 1 }
+}
+
+priv fn grant() -> hemocortex.TableGrant {
+    hemocortex.TableGrant { role: 3, table: "stories", visible: ["owner","id","revision","title","body","published"],
+        editable: ["title","body","published"], shared_read: true, remove: true }
+}
+
+priv fn seed(path: str) -> hemocortex.Store needs { std.sys.Fs } fails { sql.Error } {
+    let db = hemocortex.Store.open(path)?
+    errdefer hemocortex.Store.close(move db)
+    db.exec_script(hemocortex.ACCESS_SCHEMA)?
+    db.exec_script("CREATE TABLE stories(
+        project INTEGER NOT NULL, owner INTEGER NOT NULL, id INTEGER NOT NULL, revision INTEGER NOT NULL,
+        title TEXT NOT NULL, body TEXT NOT NULL, published BOOLEAN NOT NULL, PRIMARY KEY(project,owner,id));
+        INSERT INTO hc_role_members VALUES (8,1,3,1),(8,2,3,1);
+        INSERT INTO hc_read_shares VALUES (8,1,2);
+        INSERT INTO stories VALUES
+            (8,1,1,1,'Moonrise','Café blue, water! 天空',TRUE),
+            (8,1,2,1,'Blue water','A quiet harbor',TRUE),
+            (8,1,3,1,'Blue','water',TRUE),
+            (8,2,1,1,'Blue water','A clear day',TRUE),
+            (8,1,4,1,'Blue water restricted','Moonrise',FALSE),
+            (8,3,1,1,'Blue water restricted','Moonrise',TRUE),
+            (9,1,1,1,'Blue water restricted','Moonrise',TRUE)")?
+    move db
+}
+
+test "X02 PostgreSQL 18.6 pg_trgm 1.6 similarity and default threshold fixtures" {
+    let pairs: Vec<(str,str,u64,bool)> = [
+        ("Moonrise","moonrse",545455,true), ("Moonrise","Moonlight",266667,false),
+        ("Moonrise","MOONRISE",1000000,true), ("aaaa","aaa",1000000,true),
+        ("orbit","orbti",333333,true), ("word","two words",363636,true),
+        ("ice-cream","ICE cream",1000000,true), ("café","cafe",428571,true),
+        ("café","CAFÉ",1000000,true), ("star","stare",571429,true),
+        ("foo_bar","foo",500000,true), ("","",0,false), ("!","...",0,false),
+        ("sun","sun sun",1000000,true), ("red-red","red",1000000,true),
+        ("vamp","camp",250000,false), ("ab","ac",200000,false),
+    ]
+    for (a,b,expected,matched) in pairs {
+        let value = similarity(a,b)?
+        assert value == expected && (value >= 300000) == matched
+        assert similarity(b,a)? == value
+    }
+    assert similarity("CAFÉ","cafe",true)? == 1000000
+    assert std.text.unicode_version() == "18.0.0"
+}
+
+test "X02 terms and phrases rank only visible published rows and preserve source byte offsets" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let db = seed(d.join("data")?)?
+        defer hemocortex.Store.close(move db)
+        let session = db.app_session(reader(2), [grant()])?
+        defer hemocortex.AppSession.close(move session)
+        let query = Query { text: "blue WATER blue", limit: 2 }
+        let first = search(db, session, query)?
+        let a = Hit { owner: 1, id: 2, revision: 1, score: 8, field: .Title, start: 0, end: 4 }
+        let b = Hit { owner: 2, id: 1, revision: 1, score: 8, field: .Title, start: 0, end: 4 }
+        assert first.total == 4 && first.hits == [a,b]
+        assert search(db, session, query)? == first
+        query.offset = 2
+        let last = search(db, session, query)?
+        assert last.total == 4 && last.hits.len() == 2
+        assert last.hits[0].id == 3 && last.hits[0].score == 5
+        assert last.hits[1].id == 1 && last.hits[1].score == 2
+        query.offset = 4
+        assert search(db, session, query)? == (Page { total: 4, hits: [] })
+        let phrase = search(db, session, Query { text: "blue water", mode: .Phrase })?
+        assert phrase.total == 3 && phrase.hits[0].score == 4 && phrase.hits[1].owner == 2
+        assert phrase.hits[2] == (Hit { owner: 1, id: 1, revision: 1, score: 1, field: .Body, start: 6, end: 17 })
+        let typo = search(db, session, Query { text: "moonrse", mode: .Typo })?
+        assert typo.total == 1 && typo.hits[0].score == 545455 && typo.hits[0].field == .Title
+        assert search(db, session, Query { text: "cafe" })?.total == 0
+        let folded = search(db, session, Query { text: "CAFE", fold_accents: true })?
+        assert folded.total == 1 && folded.hits[0].start == 0 && folded.hits[0].end == 5
+        assert search(db, session, Query { text: "天空" })?.total == 1
+        assert search(db, session, Query { text: "restricted" })?.total == 0
+        assert search(db, session, Query { text: "blue' OR 1=1" })?.total == 0
+    }
+}
+
+test "X02 every page rechecks shares, column grants and role epochs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let db = seed(d.join("data")?)?
+        defer hemocortex.Store.close(move db)
+        let session = db.app_session(reader(2), [grant()])?
+        defer hemocortex.AppSession.close(move session)
+        let query = Query { text: "blue", limit: 1 }
+        assert search(db, session, query)?.total == 4
+        let limited = hemocortex.TableGrant { role: 3, table: "stories",
+            visible: ["owner","id","revision","title","published"], shared_read: true }
+        let no_body = db.app_session(reader(2), [limited])?
+        defer hemocortex.AppSession.close(move no_body)
+        assert (try search(db, no_body, query)) is .Err(.NotFound)
+        db.exec_script("DELETE FROM hc_read_shares WHERE project=8 AND owner=1 AND reader=2")?
+        query.offset = 1
+        assert search(db, session, query)? == (Page { total: 1, hits: [] })
+        assert search(db, session, Query { text: "moonrse", mode: .Typo })?.total == 0
+        db.exec_script("UPDATE hc_role_members SET epoch=2 WHERE project=8 AND principal=2")?
+        assert (try search(db, session, query)) is .Err(.NotFound)
+    }
+}

@@ -68,7 +68,17 @@ pub fn PageJournal.open(path: str, identity: u64) -> PageJournal
 
 pub fn PageJournal.open_observed(path: str, identity: u64, observe: |PagePhase| -> () from { observe }) -> PageJournal
     needs { std.sys.Fs } fails { sql.Error } {
-    let base = PageFile.open(path, identity)?
+    let journal = load_page_journal(path, identity, false, observe)?
+    errdefer PageJournal.close(move journal)
+    seal_page_open(journal, observe)?
+    move journal
+}
+
+// Separate validated replay from repair so planning can inspect the very
+// same snapshot without trimming an unpublished tail or retiring generations.
+priv fn load_page_journal(path: str, identity: u64, inspect: bool,
+    observe: |PagePhase| -> () from { observe }) -> PageJournal needs { std.sys.Fs } fails { sql.Error } {
+    let base = open_page_file(path, identity, inspect)?
     errdefer PageFile.close(move base)
     let (image, tip) = page_manifest(path, identity)?
     if image.generation > 1 {
@@ -76,21 +86,26 @@ pub fn PageJournal.open_observed(path: str, identity: u64, observe: |PagePhase| 
         close_file(std.mem.replace(mut base.data, move file))
         verify_image(base.data, identity, image)?
     }
-    let log = std.sys.Fs.open(log_name(path, image.generation), .ReadWriteNoFollow) ?? fail .Connection
+    let mode: std.sys.OpenHow = if inspect { .ReadNonBlockNoFollow } else { .ReadWriteNoFollow }
+    let log = std.sys.Fs.open(log_name(path, image.generation), mode) ?? fail .Connection
     errdefer close_file(move log)
     let physical = std.sys.Fs.size(log) ?? fail .Connection
     if tip.end > physical { fail .Decode }
     let offsets = replay_pages(log, identity, image, tip, observe)?
-    // Only the validated manifest decides which files can be discarded.
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path)) ?? fail .Connection
-    if physical > tip.end {
-        std.sys.Fs.truncate(log, tip.end) ?? fail .Connection
-        observe(.TailTrimmed)
-        std.sys.Fs.sync(log, .Stable) ?? fail .Connection
-    }
-    clean_inactive(path, image.generation)?
     PageJournal { base: move base, log: move log, path: path.clone(), identity,
         tip, offsets: move offsets, image }
+}
+
+priv fn seal_page_open(store: PageJournal, observe: |PagePhase| -> () from { observe })
+    needs { std.sys.Fs } fails { sql.Error } {
+    // Only the validated manifest decides which files can be discarded.
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(store.path)) ?? fail .Connection
+    if (std.sys.Fs.size(store.log) ?? fail sql.Error.Connection) > store.tip.end {
+        std.sys.Fs.truncate(store.log, store.tip.end) ?? fail .Connection
+        observe(.TailTrimmed)
+        std.sys.Fs.sync(store.log, .Stable) ?? fail .Connection
+    }
+    clean_inactive(store.path, store.image.generation)?
 }
 
 pub fn PageJournal.close(move store: PageJournal) needs { std.sys.Fs } {

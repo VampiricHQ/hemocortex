@@ -1,0 +1,136 @@
+namespace hc_maintain
+
+priv fn collection_windows(base: str, grace: i64 = 60, when_ns: i64 = 40_000_000_000)
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts }
+    fails { sql.Error, std.sys.IoError } {
+    policy_fixture(base)?
+    std.sys.Fs.create_dir_mode("$base/media",448)?
+    let owner = provide { WindowClock(10_000_000_000) } {
+        hemocortex.HistoryOwner.start(hemocortex.Store.open("$base/db")?, "$base/archive",16_777_216,10_000_000_000)?
+    }
+    let db = hemocortex.HistoryDb.attach(move owner)
+    defer hemocortex.HistoryDb.close(move db)
+    collection_story(base,db,grace,when_ns)?
+}
+
+priv fn collection_story(base: str, db: hemocortex.HistoryDb, grace: i64, when_ns: i64)
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts }
+    fails { sql.Error, std.sys.IoError } {
+    provide { hc_objects.Local("$base/media",7,23,1000) } {
+        provide { WindowClock(15_000_000_000), hemocortex.Recording(db) } {
+            sql.exec_script(hc_objects.SCHEMA)?
+            sql.exec_script(hc_objects.RETIREMENT_SCHEMA)?
+            sql.exec_script("CREATE TABLE article_downloads (
+                project INTEGER NOT NULL, article INTEGER NOT NULL, owner INTEGER NOT NULL,
+                object_id INTEGER NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(project,article),
+                FOREIGN KEY(project,object_id,owner,revision) REFERENCES hc_object_versions(project,object_id,owner,revision))")?
+        }
+        let old = provide { WindowClock(20_000_000_000), hemocortex.Recording(db) } {
+            let old = upload_version(b"morning")?
+            let _ = sql"INSERT INTO article_downloads VALUES (7,3,23,1,1)".exec()?
+            old
+        }
+        provide { WindowClock(30_000_000_000), hemocortex.Recording(db) } {
+            let _ = upload_version(b"afternoon",.Some(old))?
+            assert (try hc_objects.retire(old,grace)) is .Err(_)
+            assert sql"UPDATE article_downloads SET revision=2 WHERE article=3".exec()? == 1
+        }
+        provide { WindowClock(when_ns), hemocortex.Recording(db) } {
+            assert hc_objects.retire(old,grace)? == 1
+            assert hc_objects.verify_originals("$base/media")? == 1
+        }
+        assert db.status().gap.is_empty() && db.status().receipt.utc_ns == when_ns
+        let rotate = provide { WindowClock(41_000_000_000) } { db.rotate("$base/next",16_777_216,10_000_000_000)? }
+        std.sys.write_text("$base/status.json",std.json.encode(rotate.previous))?
+        provide { WindowClock(50_000_000_000), hemocortex.Recording(db) } { let _ = upload_version(b"evening")? }
+        std.sys.write_text("$base/now.json",std.json.encode(db.status()))?
+    }
+}
+
+priv fn collection_plan(base: str, now: i64) -> OriginalCollection
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    let raw = protection_command(["original-plan","$base/state","$base/db","7","1"],now)?
+    std.json.decode<OriginalCollection>(raw) ?? fail .Decode
+}
+
+priv fn collection_apply(base: str, plan: OriginalCollection, now: i64) -> OriginalCollection
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    let raw = protection_command(["original-collect","$base/state","$base/db","7","1",plan.approval.clone()],now)?
+    std.json.decode<OriginalCollection>(raw) ?? fail .Decode
+}
+
+priv fn collection_exports(base: str, replicated: bool)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.r#test.Asserts } fails { sql.Error, std.sys.IoError } {
+    let policy = if replicated { mirrored_policy() } else { FREQUENT }
+    std.sys.write_text("$base/policy",policy.replace("}",r#","originals":"media","retainSeconds":300}"#))?
+    let root = "$base/state"
+    let first = protection_pair(base,root,false)?
+    assert history_anchor(root,first.id)?.object_count == .Some(2)
+    // No verified successor yet. Physical collection would leave the
+    // current window unable to produce the retired original again.
+    assert (try collection_plan(base,100)) is .Err(.Constraint)
+    let next = protection_pair(base,root,true)?
+    assert history_anchor(root,next.id)?.object_count == .Some(2)
+    assert next.sequence > first.sequence
+}
+
+priv fn collection_fixture(base: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.r#test.Asserts } fails { sql.Error, std.sys.IoError } {
+    collection_windows(base)?
+    collection_exports(base,false)?
+}
+
+test "K03 a collected download survives point recovery on both sides of its retirement and rotation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        provide { PolicyEnv(base) } {
+            collection_fixture(base)?
+            let state = std.sys.Fs.read(protection_file(root))?
+            let plan = collection_plan(base,100)?
+            assert plan.status == "review" && plan.project == 7 && plan.upload == 1
+            assert plan.retired_at == 40 && plan.eligible_at == 100 && plan.object == 1 && plan.revision == 1
+            assert plan.bytes == 7 && hex_id(plan.approval,64) && plan.replacement != plan.protected_copy
+            assert std.sys.Fs.read("$base/media/p7-u1.blob")? == b"morning"
+            assert !std.sys.Fs.exists("$root/hc-original-7-1.json")?
+            let raw = sealed_history_command(["retention",root.clone(),plan.protected_copy.clone(),root.clone(),
+                plan.replacement.clone(),"40000000000"])?
+            let sizes = std.json.decode<HistoryRetention>(raw)?
+            assert sizes.shared_versions == 1 && sizes.shared_original_bytes == 9 && sizes.additional_original_bytes == 7
+            let receipt = collection_apply(base,plan,100)?
+            assert receipt.status == "collected" && receipt.approval == plan.approval
+            assert std.json.encode(collection_apply(base,plan,101)?) == std.json.encode(receipt)
+            assert std.sys.Fs.read(protection_file(root))? == state
+            assert !std.sys.Fs.exists("$base/media/p7-u1.blob")?
+            provide { WindowClock(110_000_000_000), hemocortex.Open("$base/db"), hc_objects.Local("$base/media",7,23,16) } {
+                assert hc_objects.release_retired(1)? && !hc_objects.release_retired(1)?
+                assert hc_objects.verify_originals("$base/media")? == 2
+                assert hc_objects.read_range(hc_objects.ObjectRef { project: 7,id: 1,version: 2 },0,9)? == b"afternoon"
+            }
+            for name in ["archive","next","db.head","media"] { std.sys.Fs.remove_tree("$base/$name")? }
+            std.sys.Fs.remove("$base/db")?
+            for (time,count,revision) in [(20i64,1u64,1i64),(30,2,2),(39,2,2),(40,1,2),(50,2,2)] {
+                let at = "${time*1_000_000_000}"
+                let chosen = originals_timeline(root,at)?
+                if time < 40 { assert chosen.id == plan.protected_copy }
+                else { assert chosen.id == plan.replacement }
+                let dest = "$base/recovered-$time"
+                let _ = sealed_history_command(["recover",root.clone(),chosen.id.clone(),at,dest.clone()])?
+                provide { hemocortex.Open("$dest/database.hcx"), hc_objects.Local("$dest/objects",7,23,1000) } {
+                    assert sql"SELECT revision FROM article_downloads WHERE project=7 AND article=3".scalar<i64>()? == revision
+                    assert hc_objects.verify_originals("$dest/objects")? == count
+                    assert std.sys.Fs.list("$dest/objects")?.len() == count
+                    let first = hc_objects.ObjectRef { project: 7,id: 1,version: 1 }
+                    if time < 40 { assert hc_objects.read_range(first,0,7)? == b"morning" }
+                    else { assert (try hc_objects.read_range(first,0,7)) is .Err(.NotFound) }
+                    if time >= 30 {
+                        let current = hc_objects.ObjectRef { project: 7,id: 1,version: 2 }
+                        assert hc_objects.read_range(current,0,9)? == b"afternoon"
+                    }
+                }
+            }
+        }
+    }
+}

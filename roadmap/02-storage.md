@@ -6,6 +6,8 @@ All paths are in `hemocortex`. The proposed first design keeps changes private u
 
 ## S01 Open a versioned store with one file owner
 
+**Verified work.** [Page files](../spec/format.md#experimental-page-store).
+
 **Requires** F01
 
 **Files** `engine/{file,format,page,errors}.blood`, `test/{file,format}_tests.blood`, `spec/format.md`.
@@ -19,6 +21,8 @@ All paths are in `hemocortex`. The proposed first design keeps changes private u
 **Stop** Never recreate an unreadable database or replace a lock file while another process may hold it.
 
 ## S02 Make one multi-page transaction durable
+
+**Verified work.** [Multi-page publication](../spec/wal.md).
 
 **Requires** S01 F03
 
@@ -34,6 +38,8 @@ All paths are in `hemocortex`. The proposed first design keeps changes private u
 
 ## S03 Checkpoint without losing the last recoverable state
 
+**Verified work.** [Checkpoint generations](../spec/format.md#checkpoint-generations).
+
 **Requires** S02
 
 **Files** `engine/{checkpoint,manifest,replay}.blood`, `test/checkpoint_tests.blood`, `spec/format.md`.
@@ -47,6 +53,8 @@ All paths are in `hemocortex`. The proposed first design keeps changes private u
 **Stop** Never promote a newer-looking temporary file on its name alone. Never fall back to a snapshot that would discard acknowledged work.
 
 ## S04 Sweep crash points and repeat recovery
+
+**Verified work.** [Crash matrix](../spec/failure-matrix.md).
 
 **Requires** S03
 
@@ -62,6 +70,8 @@ All paths are in `hemocortex`. The proposed first design keeps changes private u
 
 ## S05 Store ordered keys in a bounded page cache
 
+**Verified work.** [Ordered pages](../spec/ordered-tree.md).
+
 **Requires** S04
 
 **Files** `engine/{pager,btree,cursor,freelist,check_store}.blood`, `test/{btree,cache}_tests.blood`.
@@ -76,6 +86,8 @@ All paths are in `hemocortex`. The proposed first design keeps changes private u
 
 ## S06 Resolve concurrent writers and savepoints
 
+**Verified work.** [Concurrent transactions](../spec/isolation.md).
+
 **Requires** S04 S05
 
 **Files** `engine/{snapshot,conflict,transaction,savepoint}.blood`, `test/{schedules,transaction_tests}.blood`, `spec/isolation.md`.
@@ -89,6 +101,8 @@ All paths are in `hemocortex`. The proposed first design keeps changes private u
 **Stop** Document the isolation guarantee that the histories support. Do not label snapshot reads alone as serializable. Never rerun arbitrary user callbacks automatically.
 
 ## S07 Bound growth and measure the first storage baseline
+
+**Verified work.** [Storage pressure and baseline](../bench/storage/README.md).
 
 **Requires** S06
 

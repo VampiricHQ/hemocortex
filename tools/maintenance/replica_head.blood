@@ -1,0 +1,72 @@
+namespace hc_maintain
+
+@derive(std.Json)
+priv struct ReplicaHead {
+    status: str = "verified"
+    destination: str
+    known_generation: str
+    generation: str
+    known_publication: u64
+    publication: u64
+    sampled_ns: i64
+    age_ns: i64
+    recorded_lag: str = "unmeasured"
+    timeline: ProtectionTimeline
+}
+
+// Recovery trusts the separate registry and a retained digest saved by
+// the operator. The mirror marker checks pairing, never grants authority.
+// The anchor is a lower bound. An older snapshot of the entire registry
+// cannot reveal registrations made after that snapshot was saved.
+priv fn recovery_index(paths: ReplicaPaths, known: str) -> ReplicaRegistry
+    needs { std.sys.Fs } fails { sql.Error } {
+    let marker = read_control(owner_marker(paths.mirror))?
+    let binding = marker.strip_suffix("\n") ?? fail sql.Error.Decode
+    if !hex_id(binding,64) { fail .Decode }
+    let index = read_registry(paths,binding)?
+    if !index.adding.is_empty() || index.pending.is_some() { fail .Busy }
+    if !index.generations.contains(known) { fail .Constraint }
+    move index
+}
+
+// Validate every active manifest in registration order, then reopen the
+// newest generation from the mirror. No lookup uses the primary or the
+// recorder. Never fall back to an older generation after a failed check.
+priv fn replica_head(args: [str]) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if args.len() != 4 || !hc_schema.policy_alias(args[2]) || !hex_id(args[3],64) { fail .Usage }
+    let receipts = private_directory(args[1])?
+    let mirror = history_vault(receipts,args[2])?
+    let authority = policy_lock(receipts,true)?
+    defer std.sys.Fs.close_quiet(move authority)
+    let vault = policy_lock(mirror,true)?
+    defer std.sys.Fs.close_quiet(move vault)
+    let trust_id = replica_parent_id("$receipts/probe")?
+    let mirror_id = replica_parent_id("$mirror/probe")?
+    if trust_id == mirror_id || replica_exists(owner_marker(receipts))? ||
+        replica_exists("$mirror/$REGISTRY_FILE")? { fail .Usage }
+    let paths = ReplicaPaths { receipts: receipts.clone(), mirror: mirror.clone() }
+    let index = recovery_index(paths,args[3])?
+    let anchor = read_replica(indexed_directory(paths,index,args[3])?)?
+    let number = anchor.publication ?? fail sql.Error.Decode
+    let _ = scan_registry(paths,index,anchor.copies[0].status.database,args[2])?
+    let id = index.generations[index.generations.len()-1]
+    let root = indexed_directory(paths,index,id)?
+    let lock = policy_lock(root)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let set = read_replica(root)?
+    for item in set.copies {
+        let key = std.sys.Fs.resolve(resolve_alias("KEY",item.key_ref)?) ?? fail sql.Error.Connection
+        if in_tree(key,receipts) { fail .Usage }
+    }
+    let timeline = timeline_from_copies(root,set.copies,set.retained_seconds,"latest",false)?
+    if replica_parent_id("$receipts/probe")? != trust_id || replica_parent_id("$mirror/probe")? != mirror_id ||
+        std.json.encode(recovery_index(paths,args[3])?) != std.json.encode(index) { fail .Constraint }
+    // Publication age includes idle time. It cannot measure acknowledged
+    // writes that the primary had not replicated before it was lost.
+    let sampled_ns = std.sys.Clock.wall().ns
+    if timeline.through_ns < 0 || sampled_ns < timeline.through_ns { fail .Constraint }
+    std.json.encode(ReplicaHead { destination: args[2].clone(), known_generation: args[3].clone(),
+        generation: id.clone(), known_publication: number, publication: index.publication,
+        sampled_ns, age_ns: sampled_ns - timeline.through_ns, timeline })
+}
