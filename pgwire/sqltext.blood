@@ -287,8 +287,14 @@ fn pg_stmt_meta(tokens: [PgTok]) -> PgStmtMeta fails { PgError } {
     PgStmtMeta { class, param_count: max_slot, words: words }
 }
 
+@derive(Copy)
+pub struct PgBeginSpec {
+    pub read_only: bool,
+    pub explicit_mode: bool,
+}
+
 pub enum PgControl {
-    Begin(sql.TxMode),
+    Begin(PgBeginSpec),
     Commit,
     Rollback,
     RollbackTo(str),
@@ -296,14 +302,15 @@ pub enum PgControl {
     Release(str),
     SetOption { name: str, value: str },
     ResetOption(str),
+    TxCharacteristics { read_only: bool, set_read_mode: bool, session_scope: bool },
+    ShowGuc(str),
     DiscardAll,
     Deallocate(Option<str>),
     Sql,
 }
 
-priv fn pc_begin_options(mut c: PgCursor) -> sql.TxMode fails { PgError } {
-    if !pc_take_word(mut c, "work") { let _ = pc_take_word(mut c, "transaction") }
-    let mode: sql.TxMode = .Deferred
+priv fn pc_tx_mode_tail(mut c: PgCursor) -> (bool, bool) fails { PgError } {
+    let read_only = false
     let has_mode = false
     loop {
         if pc_take_word(mut c, "isolation") {
@@ -314,12 +321,12 @@ priv fn pc_begin_options(mut c: PgCursor) -> sql.TxMode fails { PgError } {
         if pc_take_word(mut c, "read") {
             if has_mode { fail pg_syntax(c.tokens[c.pos - 1].at) }
             if pc_take_word(mut c, "only") {
-                mode = .ReadOnly
+                read_only = true
                 has_mode = true
                 continue
             }
             if pc_take_word(mut c, "write") {
-                mode = .Deferred
+                read_only = false
                 has_mode = true
                 continue
             }
@@ -328,7 +335,27 @@ priv fn pc_begin_options(mut c: PgCursor) -> sql.TxMode fails { PgError } {
         break
     }
     pc_expect_end(c)?
-    mode
+    (read_only, has_mode)
+}
+
+priv fn pc_begin_options(mut c: PgCursor) -> PgBeginSpec fails { PgError } {
+    if !pc_take_word(mut c, "work") { let _ = pc_take_word(mut c, "transaction") }
+    let (ro, exp) = pc_tx_mode_tail(mut c)?
+    PgBeginSpec { read_only: ro, explicit_mode: exp }
+}
+
+priv fn pc_signed_value_token(mut c: PgCursor) -> str fails { PgError } {
+    if !pc_at_end(c) && c.tokens[c.pos].kind == .Sym && (c.tokens[c.pos].text == "-" || c.tokens[c.pos].text == "+") {
+        let neg = c.tokens[c.pos].text == "-"
+        c.pos += 1
+        if pc_at_end(c) || c.tokens[c.pos].kind != .Num {
+            fail pg_syntax(if pc_at_end(c) { 0 } else { c.tokens[c.pos].at })
+        }
+        let v = if neg { "-${c.tokens[c.pos].text}" } else { "${c.tokens[c.pos].text}" }
+        c.pos += 1
+        return v
+    }
+    pc_value_token(mut c)?
 }
 
 priv fn pc_value_token(mut c: PgCursor) -> str fails { PgError } {
@@ -392,7 +419,17 @@ fn pg_parse_control(tokens: [PgTok]) -> PgControl fails { PgError } {
         },
         "set" => {
             c.pos = 1
-            let _ = pc_take_word(mut c, "session")
+            if pc_take_word(mut c, "transaction") {
+                let (ro, hm) = pc_tx_mode_tail(mut c)?
+                return .TxCharacteristics { read_only: ro, set_read_mode: hm, session_scope: false }
+            }
+            let had_session = pc_take_word(mut c, "session")
+            if had_session && pc_take_word(mut c, "characteristics") {
+                pc_expect_word(mut c, "as")?
+                pc_expect_word(mut c, "transaction")?
+                let (ro, hm) = pc_tx_mode_tail(mut c)?
+                return .TxCharacteristics { read_only: ro, set_read_mode: hm, session_scope: true }
+            }
             if pc_peek_word(c, "local") { fail pg_unsupported("SET LOCAL is not supported") }
             if pc_peek_word(c, "names") {
                 pc_expect_word(mut c, "names")?
@@ -425,7 +462,7 @@ fn pg_parse_control(tokens: [PgTok]) -> PgControl fails { PgError } {
                 }
                 c.pos += 1
             }
-            let value = pc_value_token(mut c)?
+            let value = pc_signed_value_token(mut c)?
             pc_expect_end(c)?
             return .SetOption { name: std.text.ascii_lower_str(raw_name), value: value }
         },
@@ -455,6 +492,20 @@ fn pg_parse_control(tokens: [PgTok]) -> PgControl fails { PgError } {
             let name = pc_ident(mut c)?
             pc_expect_end(c)?
             return .Deallocate(.Some(name))
+        },
+        "show" => {
+            c.pos = 1
+            if pc_at_end(c) { return .Sql }
+            let t = c.tokens[c.pos]
+            if t.kind != .Word && t.kind != .Quoted { return .Sql }
+            let name = std.text.ascii_lower_str(t.text)
+            let known = name == "default_transaction_read_only" || name == "transaction_read_only" ||
+                name == "idle_in_transaction_session_timeout" || name == "client_encoding" ||
+                name == "standard_conforming_strings" || name == "application_name"
+            if !known { return .Sql }
+            c.pos += 1
+            pc_expect_end(c)?
+            return .ShowGuc(name)
         },
         _ => return .Sql,
     }
