@@ -358,6 +358,7 @@ Each row identifies an outcome to review. Use the individual task’s **Requires
 | 11. Choose extensions and search | [X01–X04](roadmap/12-extensions.md) | Inspect a slow query, search permitted content and compare optional vector and spatial indexes with exact scans. |
 | 12. Edit media and rich text | [C01–C05](roadmap/13-content.md) | A typed schema drives upload, image reuse, block editing, draft review and consistent publishing. |
 | 13. Operate a connected app | [L01–L06](roadmap/14-apps.md) | Reconnect two devices, resume jobs, rehearse a move from Supabase or Firebase, preview changes and recover from loss of a primary. |
+| 8. Run Studio locally and online | [H01–H06](roadmap/09-studio.md) | Edit records in the running app, promote schema changes to an isolated hosted project and recover a previous commit. H01 local loopback lifecycle subset verified on development builds (see [H01 status](roadmap/09-studio.md#h01-run-a-local-project-and-open-studio)); full H01–H06 milestone and `V05` prerequisite remain open. |
 
 ## Work that can proceed in parallel
 
