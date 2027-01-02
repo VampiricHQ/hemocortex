@@ -1,0 +1,453 @@
+namespace hc_pgwire
+
+// N15 extended session configuration reporting: canonical TimeZone (timezone,
+// SET TIME ZONE, SHOW TIME ZONE) and IntervalStyle transactional GUCs with
+// GUC_REPORT ParameterStatus updates, plus fixed read-only SHOW GUCs.
+
+fn g15q(mut s: PgSession, sql: str) -> Vec<PgtMsg> needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    pgt_s_call(mut s, 'Q', pgt_body_vec(pgt_query(sql), 5))
+}
+
+fn g15err(mut s: PgSession, sql: str) -> str needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    pgt_first_error_code(g15q(mut s, sql))
+}
+
+fn g15show_val(mut s: PgSession, name: str) -> str needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    let m = g15q(mut s, "SHOW ${name}")
+    assert pgt_error_count(m) == 0 && pgt_cc_tags(m) == ["SHOW"]
+    let r = pgt_rows_strings(m)
+    assert r.len() == 1
+    match r[0][0] { .Some(v) => v.clone(), .None => "" }
+}
+
+fn g15_has_ps(msgs: [PgtMsg], key: str, val: str) -> bool {
+    for m in msgs { if m.tag == 'S' && m.text == key && m.val == val { return true } }
+    false
+}
+
+fn g15_last_ps(msgs: [PgtMsg], key: str) -> str {
+    let found = ""
+    for m in msgs { if m.tag == 'S' && m.text == key { found = m.val.clone() } }
+    found
+}
+
+fn g15_session_contract(mut s: PgSession) needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    assert s.user == "n15user"
+    // Startup GUC_REPORT values are already sent at startup.
+    assert s.time_zone == "UTC" && s.intervalstyle == "postgres"
+
+    // SHOW timezone variants, exact PG column labels and TEXT OID 25.
+    for q in ["SHOW timezone", "SHOW TimeZone", "SHOW TIME ZONE"] {
+        let m = g15q(mut s, q)
+        assert pgt_error_count(m) == 0 && pgt_tag_seq(m) == ['T', 'D', 'C', 'Z'] && pgt_cc_tags(m) == ["SHOW"]
+        assert pgt_rows_strings(m) == [[.Some("UTC")]]
+        for x in m { if x.tag == 'T' { assert x.cols == ["TimeZone"] && x.oids == [PG_OID_TEXT] } }
+    }
+    let ishow = g15q(mut s, "SHOW intervalstyle")
+    assert pgt_tag_seq(ishow) == ['T', 'D', 'C', 'Z'] && pgt_cc_tags(ishow) == ["SHOW"]
+    assert pgt_rows_strings(ishow) == [[.Some("postgres")]]
+    for x in ishow { if x.tag == 'T' { assert x.cols == ["IntervalStyle"] && x.oids == [PG_OID_TEXT] } }
+
+    // Fixed read-only SHOW GUCs.
+    assert g15show_val(mut s, "server_encoding") == "UTF8"
+    assert g15show_val(mut s, "integer_datetimes") == "on"
+    assert g15show_val(mut s, "is_superuser") == "off"
+
+    // SET / RESET TimeZone with ParameterStatus and underscore rejection 42704.
+    let tz1 = g15q(mut s, "SET TIME ZONE '+00:00'")
+    assert pgt_error_count(tz1) == 0 && pgt_cc_tags(tz1) == ["SET"]
+    assert g15_last_ps(tz1, "TimeZone") == "+00:00"
+    assert g15show_val(mut s, "timezone") == "+00:00"
+    assert g15show_val(mut s, "TimeZone") == "+00:00"
+
+    let tz2 = g15q(mut s, "SET timezone = '+00:00'")
+    assert pgt_cc_tags(tz2) == ["SET"] && g15_last_ps(tz2, "TimeZone") == "+00:00"
+    assert g15show_val(mut s, "timezone") == "+00:00"
+    assert g15show_val(mut s, "timezone") == "+00:00"
+
+    let tz3 = g15q(mut s, "SET timezone = 'utc'")
+    assert pgt_cc_tags(tz3) == ["SET"] && g15show_val(mut s, "timezone") == "UTC"
+    assert g15_last_ps(tz3, "TimeZone") == "UTC"
+    assert pgt_cc_tags(g15q(mut s, "SET timezone TO DEFAULT")) == ["SET"]
+    assert g15show_val(mut s, "timezone") == "UTC"
+    assert pgt_cc_tags(g15q(mut s, "SET timezone = DEFAULT")) == ["SET"]
+    assert pgt_cc_tags(g15q(mut s, "RESET timezone")) == ["RESET"]
+    assert g15show_val(mut s, "timezone") == "UTC"
+
+    assert g15err(mut s, "SET time_zone = 'UTC'") == "42704"
+    assert g15err(mut s, "RESET time_zone") == "42704"
+    assert g15err(mut s, "SHOW time_zone") == "42704"
+    assert g15err(mut s, "SET TIME ZONE 'PST'") == "0A000"
+    assert g15err(mut s, "SET TIME ZONE 'default'") == "0A000"
+    assert g15show_val(mut s, "timezone") == "UTC"
+
+    // IntervalStyle values, case normalization, validation 22023 and DEFAULT keyword vs string.
+    for v in ["postgres", "iso_8601", "sql_standard", "postgres_verbose"] {
+        let m = g15q(mut s, "SET intervalstyle = '${v}'")
+        assert pgt_cc_tags(m) == ["SET"] && pgt_error_count(m) == 0
+        assert g15_last_ps(m, "IntervalStyle") == v
+        assert g15show_val(mut s, "intervalstyle") == v
+    }
+    let up = g15q(mut s, "SET intervalstyle = 'POSTGRES'")
+    assert pgt_cc_tags(up) == ["SET"] && g15show_val(mut s, "intervalstyle") == "postgres"
+    assert g15err(mut s, "SET intervalstyle = 'bogus_style'") == "22023"
+    assert g15err(mut s, "SET intervalstyle = 'default'") == "22023" // quoted string not DEFAULT keyword
+    assert g15show_val(mut s, "intervalstyle") == "postgres"
+    assert pgt_cc_tags(g15q(mut s, "SET SESSION intervalstyle = 'iso_8601'")) == ["SET"]
+    assert g15show_val(mut s, "intervalstyle") == "iso_8601"
+    assert pgt_cc_tags(g15q(mut s, "RESET intervalstyle")) == ["RESET"]
+    assert g15show_val(mut s, "intervalstyle") == "postgres"
+
+    // SET LOCAL outside transaction block: SET tag no-op + 25P01 warning notice.
+    let lo = g15q(mut s, "SET LOCAL intervalstyle = 'iso_8601'")
+    assert pgt_cc_tags(lo) == ["SET"] && pgt_error_count(lo) == 0
+    assert g15show_val(mut s, "intervalstyle") == "postgres"
+    assert g15_has_notice_code(lo, "25P01")
+
+    // Transactional GUC stack: plain SET rollback/commit and SET LOCAL commit reversion with ParameterStatus.
+    assert pgt_cc_tags(g15q(mut s, "SET intervalstyle = 'iso_8601'")) == ["SET"] // base plain = iso_8601
+    assert pgt_cc_tags(g15q(mut s, "SET timezone = '+00:00'")) == ["SET"]
+    assert pgt_cc_tags(g15q(mut s, "BEGIN")) == ["BEGIN"]
+    assert pgt_cc_tags(g15q(mut s, "SET timezone = 'UTC'")) == ["SET"]
+    assert pgt_cc_tags(g15q(mut s, "SET LOCAL intervalstyle = 'sql_standard'")) == ["SET"]
+    assert pgt_cc_tags(g15q(mut s, "SET LOCAL timezone = '+00:00'")) == ["SET"]
+    assert g15show_val(mut s, "intervalstyle") == "sql_standard"
+    assert g15show_val(mut s, "timezone") == "+00:00"
+    let c1 = g15q(mut s, "COMMIT")
+    assert pgt_cc_tags(c1) == ["COMMIT"]
+    assert g15_last_ps(c1, "IntervalStyle") == "iso_8601" // SET LOCAL reverts at commit to last plain SET
+    assert g15_last_ps(c1, "TimeZone") == "UTC" // plain SET inside tx persisted (was UTC)
+    assert g15show_val(mut s, "intervalstyle") == "iso_8601"
+    assert g15show_val(mut s, "timezone") == "UTC"
+
+    // Plain SET rollback reverts values and ParameterStatus.
+    assert pgt_cc_tags(g15q(mut s, "BEGIN")) == ["BEGIN"]
+    assert pgt_cc_tags(g15q(mut s, "SET intervalstyle = 'postgres_verbose'")) == ["SET"]
+    assert pgt_cc_tags(g15q(mut s, "SET timezone = '+00:00'")) == ["SET"]
+    let rb1 = g15q(mut s, "ROLLBACK")
+    assert pgt_cc_tags(rb1) == ["ROLLBACK"]
+    assert g15_last_ps(rb1, "IntervalStyle") == "iso_8601"
+    assert g15show_val(mut s, "intervalstyle") == "iso_8601"
+    assert g15show_val(mut s, "timezone") == "UTC"
+
+    // Savepoint snapshot/restore and recovery after error inside savepoint.
+    assert pgt_cc_tags(g15q(mut s, "BEGIN")) == ["BEGIN"]
+    assert pgt_cc_tags(g15q(mut s, "SAVEPOINT sp_g15")) == ["SAVEPOINT"]
+    assert pgt_cc_tags(g15q(mut s, "SET intervalstyle = 'sql_standard'")) == ["SET"]
+    assert pgt_cc_tags(g15q(mut s, "SET LOCAL timezone = '+00:00'")) == ["SET"]
+    assert pgt_cc_tags(g15q(mut s, "ROLLBACK TO SAVEPOINT sp_g15")) == ["ROLLBACK"]
+    assert g15show_val(mut s, "intervalstyle") == "iso_8601"
+    assert g15show_val(mut s, "timezone") == "UTC"
+    assert g15err(mut s, "SET intervalstyle = 'bad_value'") == "22023"
+    assert g15err(mut s, "SELECT 1") == "25P02" // error aborted transaction until rollback to savepoint
+    // Rollback to savepoint clears failed state and restores GUCs.
+    let rbsp = g15q(mut s, "ROLLBACK TO sp_g15")
+    assert pgt_cc_tags(rbsp) == ["ROLLBACK"] && pgt_z_seq(rbsp) == ['T']
+    assert g15show_val(mut s, "intervalstyle") == "iso_8601"
+    assert pgt_cc_tags(g15q(mut s, "RELEASE sp_g15")) == ["RELEASE"]
+    assert pgt_cc_tags(g15q(mut s, "COMMIT")) == ["COMMIT"]
+
+    // Failed transaction 25P02 on SET/RESET/SHOW of new GUCs and ROLLBACK recovery.
+    assert pgt_cc_tags(g15q(mut s, "BEGIN")) == ["BEGIN"]
+    assert g15err(mut s, "SET is_superuser = off") == "55P02" // read-only SET inside tx aborts tx like PG
+    assert g15err(mut s, "SET timezone = '+00:00'") == "25P02"
+    assert g15err(mut s, "SET intervalstyle = 'iso_8601'") == "25P02"
+    assert g15err(mut s, "SHOW timezone") == "25P02"
+    assert g15err(mut s, "SHOW intervalstyle") == "25P02"
+    assert g15err(mut s, "RESET intervalstyle") == "25P02"
+    assert pgt_cc_tags(g15q(mut s, "ROLLBACK")) == ["ROLLBACK"]
+    assert g15show_val(mut s, "intervalstyle") == "iso_8601"
+    assert g15show_val(mut s, "timezone") == "UTC"
+
+    // Read-only fixed GUC SET/RESET 55P02 outside tx (even same value) and session stays idle/healthy.
+    for badr in [
+        "SET server_encoding = 'UTF8'", "SET server_encoding = 'LATIN1'", "RESET server_encoding",
+        "SET integer_datetimes = on", "SET integer_datetimes = off", "RESET integer_datetimes",
+        "SET is_superuser = off", "SET is_superuser = on", "RESET is_superuser",
+    ] {
+        assert g15err(mut s, badr) == "55P02"
+        assert pgt_z_seq(g15q(mut s, "SELECT 1")) == ['I']
+    }
+    assert g15show_val(mut s, "server_encoding") == "UTF8"
+    assert g15show_val(mut s, "integer_datetimes") == "on"
+    assert g15show_val(mut s, "is_superuser") == "off"
+
+    // RESET ALL and DISCARD ALL reset TimeZone/IntervalStyle and ParameterStatus, never fail on read-only GUCs.
+    assert pgt_cc_tags(g15q(mut s, "SET timezone = '+00:00'")) == ["SET"]
+    assert pgt_cc_tags(g15q(mut s, "SET intervalstyle = 'sql_standard'")) == ["SET"]
+    let rall = g15q(mut s, "RESET ALL")
+    assert pgt_cc_tags(rall) == ["RESET"]
+    assert g15show_val(mut s, "timezone") == "UTC" && g15show_val(mut s, "intervalstyle") == "postgres"
+    assert pgt_cc_tags(g15q(mut s, "SET intervalstyle = 'iso_8601'")) == ["SET"]
+    let dall = g15q(mut s, "DISCARD ALL")
+    assert pgt_cc_tags(dall) == ["DISCARD ALL"]
+    assert g15show_val(mut s, "intervalstyle") == "postgres"
+    assert g15_last_ps(dall, "IntervalStyle") == "postgres"
+    assert pgt_error_count(g15q(mut s, "RESET ALL")) == 0
+}
+
+fn g15_has_notice_code(msgs: [PgtMsg], code: str) -> bool {
+    for m in msgs { if m.tag == 'N' && m.code == code { return true } }
+    false
+}
+
+fn g15_extended_contract(mut s: PgSession) needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    // Named prepared SHOW over extended Parse/Describe/Bind/Execute.
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("g15_sh_tz", "SHOW TIME ZONE", [])))) == ['1']
+    let ds = pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('S', "g15_sh_tz")))
+    assert pgt_tag_seq(ds) == ['t', 'T']
+    assert ds[0].oids == [] // ParameterDescription 0 outer params
+    assert ds[1].cols == ["TimeZone"] && ds[1].oids == [PG_OID_TEXT]
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_body_vec(pgt_bind("g15_p1", "g15_sh_tz", [], [], []), 5))) == ['2']
+    let dp = pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('P', "g15_p1")))
+    assert pgt_tag_seq(dp) == ['T'] && dp[0].cols == ["TimeZone"]
+    let ex = pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("g15_p1", 0)))
+    assert pgt_tag_seq(ex) == ['D', 'C'] && pgt_cc_tags(ex) == ["SHOW"]
+    assert pgt_rows_strings(ex) == [[.Some("UTC")]]
+    assert pgt_tag_seq(pgt_s_sync(mut s)) == ['Z']
+
+    // Extended binary result format 1 on SHOW intervalstyle (OID 25 text binary).
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("g15_sh_is", "SHOW intervalstyle", [])))) == ['1']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_body_vec(pgt_bind("g15_p2", "g15_sh_is", [], [], [1]), 5))) == ['2']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('P', "g15_p2")))) == ['T']
+    let bex = pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("g15_p2", 0)))
+    assert pgt_tag_seq(bex) == ['D', 'C'] && pgt_cc_tags(bex) == ["SHOW"]
+    match bex[0].row[0] {
+        .Some(b) => assert (std.bytes.to_str(b.view_of()) ?? "<bad>") == "postgres",
+        .None => assert false,
+    }
+    assert pgt_tag_seq(pgt_s_sync(mut s)) == ['Z']
+
+    // Extended SET timezone / SET LOCAL intervalstyle participates in implicit pipeline rollback at Sync.
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("g15_set1", "SET intervalstyle = 'iso_8601'", [])))) == ['1']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_body_vec(pgt_bind("g15_bp1", "g15_set1", [], [], []), 5))) == ['2']
+    assert pgt_cc_tags(pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("g15_bp1", 0)))) == ["SET"]
+    // Force pipeline failure on second extended statement (unknown SET GUC 42704) then Sync.
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("g15_bad_set", "SET no_such_guc_n15 = 1", [])))) == ['1']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_body_vec(pgt_bind("g15_bp2", "g15_bad_set", [], [], []), 5))) == ['2']
+    assert pgt_first_error_code(pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("g15_bp2", 0)))) == "42704"
+    let sy_pipe = pgt_s_sync(mut s) // implicit tx rolls back SET at Sync, emitting GUC_REPORT ParameterStatus
+    assert pgt_error_count(sy_pipe) == 0 && pgt_z_seq(sy_pipe) == ['I'] && pgt_tag_seq(sy_pipe)[pgt_tag_seq(sy_pipe).len() - 1u64] == 'Z'
+    assert g15_last_ps(sy_pipe, "IntervalStyle") == "postgres"
+    assert g15show_val(mut s, "intervalstyle") == "postgres"
+
+    // Extended SET/SHOW in explicit failed transaction returns 25P02 and Sync recovers.
+    assert pgt_error_count(g15q(mut s, "BEGIN")) == 0
+    assert g15err(mut s, "SELECT missing_col_g15 FROM n15_none") != ""
+    assert pgt_first_error_code(g15q(mut s, "SELECT 1")) == "25P02"
+    let ps_failed = pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("g15_sft", "SHOW timezone", [])))
+    assert pgt_first_error_code(ps_failed) == "25P02"
+    assert pgt_tag_seq(pgt_s_sync(mut s)) == ['Z']
+    assert g15err(mut s, "SHOW intervalstyle") == "25P02"
+    assert pgt_cc_tags(g15q(mut s, "ROLLBACK")) == ["ROLLBACK"]
+    assert pgt_cc_tags(g15q(mut s, "DISCARD ALL")) == ["DISCARD ALL"]
+}
+
+test "pgwire N15 TimeZone IntervalStyle and read-only SHOW grammar and session contract on both stores" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // Pure grammar assertions
+        match pg_parse_control(pg_lex_sql("SHOW TIME ZONE")?.view_of(), "SHOW TIME ZONE")? {
+            .ShowGuc(n) => assert n == "timezone",
+            _ => { std.r#test.fail_msg("expected ShowGuc timezone"); return },
+        }
+        match pg_parse_control(pg_lex_sql("SHOW TimeZone")?.view_of(), "SHOW TimeZone")? {
+            .ShowGuc(n) => assert n == "timezone",
+            _ => assert false,
+        }
+        match pg_parse_control(pg_lex_sql("SET TIME ZONE DEFAULT")?.view_of(), "SET TIME ZONE DEFAULT")? {
+            .SetOption { name, value, local } => { assert name == "timezone" && value == "UTC" && !local },
+            _ => assert false,
+        }
+        match pg_parse_control(pg_lex_sql("SET intervalstyle = 'default'")?.view_of(), "SET intervalstyle = 'default'")? {
+            .SetOption { name, value, local } => { assert name == "intervalstyle" && value == "default" && !local },
+            _ => assert false,
+        }
+        match pg_parse_control(pg_lex_sql("SET LOCAL intervalstyle TO DEFAULT")?.view_of(), "SET LOCAL intervalstyle TO DEFAULT")? {
+            .SetOption { name, value, local } => { assert name == "intervalstyle" && value == "postgres" && local },
+            _ => assert false,
+        }
+        match try pg_parse_control(pg_lex_sql("SHOW time_zone")?.view_of(), "SHOW time_zone") {
+            .Err(pe) => assert pe.code == "42704",
+            .Ok(_) => assert false,
+        }
+
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let jp = dir.join("g15j.hcx")?
+        provide { hemocortex.Open(jp) } {
+            let s = PgSession.open("n15user", "appdb", "g15", 9701, 701)
+            defer PgSession.dispose(move s)
+            g15_session_contract(mut s)
+            g15_extended_contract(mut s)
+        }
+        let pp = dir.join("g15p")?
+        provide { hemocortex.Paged(pp, 58, true) } {
+            let s = PgSession.open("n15user", "appdb", "g15", 9702, 702)
+            defer PgSession.dispose(move s)
+            g15_session_contract(mut s)
+            g15_extended_contract(mut s)
+        }
+    }
+}
+
+priv fn g15l_psql_stdin(port: u16, script: str, on_err_stop: bool) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("psql")
+    let args = Vec.new<str>()
+    for a in ["-X", "-q", "-A", "-t", "-w"] { args.push(a.clone()) }
+    if on_err_stop { args.push("-v"); args.push("ON_ERROR_STOP=1") }
+    for a in ["-h", "127.0.0.1", "-p", "${port}", "-U", "n15user", "-d", "appdb"] { args.push(a.clone()) }
+    cmd.args = args
+    cmd.timeout_ns = 40_000_000_000
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let w = try child.write_all(pg_bytes_of(script).view_of())
+    let _ = w
+    match try child.close() {
+        .Ok(o) => o,
+        .Err(e) => { fail std.sys.io(e.kind, "psql close failed") },
+    }
+}
+
+priv fn g15l_spawn(exe: str, args: [str]) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(exe)
+    let owned = Vec.new<str>()
+    for a in args { owned.push(a.clone()) }
+    cmd.args = owned
+    cmd.timeout_ns = 0
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+priv fn g15l_ready(mut child: std.sys.IoChild) -> u16 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 20_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let n = child.read_stdout_within(mut data, deadline - now)?
+        if n == 0 { return 0 }
+        if data.len() > 512 { return 0 }
+        if data.byte(data.len() - 1) == 10 { break }
+    }
+    let line = data.to_str() ?? ""
+    let parts = std.text.split(line.trim(), " ")
+    if parts.len() != 4 || parts[0] != "READY" { return 0 }
+    let ep = std.text.split(parts[1], ":")
+    if ep.len() != 2 || ep[0] != "127.0.0.1" { return 0 }
+    std.num.parse_u16(ep[1]) ?? 0
+}
+
+priv fn g15l_stop(mut child: std.sys.IoChild) -> bool needs { std.sys.Process } {
+    let _ = try std.sys.Process.kill(child.pid().to_u64(), std.os.SIGTERM)
+    match try child.wait_within(10_000_000_000) {
+        .Ok(w) => w == .Some(.Code(0)),
+        .Err(_) => false,
+    }
+}
+
+@timeout(ms: 600_000)
+test "pgwire N15 live psql TimeZone IntervalStyle GUC journeys on journal and page stores" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let pv = std.sys.command("psql")
+        pv.args = ["--version"]
+        pv.timeout_ns = 15_000_000_000
+        if std.sys.Process.run_status(pv)?.status != .Code(0) {
+            std.r#test.skip("psql client not installed")
+            return
+        }
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let exe = dir.join("hc_pgwire_g15")?
+        let b = std.sys.command("blood")
+        b.args = ["build", "hc_pgwire_cli.main", "--release", "--frozen", "--slot", "pgwire-n15-psql", "-o", exe.clone()]
+        b.timeout_ns = 300_000_000_000
+        let bo = std.sys.Process.run_status(b)?
+        assert bo.status == .Code(0)
+
+        for store in ["journal", "pages"] {
+            let sargs = Vec.new<str>()
+            if store == "journal" {
+                sargs.push(dir.join("g15_live.hcx")?)
+            } else {
+                sargs.push("--create-pages")
+                sargs.push(dir.join("g15_live_pages")?)
+                sargs.push("64")
+            }
+            sargs.push("0")
+            let mut_srv = g15l_spawn(exe, sargs)?
+            defer mut_srv.abort()
+            let port = g15l_ready(mut mut_srv)?
+            assert port != 0
+
+            // -q shows only data values from SHOW queries.
+            let ok_s = g15l_psql_stdin(port, "SHOW TIME ZONE;\nSHOW intervalstyle;\nSHOW server_encoding;\nSHOW integer_datetimes;\nSHOW is_superuser;\nSET TIME ZONE '+00:00';\nSHOW timezone;\nSET intervalstyle = 'iso_8601';\nSHOW IntervalStyle;\nBEGIN;\nSET LOCAL intervalstyle = 'sql_standard';\nSHOW intervalstyle;\nCOMMIT;\nSHOW intervalstyle;\nRESET ALL;\nSHOW timezone;\nSHOW intervalstyle;\n", true)?
+            assert ok_s.status == .Code(0)
+            assert ok_s.stderr.trim().is_empty()
+            let lines = Vec.new<str>()
+            for l in std.text.split(ok_s.stdout.trim(), "\n") { lines.push(l.trim().clone()) }
+            assert lines == ["UTC", "postgres", "UTF8", "on", "off", "+00:00", "iso_8601", "sql_standard", "iso_8601", "UTC", "postgres"]
+
+            // Error SQLSTATEs with VERBOSITY verbose and ON_ERROR_STOP=1 non-zero exit.
+            let e1 = g15l_psql_stdin(port, "\\set VERBOSITY verbose\nSHOW time_zone;\n", true)?
+            assert e1.status != .Code(0) && e1.stderr.contains("42704")
+            let e2 = g15l_psql_stdin(port, "\\set VERBOSITY verbose\nSET server_encoding = 'LATIN1';\n", true)?
+            assert e2.status != .Code(0) && e2.stderr.contains("55P02")
+            let e3 = g15l_psql_stdin(port, "\\set VERBOSITY verbose\nSET intervalstyle = 'nope';\n", true)?
+            assert e3.status != .Code(0) && e3.stderr.contains("22023")
+
+            assert g15l_stop(mut mut_srv)
+        }
+    }
+}
+
+@timeout(ms: 600_000)
+test "pgwire N15 Ruby pg live TimeZone IntervalStyle ParameterStatus contract on both stores" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let rb = std.sys.command("ruby")
+        rb.args = ["-rpg", "-e", "puts PG.library_version"]
+        rb.timeout_ns = 15_000_000_000
+        let rbo = try std.sys.Process.run_status(rb)
+        match rbo {
+            .Err(_) => { std.r#test.skip("ruby pg gem not installed"); return },
+            .Ok(o) => { if o.status != .Code(0) { std.r#test.skip("ruby pg gem not installed"); return } },
+        }
+        let fixture = if std.sys.Fs.exists("fixtures/ruby_pg_guc_driver.rb")? {
+            "fixtures/ruby_pg_guc_driver.rb"
+        } else {
+            "pgwire/fixtures/ruby_pg_guc_driver.rb"
+        }
+
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let exe = dir.join("hc_pgwire_g15rb")?
+        let b = std.sys.command("blood")
+        b.args = ["build", "hc_pgwire_cli.main", "--release", "--frozen", "--slot", "pgwire-n15-rb", "-o", exe.clone()]
+        b.timeout_ns = 300_000_000_000
+        let bo = std.sys.Process.run_status(b)?
+        assert bo.status == .Code(0)
+
+        for store in ["journal", "pages"] {
+            let sargs = Vec.new<str>()
+            if store == "journal" {
+                sargs.push(dir.join("g15rb.hcx")?)
+            } else {
+                sargs.push("--create-pages")
+                sargs.push(dir.join("g15rb_pages")?)
+                sargs.push("65")
+            }
+            sargs.push("0")
+            let srv_c = g15l_spawn(exe, sargs)?
+            defer srv_c.abort()
+            let port = g15l_ready(mut srv_c)?
+            assert port != 0
+            let cmd = std.sys.command("ruby")
+            cmd.args = ["-rpg", fixture.clone(), "${port}"]
+            cmd.timeout_ns = 60_000_000_000
+            let out = std.sys.Process.run_status(cmd)?
+            if out.status != .Code(0) {
+                std.r#test.fail_msg("N15 Ruby pg GUC driver failed on ${store} status=${out.status}\nstdout=${out.stdout}\nstderr=${out.stderr}")
+            }
+            assert out.stdout.trim() == "N15_RUBY_GUC_OK"
+            assert out.stderr.trim().is_empty()
+            assert g15l_stop(mut srv_c)
+        }
+    }
+}

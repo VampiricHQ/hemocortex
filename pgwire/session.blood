@@ -11,6 +11,8 @@ struct PgGucState {
     default_read_only: bool,
     idle_timeout_ms: u64,
     stmt_timeout_ms: u64,
+    time_zone: str,
+    intervalstyle: str,
 }
 
 struct PgSavepoint {
@@ -26,6 +28,9 @@ const PG_LOCAL_APP: u8 = 1u8
 const PG_LOCAL_RO: u8 = 2u8
 const PG_LOCAL_TO: u8 = 4u8
 const PG_LOCAL_STMT: u8 = 8u8
+const PG_LOCAL_TZ: u8 = 16u8
+const PG_LOCAL_IS: u8 = 32u8
+const PG_LOCAL_ALL: u8 = 63u8
 
 struct PgPrepared {
     name: str,
@@ -134,8 +139,10 @@ pub linear struct PgSession {
     default_read_only: bool = false,
     tx_idle_timeout_ms: u64 = 0,
     stmt_timeout_ms: u64 = 0,
-    guc_tx_base: PgGucState = PgGucState { application_name: "", default_read_only: false, idle_timeout_ms: 0, stmt_timeout_ms: 0 },
-    guc_tx_commit: PgGucState = PgGucState { application_name: "", default_read_only: false, idle_timeout_ms: 0, stmt_timeout_ms: 0 },
+    time_zone: str = "UTC",
+    intervalstyle: str = "postgres",
+    guc_tx_base: PgGucState = PgGucState { application_name: "", default_read_only: false, idle_timeout_ms: 0, stmt_timeout_ms: 0, time_zone: "UTC", intervalstyle: "postgres" },
+    guc_tx_commit: PgGucState = PgGucState { application_name: "", default_read_only: false, idle_timeout_ms: 0, stmt_timeout_ms: 0, time_zone: "UTC", intervalstyle: "postgres" },
     guc_local_mask: u8 = 0,
     skip_until_sync: bool = false,
     cancel_applied: u64 = 0,
@@ -418,6 +425,8 @@ priv fn pg_guc_snapshot(s: PgSession) -> PgGucState {
         default_read_only: s.default_read_only,
         idle_timeout_ms: s.tx_idle_timeout_ms,
         stmt_timeout_ms: s.stmt_timeout_ms,
+        time_zone: s.time_zone.clone(),
+        intervalstyle: s.intervalstyle.clone(),
     }
 }
 
@@ -428,19 +437,28 @@ priv fn pg_note_tx_gucs(mut s: PgSession, move entry: PgGucState) -> () {
         default_read_only: s.guc_tx_base.default_read_only,
         idle_timeout_ms: s.guc_tx_base.idle_timeout_ms,
         stmt_timeout_ms: s.guc_tx_base.stmt_timeout_ms,
+        time_zone: s.guc_tx_base.time_zone.clone(),
+        intervalstyle: s.guc_tx_base.intervalstyle.clone(),
     }
     s.guc_local_mask = 0u8
 }
 
-priv fn pg_restore_all_gucs(mut s: PgSession, move app: str, ro: bool, timeout_ms: u64, stmt_ms: u64) -> std.bytes.Bytes fails { PgError } {
+priv fn pg_restore_all_gucs(mut s: PgSession, move app: str, ro: bool, timeout_ms: u64, stmt_ms: u64, move tz: str, move isv: str) -> std.bytes.Bytes fails { PgError } {
     let app_changed = s.application_name != app
+    let tz_changed = s.time_zone != tz
+    let is_changed = s.intervalstyle != isv
     s.application_name = app
     s.default_read_only = ro
     s.tx_idle_timeout_ms = timeout_ms
     s.stmt_timeout_ms = stmt_ms
+    s.time_zone = tz
+    s.intervalstyle = isv
     s.guc_local_mask = 0u8
-    if app_changed { return pg_parameter_status("application_name", s.application_name)? }
-    std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    if app_changed { out.push_bytes(pg_parameter_status("application_name", s.application_name)?.view_of()) }
+    if tz_changed { out.push_bytes(pg_parameter_status("TimeZone", s.time_zone)?.view_of()) }
+    if is_changed { out.push_bytes(pg_parameter_status("IntervalStyle", s.intervalstyle)?.view_of()) }
+    out
 }
 
 priv fn pg_rollback_gucs(mut s: PgSession) -> std.bytes.Bytes fails { PgError } {
@@ -448,11 +466,15 @@ priv fn pg_rollback_gucs(mut s: PgSession) -> std.bytes.Bytes fails { PgError } 
     let ro = s.guc_tx_base.default_read_only
     let tms = s.guc_tx_base.idle_timeout_ms
     let stms = s.guc_tx_base.stmt_timeout_ms
-    pg_restore_all_gucs(mut s, move app, ro, tms, stms)?
+    let tz_v = s.guc_tx_base.time_zone.clone()
+    let is_v = s.guc_tx_base.intervalstyle.clone()
+    pg_restore_all_gucs(mut s, move app, ro, tms, stms, move tz_v, move is_v)?
 }
 
 priv fn pg_commit_gucs(mut s: PgSession) -> std.bytes.Bytes fails { PgError } {
     let app_changed = (s.guc_local_mask & PG_LOCAL_APP) != 0u8 && s.application_name != s.guc_tx_commit.application_name
+    let tz_changed = (s.guc_local_mask & PG_LOCAL_TZ) != 0u8 && s.time_zone != s.guc_tx_commit.time_zone
+    let is_changed = (s.guc_local_mask & PG_LOCAL_IS) != 0u8 && s.intervalstyle != s.guc_tx_commit.intervalstyle
     if (s.guc_local_mask & PG_LOCAL_APP) != 0u8 {
         s.application_name = s.guc_tx_commit.application_name.clone()
     }
@@ -465,24 +487,39 @@ priv fn pg_commit_gucs(mut s: PgSession) -> std.bytes.Bytes fails { PgError } {
     if (s.guc_local_mask & PG_LOCAL_STMT) != 0u8 {
         s.stmt_timeout_ms = s.guc_tx_commit.stmt_timeout_ms
     }
+    if (s.guc_local_mask & PG_LOCAL_TZ) != 0u8 {
+        s.time_zone = s.guc_tx_commit.time_zone.clone()
+    }
+    if (s.guc_local_mask & PG_LOCAL_IS) != 0u8 {
+        s.intervalstyle = s.guc_tx_commit.intervalstyle.clone()
+    }
     s.guc_local_mask = 0u8
-    if app_changed { return pg_parameter_status("application_name", s.application_name)? }
-    std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    if app_changed { out.push_bytes(pg_parameter_status("application_name", s.application_name)?.view_of()) }
+    if tz_changed { out.push_bytes(pg_parameter_status("TimeZone", s.time_zone)?.view_of()) }
+    if is_changed { out.push_bytes(pg_parameter_status("IntervalStyle", s.intervalstyle)?.view_of()) }
+    out
 }
 
 priv fn pg_note_plain_guc_commit_target(mut s: PgSession, bit: u8) -> () {
     if bit == PG_LOCAL_APP {
         s.guc_tx_commit.application_name = s.application_name.clone()
-        s.guc_local_mask = s.guc_local_mask & (15u8 - PG_LOCAL_APP)
+        s.guc_local_mask = s.guc_local_mask & (PG_LOCAL_ALL - bit)
     } else if bit == PG_LOCAL_RO {
         s.guc_tx_commit.default_read_only = s.default_read_only
-        s.guc_local_mask = s.guc_local_mask & (15u8 - PG_LOCAL_RO)
+        s.guc_local_mask = s.guc_local_mask & (PG_LOCAL_ALL - bit)
     } else if bit == PG_LOCAL_TO {
         s.guc_tx_commit.idle_timeout_ms = s.tx_idle_timeout_ms
-        s.guc_local_mask = s.guc_local_mask & (15u8 - PG_LOCAL_TO)
+        s.guc_local_mask = s.guc_local_mask & (PG_LOCAL_ALL - bit)
     } else if bit == PG_LOCAL_STMT {
         s.guc_tx_commit.stmt_timeout_ms = s.stmt_timeout_ms
-        s.guc_local_mask = s.guc_local_mask & (15u8 - PG_LOCAL_STMT)
+        s.guc_local_mask = s.guc_local_mask & (PG_LOCAL_ALL - bit)
+    } else if bit == PG_LOCAL_TZ {
+        s.guc_tx_commit.time_zone = s.time_zone.clone()
+        s.guc_local_mask = s.guc_local_mask & (PG_LOCAL_ALL - bit)
+    } else if bit == PG_LOCAL_IS {
+        s.guc_tx_commit.intervalstyle = s.intervalstyle.clone()
+        s.guc_local_mask = s.guc_local_mask & (PG_LOCAL_ALL - bit)
     }
 }
 
@@ -953,7 +990,7 @@ priv fn pg_on_describe(mut s: PgSession, body: [u8]) -> std.bytes.Bytes
             .ShowGuc(gname) => {
                 let formats = Vec.filled<u16>(1, 0u16)
                 let g_oids = Vec.filled<u32>(1, PG_OID_TEXT)
-                let cols = Vec.filled<str>(1, gname.clone())
+                let cols = Vec.filled<str>(1, pg_show_guc_label(gname))
                 out.push_bytes(pg_row_description_oids(cols.view_of(), g_oids.view_of(), formats.view_of())?.view_of())
                 return out
             },
@@ -1665,13 +1702,26 @@ priv fn pg_show_guc_value(s: PgSession, name: str) -> str {
         "client_encoding" => "UTF8",
         "standard_conforming_strings" => "on",
         "application_name" => s.application_name.clone(),
+        "timezone" => s.time_zone.clone(),
+        "intervalstyle" => s.intervalstyle.clone(),
+        "server_encoding" => "UTF8",
+        "integer_datetimes" => "on",
+        "is_superuser" => "off",
         _ => "",
+    }
+}
+
+priv fn pg_show_guc_label(name: str) -> str {
+    match name {
+        "timezone" => "TimeZone",
+        "intervalstyle" => "IntervalStyle",
+        _ => name.clone(),
     }
 }
 
 priv fn pg_show_guc_rows(s: PgSession, name: str) -> sql.Rows {
     let val = pg_show_guc_value(s, name)
-    sql.Rows { columns: [name.clone()], items: [.{ vals: [.Text(val)] }] }
+    sql.Rows { columns: [pg_show_guc_label(name)], items: [.{ vals: [.Text(val)] }] }
 }
 
 priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
@@ -1795,14 +1845,18 @@ priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs 
             let g_ro = s.savepoints[idx].guc_active.default_read_only
             let g_to = s.savepoints[idx].guc_active.idle_timeout_ms
             let g_stmt = s.savepoints[idx].guc_active.stmt_timeout_ms
+            let g_tz = s.savepoints[idx].guc_active.time_zone.clone()
+            let g_isv = s.savepoints[idx].guc_active.intervalstyle.clone()
             let c_app = s.savepoints[idx].guc_commit.application_name.clone()
             let c_ro = s.savepoints[idx].guc_commit.default_read_only
             let c_to = s.savepoints[idx].guc_commit.idle_timeout_ms
             let c_stmt = s.savepoints[idx].guc_commit.stmt_timeout_ms
+            let c_tz = s.savepoints[idx].guc_commit.time_zone.clone()
+            let c_isv = s.savepoints[idx].guc_commit.intervalstyle.clone()
             let g_mask = s.savepoints[idx].guc_local_mask
             s.savepoints.truncate(idx + 1)
-            let gb = pg_restore_all_gucs(mut s, move g_app, g_ro, g_to, g_stmt)?
-            s.guc_tx_commit = PgGucState { application_name: c_app, default_read_only: c_ro, idle_timeout_ms: c_to, stmt_timeout_ms: c_stmt }
+            let gb = pg_restore_all_gucs(mut s, move g_app, g_ro, g_to, g_stmt, move g_tz, move g_isv)?
+            s.guc_tx_commit = PgGucState { application_name: c_app, default_read_only: c_ro, idle_timeout_ms: c_to, stmt_timeout_ms: c_stmt, time_zone: c_tz, intervalstyle: c_isv }
             s.guc_local_mask = g_mask
             frames.push_bytes(gb.view_of())
             s.failed = false
@@ -1849,8 +1903,16 @@ priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs 
                 if value != "UTF8" && value != "UTF-8" { fail pg_unsupported("only UTF8 client_encoding is supported") }
             } else if name == "standard_conforming_strings" {
                 if lower_v != "on" && lower_v != "true" { fail pg_unsupported("only standard_conforming_strings=on is supported") }
-            } else if name == "time_zone" {
-                if lower_v != "utc" && value != "+00:00" { fail pg_unsupported("only UTC time_zone is supported") }
+            } else if name == "timezone" {
+                if lower_v != "utc" && value != "+00:00" { fail pg_unsupported("only UTC and +00:00 time zone values are supported by pgwire") }
+                s.time_zone = if lower_v == "utc" { "UTC" } else { "+00:00" }
+                frames.push_bytes(pg_parameter_status("TimeZone", s.time_zone)?.view_of())
+            } else if name == "intervalstyle" {
+                if lower_v != "postgres" && lower_v != "postgres_verbose" && lower_v != "sql_standard" && lower_v != "iso_8601" {
+                    fail pg_error("22023", "invalid value for parameter \"intervalstyle\"")
+                }
+                s.intervalstyle = lower_v.clone()
+                frames.push_bytes(pg_parameter_status("IntervalStyle", s.intervalstyle)?.view_of())
             } else if name == "datestyle" {
                 if value != "ISO" && value != "ISO, MDY" { fail pg_unsupported("only ISO DateStyle is supported") }
             } else if name == "default_transaction_read_only" {
@@ -1868,6 +1930,8 @@ priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs 
                 if std.bytes.find_byte(bs, 0, bs.len(), 0) < bs.len() { fail pg_protocol("NUL in application_name") }
                 s.application_name = value.clone()
                 frames.push_bytes(pg_parameter_status("application_name", value)?.view_of())
+            } else if name == "server_encoding" || name == "integer_datetimes" || name == "is_superuser" {
+                fail pg_error("55P02", "configuration parameter is read-only")
             } else {
                 fail pg_error("42704", "configuration parameter is not supported by pgwire")
             }
@@ -1879,6 +1943,10 @@ priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs 
                 if local { s.guc_local_mask = s.guc_local_mask | PG_LOCAL_TO } else { pg_note_plain_guc_commit_target(mut s, PG_LOCAL_TO) }
             } else if name == "statement_timeout" {
                 if local { s.guc_local_mask = s.guc_local_mask | PG_LOCAL_STMT } else { pg_note_plain_guc_commit_target(mut s, PG_LOCAL_STMT) }
+            } else if name == "timezone" {
+                if local { s.guc_local_mask = s.guc_local_mask | PG_LOCAL_TZ } else { pg_note_plain_guc_commit_target(mut s, PG_LOCAL_TZ) }
+            } else if name == "intervalstyle" {
+                if local { s.guc_local_mask = s.guc_local_mask | PG_LOCAL_IS } else { pg_note_plain_guc_commit_target(mut s, PG_LOCAL_IS) }
             }
             return PgControlResult { frames: frames, tag: "SET" }
         },
@@ -1891,19 +1959,32 @@ priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs 
                 s.default_read_only = false
                 s.tx_idle_timeout_ms = 0
                 s.stmt_timeout_ms = 0
+                if s.time_zone != "UTC" {
+                    s.time_zone = "UTC"
+                    frames.push_bytes(pg_parameter_status("TimeZone", s.time_zone)?.view_of())
+                }
+                if s.intervalstyle != "postgres" {
+                    s.intervalstyle = "postgres"
+                    frames.push_bytes(pg_parameter_status("IntervalStyle", s.intervalstyle)?.view_of())
+                }
                 if s.session.active() is .Some(_) || s.explicit_tx || s.implicit_tx {
                     s.guc_tx_commit.default_read_only = false
                     s.guc_tx_commit.idle_timeout_ms = 0u64
                     s.guc_tx_commit.stmt_timeout_ms = 0u64
                     s.guc_tx_commit.application_name = s.application_name.clone()
+                    s.guc_tx_commit.time_zone = s.time_zone.clone()
+                    s.guc_tx_commit.intervalstyle = s.intervalstyle.clone()
                 }
                 s.guc_local_mask = 0u8
                 return PgControlResult { frames: frames, tag: "RESET" }
             }
-            if name != "application_name" && name != "client_encoding" && name != "time_zone" &&
+            if name == "server_encoding" || name == "integer_datetimes" || name == "is_superuser" {
+                fail pg_error("55P02", "configuration parameter is read-only")
+            }
+            if name != "application_name" && name != "client_encoding" && name != "timezone" &&
                name != "datestyle" && name != "standard_conforming_strings" &&
                name != "default_transaction_read_only" && name != "idle_in_transaction_session_timeout" &&
-               name != "statement_timeout" {
+               name != "statement_timeout" && name != "intervalstyle" {
                 fail pg_error("42704", "configuration parameter is not supported by pgwire")
             }
             if name == "application_name" && s.application_name != "" {
@@ -1914,6 +1995,20 @@ priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs 
             if name == "idle_in_transaction_session_timeout" { s.tx_idle_timeout_ms = 0; pg_note_plain_guc_commit_target(mut s, PG_LOCAL_TO) }
             if name == "statement_timeout" { s.stmt_timeout_ms = 0; pg_note_plain_guc_commit_target(mut s, PG_LOCAL_STMT) }
             if name == "application_name" { pg_note_plain_guc_commit_target(mut s, PG_LOCAL_APP) }
+            if name == "timezone" {
+                if s.time_zone != "UTC" {
+                    s.time_zone = "UTC"
+                    frames.push_bytes(pg_parameter_status("TimeZone", s.time_zone)?.view_of())
+                }
+                pg_note_plain_guc_commit_target(mut s, PG_LOCAL_TZ)
+            }
+            if name == "intervalstyle" {
+                if s.intervalstyle != "postgres" {
+                    s.intervalstyle = "postgres"
+                    frames.push_bytes(pg_parameter_status("IntervalStyle", s.intervalstyle)?.view_of())
+                }
+                pg_note_plain_guc_commit_target(mut s, PG_LOCAL_IS)
+            }
             return PgControlResult { frames: frames, tag: "RESET" }
         },
         .TxCharacteristics { read_only, set_read_mode, session_scope } => {
@@ -1944,6 +2039,14 @@ priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs 
             s.default_read_only = false
             s.tx_idle_timeout_ms = 0
             s.stmt_timeout_ms = 0
+            if s.time_zone != "UTC" {
+                s.time_zone = "UTC"
+                frames.push_bytes(pg_parameter_status("TimeZone", s.time_zone)?.view_of())
+            }
+            if s.intervalstyle != "postgres" {
+                s.intervalstyle = "postgres"
+                frames.push_bytes(pg_parameter_status("IntervalStyle", s.intervalstyle)?.view_of())
+            }
             if s.application_name != "" {
                 s.application_name = ""
                 frames.push_bytes(pg_parameter_status("application_name", "")?.view_of())
@@ -2948,7 +3051,7 @@ priv fn pg_on_execute(mut s: PgSession, body: [u8]) -> std.bytes.Bytes
                     s.portals[pi].oids = Vec.filled<u32>(1, PG_OID_TEXT)
                     s.portals[pi].formats = pg_result_formats(1, s.portals[pi].result_formats)?
                     pg_check_result_formats(s.portals[pi].oids.view_of(), s.portals[pi].formats.view_of())?
-                    s.portals[pi].columns = [gname.clone()]
+                    s.portals[pi].columns = [pg_show_guc_label(gname)]
                 }
                 s.portals[pi].cached = .Some(rows)
             }
