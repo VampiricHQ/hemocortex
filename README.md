@@ -23,7 +23,8 @@ With [Vamp CLI 0.0.19](https://github.com/VampiricHQ/cli/releases/tag/v0.0.19) a
 Hemocortex has published experimental pre-releases (all keep SQLite as Vampiric's default):
 
 - **[Try Hemocortex 0.0.7](releases/0.0.7/QUICKSTART.md)** — latest preview: `hc_pgwire` adds PostgreSQL transactional GUC semantics (`SET`/`SET LOCAL`/savepoint reversion) and is verified across **7 client stacks** including `node-postgres` Pool and `postgres.js`. [Release evidence](releases/0.0.7/).
-- [0.0.6](releases/0.0.6/QUICKSTART.md) — connection-pool lifecycle fidelity (`Close` idempotency, `DISCARD ALL` GUC reset, `25001` handling) and pool churn stress ([evidence](releases/0.0.6/)). - [0.0.5](releases/0.0.5/QUICKSTART.md) — session GUCs, `SET TRANSACTION` / `SET SESSION CHARACTERISTICS` and idle-in-transaction timeout ([evidence](releases/0.0.5/)).
+- [0.0.6](releases/0.0.6/QUICKSTART.md) — connection-pool lifecycle fidelity (`Close` idempotency, `DISCARD ALL` GUC reset, `25001` handling) and pool churn stress ([evidence](releases/0.0.6/)).
+- [0.0.5](releases/0.0.5/QUICKSTART.md) — session GUCs, `SET TRANSACTION` / `SET SESSION CHARACTERISTICS` and idle-in-transaction timeout ([evidence](releases/0.0.5/)).
 - [0.0.4](releases/0.0.4/QUICKSTART.md) — PostgreSQL 18 differential checks, extended-protocol crash and recovery fixes ([evidence](releases/0.0.4/)).
 - [0.0.3](releases/0.0.3/QUICKSTART.md) — idle-safe cancels, OID metadata and C libpq / Ruby `pg` / Bun.SQL driver suites ([evidence](releases/0.0.3/)).
 - [0.0.2](releases/0.0.2/QUICKSTART.md) — first `hc_pgwire` PostgreSQL v3 loopback preview ([evidence](releases/0.0.2/)). See the [pgwire guide](docs/pgwire.md).
