@@ -1,0 +1,195 @@
+namespace hc_pgwire
+
+// N10: PostgreSQL transactional GUC semantics (SET rollback/commit, SET LOCAL,
+// savepoint GUC snapshots, implicit pipeline GUC rollback, failed-tx SHOW 25P02).
+
+priv fn pgt10_show(mut s: PgSession, name: str) -> str needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    let msgs = pgt_s_q(mut s, "SHOW ${name}")
+    assert pgt_error_count(msgs) == 0
+    let rows = pgt_rows_strings(msgs)
+    match rows[0][0] { .Some(v) => v.clone(), .None => "<null>" }
+}
+
+priv fn pgt10_app_status_in(bytes: std.bytes.Bytes) -> str {
+    for m in pgt_parse_backend(bytes) {
+        if m.tag == 'S' && m.text == "application_name" { return m.val.clone() }
+    }
+    "<none>"
+}
+
+priv fn pgt10_exec_ext(mut s: PgSession, tag_name: str, sql: str) -> std.bytes.Bytes needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    let r1 = pgt_s_raw(mut s, 'P', pgt_frame_body(pgt_parse(tag_name, sql, [])))
+    out.push_bytes(r1.bytes.view_of())
+    let r2 = pgt_s_raw(mut s, 'B', pgt_bt_body("p_${tag_name}", tag_name, []))
+    out.push_bytes(r2.bytes.view_of())
+    let r3 = pgt_s_raw(mut s, 'E', pgt_frame_body(pgt_execute("p_${tag_name}", 0)))
+    out.push_bytes(r3.bytes.view_of())
+    out
+}
+
+priv fn pgt10_guc_contract(mut s: PgSession) needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    assert pgt_error_count(pgt_s_q(mut s, "CREATE TABLE gt_t (id INTEGER PRIMARY KEY, v TEXT)")) == 0
+    assert pgt_error_count(pgt_s_q(mut s, "INSERT INTO gt_t VALUES (1, 'seed')")) == 0
+
+    // Baseline autocommit GUC values.
+    assert pgt_error_count(pgt_s_q(mut s, "SET application_name = 'base_app'")) == 0
+    assert pgt_error_count(pgt_s_q(mut s, "SET default_transaction_read_only = off")) == 0
+    assert pgt_error_count(pgt_s_q(mut s, "SET idle_in_transaction_session_timeout = 0")) == 0
+
+    // SET inside tx rolled back: values and ParameterStatus revert to entry snapshot.
+    assert pgt_z_seq(pgt_s_q(mut s, "BEGIN")) == ['T']
+    assert pgt_error_count(pgt_s_q(mut s, "SET application_name = 'in_tx_app'")) == 0
+    assert pgt_error_count(pgt_s_q(mut s, "SET default_transaction_read_only = on")) == 0
+    assert pgt_error_count(pgt_s_q(mut s, "SET idle_in_transaction_session_timeout = 500")) == 0
+    assert pgt10_show(mut s, "application_name") == "in_tx_app"
+    assert pgt10_show(mut s, "default_transaction_read_only") == "on"
+    assert pgt10_show(mut s, "idle_in_transaction_session_timeout") == "500ms"
+    let rb_out = pgt_s_raw(mut s, 'Q', pgt_body_vec(pgt_query("ROLLBACK"), 5))
+    assert pgt10_app_status_in(rb_out.bytes) == "base_app"
+    assert pgt10_show(mut s, "application_name") == "base_app"
+    assert pgt10_show(mut s, "default_transaction_read_only") == "off"
+    assert pgt10_show(mut s, "idle_in_transaction_session_timeout") == "0"
+
+    // SET inside tx COMMIT persists plain SET.
+    assert pgt_z_seq(pgt_s_q(mut s, "BEGIN")) == ['T']
+    assert pgt_error_count(pgt_s_q(mut s, "SET application_name = 'committed_app'")) == 0
+    assert pgt_z_seq(pgt_s_q(mut s, "COMMIT")) == ['I']
+    assert pgt10_show(mut s, "application_name") == "committed_app"
+
+    // SET LOCAL reverts on COMMIT with ParameterStatus restore.
+    assert pgt_z_seq(pgt_s_q(mut s, "BEGIN")) == ['T']
+    assert pgt_error_count(pgt_s_q(mut s, "SET LOCAL application_name = 'local_only'")) == 0
+    assert pgt_error_count(pgt_s_q(mut s, "SET LOCAL default_transaction_read_only = on")) == 0
+    assert pgt10_show(mut s, "application_name") == "local_only"
+    assert pgt10_show(mut s, "default_transaction_read_only") == "on"
+    let cm_local = pgt_s_raw(mut s, 'Q', pgt_body_vec(pgt_query("COMMIT"), 5))
+    assert pgt10_app_status_in(cm_local.bytes) == "committed_app"
+    assert pgt10_show(mut s, "application_name") == "committed_app"
+    assert pgt10_show(mut s, "default_transaction_read_only") == "off"
+
+    // SET LOCAL then plain SET persists plain SET on COMMIT.
+    assert pgt_z_seq(pgt_s_q(mut s, "BEGIN")) == ['T']
+    assert pgt_error_count(pgt_s_q(mut s, "SET LOCAL application_name = 'local_first'")) == 0
+    assert pgt_error_count(pgt_s_q(mut s, "SET application_name = 'plain_second'")) == 0
+    assert pgt_z_seq(pgt_s_q(mut s, "COMMIT")) == ['I']
+    assert pgt10_show(mut s, "application_name") == "plain_second"
+
+    // Plain SET then SET LOCAL: SET LOCAL overrides for tx and reverts at COMMIT.
+    assert pgt_z_seq(pgt_s_q(mut s, "BEGIN")) == ['T']
+    assert pgt_error_count(pgt_s_q(mut s, "SET application_name = 'plain_first'")) == 0
+    assert pgt_error_count(pgt_s_q(mut s, "SET LOCAL application_name = 'local_last'")) == 0
+    assert pgt10_show(mut s, "application_name") == "local_last"
+    assert pgt_z_seq(pgt_s_q(mut s, "COMMIT")) == ['I']
+    assert pgt10_show(mut s, "application_name") == "plain_first"
+
+    // SET LOCAL inside tx then ROLLBACK reverts to pre-tx value.
+    assert pgt_z_seq(pgt_s_q(mut s, "BEGIN")) == ['T']
+    assert pgt_error_count(pgt_s_q(mut s, "SET LOCAL idle_in_transaction_session_timeout = 300")) == 0
+    assert pgt_z_seq(pgt_s_q(mut s, "ROLLBACK")) == ['I']
+    assert pgt10_show(mut s, "idle_in_transaction_session_timeout") == "0"
+
+    // Savepoint GUC snapshot and ROLLBACK TO SAVEPOINT restore (mask preserved).
+    assert pgt_z_seq(pgt_s_q(mut s, "BEGIN")) == ['T']
+    assert pgt_error_count(pgt_s_q(mut s, "SAVEPOINT gs1")) == 0
+    assert pgt_error_count(pgt_s_q(mut s, "SET application_name = 'after_sp1'")) == 0
+    assert pgt_error_count(pgt_s_q(mut s, "SET LOCAL idle_in_transaction_session_timeout = 250")) == 0
+    assert pgt_error_count(pgt_s_q(mut s, "SAVEPOINT gs2")) == 0
+    assert pgt_error_count(pgt_s_q(mut s, "SET application_name = 'after_sp2'")) == 0
+    assert pgt10_show(mut s, "application_name") == "after_sp2"
+    assert pgt10_show(mut s, "idle_in_transaction_session_timeout") == "250ms"
+    assert pgt_z_seq(pgt_s_q(mut s, "ROLLBACK TO SAVEPOINT gs1")) == ['T']
+    assert pgt10_show(mut s, "application_name") == "plain_first"
+    assert pgt10_show(mut s, "idle_in_transaction_session_timeout") == "0" // SET LOCAL inside gs1 after gs1 snapshot was rolled back? SET LOCAL was AFTER gs1 -> snapshot had 0 -> reverts to 0
+    assert pgt_z_seq(pgt_s_q(mut s, "COMMIT")) == ['I']
+    assert pgt10_show(mut s, "application_name") == "plain_first"
+
+    // RELEASE merges inner SET LOCAL into outer tx local state: outer COMMIT reverts against entry.
+    assert pgt_z_seq(pgt_s_q(mut s, "BEGIN")) == ['T']
+    assert pgt_error_count(pgt_s_q(mut s, "SAVEPOINT rel_sp")) == 0
+    assert pgt_error_count(pgt_s_q(mut s, "SET LOCAL default_transaction_read_only = on")) == 0
+    assert pgt_error_count(pgt_s_q(mut s, "RELEASE SAVEPOINT rel_sp")) == 0
+    assert pgt_z_seq(pgt_s_q(mut s, "COMMIT")) == ['I']
+    assert pgt10_show(mut s, "default_transaction_read_only") == "off"
+
+    // Failed transaction: SET before error is rolled back by failed COMMIT; SET/SHOW inside failed tx -> 25P02.
+    assert pgt_z_seq(pgt_s_q(mut s, "BEGIN")) == ['T']
+    assert pgt_error_count(pgt_s_q(mut s, "SET application_name = 'failed_should_rb'")) == 0
+    assert pgt_first_error_code(pgt_s_q(mut s, "INSERT INTO gt_t VALUES (1, 'dup')")) == "23505"
+    assert pgt_first_error_code(pgt_s_q(mut s, "SET application_name = 'in_failed'")) == "25P02"
+    assert pgt_first_error_code(pgt_s_q(mut s, "SHOW default_transaction_read_only")) == "25P02"
+    assert pgt_cc_tags(pgt_s_q(mut s, "COMMIT")) == ["ROLLBACK"]
+    assert pgt10_show(mut s, "application_name") == "plain_first"
+
+    // Extended failed-tx SHOW is also 25P02 (matches PostgreSQL 18).
+    assert pgt_z_seq(pgt_s_q(mut s, "BEGIN")) == ['T']
+    assert pgt_first_error_code(pgt_s_q(mut s, "INSERT INTO gt_t VALUES (1, 'dup2')")) == "23505"
+    let sh_ext = pgt10_exec_ext(mut s, "sh_fail", "SHOW default_transaction_read_only")
+    assert pgt_first_error_code(pgt_parse_backend(sh_ext)) == "25P02"
+    assert pgt_z_seq(pgt_s_sync(mut s)) == ['E']
+    assert pgt_z_seq(pgt_s_q(mut s, "ROLLBACK")) == ['I']
+
+    // SET LOCAL outside tx: no-op with 25P01 notice and tag SET.
+    let loc_out = pgt_s_q(mut s, "SET LOCAL application_name = 'ignored_out'")
+    assert pgt_cc_tags(loc_out) == ["SET"] && pgt_z_seq(loc_out) == ['I']
+    let notice_n = 0u64
+    for m in loc_out {
+        if m.tag == 'N' { notice_n += 1; assert m.code == "25P01" && m.text == "SET LOCAL can only be used in transaction blocks" }
+    }
+    assert notice_n == 1
+    assert pgt10_show(mut s, "application_name") == "plain_first"
+
+    // Extended implicit pipeline rollback at Sync also reverts SET in pipeline.
+    // Do a clean pipeline: SET succeeds then failing insert then Sync -> implicit tx rolls back.
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("p_s1", "SET application_name = 'pipe_rb_val'", [])))) == ['1']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_bt_body("p_p1", "p_s1", []))) == ['2']
+    assert pgt_cc_tags(pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("p_p1", 0)))) == ["SET"]
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("p_s2", "INSERT INTO gt_t VALUES (1, 'dup_pipe')", [])))) == ['1']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_bt_body("p_p2", "p_s2", []))) == ['2']
+    assert pgt_first_error_code(pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("p_p2", 0)))) == "23505"
+    assert pgt_z_seq(pgt_s_sync(mut s)) == ['I']
+    assert pgt10_show(mut s, "application_name") == "plain_first" // rolled back pipe_rb_val
+
+    // Clean implicit pipeline SET commits at Sync and persists.
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("p_ok1", "SET application_name = 'pipe_ok_val'", [])))) == ['1']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_bt_body("p_op1", "p_ok1", []))) == ['2']
+    assert pgt_cc_tags(pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("p_op1", 0)))) == ["SET"]
+    assert pgt_z_seq(pgt_s_sync(mut s)) == ['I']
+    assert pgt10_show(mut s, "application_name") == "pipe_ok_val"
+
+    // Multi-statement simple Q implicit rollback also reverts SET inside script.
+    let mq = pgt_s_q(mut s, "SET application_name = 'multi_rb'; INSERT INTO gt_t VALUES (1, 'dup_multi');")
+    assert pgt_error_count(mq) == 1
+    assert pgt10_show(mut s, "application_name") == "pipe_ok_val"
+
+    // Invalid SET LOCAL value fails 22023 and leaves local mask clean after rollback.
+    assert pgt_z_seq(pgt_s_q(mut s, "BEGIN")) == ['T']
+    assert pgt_first_error_code(pgt_s_q(mut s, "SET LOCAL idle_in_transaction_session_timeout = -5")) == "22023"
+    assert pgt_z_seq(pgt_s_q(mut s, "ROLLBACK")) == ['I']
+    assert pgt10_show(mut s, "application_name") == "pipe_ok_val"
+    assert pgt10_show(mut s, "idle_in_transaction_session_timeout") == "0"
+
+    // Data integrity: only seed row plus none of rolled-back inserts persisted.
+    let rows = pgt_s_q(mut s, "SELECT id FROM gt_t ORDER BY id")
+    assert pgt_rows_strings(rows) == [[.Some("1")]]
+}
+
+@timeout(ms: 180_000)
+test "pgwire N10 transactional GUC SET LOCAL savepoint and pipeline semantics on both stores" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let jp = dir.join("g10j.hcx")?
+        provide { hemocortex.Open(jp) } {
+            let s = PgSession.open("alice", "appdb", "test", 9501, 951)
+            defer PgSession.dispose(move s)
+            pgt10_guc_contract(mut s)
+        }
+        let pp = dir.join("g10pages")?
+        provide { hemocortex.Paged(pp, 47, true) } {
+            let s = PgSession.open("alice", "appdb", "test", 9502, 952)
+            defer PgSession.dispose(move s)
+            pgt10_guc_contract(mut s)
+        }
+    }
+}
