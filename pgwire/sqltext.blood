@@ -977,16 +977,23 @@ fn pg_parse_control(tokens: [PgTok], source: str = "") -> PgControl fails { PgEr
             if pc_peek_word(c, "time") {
                 pc_expect_word(mut c, "time")?
                 pc_expect_word(mut c, "zone")?
-                let value = pc_value_token(mut c)?
+                let value = if pc_take_word(mut c, "default") {
+                    "UTC"
+                } else {
+                    pc_value_token(mut c)?
+                }
                 pc_expect_end(c)?
                 let lower = std.text.ascii_lower_str(value)
-                if lower != "utc" && value != "+00:00" { fail pg_unsupported("only UTC time_zone is supported") }
-                return .SetOption { name: "time_zone", value: "UTC", local: is_local }
+                let norm_tz = if lower == "utc" { "UTC" } else if value == "+00:00" { "+00:00" } else {
+                    fail pg_unsupported("only UTC and +00:00 time zone values are supported by pgwire")
+                }
+                return .SetOption { name: "timezone", value: norm_tz, local: is_local }
             }
             if pc_at_end(c) { fail pg_syntax(0) }
             let nt = c.tokens[c.pos]
             if nt.kind != .Word && nt.kind != .Quoted { fail pg_syntax(nt.at) }
             let raw_name = nt.text.clone()
+            let lname = std.text.ascii_lower_str(raw_name)
             let tname = nt.at
             c.pos += 1
             if raw_name == "session" || raw_name == "role" || raw_name == "authorization" {
@@ -998,9 +1005,26 @@ fn pg_parse_control(tokens: [PgTok], source: str = "") -> PgControl fails { PgEr
                 }
                 c.pos += 1
             }
-            let value = pc_signed_value_token(mut c)?
+            // Unquoted DEFAULT keyword (distinct from quoted 'default' string) sets parameter default.
+            let is_default_kw = !pc_at_end(c) && c.tokens[c.pos].kind == .Word && c.tokens[c.pos].text == "default"
+            if is_default_kw { c.pos += 1 }
+            let value = if is_default_kw {
+                match lname {
+                    "timezone" => "UTC",
+                    "intervalstyle" => "postgres",
+                    "application_name" => "",
+                    "statement_timeout" | "idle_in_transaction_session_timeout" => "0",
+                    "default_transaction_read_only" => "off",
+                    "client_encoding" => "UTF8",
+                    "standard_conforming_strings" => "on",
+                    "datestyle" => "ISO",
+                    _ => "default",
+                }
+            } else {
+                pc_signed_value_token(mut c)?
+            }
             pc_expect_end(c)?
-            return .SetOption { name: std.text.ascii_lower_str(raw_name), value: value, local: is_local }
+            return .SetOption { name: lname, value: value, local: is_local }
         },
         "reset" => {
             c.pos = 1
@@ -1043,9 +1067,18 @@ fn pg_parse_control(tokens: [PgTok], source: str = "") -> PgControl fails { PgEr
             let t = c.tokens[c.pos]
             if t.kind != .Word && t.kind != .Quoted { return .Sql }
             let name = std.text.ascii_lower_str(t.text)
+            if name == "time" && t.kind == .Word && c.pos + 1u64 < c.tokens.len() && pg_tok_word(c.tokens[c.pos + 1u64], "zone") {
+                // SHOW TIME ZONE (two-word special form, canonical GUC timezone).
+                c.pos += 2u64
+                pc_expect_end(c)?
+                return .ShowGuc("timezone")
+            }
+            if name == "time_zone" { fail pg_error("42704", "unrecognized configuration parameter \"time_zone\"") }
             let known = name == "default_transaction_read_only" || name == "transaction_read_only" ||
                 name == "idle_in_transaction_session_timeout" || name == "client_encoding" ||
-                name == "standard_conforming_strings" || name == "application_name" || name == "statement_timeout"
+                name == "standard_conforming_strings" || name == "application_name" || name == "statement_timeout" ||
+                name == "timezone" || name == "intervalstyle" || name == "server_encoding" ||
+                name == "integer_datetimes" || name == "is_superuser"
             if !known { return .Sql }
             c.pos += 1
             pc_expect_end(c)?
