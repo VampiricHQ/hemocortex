@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Align `hc_pgwire` connection-pooling and protocol handle lifecycle behavior with PostgreSQL 18 (card N09, verified via libpq differential tests): wire `Close` of a missing statement or portal is now an idempotent `CloseComplete` (closing a statement still closes its portals); `DISCARD ALL` outside a transaction now resets session GUCs (`application_name` `ParameterStatus`, `default_transaction_read_only`, `idle_in_transaction_session_timeout`) as well as dropping statements and portals; `DISCARD ALL` inside a non-failed transaction block now returns SQLSTATE `25001` instead of `2D000` (`25P02` in failed transactions unchanged); `DEALLOCATE ALL` now completes with tag `DEALLOCATE ALL` (named `DEALLOCATE` keeps tag `DEALLOCATE`) and `DEALLOCATE ""` never touches the unnamed statement.
+- Add N09 pooling stress and differential tests: 40 pooled tenant-reuse cycles with `DISCARD ALL`/`RESET ALL` (`RESET ALL` keeps prepared statements while `DISCARD ALL` drops them, as on PostgreSQL), named portal invalidation across commit/rollback with statement survival, TCP slot saturation/churn (`max_clients=4`, `53300` rejection, abrupt open-tx disconnect reclamation and rollback), 8×30 concurrent committed pool transactions per server (240 matching committed keys on both), and 20 abrupt mid-transaction `PQfinish` disconnect rollback cycles. `pgwire` 32/32 on both engines; uncached workspace suites 380/381 on both engines.
+
 ## 0.0.5 · January 2, 2027 · Experimental
 
 [Download the preview](https://github.com/VampiricHQ/hemocortex/releases/tag/v0.0.5) · [Reproduce it](releases/0.0.5/) · [Tested support and limits](spec/support.md)
