@@ -1,0 +1,505 @@
+namespace hc_studio
+
+// H01 local project + Studio loopback session contract:
+// - environment option validation and session environment/role reporting
+// - two concurrent standalone loopback servers with persistent per-project files
+// - Nightwire members/spaces/stories schema and Nightwire's seed stories
+// - Studio attached via hc:// to the running server (single owner preserved),
+//   local browser session restrictions and project/environment/role header mount
+// - stopping/restarting only one project while the other stays online, unchanged
+
+test "H01 Studio environment option and session role header contract" {
+    let def = parse_options(["--database", "garden.hcx"]) ?? fail std.sys.io(.Invalid, "default environment")
+    assert def.environment == "development"
+    let custom = parse_options(["--database", "hc://127.0.0.1:5511", "--project", "Nightwire", "--environment", "test"]) ?? fail std.sys.io(.Invalid, "custom environment")
+    assert custom.environment == "test" && custom.project == "Nightwire"
+    assert parse_options(["--database", "a.hcx", "--environment", ""]) is .None
+    assert parse_options(["--database", "a.hcx", "--environment"]) is .None
+    assert parse_options(["--database", "a.hcx", "--environment", "bad env"]) is .None
+    assert parse_options(["--database", "a.hcx", "--environment", "bad\nenv"]) is .None
+    assert parse_options(["--database", "a.hcx", "--environment", "bad/env"]) is .None
+    assert parse_options(["--database", "a.hcx", "--environment", "bad\"env"]) is .None
+    assert parse_options(["--database", "a.hcx", "--environment", std.text.repeat("x", 65)]) is .None
+    assert parse_options(["--database", "a.hcx", "--environment", "test", "--environment", "test"]) is .None
+    assert parse_options(["--database", "a.hcx", "--environment", std.text.repeat("a", 64)]) is .Some
+
+    let session = Session {
+        host: "127.0.0.1:52310", key: "fictional-h01-owner-key", api_key: "fictional-h01-data-key",
+        project: "Nightwire local", environment: "test", database: "hc://127.0.0.1:52311", port: 52311, pid: 88, version: "test"
+    }
+    let host = "Host: ${session.host}\r\n"
+    let base = "${host}Content-Type: application/json\r\n"
+    let owner = "${base}Authorization: Bearer ${session.key}\r\n"
+    let app = "${base}Authorization: Bearer ${session.api_key}\r\n"
+    let bundle = studio_bundle()?
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, Studio(session, bundle) } {
+        assert http.call(.Post, "/api/v1/session", base, "{}").status == 401
+        assert http.call(.Post, "/api/v1/session", app, "{}").status == 403
+        assert http.call(.Post, "/api/v1/session", owner.replace(session.host, "other.example"), "{}").status == 403
+        assert http.call(.Post, "/api/v1/session", "${owner}Origin: http://other.example", "{}").status == 403
+        let reply = http.call(.Post, "/api/v1/session", owner, "{}")
+        assert reply.status == 200
+        let .Text(body) = reply.body else { fail std.sys.io(.Invalid, "body") }
+        let info = std.json.decode<std.json.Value>(body)?
+        assert info.get("project")?.as_str() == .Some("Nightwire local")
+        assert info.get("environment")?.as_str() == .Some("test")
+        assert info.get("role")?.as_str() == .Some("Owner")
+        assert info.get("address")?.as_str() == .Some("hc://127.0.0.1:52311")
+        assert !body.contains(session.key)
+
+        let page = http.call(.Get, "/", host)
+        assert page.status == 200
+        let .Text(html) = page.body else { fail std.sys.io(.Invalid, "html") }
+        assert html.contains("id=\"project\"") && html.contains("id=\"environment\"") && html.contains("id=\"role\"")
+        assert !html.contains("Nightwire local") && !html.contains("fictional-h01-owner-key") && !html.contains("fictional-h01-data-key")
+
+        let js_reply = http.call(.Get, "/studio.js", host)
+        assert js_reply.status == 200
+        let .Text(js) = js_reply.body else { fail std.sys.io(.Invalid, "js") }
+        assert js.contains("byId('project').textContent=state.session.project")
+        assert js.contains("byId('environment').textContent=state.session.environment")
+        assert js.contains("byId('role').textContent=state.session.role")
+        assert !js.contains("fictional-h01-owner-key") && !js.contains("fictional-h01-data-key")
+    }
+}
+
+priv fn h01_build(exe: str, target: str, slot: str) -> () needs { std.sys.Process } fails { std.sys.IoError } {
+    let build = std.sys.command("blood")
+    build.args = ["build", target.clone(), "--release", "--frozen", "--slot", slot.clone(), "-o", exe.clone()]
+    build.timeout_ns = 300_000_000_000
+    let r = std.sys.Process.run_status(build)?
+    assert r.status == .Code(0)
+}
+
+priv fn h01_read_line_within(mut child: std.sys.IoChild, needle: str, timeout_ns: u64) -> str
+    needs { std.sys.Clock } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + timeout_ns
+    while std.sys.Clock.now() < deadline {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let n = child.read_stdout_within(mut data, deadline - now)?
+        if n == 0 { break }
+        if data.len() > 16_384 { fail std.sys.io(.Invalid, "oversized server notice") }
+        let text = data.to_str() ?? ""
+        if text.contains(needle) {
+            for line in text.split("\n") {
+                if line.trim().starts_with(needle) || (needle.starts_with("Studio") && line.trim().starts_with("Studio")) {
+                    return line.trim().clone()
+                }
+            }
+        }
+    }
+    fail std.sys.io(.Invalid, "expected server line not received")
+}
+
+priv fn h01_spawn_hc(exe: str, path: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(exe)
+    cmd.args = [path.clone(), "0"]
+    cmd.timeout_ns = 0
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+priv fn h01_hc_port(mut child: std.sys.IoChild) -> u16 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let line = h01_read_line_within(mut child, "READY 127.0.0.1:", 20_000_000_000)?
+    let parts = line.split(" ")
+    assert parts.len() >= 2
+    let ep = parts[1].strip_prefix("127.0.0.1:") ?? ""
+    let p = std.num.parse_u16(ep) ?? 0
+    assert p != 0
+    p
+}
+
+priv fn h01_spawn_studio(exe: str, db_port: u16, project: str, env: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(exe)
+    cmd.args = ["--database", "hc://127.0.0.1:${db_port}", "--project", project.clone(), "--environment", env.clone(), "--port", "0", "--no-open"]
+    cmd.timeout_ns = 0
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+priv struct H01StudioLink { port: u16, key: str }
+
+priv fn h01_studio_link(mut child: std.sys.IoChild) -> H01StudioLink needs { std.sys.Clock } fails { std.sys.IoError } {
+    // StudioReady emits three lines in one notice; first line is Hemocortex hc://, second Studio URL.
+    let buf = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 20_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let n = child.read_stdout_within(mut buf, deadline - now)?
+        if n == 0 { break }
+        if buf.len() > 16_384 { fail std.sys.io(.Invalid, "oversized Studio notice") }
+        let text = buf.to_str() ?? continue
+        if text.contains("\n") {
+            for line in text.split("\n") {
+                let trimmed = line.trim()
+                if trimmed.starts_with("Studio      http://127.0.0.1:") {
+                    let rest = trimmed.strip_prefix("Studio      http://127.0.0.1:") ?? ""
+                    let pair = rest.split_once("/#") ?? fail std.sys.io(.Invalid, "Studio URL shape")
+                    let port = std.num.parse_u16(pair.before) ?? 0
+                    assert port != 0 && pair.after.len() == 64
+                    return H01StudioLink { port: port, key: pair.after.clone() }
+                }
+            }
+        }
+    }
+    fail std.sys.io(.Invalid, "Studio link not received")
+}
+
+priv fn h01_stop_child(mut child: std.sys.IoChild) -> u8 needs { std.sys.Process } {
+    let _ = try std.sys.Process.kill(child.pid().to_u64(), std.os.SIGTERM)
+    match try child.wait_within(10_000_000_000) {
+        .Ok(.Some(.Code(code))) => code,
+        _ => 255u8,
+    }
+}
+
+// Minimal HTTP/1.1 over loopback TCP with Connection: close so we can test
+// arbitrary Host, Origin and Authorization headers against real sockets.
+priv fn h01_http(port: u16, method: str, path: str, host: str, origin: str, auth: str, body: str)
+    -> (u16, str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(hc_client.wire.loopback(port), .Some(.{ sec: 5, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    let req = "${method} ${path} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n"
+    let with_origin = if origin.is_empty() { req } else { "${req}Origin: ${origin}\r\n" }
+    let with_auth = if auth.is_empty() { with_origin } else { "${with_origin}Authorization: Bearer ${auth}\r\n" }
+    let with_ct = if method == "POST" { "${with_auth}Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}" } else { "${with_auth}\r\n" }
+    std.sys.Net.send(fd, with_ct)?
+    let out = std.bytes.Bytes.new()
+    while out.len() < 2_097_152 {
+        let chunk = std.bytes.Bytes.with_capacity(16_384)
+        let n = std.sys.Net.recv_upto(fd, mut chunk, 16_384) ?? 0u64
+        if n == 0 { break }
+        out.push_bytes(chunk.view_of()[0..n])
+    }
+    let text = out.to_str() ?? ""
+    let line_end = text.find("\r\n") ?? 0u64
+    let status_line = text[0..line_end].clone()
+    let sp = status_line.split(" ")
+    let code = if sp.len() >= 2 { std.num.parse_u16(sp[1]) ?? 0u16 } else { 0u16 }
+    let body_start = (text.find("\r\n\r\n") ?? (text.len() - 4)) + 4u64
+    let resp_body = if body_start <= text.len() { text[body_start..text.len()].clone() } else { "" }
+    (code, resp_body)
+}
+
+priv fn h01_titles(port: u16) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let reader = hc_client.Connection.open_read_only(port)?
+    defer hc_client.Connection.close(move reader)
+    let read = reader.begin(.ReadOnly)?
+    let out = try reader.run(.In(read), .Query, "SELECT title FROM stories ORDER BY id", [])
+    reader.commit(read)?
+    let titles = Vec.new<str>()
+    match out {
+        .Ok(.Rows { rows }) => {
+            for r in rows.items {
+                match r.vals[0] { .Text(t) => titles.push(t.clone()), _ => {} }
+            }
+        },
+        _ => fail sql.Error.Connection,
+    }
+    titles
+}
+
+priv fn h01_exec_all(port: u16, statements: [str]) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let conn = hc_client.Connection.open(port)?
+    defer hc_client.Connection.close(move conn)
+    for s in statements {
+        let _ = conn.run(.Auto, .Exec, s, [])?
+    }
+}
+
+priv fn h01_count(port: u16) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let reader = hc_client.Connection.open_read_only(port)?
+    defer hc_client.Connection.close(move reader)
+    let res = reader.run(.Auto, .Query, "SELECT COUNT(*) FROM stories", [])?
+    match res {
+        .Rows { rows } => match rows.items[0].vals[0] { .Int(n) => n, _ => -1 },
+        _ => -2,
+    }
+}
+
+@timeout(ms: 900_000)
+test "H01 two standalone Nightwire projects Studio attach restart and single owner" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let server_exe = dir.join("hc_server")?
+        let studio_exe = dir.join("hc_studio")?
+        h01_build(server_exe, "hc_server_cli.main", "h01-server")?
+        h01_build(studio_exe, "hc_studio.main", "h01-studio")?
+
+        // Nightwire's real members/spaces/stories columns and seed values (seed_board stories).
+        let p1_path = dir.join("project-one.hcx")?
+        let p2_path = dir.join("project-two.hcx")?
+        let seed_stmts = [
+            "CREATE TABLE members (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)",
+            "CREATE TABLE spaces (id INTEGER PRIMARY KEY, expires INTEGER NOT NULL)",
+            "CREATE TABLE stories (space INTEGER NOT NULL REFERENCES spaces(id) ON DELETE CASCADE, id INTEGER NOT NULL, author INTEGER NOT NULL REFERENCES members(id), title TEXT NOT NULL, url TEXT NOT NULL, PRIMARY KEY(space, id))",
+            "INSERT INTO members(id, name) VALUES (11, 'Mira'), (22, 'Sol'), (33, 'Ren')",
+            "INSERT INTO spaces(id, expires) VALUES (1, 0)",
+            "INSERT INTO stories(space, id, author, title, url) VALUES (1, 7, 33, 'A field guide to the bats above our rooftops', 'https://www.nps.gov/subjects/bats/index.htm')",
+            "INSERT INTO stories(space, id, author, title, url) VALUES (1, 42, 11, 'The Moon, mapped in a year of changing light', 'https://science.nasa.gov/moon/')",
+        ]
+
+        let p1a = h01_spawn_hc(server_exe, p1_path)?
+        defer p1a.abort()
+        let p2 = h01_spawn_hc(server_exe, p2_path)?
+        defer p2.abort()
+        let port1a = h01_hc_port(mut p1a)?
+        let port2 = h01_hc_port(mut p2)?
+        let p1_pid = p1a.pid().to_u64()
+        let p2_pid = p2.pid().to_u64()
+        assert hc_client.identity(port1a)?.pid.to_u64() == p1_pid
+        assert hc_client.identity(port2)?.pid.to_u64() == p2_pid
+
+        h01_exec_all(port1a, seed_stmts)?
+        h01_exec_all(port2, seed_stmts)?
+        // Distinguishing committed row only in project 2.
+        h01_exec_all(port2, ["INSERT INTO stories(space, id, author, title, url) VALUES (1, 99, 22, 'Project Two Only Story', 'https://example.test/p2')"])?
+
+        // Persistent file is under one exclusive owner: second standalone server on p1 fails cleanly.
+        let blocked = std.sys.command(server_exe)
+        blocked.args = [p1_path.clone(), "0"]
+        blocked.timeout_ns = 30_000_000_000
+        let br = std.sys.Process.run_status(blocked)?
+        assert br.status == .Code(1) && !br.stdout.contains("READY")
+
+        // Both projects serve their own rows over loopback client.
+        assert h01_titles(port1a)?.len() == 2
+        assert h01_titles(port2)?.len() == 3
+
+        // Attach Studio to project 1's running server via hc:// (does not take file ownership).
+        let s1 = h01_spawn_studio(studio_exe, port1a, "NightwireOne", "development")?
+        defer s1.abort()
+        let link1 = h01_studio_link(mut s1)?
+        let h1 = "127.0.0.1:${link1.port}"
+
+        // Browser session restrictions over real TCP HTTP sockets.
+        assert h01_http(link1.port, "POST", "/api/v1/session", h1, "", "", "{}")?.0 == 401
+        let bad_host = h01_http(link1.port, "POST", "/api/v1/session", "evil.example", "", link1.key, "{}")?
+        assert bad_host.0 == 400 || bad_host.0 == 403
+        let bad_origin = h01_http(link1.port, "POST", "/api/v1/session", h1, "http://evil.example", link1.key, "{}")?
+        assert bad_origin.0 == 400 || bad_origin.0 == 403
+
+        let sess = h01_http(link1.port, "POST", "/api/v1/session", h1, "http://${h1}", link1.key, "{}")?
+        assert sess.0 == 200
+        let info = std.json.decode<std.json.Value>(sess.1)?
+        assert info.get("project")?.as_str() == .Some("NightwireOne")
+        assert info.get("environment")?.as_str() == .Some("development")
+        assert info.get("role")?.as_str() == .Some("Owner")
+        assert info.get("address")?.as_str() == .Some("hc://127.0.0.1:${port1a}")
+
+        let page = h01_http(link1.port, "GET", "/", h1, "", "", "")?
+        assert page.0 == 200
+        assert page.1.contains("id=\"project\"") && page.1.contains("id=\"environment\"") && page.1.contains("id=\"role\"")
+        assert !page.1.contains("NightwireOne") && !page.1.contains(link1.key)
+
+        // Browse Nightwire stories through Studio's HTTP rows route on the attached server.
+        let rows1 = h01_http(link1.port, "POST", "/api/v1/rows", h1, "", link1.key, "{\"table\":\"stories\",\"sort\":\"id\"}")?
+        assert rows1.0 == 200
+        assert rows1.1.contains("A field guide to the bats above our rooftops")
+        assert rows1.1.contains("The Moon, mapped in a year of changing light")
+        assert !rows1.1.contains("Project Two Only Story")
+
+        // Commit a new story on project 1 via native client before stopping its server.
+        {
+            let writer = hc_client.Connection.open(port1a)?
+            defer hc_client.Connection.close(move writer)
+            let wt = writer.begin(.Immediate)?
+            let _ = writer.run(.In(wt), .Exec, "INSERT INTO stories(space, id, author, title, url) VALUES (1, 88, 11, 'Nightwire story written before restart', 'https://example.test/before')", [])?
+            writer.commit(wt)?
+        }
+
+        // Stop ONLY project 1's database server and attached Studio; project 2 must stay online and unchanged.
+        assert h01_stop_child(mut p1a) == 0u8
+        assert h01_stop_child(mut s1) == 0u8
+        assert hc_client.identity(port2)?.pid.to_u64() == p2_pid
+        assert h01_titles(port2)?.len() == 3
+        assert p2.pid().to_u64() == p2_pid
+
+        // Restart project 1 from the same persistent file and verify committed rows return.
+        let p1b = h01_spawn_hc(server_exe, p1_path)?
+        defer p1b.abort()
+        let port1b = h01_hc_port(mut p1b)?
+        assert hc_client.identity(port1b)?.pid.to_u64() == p1b.pid().to_u64()
+        let titles_after = h01_titles(port1b)?
+        assert titles_after.len() == 3
+        assert titles_after.contains("A field guide to the bats above our rooftops")
+        assert titles_after.contains("The Moon, mapped in a year of changing light")
+        assert titles_after.contains("Nightwire story written before restart")
+
+        // Attach Studio to restarted project 1 and browse stories again.
+        let s2 = h01_spawn_studio(studio_exe, port1b, "NightwireOne", "development")?
+        defer s2.abort()
+        let link2 = h01_studio_link(mut s2)?
+        let h2 = "127.0.0.1:${link2.port}"
+        let sess2 = h01_http(link2.port, "POST", "/api/v1/session", h2, "", link2.key, "{}")?
+        assert sess2.0 == 200 && sess2.1.contains("\"environment\":\"development\"") && sess2.1.contains("\"role\":\"Owner\"")
+        let rows2 = h01_http(link2.port, "POST", "/api/v1/rows", h2, "", link2.key, "{\"table\":\"stories\",\"sort\":\"id\"}")?
+        assert rows2.0 == 200 && rows2.1.contains("Nightwire story written before restart")
+
+        // Project 2 remained untouched throughout restart.
+        assert hc_client.identity(port2)?.pid.to_u64() == p2_pid
+        assert h01_titles(port2)?.len() == 3
+
+        assert h01_stop_child(mut s2) == 0u8
+        assert h01_stop_child(mut p1b) == 0u8
+        assert hc_client.identity(port2)?.pid.to_u64() == p2_pid
+        assert h01_stop_child(mut p2) == 0u8
+
+        // Closed files reopen cleanly in fresh server processes (no leftover locks, durable rows).
+        let p1c = h01_spawn_hc(server_exe, p1_path)?
+        defer p1c.abort()
+        let port1c = h01_hc_port(mut p1c)?
+        assert h01_count(port1c)? == 3
+        assert h01_stop_child(mut p1c) == 0u8
+
+        let p2c = h01_spawn_hc(server_exe, p2_path)?
+        defer p2c.abort()
+        let port2c = h01_hc_port(mut p2c)?
+        assert h01_count(port2c)? == 3
+        assert h01_stop_child(mut p2c) == 0u8
+    }
+}
+
+priv fn h01wd(method: str, url: str, body: str = "{}") -> std.json.Value
+    needs { http.Client } fails { http.ClientError, std.sys.IoError } {
+    let request = match method {
+        "POST" => http.ClientRequest.post(url).with_json_body(body),
+        "GET" => http.ClientRequest.get(url),
+        "DELETE" => http.ClientRequest.delete(url),
+        _ => fail std.sys.io(.Invalid, "WebDriver method"),
+    }
+    let response = http.Client.execute(request.with_timeout(.{ total_ms: 15_000 }))?
+    let payload = std.json.decode<std.json.Value>(response.text()?) ?? fail std.sys.io(.Invalid, "WebDriver JSON")
+    let value = payload.get("value") ?? fail std.sys.io(.Invalid, "WebDriver reply")
+    if response.status != 200 {
+        let message = value.get("message") ?? fail std.sys.io(.Invalid, "WebDriver failure")
+        fail std.sys.io(.Invalid, message.as_str() ?? "WebDriver error")
+    }
+    value
+}
+
+priv fn h01wd_ready(mut child: std.sys.IoChild, marker: str) -> str
+    needs { std.sys.Clock } fails { std.sys.IoError } {
+    let output = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    while output.len() < 4096 {
+        let now = std.sys.Clock.now()
+        if now >= deadline || child.read_stdout_within(mut output, deadline - now)? == 0 { break }
+        let text = output.to_str() ?? continue
+        let match_line = text.split_once(marker) ?? continue
+        let line = match_line.after.split_once("\n") ?? continue
+        return line.before.trim().clone()
+    }
+    fail std.sys.io(.Invalid, "Missing WebDriver startup line")
+}
+
+priv fn h01wd_wait(session: str, selector: str, text: str) -> () needs { http.Client, std.sys.Clock } fails { http.ClientError, std.sys.IoError } {
+    let script = "return Array.from(document.querySelectorAll(arguments[0])).some(el => el.getClientRects().length > 0 && el.textContent.trim() === arguments[1])"
+    let body = "{\"script\":${std.json.encode(script)},\"args\":[${std.json.encode(selector)},${std.json.encode(text)}]}"
+    let deadline = std.sys.Clock.now() + 8_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let result = h01wd("POST", "$session/execute/sync", body)?
+        if result.as_bool() == .Some(true) { return }
+        std.sys.Clock.sleep(std.time.millis(40))
+    }
+    fail std.sys.io(.TimedOut, "Studio header/grid text not visible")
+}
+
+priv fn h01wd_click(session: str, selector: str) -> () needs { http.Client } fails { http.ClientError, std.sys.IoError } {
+    let body = "{\"script\":\"document.querySelector(arguments[0]).click(); return true;\",\"args\":[${std.json.encode(selector)}]}"
+    let r = h01wd("POST", "$session/execute/sync", body)?
+    assert r.as_bool() == .Some(true)
+}
+
+@timeout(ms: 300_000)
+test "H01 browser renders project environment and role on every Studio screen while attached to running server" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live,
+              std.sys.Poll.Live, std.sys.Random.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live,
+              http.DnsLookup, http.ClientFetch(.{ allow_http: true, allow_private_ips: true }), http.TlsNone,
+              tls.Disabled } {
+        if std.sys.Env.var("HC_STUDIO_BROWSER") != .Some("1") {
+            std.r#test.skip("Set HC_STUDIO_BROWSER=1 with chromium and chromedriver on PATH")
+        }
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let server_exe = dir.join("hc_server")?
+        let studio_exe = dir.join("hc_studio")?
+        h01_build(server_exe, "hc_server_cli.main", "h01-browser-server")?
+        h01_build(studio_exe, "hc_studio.main", "h01-browser-studio")?
+
+        let path = dir.join("nightwire-browser.hcx")?
+        let server = h01_spawn_hc(server_exe, path)?
+        defer server.abort()
+        let db_port = h01_hc_port(mut server)?
+        h01_exec_all(db_port, [
+            "CREATE TABLE stories (id INTEGER PRIMARY KEY, title TEXT NOT NULL)",
+            "INSERT INTO stories(id, title) VALUES (7, 'A field guide to the bats above our rooftops')",
+        ])?
+
+        // Studio attaches to running hc:// server with explicit project and environment.
+        let studio = h01_spawn_studio(studio_exe, db_port, "NightwireBrowser", "local-preview")?
+        defer studio.abort()
+        let link = h01_studio_link(mut studio)?
+        let studio_url = "http://127.0.0.1:${link.port}/#${link.key}"
+
+        let browser = std.sys.which("chromium", .BinaryOnly) ?? fail std.sys.io(.Invalid, "Chromium missing")
+        let path_bin = std.sys.which("chromedriver", .BinaryOnly) ?? fail std.sys.io(.Invalid, "ChromeDriver missing")
+        let cmd = std.sys.command(path_bin)
+        cmd.args = ["--port=0"]
+        cmd.env = .Some(["HOME=${dir.path()}", "TMPDIR=${dir.path()}", "PATH=/usr/local/bin:/usr/bin:/bin"])
+        let driver = std.sys.spawn_io(cmd, .{
+            stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+        })?
+        defer driver.abort()
+        let line = h01wd_ready(mut driver, "started successfully on port ")?
+        let wd_port = std.num.parse_u16(line.strip_suffix(".") ?? line.clone()) ?? fail std.sys.io(.Invalid, "Driver port")
+        let url = "http://127.0.0.1:$wd_port/session"
+        let options = """
+            {"capabilities":{"alwaysMatch":{"browserName":"chrome","goog:chromeOptions":{
+              "binary":${std.json.encode(browser)},
+              "args":["--headless","--disable-background-networking","--disable-dev-shm-usage","--window-size=1440,960"]
+            }}}}
+            """
+        try {
+            let reply = h01wd("POST", url, options)?
+            let key = reply.get("sessionId") ?? fail std.sys.io(.Invalid, "WebDriver session")
+            let session = "$url/${key.as_str() ?? fail std.sys.io(.Invalid, "WebDriver session ID")}"
+            defer { let _: Option<std.json.Value> = try h01wd("DELETE", session) }
+            let _ = h01wd("POST", "$session/url", "{\"url\":${std.json.encode(studio_url)}}")?
+
+            // Table editor screen: header badges and Nightwire story cell visible.
+            h01wd_wait(session, "#project", "NightwireBrowser")?
+            h01wd_wait(session, "#environment", "local-preview")?
+            h01wd_wait(session, "#role", "Owner")?
+            h01wd_click(session, "#tables button")?
+            h01wd_wait(session, "#grid tbody td", "A field guide to the bats above our rooftops")?
+            h01wd_wait(session, "#project", "NightwireBrowser")?
+            h01wd_wait(session, "#environment", "local-preview")?
+            h01wd_wait(session, "#role", "Owner")?
+
+            // SQL editor, Data API and Assets screens all keep showing project, environment, role.
+            h01wd_click(session, "#sql")?
+            h01wd_wait(session, "#environment", "local-preview")?
+            h01wd_wait(session, "#role", "Owner")?
+            h01wd_wait(session, "#project", "NightwireBrowser")?
+            h01wd_click(session, "#api")?
+            h01wd_wait(session, "#environment", "local-preview")?
+            h01wd_wait(session, "#role", "Owner")?
+            h01wd_click(session, "#assets")?
+            h01wd_wait(session, "#project", "NightwireBrowser")?
+            h01wd_wait(session, "#environment", "local-preview")?
+            h01wd_wait(session, "#role", "Owner")?
+
+            // Close Studio: attached database server must keep running and serving data.
+            assert h01_stop_child(mut studio) == 0u8
+            assert hc_client.identity(db_port)?.pid.to_u64() == server.pid().to_u64()
+            assert h01_count(db_port)? == 1
+            assert h01_stop_child(mut server) == 0u8
+        } catch {
+            std.sys.IoError { path, .. } => std.r#test.fail_msg("H01 browser test failed at $path"),
+            _ => std.r#test.fail_msg("H01 browser WebDriver transport failed"),
+        }
+    }
+}
