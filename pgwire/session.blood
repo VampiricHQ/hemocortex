@@ -71,6 +71,7 @@ fn pg_clone_control(c: PgControl) -> PgControl {
             .None => .Deallocate(.None),
         },
         .Copy(sp) => .Copy(pg_clone_copy_spec(sp)),
+        .CatalogType(k) => .CatalogType(k),
         .Sql => .Sql,
     }
 }
@@ -97,6 +98,7 @@ priv fn pg_ctl_tag(c: PgControl) -> str {
         .ShowGuc(_) => "SHOW",
         .Deallocate(_) => "DEALLOCATE",
         .Copy(_) => "COPY",
+        .CatalogType(_) => "SELECT",
         .Sql => "",
     }
 }
@@ -598,6 +600,24 @@ priv fn pg_count_param_values(tokens: [PgTok]) -> u64 {
 
 priv fn pg_on_parse(mut s: PgSession, body: [u8]) -> std.bytes.Bytes fails { PgError } {
     let msg = pg_decode_parse(body)?
+    let ck_parse = pg_catalog_introspect_kind(msg.sql)
+    if ck_parse != 0u8 {
+        if s.explicit_tx && s.failed {
+            fail pg_error("25P02", "current transaction is aborted, commands ignored until end of transaction block")
+        }
+        if msg.oids.len() != 0 {
+            fail pg_error("08P01", "Parse parameter OID count does not match statement parameter count")
+        }
+        pg_put_statement(mut s, PgPrepared {
+            name: msg.name.clone(),
+            sql: msg.sql.clone(),
+            oids: [],
+            meta: PgStmtMeta { class: .Query, param_count: 0, words: ["select"] },
+            is_sql: true,
+            control: .CatalogType(ck_parse),
+        })?
+        return pg_empty_frame('1')
+    }
     let scan = pg_scan_script(msg.sql)?
     if scan.pieces.len() > 1 {
         fail pg_error("42601", "cannot insert multiple commands into a prepared statement")
@@ -893,6 +913,13 @@ priv fn pg_on_describe(mut s: PgSession, body: [u8]) -> std.bytes.Bytes
                 out.push_bytes(pg_row_description_oids(cols.view_of(), g_oids.view_of(), formats.view_of())?.view_of())
                 return out
             },
+            .CatalogType(ck) => {
+                let oids = pg_catalog_col_oids(ck)
+                let formats = Vec.filled<u16>(oids.len(), 0u16)
+                pg_check_result_formats(oids.view_of(), formats.view_of())?
+                out.push_bytes(pg_row_description_oids(pg_catalog_col_names(ck).view_of(), oids.view_of(), formats.view_of())?.view_of())
+                return out
+            },
             _ => {},
         }
         if !is_sql || s.stmts[si].meta.class == .Exec {
@@ -911,6 +938,28 @@ priv fn pg_on_describe(mut s: PgSession, body: [u8]) -> std.bytes.Bytes
     let pi = match pg_find_portal(s, target.name) {
         .Some(i) => i,
         .None => fail pg_error("34000", "portal does not exist"),
+    }
+    let pcat: Option<u8> = match s.portals[pi].control {
+        .CatalogType(ck) => .Some(ck),
+        _ => .None,
+    }
+    match pcat {
+        .Some(ck) => {
+            let oids = pg_catalog_col_oids(ck)
+            let formats = pg_result_formats(oids.len(), s.portals[pi].result_formats)?
+            pg_check_result_formats(oids.view_of(), formats.view_of())?
+            let rows = pg_catalog_rows(ck)
+            let n = rows.items.len()
+            let cols = pg_catalog_col_names(ck)
+            s.portals[pi].columns = cols.clone()
+            s.portals[pi].oids = oids.clone()
+            s.portals[pi].formats = formats.clone()
+            s.portals[pi].described = true
+            s.portals[pi].cached = .Some(rows)
+            s.portals[pi].tag = "SELECT ${n}"
+            return pg_row_description_oids(cols.view_of(), oids.view_of(), formats.view_of())?
+        },
+        .None => {},
     }
     let is_sql = s.portals[pi].is_sql
     if !is_sql || s.portals[pi].meta.class == .Exec {
@@ -1360,6 +1409,7 @@ priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs 
             return PgControlResult { frames: frames, tag: dtag }
         },
         .Copy(_) => fail pg_error("XX000", "COPY control dispatched through session COPY runner"),
+        .CatalogType(_) => fail pg_error("XX000", "catalog introspection dispatched through session catalog path"),
         .Sql => fail pg_error("XX000", "internal control dispatch mismatch"),
     }
 }
@@ -2226,6 +2276,25 @@ fn pg_simple_query(mut s: PgSession, body: [u8]) -> PgSessionOut needs { sql.Db,
     if s.skip_until_sync {
         return PgSessionOut { bytes: out, close: false }
     }
+    let ck_simple = pg_catalog_introspect_kind(sql_text)
+    if ck_simple != 0u8 {
+        if s.explicit_tx && s.failed {
+            pg_append_error(mut out, pg_error("25P02", "current transaction is aborted, commands ignored until end of transaction block"))?
+            pg_append_ready(mut out, pg_tx_byte(s))
+            return PgSessionOut { bytes: out }
+        }
+        let rows = pg_catalog_rows(ck_simple)
+        let total = rows.items.len()
+        let oids = pg_catalog_col_oids(ck_simple)
+        let formats = Vec.filled<u16>(oids.len(), 0u16)
+        pg_check_result_formats(oids.view_of(), formats.view_of())?
+        let rd = pg_row_description_oids(pg_catalog_col_names(ck_simple).view_of(), oids.view_of(), formats.view_of())?
+        out.push_bytes(rd.view_of())
+        pg_append_data_rows(mut out, rows, 0, total, oids.view_of(), formats.view_of())?
+        pg_append_command_complete(mut out, "SELECT ${total}")?
+        pg_append_ready(mut out, pg_tx_byte(s))
+        return PgSessionOut { bytes: out }
+    }
     let scan = try pg_scan_script(sql_text)
     let parsed = match scan {
         .Ok(sc) => sc,
@@ -2306,6 +2375,23 @@ priv fn pg_on_execute(mut s: PgSession, body: [u8]) -> std.bytes.Bytes
                 s.portals[pi].cached = .Some(rows)
             }
             if s.portals[pi].tag.is_empty() { s.portals[pi].tag = "SHOW" }
+        },
+        .CatalogType(ck) => {
+            pg_ensure_writable(s, true, .Query)?
+            if s.portals[pi].cached is .None {
+                let rows = pg_catalog_rows(ck)
+                let n = rows.items.len()
+                s.portals[pi].cached = .Some(rows)
+                if s.portals[pi].oids.is_empty() {
+                    let oids = pg_catalog_col_oids(ck)
+                    let formats = pg_result_formats(oids.len(), s.portals[pi].result_formats)?
+                    pg_check_result_formats(oids.view_of(), formats.view_of())?
+                    s.portals[pi].oids = oids
+                    s.portals[pi].formats = formats
+                    s.portals[pi].columns = pg_catalog_col_names(ck)
+                }
+                s.portals[pi].tag = "SELECT ${n}"
+            }
         },
         _ => pg_ensure_writable(s, true, s.portals[pi].meta.class)?,
     }

@@ -1,0 +1,344 @@
+namespace hc_pgwire
+
+// N12 bounded pg_catalog.pg_type introspection contract and live default/type-map drivers.
+
+priv fn pgcat_q(mut s: PgSession, sql: str) -> Vec<PgtMsg> needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    pgt_s_call(mut s, 'Q', pgt_body_vec(pgt_query(sql), 5))
+}
+
+priv fn pgcat_frames(mut s: PgSession, tag: u8, body: Vec<u8>) -> std.bytes.Bytes needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    match try s.handle(tag, body.view_of()) {
+        .Ok(o) => o.bytes,
+        .Err(_) => std.bytes.Bytes.new(),
+    }
+}
+
+fn pgct_catalog_session_contract(mut s: PgSession) needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    let fetched_sql = "select oid::int, typelem::int as element, typdelim as delimiter, typbasetype::int as base, typtype as kind from pg_catalog.pg_type where typtype = 'd' or (typcategory = 'A' and oid >= 16384)"
+    let coder_sql = "SELECT t.oid, t.typname, t.typelem, t.typdelim, ti.proname AS typinput\n\t\t\t\tFROM pg_type as t\n\t\t\t\tJOIN pg_proc as ti ON ti.oid = t.typinput\n"
+
+    // Simple Q postgres.js fetched query: exact labels, OIDs, 5 rows and SELECT 5 tag.
+    let f1 = pgcat_q(mut s, fetched_sql)
+    assert pgt_error_count(f1) == 0
+    assert pgt_cc_tags(f1) == ["SELECT 5"] && pgt_z_seq(f1) == ['I']
+    let found_t = 0u64
+    for m in f1 {
+        if m.tag == 'T' {
+            assert m.cols == ["oid", "element", "delimiter", "base", "kind"]
+            assert m.oids == [23u32, 23u32, 25u32, 23u32, 25u32]
+            found_t += 1u64
+        }
+    }
+    assert found_t == 1
+    let frows = pgt_rows_strings(f1)
+    assert frows.len() == 5u64
+    assert frows[0] == [.Some("13307"), .Some("0"), .Some(","), .Some("23"), .Some("d")]
+    assert frows[3] == [.Some("13318"), .Some("0"), .Some(","), .Some("1184"), .Some("d")]
+
+    // Ruby CoderMapsBundle query: 15 static rows, labels and SELECT 15 tag.
+    let c1 = pgcat_q(mut s, coder_sql)
+    assert pgt_error_count(c1) == 0 && pgt_cc_tags(c1) == ["SELECT 15"] && pgt_z_seq(c1) == ['I']
+    let crows = pgt_rows_strings(c1)
+    assert crows.len() == 15u64
+    assert crows[2] == [.Some("20"), .Some("int8"), .Some("0"), .Some(","), .Some("int8in")]
+    assert crows[10] == [.Some("1009"), .Some("_text"), .Some("25"), .Some(","), .Some("array_in")]
+    for m in c1 { if m.tag == 'T' { assert m.oids == [20u32, 25u32, 20u32, 25u32, 25u32] } }
+
+    // Extended Parse + Describe('S') + Bind + Describe('P') + Execute with max_rows portal suspension.
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("cat_s1", fetched_sql, [])))) == ['1']
+    let ds = pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('S', "cat_s1")))
+    assert pgt_tag_seq(ds) == ['t', 'T'] && ds[0].oids.len() == 0u64 && ds[1].oids == [23u32, 23u32, 25u32, 23u32, 25u32]
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_bt_body("cat_p1", "cat_s1", []))) == ['2']
+    let dp = pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('P', "cat_p1")))
+    assert pgt_tag_seq(dp) == ['T'] && dp[0].cols == ["oid", "element", "delimiter", "base", "kind"]
+    let e1 = pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("cat_p1", 2)))
+    assert pgt_tag_seq(e1) == ['D', 'D', 's'] // PortalSuspended after 2 rows
+    let e2 = pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("cat_p1", 2)))
+    assert pgt_tag_seq(e2) == ['D', 'D', 's']
+    let e3 = pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("cat_p1", 2)))
+    assert pgt_tag_seq(e3) == ['D', 'C'] && pgt_cc_tags(e3) == ["SELECT 5"]
+    assert pgt_rows_strings(e3) == [[.Some("13320"), .Some("0"), .Some(","), .Some("1043"), .Some("d")]]
+    assert pgt_z_seq(pgt_s_sync(mut s)) == ['I']
+
+    // Binary result format 1 on kind=2 (OIDs 20 and 25 support binary): int8 8-byte big-endian and text bytes.
+    let rfmt_b: Vec<u16> = [1u16]
+    let bind_b = pgt_bind("cat_pbin", "cat_s2", [], [], rfmt_b)
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("cat_s2", coder_sql, [])))) == ['1']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_frame_body(bind_b))) == ['2']
+    let desc_b = pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('P', "cat_pbin")))
+    assert pgt_tag_seq(desc_b) == ['T']
+    for f in desc_b[0].formats { assert f == 1u16 }
+    let exec_b = pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("cat_pbin", 0)))
+    assert pgt_cc_tags(exec_b) == ["SELECT 15"]
+    let rows_b = pgt_rows_strings(exec_b)
+    assert rows_b.len() == 15u64
+    // Verify raw binary cell bytes via D messages directly.
+    let checked_b = false
+    for m in exec_b {
+        if m.tag == 'D' && !checked_b {
+            checked_b = true
+            match m.row[0] {
+                .Some(b0) => {
+                    assert b0.len() == 8u64
+                    let rdr = std.bytes.Reader.new(b0.view_of())
+                    assert rdr.i64_be() == .Some(16)
+                },
+                .None => { assert false },
+            }
+            match m.row[1] {
+                .Some(b1) => { assert (std.bytes.to_str(b1.view_of()) ?? "") == "bool" },
+                .None => { assert false },
+            }
+        }
+    }
+    assert checked_b
+    assert pgt_z_seq(pgt_s_sync(mut s)) == ['I']
+
+    // Binary format 1 on kind=1 OID 23 (int4 binary result not in supported binary set) fails 0A000 cleanly.
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("cat_s3", fetched_sql, [])))) == ['1']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_frame_body(pgt_bind("cat_p3", "cat_s3", [], [], rfmt_b)))) == ['2']
+    let bad_bin = pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("cat_p3", 0)))
+    assert pgt_first_error_code(bad_bin) == "0A000"
+    assert pgt_z_seq(pgt_s_sync(mut s)) == ['I']
+
+    // Failed explicit transaction rejects catalog queries (25P02); ROLLBACK recovers.
+    let _ = pgcat_q(mut s, "BEGIN")
+    let _ = pgcat_q(mut s, "SELECT no_such_col_n12")
+    let f_err = pgcat_q(mut s, fetched_sql)
+    assert pgt_first_error_code(f_err) == "25P02" && pgt_z_seq(f_err) == ['E']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("cat_fail_p", fetched_sql, [])))) == ['E']
+    assert pgt_z_seq(pgt_s_sync(mut s)) == ['E'] // Sync required after extended error before simple Q
+    assert pgt_cc_tags(pgcat_q(mut s, "ROLLBACK")) == ["ROLLBACK"]
+
+    // Read-only transaction allows catalog queries.
+    let _ = pgcat_q(mut s, "BEGIN READ ONLY")
+    assert pgt_cc_tags(pgcat_q(mut s, fetched_sql)) == ["SELECT 5"]
+    assert pgt_z_seq(pgcat_q(mut s, "SELECT 1")) == ['T']
+    let _ = pgcat_q(mut s, "ROLLBACK")
+
+    // Non-allowlisted pg_catalog queries are NOT silently served: fail cleanly and session stays healthy.
+    let na = pgcat_q(mut s, "SELECT oid, typname FROM pg_catalog.pg_type WHERE oid = 16")
+    assert pgt_error_count(na) == 1u64 && pgt_first_error_code(na) == "42601" && pgt_z_seq(na) == ['I']
+    let na2 = pgcat_q(mut s, "SELECT * FROM pg_catalog.pg_class")
+    assert pgt_error_count(na2) == 1u64
+    assert pgt_rows_strings(pgcat_q(mut s, "SELECT 7")) == [[.Some("7")]]
+
+    // Prepared catalog statement invalidated by DISCARD ALL (Bind after DISCARD ALL fails 26000).
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("cat_disc", coder_sql, [])))) == ['1']
+    assert pgt_cc_tags(pgcat_q(mut s, "DISCARD ALL")) == ["DISCARD ALL"]
+    let b_after = pgt_s_call(mut s, 'B', pgt_bt_body("cat_disc_p", "cat_disc", []))
+    assert pgt_first_error_code(b_after) == "26000"
+    assert pgt_z_seq(pgt_s_sync(mut s)) == ['I']
+    assert pgt_cc_tags(pgcat_q(mut s, coder_sql)) == ["SELECT 15"]
+}
+
+@timeout(ms: 180_000)
+test "pgwire N12 catalog introspection contract on both stores" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // Pure matcher unit checks
+        let fsql = "select oid::int, typelem::int as element, typdelim as delimiter, typbasetype::int as base, typtype as kind from pg_catalog.pg_type where typtype = 'd' or (typcategory = 'A' and oid >= 16384)"
+        assert pg_catalog_introspect_kind(fsql) == 1u8
+        assert pg_catalog_introspect_kind("  \n\t  ") == 0u8
+        let no_schema = "select oid::int, typelem::int as element, typdelim as delimiter, typbasetype::int as base, typtype as kind from pg_type where typtype = 'd' or (typcategory = 'A' and oid >= 16384);"
+        assert pg_catalog_introspect_kind(no_schema) == 1u8
+        let mixed_case = "SELECT OID::INT, TYPELEM::INT AS ELEMENT, TYPDELIM AS DELIMITER, TYPBASETYPE::INT AS BASE, TYPTYPE AS KIND FROM PG_CATALOG.PG_TYPE WHERE TYPTYPE = 'd' OR (TYPCATEGORY = 'A' AND OID >= 16384)"
+        assert pg_catalog_introspect_kind(mixed_case) == 1u8
+        // Modified predicate NOT matched
+        let mod_where = "select oid::int, typelem::int as element, typdelim as delimiter, typbasetype::int as base, typtype as kind from pg_catalog.pg_type where typtype = 'd' or (typcategory = 'A' and oid >= 1)"
+        assert pg_catalog_introspect_kind(mod_where) == 0u8
+        assert pg_catalog_introspect_kind("SELECT * FROM pg_catalog.pg_type") == 0u8
+        assert pg_catalog_introspect_kind("SELECT t.oid FROM pg_type t WHERE t.oid = $1") == 0u8
+
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let jp = dir.join("n12j.hcx")?
+        provide { hemocortex.Open(jp) } {
+            let s = PgSession.open("alice", "appdb", "n12", 9601, 911)
+            defer PgSession.dispose(move s)
+            pgct_catalog_session_contract(mut s)
+        }
+        let pp = dir.join("n12pages")?
+        provide { hemocortex.Paged(pp, 66, true) } {
+            let s = PgSession.open("alice", "appdb", "n12", 9602, 912)
+            defer PgSession.dispose(move s)
+            pgct_catalog_session_contract(mut s)
+        }
+    }
+}
+
+priv fn n12drv_cmd_ok(label: str, cmd: std.sys.Command) needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let o = std.sys.Process.run_status(cmd)?
+    if o.status != .Code(0) {
+        std.r#test.fail_msg("${label} failed status=${o.status}\nstdout=${o.stdout}\nstderr=${o.stderr}")
+    }
+}
+
+priv fn n12drv_psql_count(port: u16, sql: str) -> str needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let cmd = std.sys.command("psql")
+    cmd.args = ["-X", "-w", "-A", "-t", "-h", "127.0.0.1", "-p", "${port}", "-U", "alice", "-d", "appdb", "-v", "ON_ERROR_STOP=1", "-c", sql.clone()]
+    cmd.timeout_ns = 20_000_000_000
+    let o = std.sys.Process.run_status(cmd)?
+    if o.status != .Code(0) { std.r#test.fail_msg("psql count failed: ${o.stderr}") }
+    o.stdout.trim().clone()
+}
+
+priv fn n12drv_spawn(exe: str, args: [str]) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(exe)
+    let full = Vec.new<str>()
+    for a in args { full.push(a.clone()) }
+    cmd.args = full
+    cmd.timeout_ns = 0
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+priv fn n12drv_ready(mut child: std.sys.IoChild) -> u16 needs { std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 20_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let n = child.read_stdout_within(mut data, deadline - now)?
+        if n == 0 { std.r#test.fail_msg("hc_pgwire closed stdout before READY"); return 0 }
+        if data.len() > 512 || data.byte(data.len() - 1u64) == 10 { break }
+    }
+    let line = data.to_str() ?? ""
+    let parts = std.text.split(line.trim(), " ")
+    if parts.len() != 4 || parts[0] != "READY" { std.r#test.fail_msg("bad READY line [${line}]"); return 0 }
+    let ep = std.text.split(parts[1], ":")
+    if ep.len() != 2 { std.r#test.fail_msg("bad endpoint in [${line}]"); return 0 }
+    std.num.parse_u16(ep[1]) ?? 0
+}
+
+priv fn n12drv_stop(label: str, mut child: std.sys.IoChild) needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let _ = try std.sys.Process.kill(child.pid().to_u64(), std.os.SIGTERM)
+    let w = child.wait_within(15_000_000_000)?
+    if w != .Some(.Code(0)) { std.r#test.fail_msg("${label} SIGTERM expected exit 0 got ${w}") }
+}
+
+priv fn n12drv_fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p1 = "fixtures/${name}"
+    if std.sys.Fs.exists(p1)? { return p1 }
+    "pgwire/fixtures/${name}"
+}
+
+priv fn n12_stage_postgresjs(work: str) -> bool needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${work}/node_modules")?
+    let py = r#"import os, json, shutil, sys
+work = sys.argv[1]
+cache = os.path.expanduser("~/.cache/.bun/install/cache")
+src = None
+if os.path.isdir(cache):
+    for e in sorted(os.listdir(cache)):
+        pj = os.path.join(cache, e, "package.json")
+        if os.path.isfile(pj):
+            try:
+                j = json.load(open(pj))
+                if j.get("name") == "postgres" and str(j.get("version", "")).startswith("4.4"):
+                    src = os.path.join(cache, e)
+                    break
+            except Exception:
+                pass
+if not src:
+    sys.exit(3)
+dst = os.path.join(work, "node_modules", "postgres")
+if os.path.exists(dst):
+    shutil.rmtree(dst)
+shutil.copytree(src, dst, ignore=shutil.ignore_patterns("node_modules"))
+print("staged", dst)
+"#
+    let fp = "${work}/stage_pjs.py"
+    std.sys.Fs.write(fp, pg_bytes_of(py).view_of().to_vec())?
+    let cmd = std.sys.command("python3")
+    cmd.args = [fp, work.clone()]
+    cmd.timeout_ns = 30_000_000_000
+    let o = std.sys.Process.run_status(cmd)?
+    o.status == .Code(0)
+}
+
+priv fn n12_run_both_drivers(work: str, port: u16) needs { std.sys.Process, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    if !n12_stage_postgresjs(work)? {
+        std.r#test.fail_msg("postgres.js staging failed inside n12_run_both_drivers after precheck")
+        return
+    }
+    let node_cmd = std.sys.command("node")
+    node_cmd.args = [n12drv_fixture("postgresjs_default_driver.mjs")?, work.clone(), "${port}"]
+    node_cmd.timeout_ns = 120_000_000_000
+    let nout = std.sys.Process.run_status(node_cmd)?
+    if nout.status != .Code(0) || !nout.stdout.contains("POSTGRESJS_DEFAULT_DRIVER_OK") {
+        std.r#test.fail_msg("postgres.js default driver failed status=${nout.status}\nstdout=${nout.stdout}\nstderr=${nout.stderr}")
+    }
+
+    let rb_cmd = std.sys.command("ruby")
+    rb_cmd.args = ["-rpg", n12drv_fixture("ruby_pg_typemap.rb")?, "${port}"]
+    rb_cmd.timeout_ns = 90_000_000_000
+    let rout = std.sys.Process.run_status(rb_cmd)?
+    if rout.status != .Code(0) || !rout.stdout.contains("RUBY_TYPEMAP_DRIVER_OK") {
+        std.r#test.fail_msg("Ruby pg type-map driver failed status=${rout.status}\nstdout=${rout.stdout}\nstderr=${rout.stderr}")
+    }
+}
+
+@timeout(ms: 400_000)
+test "pgwire N12 postgres.js default and Ruby pg type-map drivers on both stores" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let rcmd = std.sys.command("ruby")
+        rcmd.args = ["-rpg", "-e", "exit(0)"]
+        rcmd.timeout_ns = 15_000_000_000
+        let rok = match try std.sys.Process.run_status(rcmd) { .Ok(o) => o.status == .Code(0), .Err(_) => false }
+        let ncmd = std.sys.command("node")
+        ncmd.args = ["--version"]
+        ncmd.timeout_ns = 10_000_000_000
+        let nok = match try std.sys.Process.run_status(ncmd) { .Ok(o) => o.status == .Code(0), .Err(_) => false }
+        if !rok || !nok {
+            std.r#test.skip("node or ruby pg gem not installed")
+            return
+        }
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let probe_dir = dir.join("probe_stage")?
+        std.sys.Fs.make_dir_all(probe_dir)?
+        if !n12_stage_postgresjs(probe_dir)? {
+            std.r#test.skip("postgres 4.4 package not in local Bun cache")
+            return
+        }
+
+        let work = dir.join("work")?
+        std.sys.Fs.make_dir_all(work)?
+        let exe = "${work}/hc_pgwire"
+        let bcmd = std.sys.command("blood")
+        bcmd.args = ["build", "hc_pgwire_cli.main", "--release", "--frozen", "--slot", "pgwire-n12-drv", "-o", exe.clone()]
+        bcmd.timeout_ns = 300_000_000_000
+        n12drv_cmd_ok("build hc_pgwire n12", bcmd)?
+
+        // Journal store + durable reopen verification
+        let dbj = "${work}/j.hcx"
+        let s1 = n12drv_spawn(exe, [dbj.clone(), "0"])?
+        defer s1.abort()
+        let p1 = n12drv_ready(mut s1)?
+        n12_run_both_drivers(work, p1)?
+        n12drv_stop("n12 journal server", mut s1)?
+
+        let s1b = n12drv_spawn(exe, [dbj.clone(), "0"])?
+        defer s1b.abort()
+        let p1b = n12drv_ready(mut s1b)?
+        assert n12drv_psql_count(p1b, "SELECT COUNT(*) FROM pjs_def_p")? == "4"
+        assert n12drv_psql_count(p1b, "SELECT COUNT(*) FROM pjs_def_u")? == "4"
+        assert n12drv_psql_count(p1b, "SELECT COUNT(*) FROM rb_types")? == "5"
+        n12drv_stop("n12 journal reopen", mut s1b)?
+
+        // Page store + durable reopen verification (fresh tables so fixtures' CREATE TABLE succeed)
+        let pages = "${work}/pages_n12"
+        let s2 = n12drv_spawn(exe, ["--create-pages", pages.clone(), "88", "0"])?
+        defer s2.abort()
+        let p2 = n12drv_ready(mut s2)?
+        std.sys.Fs.make_dir_all("${work}/pjs_stage2")?
+        n12_run_both_drivers("${work}/pjs_stage2", p2)?
+        n12drv_stop("n12 page server", mut s2)?
+
+        let s2b = n12drv_spawn(exe, ["--pages", pages.clone(), "88", "0"])?
+        defer s2b.abort()
+        let p2b = n12drv_ready(mut s2b)?
+        assert n12drv_psql_count(p2b, "SELECT COUNT(*) FROM pjs_def_p")? == "4"
+        assert n12drv_psql_count(p2b, "SELECT COUNT(*) FROM rb_types")? == "5"
+        n12drv_stop("n12 page reopen", mut s2b)?
+    }
+}
