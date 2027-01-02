@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.0.7 · January 2, 2027 · Experimental
+
+[Download the preview](https://github.com/VampiricHQ/hemocortex/releases/tag/v0.0.7) · [Reproduce it](releases/0.0.7/) · [Tested support and limits](spec/support.md)
+
 - Implement PostgreSQL 18 transactional GUC semantics in `hc_pgwire` (card N10): `SET`/`RESET` inside transactions roll back on `ROLLBACK`, failed-`COMMIT` rollback, multi-statement and pipeline implicit rollback at `Sync`, and persist on `COMMIT` unless overridden by `SET LOCAL`; `SET LOCAL` reverts on `COMMIT` to the most recent plain `SET` value in the transaction; savepoints snapshot and restore GUC state and local flags; `application_name` reversion emits `ParameterStatus`. Match PostgreSQL 18 in rejecting `SHOW` GUC with `25P02` in failed transactions and reverting GUCs immediately when a transaction enters failed state.
 - Support `SET LOCAL` for session GUCs inside explicit transactions (`25P01` warning no-op outside explicit transaction blocks) and run extended `SET`/`RESET` inside implicit pipeline transactions so pipeline rollback also reverts them.
 - Qualify three additional client stacks on `hc_pgwire` offline from local caches (no network or installs): `node-postgres` `pg` 8.23.1 (`Pool`, named statement cache) on Node 26, `postgres.js` 4.4.0 (`fetch_types: false`, `prepare` true and false) on Node 26, and `psycopg` 3.3.11 (`binary` backend) on Python 3.12. `pgwire` now tests 7 client stacks and passes 37/37 with 0 skips on the qualification host; uncached full suites pass 385/386 on both engines.
