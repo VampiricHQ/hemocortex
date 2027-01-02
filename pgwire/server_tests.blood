@@ -1,0 +1,523 @@
+namespace hc_pgwire
+
+fn pgt_lb(port: u16) -> std.sys.SocketAddr {
+    .V4 { ip: std.sys.Ipv4Addr.from_bits(0x7f00_0001), port }
+}
+
+linear struct PgtTcp {
+    fd: std.os.Fd,
+    buf: Vec<u8>,
+    saw_eof: bool = false,
+}
+
+fn pgt_tcp_close(move c: PgtTcp) needs { std.sys.Net } {
+    let PgtTcp { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn pgt_tcp_send_deadline(c: PgtTcp, data: [u8], deadline: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let bts = pg_bytes_from_slice(data)
+    let sent = 0u64
+    while sent < bts.len() {
+        if std.sys.Clock.now() >= deadline { return false }
+        match try std.sys.Net.send_from(c.fd, bts, sent) {
+            .Ok(0) => return false,
+            .Ok(n) => { sent += n },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { return false }
+                std.sys.Clock.sleep(std.time.millis(1))
+            },
+        }
+    }
+    true
+}
+
+fn PgtTcp.send_frame(s: PgtTcp, b: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock } {
+    pgt_tcp_send_deadline(s, b.view_of(), std.sys.Clock.now() + 5_000_000_000)
+}
+
+fn PgtTcp.take_exact(mut s: PgtTcp, n: u64, timeout_ns: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock } {
+    s.saw_eof = false
+    let deadline = std.sys.Clock.now() + timeout_ns
+    while s.buf.len() < n {
+        if std.sys.Clock.now() >= deadline { return .None }
+        let tmp = std.bytes.Bytes.new()
+        match try std.sys.Net.recv_upto(s.fd, mut tmp, 65_536) {
+            .Ok(0) => { s.saw_eof = true; return .None },
+            .Ok(_) => { s.buf.push_bytes(tmp.view_of()) },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { s.saw_eof = true; return .None }
+                std.sys.Clock.sleep(std.time.millis(1))
+            },
+        }
+    }
+    let res = s.buf[0..n].to_vec()
+    s.buf = s.buf[n..s.buf.len()].to_vec()
+    .Some(res)
+}
+
+fn PgtTcp.until_z(mut s: PgtTcp, timeout_ms: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let hdr = s.take_exact(5, deadline - now)
+        match hdr {
+            .None => break,
+            .Some(h) => {
+                let tag = h[0]
+                let len = std.bytes.load_u32_be(h.view_of(), 1).to_u64()
+                if len < 4 || len > PG_MAX_FRAME { break }
+                let now2 = std.sys.Clock.now()
+                if now2 >= deadline { break }
+                let body = s.take_exact(len - 4, deadline - now2)
+                match body {
+                    .None => break,
+                    .Some(b) => {
+                        out.push_byte(tag)
+                        out.push_u32_be(len.to_u32())
+                        out.push_bytes(b.view_of())
+                        if tag == 'Z' { break }
+                    },
+                }
+            },
+        }
+    }
+    out
+}
+
+fn PgtTcp.query(mut s: PgtTcp, sql: str) -> Vec<PgtMsg> needs { std.sys.Net, std.sys.Clock } {
+    let frame = pgt_query(sql)
+    assert s.send_frame(frame)
+    pgt_parse_backend(s.until_z(15_000))
+}
+
+fn PgtTcp.expect_clean_close(mut s: PgtTcp, timeout_ms: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let extra = s.take_exact(1, timeout_ms * 1_000_000)
+    match extra {
+        .Some(_) => false,
+        .None => s.saw_eof && s.buf.is_empty(),
+    }
+}
+
+fn pgt_tcp_connect_open(port: u16) -> PgtTcp needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(pgt_lb(port), .None)?
+    match try std.sys.Net.set_nonblocking(fd, true) {
+        .Ok(_) => {},
+        .Err(e) => { std.sys.Net.close_quiet(move fd); fail e },
+    }
+    PgtTcp { fd: move fd, buf: Vec.new<u8>(), saw_eof: false }
+}
+
+/// Handshake with optional SSLRequest and byte-by-byte fragmentation.
+fn pgt_handshake(port: u16, with_ssl: bool, fragmented: bool) -> (PgtTcp, u32, u32)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let c = pgt_tcp_connect_open(port)?
+    if with_ssl {
+        let ssl = pgt_ssl_request()
+        if fragmented {
+            let raw = ssl.view_of()
+            for b in raw {
+                assert pgt_tcp_send_deadline(c, [b], std.sys.Clock.now() + 5_000_000_000)
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        } else {
+            assert pgt_tcp_send_deadline(c, ssl.view_of(), std.sys.Clock.now() + 5_000_000_000)
+        }
+        let ans: Vec<u8> = c.take_exact(1, 5_000_000_000) ?? []
+        assert ans.len() == 1 && ans[0] == 'N'
+    }
+    let st = pgt_startup("tester", "appdb")
+    if fragmented {
+        let raw = st.view_of()
+        for b in raw {
+            assert pgt_tcp_send_deadline(c, [b], std.sys.Clock.now() + 5_000_000_000)
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    } else {
+        assert c.send_frame(st)
+    }
+    let reply = pgt_parse_backend(c.until_z(10_000))
+    assert pgt_error_count(reply) == 0
+    assert reply[0].tag == 'R'
+    assert pgt_z_seq(reply) == ['I']
+    let (pid, secret) = pgt_backend_key(reply)
+    assert pid != 0 && secret != 0
+    (c, pid, secret)
+}
+
+fn PgtTcp.read_to_eof(mut s: PgtTcp, timeout_ms: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    while std.sys.Clock.now() < deadline {
+        let tmp = std.bytes.Bytes.new()
+        match try std.sys.Net.recv_upto(s.fd, mut tmp, 65_536) {
+            .Ok(0) => { s.saw_eof = true; break },
+            .Ok(_) => { out.push_bytes(tmp.view_of()) },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { s.saw_eof = true; break }
+                std.sys.Clock.sleep(std.time.millis(2))
+            },
+        }
+    }
+    out
+}
+
+
+fn pgt_managed_stop(stop: std.sync.Atomic<bool>, move task: std.tasks.Task<bool, std.tasks.NoError>) -> bool needs { std.tasks.Tasks } {
+    stop.store(true, .SeqCst)
+    std.tasks.Task.join_ok(move task)
+}
+
+fn pgt_col1(msgs: [PgtMsg]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for m in msgs {
+        if m.tag == 'D' {
+            for cell in m.row {
+                match cell {
+                    .None => out.push("<NULL>"),
+                    .Some(bytes) => out.push(std.bytes.to_str(bytes.view_of()) ?? ""),
+                }
+                break
+            }
+        }
+    }
+    out
+}
+
+@timeout(ms: 120_000)
+test "pgwire TCP handles SSL GSS fragmentation pipelining and clean Terminate" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("tcp.hcx")?
+        let ready = std.sync.Channel.new<u16>(1)
+        defer ready.release()
+        let stop = std.sync.Atomic.new<bool>(false)
+        scope {
+            let srv = fork {
+                let served: Option<()> = try serve_managed_file(path, ready, stop, ServerConfig { port: 0 })
+                served is .Some(_)
+            }
+            let port = match ready.recv_timeout(5_000_000_000) { .Ok(p) => p, .Err(_) => 0u16 }
+            let body_result = try pgt_tcp_body_1(port)
+            stop.store(true, .SeqCst)
+            let joined_ok = std.tasks.Task.join_ok(move srv)
+            assert joined_ok
+            body_result?
+        }
+        provide { hemocortex.Open(path) } {
+            let out = sql.Db.run(.Auto, .Query, "SELECT 1", [], 0)?
+            assert pgt_error_free_query_rows(out)
+        }
+    }
+}
+
+fn pgt_error_free_query_rows(out: sql.BatchOut) -> bool {
+    match out {
+        .Rows { rows } => rows.items.len() == 1 && rows.items[0].vals[0] == .Int(1),
+        _ => false,
+    }
+}
+
+@timeout(ms: 120_000)
+test "pgwire TCP CancelRequest loopback honors secret and cancels slow query" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("cancel_tcp.hcx")?
+        let ready = std.sync.Channel.new<u16>(1)
+        defer ready.release()
+        let stop = std.sync.Atomic.new<bool>(false)
+        scope {
+            let srv = fork {
+                let served: Option<()> = try serve_managed_file(path, ready, stop, ServerConfig { port: 0 })
+                served is .Some(_)
+            }
+            let port = match ready.recv_timeout(5_000_000_000) { .Ok(p) => p, .Err(_) => 0u16 }
+            let body_result = try pgt_tcp_body_2(port)
+            stop.store(true, .SeqCst)
+            let joined_ok = std.tasks.Task.join_ok(move srv)
+            assert joined_ok
+            body_result?
+        }
+    }
+}
+
+@timeout(ms: 120_000)
+test "pgwire TCP admission limit and idle timeout roll back cleanly" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("limits.hcx")?
+        let ready = std.sync.Channel.new<u16>(1)
+        defer ready.release()
+        let stop = std.sync.Atomic.new<bool>(false)
+        scope {
+            let srv = fork {
+                let served: Option<()> = try serve_managed_file(path, ready, stop,
+                    ServerConfig { port: 0, max_clients: 2, idle_timeout_ms: 700 })
+                served is .Some(_)
+            }
+            let port = match ready.recv_timeout(5_000_000_000) { .Ok(p) => p, .Err(_) => 0u16 }
+            let body_result = try pgt_tcp_body_3(port)
+            stop.store(true, .SeqCst)
+            let joined_ok = std.tasks.Task.join_ok(move srv)
+            assert joined_ok
+            body_result?
+        }
+        provide { hemocortex.Open(path) } {
+            let out = sql.Db.run(.Auto, .Query, "SELECT id FROM idle_t", [], 0)?
+            assert out == (.Rows { rows: .{ columns: ["id"], items: [.{ vals: [.Int(88)] }] } })
+        }
+    }
+}
+
+@timeout(ms: 120_000)
+test "pgwire TCP malformed lengths page backend and concurrent tx isolation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("pages_wire")?
+        let ready = std.sync.Channel.new<u16>(1)
+        defer ready.release()
+        let stop = std.sync.Atomic.new<bool>(false)
+        scope {
+            let srv = fork {
+                let served: Option<()> = try serve_managed_pages(path, 77, true, ready, stop, ServerConfig { port: 0 })
+                served is .Some(_)
+            }
+            let port = match ready.recv_timeout(5_000_000_000) { .Ok(p) => p, .Err(_) => 0u16 }
+            let body_result = try pgt_tcp_body_4(port)
+            stop.store(true, .SeqCst)
+            let joined_ok = std.tasks.Task.join_ok(move srv)
+            assert joined_ok
+            body_result?
+        }
+        // Page store reopened with same identity preserves exact rows.
+        provide { hemocortex.Paged(path, 77, false) } {
+            let out = sql.Db.run(.Auto, .Query, "SELECT COUNT(*) FROM conc", [], 0)?
+            assert out == (.Rows { rows: .{ columns: ["count"], items: [.{ vals: [.Int(3)] }] } })
+        }
+    }
+}
+
+
+fn pgt_tcp_body_1(port: u16) -> () needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    assert port != 0
+
+    scope {
+        let (c, _, _) = pgt_handshake(port, true, true)?
+        defer pgt_tcp_close(move c)
+        let two = pgt_append_parts([pgt_query("SELECT 11"), pgt_query("SELECT 22")])
+        assert pgt_tcp_send_deadline(c, two.view_of(), std.sys.Clock.now() + 5_000_000_000)
+        assert pgt_col1(pgt_parse_backend(c.until_z(5_000))) == ["11"]
+        assert pgt_col1(pgt_parse_backend(c.until_z(5_000))) == ["22"]
+        assert c.send_frame(pgt_tag_only('X'))
+        assert c.expect_clean_close(5_000)
+    }
+
+    scope {
+        // GSSENCRequest then SSLRequest then Startup coalesced into one TCP write.
+        let c = pgt_tcp_connect_open(port)?
+        defer pgt_tcp_close(move c)
+        let combo = pgt_append_parts([pgt_gss_request(), pgt_ssl_request(), pgt_startup("gss", "db")])
+        assert pgt_tcp_send_deadline(c, combo.view_of(), std.sys.Clock.now() + 5_000_000_000)
+        let ns: Vec<u8> = c.take_exact(2, 5_000_000_000) ?? []
+        assert ns.len() == 2 && ns[0] == 'N' && ns[1] == 'N'
+        let st_msgs = pgt_parse_backend(c.until_z(5_000))
+        assert pgt_error_count(st_msgs) == 0 && pgt_z_seq(st_msgs) == ['I']
+        assert pgt_col1(c.query("SELECT 44")) == ["44"]
+    }
+
+    scope {
+        let (c, _, _) = pgt_handshake(port, false, true)?
+        defer pgt_tcp_close(move c)
+        assert pgt_col1(c.query("SELECT 33")) == ["33"]
+    }
+}
+fn pgt_tcp_body_2(port: u16) -> () needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    assert port != 0
+    scope {
+        let (a, bpid, bsecret) = pgt_handshake(port, true, false)?
+        defer pgt_tcp_close(move a)
+        assert pgt_error_count(a.query("CREATE TABLE big (id INTEGER PRIMARY KEY, v TEXT)")) == 0
+        let base = 1i64
+        while base <= 1600 {
+            let q = "INSERT INTO big VALUES "
+            let j = 0i64
+            while j < 50 && base + j <= 1600 {
+                if j > 0 { q.push(",") }
+                q.push("(${base + j}, 'abcdefghij')")
+                j += 1
+            }
+            assert pgt_error_count(a.query(q)) == 0
+            base += 50
+        }
+        let slow_sql = "SELECT COUNT(*) FROM big a JOIN big b ON length(a.v) > 1000000"
+
+        // Wrong secret never cancels: query completes normally.
+        assert a.send_frame(pgt_query(slow_sql))
+        scope {
+            let k = pgt_tcp_connect_open(port)?
+            defer pgt_tcp_close(move k)
+            assert k.send_frame(pgt_cancel_frame(bpid, bsecret + 1))
+            assert k.expect_clean_close(5_000)
+        }
+        let after_wrong = a.until_z(30_000)
+        let wm = pgt_parse_backend(after_wrong)
+        assert pgt_error_count(wm) == 0
+        assert pgt_col1(wm) == ["0"]
+
+        // Unknown pid cancel is also a silent no-op.
+        scope {
+            let k = pgt_tcp_connect_open(port)?
+            defer pgt_tcp_close(move k)
+            assert k.send_frame(pgt_cancel_frame(bpid + 999_999, bsecret))
+            assert k.expect_clean_close(5_000)
+        }
+
+        // Correct pid and secret cancels the query even when cancel overtakes execution start.
+        assert a.send_frame(pgt_query(slow_sql))
+        scope {
+            let k = pgt_tcp_connect_open(port)?
+            defer pgt_tcp_close(move k)
+            assert k.send_frame(pgt_cancel_frame(bpid, bsecret))
+            assert k.expect_clean_close(5_000)
+        }
+        let rm = pgt_parse_backend(a.until_z(30_000))
+        if std.perf.steps() == 0 {
+            assert pgt_first_error_code(rm) == "57014"
+            assert pgt_z_seq(rm) == ['I']
+        }
+        assert pgt_col1(a.query("SELECT COUNT(*) FROM big")) == ["1600"]
+    }
+}
+fn pgt_tcp_body_3(port: u16) -> () needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    assert port != 0
+
+    scope {
+        let (c1, _, _) = pgt_handshake(port, false, false)?
+        defer pgt_tcp_close(move c1)
+        let (c2, _, _) = pgt_handshake(port, false, false)?
+        defer pgt_tcp_close(move c2)
+
+        // Third session exceeds max_clients=2 and receives FATAL 53300 then EOF.
+        let c3 = pgt_tcp_connect_open(port)?
+        defer pgt_tcp_close(move c3)
+        assert c3.send_frame(pgt_startup("third", "db"))
+        let reject = pgt_parse_backend(c3.read_to_eof(4_000))
+        assert pgt_first_error_code(reject) == "53300"
+        assert pgt_z_seq(reject).is_empty()
+        assert c3.saw_eof
+        assert pgt_error_count(c1.query("SELECT 1")) == 0
+    }
+
+    std.sys.Clock.sleep(std.time.millis(60)) // let disconnect cleanup release slots on DB task
+
+    scope {
+        let (c4, _, _) = pgt_handshake(port, false, false)?
+        defer pgt_tcp_close(move c4)
+        assert pgt_error_count(c4.query("CREATE TABLE idle_t (id INTEGER PRIMARY KEY, note TEXT)")) == 0
+
+        scope {
+            let (ci, _, _) = pgt_handshake(port, false, false)?
+            defer pgt_tcp_close(move ci)
+            assert pgt_z_seq(ci.query("BEGIN")) == ['T']
+            assert pgt_error_count(ci.query("INSERT INTO idle_t VALUES (77, 'uncommitted')")) == 0
+            // Keep c4 active while ci sits idle past its 700 ms timeout.
+            for _ in 0u64..13 {
+                std.sys.Clock.sleep(std.time.millis(100))
+                assert pgt_error_count(c4.query("SELECT 1")) == 0
+            }
+            assert ci.expect_clean_close(4_000)
+        }
+
+        assert pgt_col1(c4.query("SELECT COUNT(*) FROM idle_t WHERE id = 77")) == ["0"]
+        assert pgt_error_count(c4.query("INSERT INTO idle_t VALUES (88, 'committed')")) == 0
+    }
+}
+fn pgt_tcp_body_4(port: u16) -> () needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    assert port != 0
+
+    // Length word smaller than 4 -> FATAL 08P01 then clean EOF.
+    scope {
+        let cm_pair = pgt_handshake(port, false, false)?
+        let cm = cm_pair.0
+        defer pgt_tcp_close(move cm)
+        let bad = std.bytes.Bytes.new()
+        bad.push_byte('Q')
+        bad.push_u32_be(3)
+        assert cm.send_frame(bad)
+        let msgs = pgt_parse_backend(cm.read_to_eof(4_000))
+        assert pgt_first_error_code(msgs) == "08P01"
+        assert cm.saw_eof
+    }
+
+    // Length word far above max_frame rejected from header alone without sending body.
+    scope {
+        let cm_pair = pgt_handshake(port, false, false)?
+        let cm = cm_pair.0
+        defer pgt_tcp_close(move cm)
+        let bad = std.bytes.Bytes.new()
+        bad.push_byte('Q')
+        bad.push_u32_be(100_000_000)
+        assert cm.send_frame(bad)
+        let msgs = pgt_parse_backend(cm.read_to_eof(4_000))
+        assert pgt_first_error_code(msgs) == "08P01"
+        assert cm.saw_eof
+    }
+
+    // Page-backed SQL over TCP, transaction visibility and disconnect rollback.
+    scope {
+        let (a, _, _) = pgt_handshake(port, true, false)?
+        defer pgt_tcp_close(move a)
+        let (b, _, _) = pgt_handshake(port, false, false)?
+        defer pgt_tcp_close(move b)
+        assert pgt_error_count(a.query("CREATE TABLE conc (id INTEGER PRIMARY KEY, who TEXT)")) == 0
+        assert pgt_z_seq(a.query("BEGIN")) == ['T']
+        assert pgt_error_count(a.query("INSERT INTO conc VALUES (1, 'A')")) == 0
+        assert pgt_col1(b.query("SELECT COUNT(*) FROM conc WHERE id = 1")) == ["0"]
+        assert pgt_z_seq(a.query("COMMIT")) == ['I']
+        assert pgt_col1(b.query("SELECT COUNT(*) FROM conc WHERE id = 1")) == ["1"]
+
+        // Abrupt socket close with open transaction rolls back without partial data.
+        scope {
+            let (c, _, _) = pgt_handshake(port, false, false)?
+            assert pgt_z_seq(c.query("BEGIN")) == ['T']
+            assert pgt_error_count(c.query("INSERT INTO conc VALUES (2, 'uncommitted')")) == 0
+            // Close socket abruptly without Terminate or ROLLBACK.
+            pgt_tcp_close(move c)
+        }
+        // Allow disconnect cleanup to reach DB task, then verify no partial row and writer free.
+        let mut_clean_poll = 0u64
+        while pgt_col1(b.query("SELECT COUNT(*) FROM conc WHERE id = 2")) != ["0"] && mut_clean_poll < 50 {
+            std.sys.Clock.sleep(std.time.millis(20))
+            mut_clean_poll += 1
+        }
+        assert pgt_col1(b.query("SELECT COUNT(*) FROM conc WHERE id = 2")) == ["0"]
+        assert pgt_error_count(b.query("INSERT INTO conc VALUES (3, 'after')")) == 0
+
+        // Commit sent then socket closed immediately before reading reply -> commit lands once.
+        scope {
+            let (d, _, _) = pgt_handshake(port, false, false)?
+            assert pgt_z_seq(d.query("BEGIN")) == ['T']
+            assert pgt_error_count(d.query("INSERT INTO conc VALUES (50, 'commit-close')")) == 0
+            assert d.send_frame(pgt_query("COMMIT"))
+            // Half-close write side: TCP delivers COMMIT before FIN, and we never read the reply.
+            let sdw = try std.sys.Net.shutdown_write(d.fd)
+            let _ = sdw
+            pgt_tcp_close(move d)
+        }
+        // Cross-connection commit becomes visible once T_db processes d's queued COMMIT; poll bounded then verify stable single row.
+        let poll50 = 0u64
+        while pgt_col1(b.query("SELECT COUNT(*) FROM conc WHERE id = 50")) != ["1"] && poll50 < 200 {
+            std.sys.Clock.sleep(std.time.millis(10))
+            poll50 += 1
+        }
+        assert pgt_col1(b.query("SELECT COUNT(*) FROM conc WHERE id = 50")) == ["1"]
+        // B still healthy and sees all committed rows (1, 3, 50).
+        assert pgt_col1(b.query("SELECT COUNT(*) FROM conc")) == ["3"]
+    }
+}

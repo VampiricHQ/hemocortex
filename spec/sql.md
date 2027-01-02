@@ -1,6 +1,6 @@
 # SQL in the development engine
 
-Hemocortex parses SQL in Blood. The `.Postgres` setting on `sql.Db` selects Blood's placeholder convention. Hemocortex implements the subset below with its own storage and transaction protocol. It does not implement the complete PostgreSQL grammar, PostgreSQL wire protocol or either PostgreSQL or SQLite database files. Use the Hemocortex client to reach a server.
+Hemocortex parses SQL in Blood. The `.Postgres` setting on `sql.Db` selects Blood's placeholder convention. Hemocortex implements the subset below with its own storage and transaction protocol. It does not implement the complete PostgreSQL grammar or either PostgreSQL or SQLite database files. Native `hc_server` clients use the Hemocortex client over [wire v1](protocol.md). Separately, the opt-in `hc_pgwire` binary offers a [bounded PostgreSQL v3 wire subset](../docs/pgwire.md) on IPv4 loopback for `psql` and libpq tools; over that endpoint `BEGIN`, `COMMIT`, `ROLLBACK` and savepoint statements map onto the same session API. Neither client speaks the other's protocol.
 
 | Area | Available now |
 | --- | --- |

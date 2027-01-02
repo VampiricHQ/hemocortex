@@ -1,0 +1,374 @@
+namespace hc_pgwire
+
+/// PostgreSQL v3.0 wire constants and bounds-checked frontend/backend framing.
+pub const PG_PROTOCOL_V3: u32 = 196608
+pub const PG_SSL_REQUEST: u32 = 80877103
+pub const PG_GSSENC_REQUEST: u32 = 80877104
+pub const PG_CANCEL_REQUEST: u32 = 80877102
+pub const PG_MAX_FRAME: u64 = 16_777_216
+pub const PG_MAX_STARTUP: u64 = 10_000
+pub const PG_MAX_PARAMS: u64 = 1024
+pub const PG_MAX_STMTS: u64 = 64
+pub const PG_MAX_PORTALS: u64 = 64
+
+pub struct PgStartup {
+    pub user: str,
+    pub database: str = "",
+    pub application_name: str = "",
+    pub pairs: Vec<(str, str)> = [],
+}
+
+pub struct PgParseMsg {
+    pub name: str,
+    pub sql: str,
+    pub oids: Vec<u32>,
+}
+
+pub struct PgBindMsg {
+    pub portal: str,
+    pub stmt: str,
+    pub formats: Vec<u16>,
+    pub params: Vec<Option<Vec<u8>>> = [],
+    pub result_formats: Vec<u16> = [],
+}
+
+pub struct PgTargetMsg {
+    pub kind: u8,
+    pub name: str,
+}
+
+pub struct PgExecuteMsg {
+    pub portal: str,
+    pub max_rows: u32,
+}
+
+fn pg_push_frame(mut out: std.bytes.Bytes, tag: u8, body: std.bytes.Bytes) fails { PgError } {
+    if body.len() > PG_MAX_FRAME - 4 { fail pg_protocol("encoded message exceeds maximum length") }
+    out.push_byte(tag)
+    out.push_u32_be((body.len() + 4).to_u32())
+    out.push_bytes(body.view_of())
+}
+
+fn pg_body_frame(tag: u8, body: std.bytes.Bytes) -> std.bytes.Bytes fails { PgError } {
+    let out = std.bytes.Bytes.new()
+    pg_push_frame(mut out, tag, body)?
+    out
+}
+
+fn pg_empty_frame(tag: u8) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(tag)
+    out.push_u32_be(4)
+    out
+}
+
+fn pg_push_cstr(mut out: std.bytes.Bytes, s: str) fails { PgError } {
+    let bs: [u8] = s
+    if std.bytes.find_byte(bs, 0, bs.len(), 0) < bs.len() { fail pg_protocol("embedded NUL byte in text field") }
+    out.push_str(s)
+    out.push_byte(0)
+}
+
+fn pg_auth_ok() -> std.bytes.Bytes fails { PgError } {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(0)
+    pg_body_frame('R', b)?
+}
+
+fn pg_parameter_status(name: str, value: str) -> std.bytes.Bytes fails { PgError } {
+    let b = std.bytes.Bytes.new()
+    pg_push_cstr(mut b, name)?
+    pg_push_cstr(mut b, value)?
+    pg_body_frame('S', b)?
+}
+
+fn pg_backend_key(pid: u32, secret: u32) -> std.bytes.Bytes fails { PgError } {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(pid)
+    b.push_u32_be(secret)
+    pg_body_frame('K', b)?
+}
+
+fn pg_ready_for_query(status: u8) -> std.bytes.Bytes fails { PgError } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(status)
+    pg_body_frame('Z', b)?
+}
+
+fn pg_append_ready(mut out: std.bytes.Bytes, status: u8) {
+    out.push_byte('Z')
+    out.push_u32_be(5)
+    out.push_byte(status)
+}
+
+fn pg_command_complete(tag: str) -> std.bytes.Bytes fails { PgError } {
+    let b = std.bytes.Bytes.new()
+    pg_push_cstr(mut b, tag)?
+    pg_body_frame('C', b)?
+}
+
+fn pg_append_command_complete(mut out: std.bytes.Bytes, tag: str) fails { PgError } {
+    let b = std.bytes.Bytes.new()
+    pg_push_cstr(mut b, tag)?
+    pg_push_frame(mut out, 'C', b)?
+}
+
+fn pg_append_error(mut out: std.bytes.Bytes, e: PgError) fails { PgError } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('S')
+    pg_push_cstr(mut b, e.severity)?
+    b.push_byte('V')
+    pg_push_cstr(mut b, e.severity)?
+    b.push_byte('C')
+    pg_push_cstr(mut b, e.code)?
+    b.push_byte('M')
+    pg_push_cstr(mut b, e.message)?
+    if e.position > 0 {
+        b.push_byte('P')
+        pg_push_cstr(mut b, "${e.position}")?
+    }
+    if !e.hint.is_empty() {
+        b.push_byte('H')
+        pg_push_cstr(mut b, e.hint)?
+    }
+    b.push_byte(0)
+    pg_push_frame(mut out, 'E', b)?
+}
+
+fn pg_error_frame(e: PgError) -> std.bytes.Bytes fails { PgError } {
+    let out = std.bytes.Bytes.new()
+    pg_append_error(mut out, e)?
+    out
+}
+
+fn pg_notice_frame(e: PgError) -> std.bytes.Bytes fails { PgError } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('S')
+    pg_push_cstr(mut b, "WARNING")?
+    b.push_byte('V')
+    pg_push_cstr(mut b, "WARNING")?
+    b.push_byte('C')
+    pg_push_cstr(mut b, e.code)?
+    b.push_byte('M')
+    pg_push_cstr(mut b, e.message)?
+    b.push_byte(0)
+    pg_body_frame('N', b)?
+}
+
+fn pg_row_description_oids(names: [str], oids: [u32], formats: [u16]) -> std.bytes.Bytes fails { PgError } {
+    if names.len() != oids.len() || names.len() != formats.len() || names.len() > 32767 {
+        fail pg_protocol("invalid RowDescription column counts")
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(names.len().to_u16())
+    for i in 0u64..names.len() {
+        pg_push_cstr(mut b, names[i])?
+        // table OID = 0, attribute number = 0: result is not a direct table column handle.
+        b.push_u32_be(0)
+        b.push_u16_be(0)
+        b.push_u32_be(oids[i])
+        let size: i16 = pg_type_size(oids[i])
+        b.push_u16_be(if size < 0 { (size.to_i32() + 65_536).to_u16() } else { size.to_u16() })
+        b.push_u32_be(0xffff_ffff) // type modifier -1
+        b.push_u16_be(formats[i])
+    }
+    pg_body_frame('T', b)?
+}
+
+fn pg_data_row_values(values: [Option<std.bytes.Bytes>]) -> std.bytes.Bytes fails { PgError } {
+    if values.len() > 32767 { fail pg_protocol("too many DataRow columns") }
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(values.len().to_u16())
+    for v in values {
+        match v {
+            .None => b.push_u32_be(0xffff_ffff),
+            .Some(data) => {
+                b.push_u32_be(data.len().to_u32())
+                b.push_bytes(data.view_of())
+            },
+        }
+    }
+    pg_body_frame('D', b)?
+}
+
+fn pg_parameter_description(oids: [u32]) -> std.bytes.Bytes fails { PgError } {
+    if oids.len() > 32767 { fail pg_error("54000", "too many parameters in statement") }
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(oids.len().to_u16())
+    for oid in oids { b.push_u32_be(oid) }
+    pg_body_frame('t', b)?
+}
+
+priv fn pg_read_cstr(mut r: std.bytes.Reader, label: str) -> str fails { PgError } {
+    let bytes = r.view_of()
+    let start = r.pos()
+    if start >= bytes.len() { fail pg_protocol("unterminated string in ${label}") }
+    let hit = std.bytes.find_byte(bytes, start, bytes.len(), 0)
+    if hit >= bytes.len() { fail pg_protocol("unterminated string in ${label}") }
+    let text = std.bytes.to_str(r.take(hit - start) ?? fail pg_protocol("truncated string")) ?? fail pg_protocol("invalid UTF-8 in text field")
+    r.skip(1) ?? fail pg_protocol("truncated string terminator")
+    text
+}
+
+fn pg_decode_startup(body: [u8]) -> PgStartup fails { PgError } {
+    if body.len() < 5 || body.len() > PG_MAX_STARTUP { fail pg_protocol("invalid startup message length") }
+    let r = std.bytes.Reader.new(body)
+    let code = r.u32_be() ?? fail pg_protocol("truncated protocol version")
+    if code != PG_PROTOCOL_V3 { fail pg_fatal("0A000", "unsupported PostgreSQL protocol version; only 3.0 is supported") }
+    let pairs = Vec.new<(str, str)>()
+    let user = ""
+    let database = ""
+    let application_name = ""
+    let seen_user = false
+    let seen_database = false
+    let seen_app = false
+    loop {
+        if r.is_empty() { fail pg_protocol("startup message missing terminator") }
+        if r.peek_u8() == .Some(0) {
+            r.skip(1) ?? fail pg_protocol("truncated startup terminator")
+            break
+        }
+        if pairs.len() >= 64 { fail pg_protocol("too many startup parameters") }
+        let key = pg_read_cstr(mut r, "startup key")?
+        if r.is_empty() { fail pg_protocol("startup parameter missing value") }
+        let value = pg_read_cstr(mut r, "startup value")?
+        if key == "user" {
+            if seen_user { fail pg_protocol("duplicate startup user") }
+            user = value.clone()
+            seen_user = true
+        } else if key == "database" {
+            if seen_database { fail pg_protocol("duplicate startup database") }
+            database = value.clone()
+            seen_database = true
+        } else if key == "application_name" {
+            if seen_app { fail pg_protocol("duplicate application_name") }
+            application_name = value.clone()
+            seen_app = true
+        } else if key == "client_encoding" {
+            if value != "UTF8" && value != "UTF-8" {
+                fail pg_unsupported("only UTF8 client_encoding is supported")
+            }
+        } else if key == "replication" {
+            if value != "false" && value != "off" && value != "0" {
+                fail pg_unsupported("logical or physical replication connections are not supported")
+            }
+        } else if key == "DateStyle" || key == "datestyle" {
+            if value != "ISO" && value != "ISO, MDY" {
+                fail pg_unsupported("only ISO DateStyle is supported")
+            }
+        } else if key == "options" {
+            if !value.is_empty() { fail pg_unsupported("startup options command-line overrides are not supported") }
+        } else {
+            fail PgError {
+                code: "0A000",
+                message: "startup parameter is not supported by Hemocortex pgwire"
+            }
+        }
+        pairs.push((key, value))
+    }
+    if !r.is_empty() { fail pg_protocol("trailing bytes after startup message") }
+    if !seen_user || user.is_empty() || user.len() > 128 { fail pg_error("28000", "startup user must be 1 to 128 bytes") }
+    if application_name.len() > 128 { fail pg_error("22023", "application_name must be at most 128 bytes") }
+    if database.len() > 128 { fail pg_error("22023", "database name must be at most 128 bytes") }
+    PgStartup { user, database, application_name, pairs }
+}
+
+/// Decode a CancelRequest payload after the 4-byte length word (8 bytes body).
+fn pg_decode_cancel_body(body: [u8]) -> (u32, u32) fails { PgError } {
+    let r = std.bytes.Reader.new(body)
+    if r.remaining() != 12 { fail pg_protocol("invalid CancelRequest length") }
+    let r = r
+    let code = r.u32_be() ?? fail pg_protocol("truncated CancelRequest")
+    let pid = r.u32_be() ?? fail pg_protocol("truncated CancelRequest pid")
+    let secret = r.u32_be() ?? fail pg_protocol("truncated CancelRequest key")
+    if code != PG_CANCEL_REQUEST || pid == 0 { fail pg_protocol("invalid CancelRequest code") }
+    (pid, secret)
+}
+
+fn pg_decode_parse(body: [u8]) -> PgParseMsg fails { PgError } {
+    let r = std.bytes.Reader.new(body)
+    let name = pg_read_cstr(mut r, "Parse statement name")?
+    let sql = pg_read_cstr(mut r, "Parse query")?
+    if name.len() > 128 { fail pg_error("22023", "prepared statement name exceeds 128 bytes") }
+    if sql.len() > 1_048_576 { fail pg_error("54000", "statement text exceeds 1 MiB limit") }
+    let n = (r.u16_be() ?? fail pg_protocol("truncated Parse parameter count")).to_u64()
+    if n > PG_MAX_PARAMS || n > r.remaining() / 4 || r.remaining() != n * 4 {
+        fail pg_protocol("invalid Parse parameter OID list")
+    }
+    let oids = Vec.new<u32>()
+    for _ in 0u64..n {
+        oids.push(r.u32_be() ?? fail pg_protocol("truncated parameter OID"))
+    }
+    PgParseMsg { name, sql, oids }
+}
+
+fn pg_decode_bind(body: [u8]) -> PgBindMsg fails { PgError } {
+    let r = std.bytes.Reader.new(body)
+    let portal = pg_read_cstr(mut r, "Bind portal")?
+    let stmt = pg_read_cstr(mut r, "Bind statement")?
+    if portal.len() > 128 { fail pg_error("22023", "portal name exceeds 128 bytes") }
+    let n_fmt = (r.u16_be() ?? fail pg_protocol("truncated Bind format count")).to_u64()
+    if n_fmt > PG_MAX_PARAMS || n_fmt > r.remaining() / 2 { fail pg_protocol("invalid Bind format count") }
+    let formats = Vec.new<u16>()
+    for _ in 0u64..n_fmt {
+        let f = r.u16_be() ?? fail pg_protocol("truncated Bind format")
+        if f != 0 && f != 1 { fail pg_error("08P01", "parameter format code must be 0 or 1") }
+        formats.push(f)
+    }
+    let n_params = (r.u16_be() ?? fail pg_protocol("truncated Bind parameter count")).to_u64()
+    if n_params > PG_MAX_PARAMS { fail pg_error("54000", "too many bound parameters") }
+    if n_fmt != 0 && n_fmt != 1 && n_fmt != n_params {
+        fail pg_error("08P01", "Bind parameter format count does not match parameter count")
+    }
+    let params = Vec.new<Option<Vec<u8>>>()
+    for _ in 0u64..n_params {
+        let len = r.i32_be() ?? fail pg_protocol("truncated Bind parameter length")
+        if len == -1 {
+            params.push(.None)
+        } else if len < 0 || len.to_u64() > r.remaining() {
+            fail pg_protocol("invalid negative or oversized Bind parameter length")
+        } else {
+            let n = len.to_u64()
+            let slice = r.take(n) ?? fail pg_protocol("truncated Bind parameter bytes")
+            let copy = Vec.with_capacity_u8(n)
+            copy.push_bytes(slice)
+            params.push(.Some(copy))
+        }
+    }
+    let n_rf = (r.u16_be() ?? fail pg_protocol("truncated Bind result format count")).to_u64()
+    if n_rf > 1024 || n_rf > r.remaining() / 2 || r.remaining() != n_rf * 2 {
+        fail pg_protocol("invalid Bind result format count")
+    }
+    let result_formats = Vec.new<u16>()
+    for _ in 0u64..n_rf {
+        let f = r.u16_be() ?? fail pg_protocol("truncated Bind result format")
+        if f != 0 && f != 1 { fail pg_error("08P01", "result format code must be 0 or 1") }
+        result_formats.push(f)
+    }
+    PgBindMsg { portal, stmt, formats, params, result_formats }
+}
+
+fn pg_decode_target(body: [u8], label: str) -> PgTargetMsg fails { PgError } {
+    let r = std.bytes.Reader.new(body)
+    let kind = r.u8() ?? fail pg_protocol("missing ${label} target kind")
+    if kind != 'S' && kind != 'P' { fail pg_protocol("target kind must be S or P") }
+    let name = pg_read_cstr(mut r, label)?
+    if !r.is_empty() { fail pg_protocol("trailing bytes in ${label}") }
+    PgTargetMsg { kind, name }
+}
+
+fn pg_decode_execute(body: [u8]) -> PgExecuteMsg fails { PgError } {
+    let r = std.bytes.Reader.new(body)
+    let portal = pg_read_cstr(mut r, "Execute portal")?
+    let max_rows = r.u32_be() ?? fail pg_protocol("missing Execute max rows")
+    if max_rows > 0x7fff_ffff { fail pg_protocol("Execute max rows exceeds signed Int32 range") }
+    if !r.is_empty() { fail pg_protocol("trailing bytes in Execute") }
+    PgExecuteMsg { portal, max_rows }
+}
+
+fn pg_decode_cstr_only(body: [u8], label: str) -> str fails { PgError } {
+    let r = std.bytes.Reader.new(body)
+    let s = pg_read_cstr(mut r, label)?
+    if !r.is_empty() { fail pg_protocol("trailing bytes in ${label}") }
+    s
+}

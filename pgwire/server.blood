@@ -1,0 +1,722 @@
+namespace hc_pgwire
+
+/// Loopback-only server configuration. Non-loopback binding is never exposed.
+@derive(Copy)
+pub struct ServerConfig {
+    pub port: u16 = 0,
+    pub max_clients: u64 = 16,
+    pub idle_timeout_ms: u64 = 60_000,
+    pub max_frame_bytes: u64 = 4_194_304,
+}
+
+priv fn pg_check_server_config(c: ServerConfig) -> bool {
+    c.max_clients >= 1 && c.max_clients <= 64 &&
+    c.idle_timeout_ms >= 100 && c.idle_timeout_ms <= 3_600_000 &&
+    c.max_frame_bytes >= 4_096 && c.max_frame_bytes <= PG_MAX_FRAME
+}
+
+priv fn pg_loopback(port: u16) -> std.sys.SocketAddr {
+    .V4 { ip: std.sys.Ipv4Addr.from_bits(0x7f00_0001), port }
+}
+
+priv linear struct PgDbReq {
+    client_id: u64,
+    seq: u64,
+    op: u8, // 1 = startup/open, 2 = frontend frame, 3 = close session
+    tag: u8,
+    body: Vec<u8>,
+    reply: std.sync.Sink<PgDbResp>,
+}
+
+struct PgDbResp {
+    seq: u64,
+    bytes: std.bytes.Bytes,
+    close: bool,
+}
+
+linear struct PgClientSlot {
+    id: u64,
+    session: PgSession,
+}
+
+linear struct PgCancelEntry {
+    client_id: u64,
+    pid: u32,
+    secret: u32,
+    flag: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+priv service PgLifecycle {
+    fn ready(port: u16) fails { std.sys.IoError }
+    fn stopping() -> bool fails { std.sys.IoError }
+}
+
+priv layer PgSignals(signals: std.sys.SignalWatcher): PgLifecycle
+    needs { std.sys.Stdio, std.sys.Signals, std.sys.Process } {
+    fn ready(port: u16) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out("READY 127.0.0.1:$port ${hemocortex.version()} ${std.sys.Process.pid()}\n")?
+    }
+
+    fn stopping() -> bool fails { std.sys.IoError } {
+        std.sys.Signals.try_recv(signals)? is .Some(_)
+    }
+}
+
+priv layer PgManaged(ports: std.sync.Channel<u16>, stop: std.sync.Atomic<bool>): PgLifecycle {
+    fn ready(port: u16) fails { std.sys.IoError } {
+        if ports.try_send(port) is .Err(_) { fail std.sys.io(.Invalid, "pgwire readiness channel") }
+    }
+
+    fn stopping() -> bool { stop.load(.SeqCst) }
+}
+
+priv fn pg_flag_read(s: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    s.with(|a| pg_flag_read_place(a))
+}
+
+priv fn pg_flag_read_place(a: std.sync.Atomic<bool>) -> bool { a.load(.SeqCst) }
+
+priv fn pg_flag_write(s: std.sync.Shared<std.sync.Atomic<bool>>, value: bool) {
+    s.with(|a| pg_flag_write_place(a, value))
+}
+
+priv fn pg_flag_write_place(a: std.sync.Atomic<bool>, value: bool) { a.store(value, .SeqCst) }
+
+priv fn pg_cancel_bump_place(a: std.sync.Atomic<u64>) { let _ = a.fetch_add(1, .SeqCst) }
+
+priv fn pg_drop_cancel_entries(move entries: Vec<PgCancelEntry>) {
+    for e in move entries {
+        let PgCancelEntry { flag, .. } = move e
+        flag.release_atomic()
+    }
+}
+
+priv fn pg_reg_release(move reg: std.sync.Shared<std.sync.Mutex<Vec<PgCancelEntry>>>) {
+    reg.release_mutex_with(|move entries: Vec<PgCancelEntry>| -> () { pg_drop_cancel_entries(move entries) })
+}
+
+priv fn pg_reg_add(reg: view std.sync.Shared<std.sync.Mutex<Vec<PgCancelEntry>>>,
+    client_id: u64, pid: u32, secret: u32, move flag: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    let count = reg.with_mutex(|mut entries: Vec<PgCancelEntry>| -> u64 {
+        let n = 0u64
+        for i in 0u64..entries.len() { if entries[i].client_id != 0 { n += 1 } }
+        n
+    })
+    if count >= 256 {
+        flag.release_atomic()
+        return false
+    }
+    let entry = PgCancelEntry { client_id: client_id, pid: pid, secret: secret, flag: move flag }
+    reg.with_mutex(|mut entries: Vec<PgCancelEntry>| -> () {
+        entries.push(entry)
+    })
+    true
+}
+
+priv fn pg_reg_remove(reg: view std.sync.Shared<std.sync.Mutex<Vec<PgCancelEntry>>>, client_id: u64) {
+    let removed = reg.with_mutex(|mut entries: Vec<PgCancelEntry>| -> Option<PgCancelEntry> {
+        for i in 0u64..entries.len() {
+            if entries[i].client_id == client_id { return entries.try_remove(i) }
+        }
+        .None
+    })
+    match removed {
+        .Some(e) => {
+            let PgCancelEntry { flag, .. } = move e
+            flag.release_atomic()
+        },
+        .None => {},
+    }
+}
+
+priv fn pg_pid_used(reg: view std.sync.Shared<std.sync.Mutex<Vec<PgCancelEntry>>>, pid: u32) -> bool {
+    reg.with_mutex(|mut entries: Vec<PgCancelEntry>| -> bool {
+        for i in 0u64..entries.len() {
+            if entries[i].pid == pid { return true }
+        }
+        false
+    })
+}
+
+priv fn pg_cancel_lookup(reg: view std.sync.Shared<std.sync.Mutex<Vec<PgCancelEntry>>>,
+    pid: u32, secret: u32) -> Option<std.sync.Shared<std.sync.Atomic<u64>>> {
+    reg.with_mutex(|mut entries: Vec<PgCancelEntry>| -> Option<std.sync.Shared<std.sync.Atomic<u64>>> {
+        for i in 0u64..entries.len() {
+            if entries[i].client_id != 0 && entries[i].pid == pid && entries[i].secret == secret {
+                return .Some(entries[i].flag.share())
+            }
+        }
+        .None
+    })
+}
+
+priv fn pg_slot_find(slots: view Vec<PgClientSlot>, id: u64) -> Option<u64> {
+    for i in 0u64..slots.len() {
+        if slots[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn pg_dispose_slot_at(mut slots: Vec<PgClientSlot>, idx: u64, reg: view std.sync.Shared<std.sync.Mutex<Vec<PgCancelEntry>>>) needs { sql.Db } {
+    if idx >= slots.len() { return }
+    let id = slots[idx].id
+    pg_reg_remove(reg, id)
+    let removed = slots.try_remove(idx)
+    match removed {
+        .Some(slot) => {
+            let PgClientSlot { session, .. } = move slot
+            PgSession.dispose(move session)
+        },
+        .None => {},
+    }
+}
+
+priv fn pg_dispose_all_slots(move slots: Vec<PgClientSlot>, reg: view std.sync.Shared<std.sync.Mutex<Vec<PgCancelEntry>>>) needs { sql.Db } {
+    for slot in move slots {
+        let PgClientSlot { id, session } = move slot
+        pg_reg_remove(reg, id)
+        PgSession.dispose(move session)
+    }
+}
+
+priv fn pg_reply_once(move reply: std.sync.Sink<PgDbResp>, seq: u64, move bytes: std.bytes.Bytes, close: bool) -> bool {
+    defer reply.release()
+    match reply.try_send(PgDbResp { seq: seq, bytes: bytes, close: close }) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn pg_safe_error_frame(e: PgError) -> std.bytes.Bytes {
+    match try pg_error_frame(e) {
+        .Ok(b) => b,
+        .Err(_) => {
+            let out = std.bytes.Bytes.new()
+            out.push_byte('E')
+            out.push_u32_be(0)
+            out.push_byte('S')
+            out.push_str("FATAL")
+            out.push_byte(0)
+            out.push_byte('V')
+            out.push_str("FATAL")
+            out.push_byte(0)
+            out.push_byte('C')
+            out.push_str("08P01")
+            out.push_byte(0)
+            out.push_byte('M')
+            out.push_str("protocol error")
+            out.push_byte(0)
+            out.push_byte(0)
+            let body_len = out.len() - 5
+            out.put_u32_be(1, (body_len + 4).to_u32())
+            out
+        },
+    }
+}
+
+priv fn pg_send_all(fd: std.os.Fd, bytes: std.bytes.Bytes, deadline_ns: u64) -> bool
+    needs { std.sys.Net, std.sys.Clock } {
+    let sent = 0u64
+    while sent < bytes.len() {
+        if std.sys.Clock.now() >= deadline_ns { return false }
+        match try std.sys.Net.send_from(fd, bytes, sent) {
+            .Ok(0) => return false,
+            .Ok(n) => { sent += n },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { return false }
+                std.sys.Clock.sleep(std.time.millis(1))
+            },
+        }
+    }
+    true
+}
+
+/// Read until `buf` holds at least `need` bytes. Extra pipelined bytes stay in `buf`.
+priv fn pg_fill_buf(fd: std.os.Fd, mut buf: Vec<u8>, need: u64, deadline_ns: u64,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let tmp = std.bytes.Bytes.with_capacity(8192)
+    while buf.len() < need {
+        if pg_flag_read(stop) || std.sys.Clock.now() >= deadline_ns { return false }
+        match try std.sys.Net.recv_upto(fd, mut tmp, 65_536) {
+            .Ok(0) => return false,
+            .Ok(_) => {
+                buf.push_bytes(tmp.view_of())
+                tmp.clear()
+            },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { return false }
+                std.sys.Clock.sleep(std.time.millis(2))
+            },
+        }
+    }
+    true
+}
+
+priv fn pg_prefix_rest(buf: Vec<u8>, count: u64) -> (Vec<u8>, Vec<u8>) {
+    (buf[0..count].to_vec(), buf[count..buf.len()].to_vec())
+}
+
+priv fn pg_send_db_req(req_tx: std.sync.Sink<PgDbReq>, move req: PgDbReq) -> bool {
+    match req_tx.send(move req) {
+        .Ok(_) => true,
+        .Err(err) => {
+            let item = match err { .Full { item } => item, .Closed { item } => item }
+            let PgDbReq { reply, .. } = move item
+            reply.release()
+            false
+        },
+    }
+}
+
+priv fn pg_recv_reply(reply_ch: std.sync.Channel<PgDbResp>, seq: u64, deadline_ns: u64,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Option<PgDbResp> needs { std.sys.Clock } {
+    while std.sys.Clock.now() < deadline_ns {
+        match reply_ch.recv_timeout(2_000_000) {
+            .Ok(r) => {
+                if r.seq == seq { return .Some(r) }
+                return .None
+            },
+            .Err(e) => {
+                if e is .Closed { return .None }
+            },
+        }
+    }
+    .None
+}
+
+priv fn pg_worker_close_to_db(client_id: u64, req_tx: std.sync.Sink<PgDbReq>,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { std.sys.Clock } {
+    if pg_flag_read(stop) { return }
+    let reply_ch = std.sync.Channel.new<PgDbResp>(4)
+    defer reply_ch.release()
+    let s2 = reply_ch.sink()
+    let close_req = PgDbReq {
+        client_id: client_id,
+        seq: 0,
+        op: 3,
+        tag: 0,
+        body: [],
+        reply: move s2,
+    }
+    if pg_send_db_req(req_tx, move close_req) {
+        let r = pg_recv_reply(reply_ch, 0, std.sys.Clock.now() + 2_000_000_000, stop)
+        match r { .Some(_) => {}, .None => {} }
+    }
+}
+
+priv linear struct PgJob {
+    client_id: u64,
+    fd: std.os.Fd,
+}
+
+priv fn pg_worker_cleanup(client_id: u64, move fd: std.os.Fd, move req_tx: std.sync.Sink<PgDbReq>,
+    reg: std.sync.Shared<std.sync.Mutex<Vec<PgCancelEntry>>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { std.sys.Net, std.sys.Clock } {
+    pg_worker_close_to_db(client_id, req_tx, stop)
+    std.sys.Net.close_quiet(move fd)
+    req_tx.release()
+}
+
+priv fn pg_worker_body(client_id: u64, fd: std.os.Fd, req_tx: std.sync.Sink<PgDbReq>,
+    reg: view std.sync.Shared<std.sync.Mutex<Vec<PgCancelEntry>>>,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+    max_frame: u64, idle_ms: u64) -> () needs { std.sys.Net, std.sys.Clock } {
+    let buf = Vec.new<u8>()
+    let neg_round = 0u64
+    let opened = false
+    while neg_round < 4 && !opened {
+        neg_round += 1
+        if !pg_fill_buf(fd, mut buf, 4, std.sys.Clock.now() + 5_000_000_000, stop) { return }
+        let msg_len = std.bytes.load_u32_be(buf.view_of(), 0).to_u64()
+        if msg_len < 8 || msg_len > PG_MAX_STARTUP {
+            let ebuf = pg_safe_error_frame(pg_protocol("startup message length outside bounds"))
+            let _ = pg_send_all(fd, ebuf, std.sys.Clock.now() + 2_000_000_000)
+            return
+        }
+        if !pg_fill_buf(fd, mut buf, msg_len, std.sys.Clock.now() + 5_000_000_000, stop) { return }
+        let code = std.bytes.load_u32_be(buf.view_of(), 4)
+        if code == PG_SSL_REQUEST || code == PG_GSSENC_REQUEST {
+            if msg_len != 8 { return }
+            let (_, rest) = pg_prefix_rest(buf, 8)
+            buf = move rest
+            let reply = pg_bytes_of("N")
+            if !pg_send_all(fd, reply, std.sys.Clock.now() + 5_000_000_000) { return }
+            continue
+        }
+        if code == PG_CANCEL_REQUEST {
+            if msg_len != 16 { return }
+            let packet = buf[0..16].to_vec()
+            let body = packet[4..16].to_vec()
+            let decoded = try pg_decode_cancel_body(body.view_of())
+            match decoded {
+                .Ok(pair) => {
+                    let flag = pg_cancel_lookup(reg, pair.0, pair.1)
+                    match flag {
+                        .Some(f) => {
+                            f.with(|a| pg_cancel_bump_place(a))
+                            f.release_atomic()
+                        },
+                        .None => {},
+                    }
+                },
+                .Err(_) => {},
+            }
+            return
+        }
+        let startup_body = buf[4..msg_len].to_vec()
+        let pair0 = pg_prefix_rest(buf, msg_len)
+        buf = move pair0.1
+        let reply_ch = std.sync.Channel.new<PgDbResp>(16)
+        defer reply_ch.release()
+        let reply_prod = reply_ch.sink()
+        defer reply_prod.release()
+        let rsink = reply_prod.share()
+        let open_req = PgDbReq {
+            client_id: client_id,
+            seq: 1,
+            op: 1,
+            tag: 0,
+            body: startup_body,
+            reply: move rsink,
+        }
+        if !pg_send_db_req(req_tx, move open_req) { return }
+        let open_reply = pg_recv_reply(reply_ch, 1, std.sys.Clock.now() + 15_000_000_000, stop)
+        match open_reply {
+            .None => { return },
+            .Some(r) => {
+                if !pg_send_all(fd, r.bytes, std.sys.Clock.now() + 30_000_000_000) { return }
+                if r.close { return }
+                let seq = 2u64
+                let idle_deadline = std.sys.Clock.now() + idle_ms * 1_000_000
+                loop {
+                    if pg_flag_read(stop) { return }
+                    if buf.len() < 5 {
+                        if !pg_fill_buf(fd, mut buf, 5, idle_deadline, stop) { return }
+                    }
+                    let frame_len = std.bytes.load_u32_be(buf.view_of(), 1).to_u64()
+                    if frame_len < 4 || frame_len - 4 > max_frame {
+                        let err = pg_safe_error_frame(pg_protocol("frontend message length outside bounds"))
+                        let _ = pg_send_all(fd, err, std.sys.Clock.now() + 5_000_000_000)
+                        return
+                    }
+                    let wire_len = frame_len + 1
+                    if buf.len() < wire_len {
+                        let now = std.sys.Clock.now()
+                        let hard = now + 10_000_000_000
+                        let part_deadline = if idle_deadline < hard { idle_deadline } else { hard }
+                        if !pg_fill_buf(fd, mut buf, wire_len, part_deadline, stop) { return }
+                    }
+                    let tag = buf[0]
+                    let body_vec = buf[5..wire_len].to_vec()
+                    let tail = buf[wire_len..buf.len()].to_vec()
+                    buf = tail
+                    idle_deadline = std.sys.Clock.now() + idle_ms * 1_000_000
+                    let fsink = reply_prod.share()
+                    let freq = PgDbReq {
+                        client_id: client_id,
+                        seq: seq,
+                        op: 2,
+                        tag: tag,
+                        body: body_vec,
+                        reply: move fsink,
+                    }
+                    if !pg_send_db_req(req_tx, move freq) { return }
+                    let f_reply = pg_recv_reply(reply_ch, seq, std.sys.Clock.now() + 600_000_000_000, stop)
+                    seq += 1
+                    match f_reply {
+                        .Some(r) => {
+                            if !pg_send_all(fd, r.bytes, std.sys.Clock.now() + 30_000_000_000) { return }
+                            if r.close { return }
+                        },
+                        .None => return,
+                    }
+                }
+            },
+        }
+    }
+}
+
+priv fn pg_socket_worker(client_id: u64, move fd: std.os.Fd, move req_tx: std.sync.Sink<PgDbReq>,
+    reg: std.sync.Shared<std.sync.Mutex<Vec<PgCancelEntry>>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    max_frame: u64, idle_ms: u64) -> () needs { std.sys.Net, std.sys.Clock } {
+    defer {
+        pg_worker_cleanup(client_id, move fd, move req_tx, reg, stop)
+    }
+    pg_worker_body(client_id, fd, req_tx, reg, stop, max_frame, idle_ms)
+}
+
+priv fn pg_worker_loop(jobs: std.sync.Channel<PgJob>,
+    req_tx: std.sync.Sink<PgDbReq>,
+    reg: std.sync.Shared<std.sync.Mutex<Vec<PgCancelEntry>>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    max_frame: u64, idle_ms: u64) -> () needs { std.sys.Net, std.sys.Clock } {
+    while !pg_flag_read(stop) {
+        match jobs.recv_timeout(5_000_000) {
+            .Ok(job) => {
+                let PgJob { client_id, fd } = move job
+                pg_socket_worker(client_id, fd, req_tx.share(), reg, stop, max_frame, idle_ms)
+            },
+            .Err(e) => {
+                if e is .Closed { return }
+            },
+        }
+    }
+}
+
+priv fn pg_acceptor_bound(move listener: std.os.Fd, ready_tx: std.sync.Sink<u16>,
+    req_tx: std.sync.Sink<PgDbReq>,
+    jobs: std.sync.Channel<PgJob>,
+    reg: std.sync.Shared<std.sync.Mutex<Vec<PgCancelEntry>>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    max_frame: u64, idle_ms: u64, workers: u64) -> () needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move listener)
+    let nb = try std.sys.Net.set_nonblocking(listener, true)
+    if nb is .Err(_) { let _ = ready_tx.try_send(0); return }
+    let port_res = try std.sys.Net.local_port(listener)
+    let bound = match port_res {
+        .Ok(p) => p,
+        .Err(_) => { let _ = ready_tx.try_send(0); return },
+    }
+    if ready_tx.try_send(bound) is .Err(_) { return }
+
+    // A fixed pool of worker tasks services client sockets sequentially from a
+    // bounded queue; all task handles are linear and joined explicitly below.
+    scope {
+    let handles = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+    for _ in 0u64..workers {
+        let job = fork {
+            pg_worker_loop(jobs, req_tx, reg, stop, max_frame, idle_ms)
+        }
+        handles.push_linear(move job)
+    }
+
+    let next_client = 1u64
+    while !pg_flag_read(stop) {
+        let accepted = try std.sys.Net.accept_nonblocking(listener)
+        match accepted {
+            .Ok(fd) => {
+                let item = PgJob { client_id: next_client, fd: move fd }
+                next_client += 1
+                match jobs.try_send(move item) {
+                    .Ok(_) => {},
+                    .Err(.Full { item }) => { let PgJob { fd, .. } = move item; std.sys.Net.close_quiet(move fd) },
+                    .Err(.Closed { item }) => { let PgJob { fd, .. } = move item; std.sys.Net.close_quiet(move fd) },
+                }
+            },
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                } else {
+                    std.sys.Clock.sleep(std.time.millis(10))
+                }
+            },
+        }
+    }
+    jobs.close()
+    for t in move handles {
+        let _ = std.tasks.Task.join_ok(move t)
+    }
+    }
+}
+
+priv fn pg_acceptor_task(port: u16, move ready_tx: std.sync.Sink<u16>,
+    move req_tx: std.sync.Sink<PgDbReq>,
+    jobs: std.sync.Channel<PgJob>,
+    reg: std.sync.Shared<std.sync.Mutex<Vec<PgCancelEntry>>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    max_frame: u64, idle_ms: u64, workers: u64) -> () needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    match try std.sys.Net.listen(pg_loopback(port), .{}) {
+        .Ok(fd) => pg_acceptor_bound(fd, ready_tx, req_tx, jobs, reg, stop, max_frame, idle_ms, workers),
+        .Err(_) => { let _ = ready_tx.try_send(0) },
+    }
+    ready_tx.release()
+    req_tx.release()
+}
+
+priv fn pg_alloc_backend_ids(reg: view std.sync.Shared<std.sync.Mutex<Vec<PgCancelEntry>>>, seed: u64) -> (u32, u32) {
+    let pid = ((seed % 1_000_000) + 10_000).to_u32()
+    let n = 0u64
+    while n < 1_000_000 {
+        if !pg_pid_used(reg, pid) { break }
+        pid = if pid >= 2_000_000_000 { 10_000u32 } else { pid + 1u32 }
+        n += 1
+    }
+    let mix = (seed * 31_337 + pid.to_u64() * 97_531 + 17) & 0x7fff_ffffu64
+    let secret = if mix == 0 { 1u32 } else { mix.to_u32() }
+    (pid, secret)
+}
+
+priv fn pg_handle_db_req(move req: PgDbReq, mut slots: Vec<PgClientSlot>,
+    reg: view std.sync.Shared<std.sync.Mutex<Vec<PgCancelEntry>>>, config: ServerConfig,
+    seed: u64) -> () needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    let PgDbReq { client_id, seq, op, tag, body, reply } = move req
+    let out_bytes = std.bytes.Bytes.new()
+    let close_conn = false
+    if op == 1 {
+        if pg_slot_find(slots, client_id) is .Some(old_i) {
+            pg_dispose_slot_at(mut slots, old_i, reg)
+        }
+        if slots.len() >= config.max_clients {
+            out_bytes = pg_safe_error_frame(pg_fatal("53300", "too many client connections"))
+            close_conn = true
+        } else {
+            match try pg_decode_startup(body.view_of()) {
+                .Err(e) => {
+                    out_bytes = pg_safe_error_frame(e)
+                    close_conn = true
+                },
+                .Ok(st) => {
+                    let ids = pg_alloc_backend_ids(reg, seed + client_id)
+                    let sess = PgSession.open(st.user, st.database, st.application_name, ids.0, ids.1)
+                    match try sess.startup() {
+                        .Ok(start_bytes) => {
+                            let reg_flag = sess.cancel_share()
+                            if pg_reg_add(reg, client_id, ids.0, ids.1, move reg_flag) {
+                                slots.push(PgClientSlot { id: client_id, session: move sess })
+                                out_bytes = start_bytes
+                            } else {
+                                PgSession.dispose(move sess)
+                                out_bytes = pg_safe_error_frame(pg_error("53300", "cancel registry is full"))
+                                close_conn = true
+                            }
+                        },
+                        .Err(e) => {
+                            PgSession.dispose(move sess)
+                            out_bytes = pg_safe_error_frame(e)
+                            close_conn = true
+                        },
+                    }
+                },
+            }
+        }
+    } else if op == 2 {
+        match pg_slot_find(slots, client_id) {
+            .None => { close_conn = true },
+            .Some(idx) => {
+                let handled = try slots[idx].session.handle(tag, body.view_of())
+                match handled {
+                    .Ok(res) => {
+                        out_bytes = res.bytes
+                        close_conn = res.close
+                    },
+                    .Err(e) => {
+                        out_bytes = pg_safe_error_frame(pg_protocol("session message handling failed"))
+                        let _ = e
+                        close_conn = true
+                    },
+                }
+                if close_conn || tag == 'X' {
+                    pg_dispose_slot_at(mut slots, idx, reg)
+                    close_conn = true
+                }
+            },
+        }
+    } else if op == 3 {
+        match pg_slot_find(slots, client_id) {
+            .Some(idx) => pg_dispose_slot_at(mut slots, idx, reg),
+            .None => {},
+        }
+        close_conn = true
+    } else {
+        close_conn = true
+    }
+    let delivered = pg_reply_once(move reply, seq, move out_bytes, close_conn)
+    if !delivered {
+        match pg_slot_find(slots, client_id) {
+            .Some(idx) => pg_dispose_slot_at(mut slots, idx, reg),
+            .None => {},
+        }
+    }
+}
+
+priv fn pg_db_loop(mut slots: Vec<PgClientSlot>, req_ch: view std.sync.Channel<PgDbReq>,
+    reg: view std.sync.Shared<std.sync.Mutex<Vec<PgCancelEntry>>>, config: ServerConfig) -> () needs { sql.Db, std.tasks.Tasks, std.sys.Clock, PgLifecycle } fails { std.sys.IoError } {
+    while !PgLifecycle.stopping()? {
+        match req_ch.recv_timeout(1_000_000) {
+            .Ok(req) => pg_handle_db_req(move req, mut slots, reg, config, std.sys.Clock.now()),
+            .Err(_) => {},
+        }
+    }
+}
+
+priv fn pg_run_server(config: ServerConfig) -> () needs { sql.Db, std.sys.Net, std.sys.Clock,
+    std.tasks.Tasks, PgLifecycle } fails { sql.Error, std.sys.IoError } {
+    if !pg_check_server_config(config) { fail sql.Error.Usage }
+    let req_ch = std.sync.Channel.new<PgDbReq>(256)
+    let req_tx = req_ch.sink()
+    let jobs = std.sync.Channel.new<PgJob>(256)
+    let ready_ch = std.sync.Channel.new<u16>(1)
+    let ready_tx = ready_ch.sink()
+    let reg = std.sync.Shared.new_mutex<Vec<PgCancelEntry>>([])
+    let stop_flag = std.sync.Shared.new_atomic(false)
+    let slots = Vec.new<PgClientSlot>()
+
+    let loop_outcome = scope {
+        let acc = fork {
+            pg_acceptor_task(config.port, ready_tx.share(), req_tx.share(), jobs, reg, stop_flag,
+                config.max_frame_bytes, config.idle_timeout_ms, config.max_clients + 8)
+        }
+        let outcome: Result<(), std.sys.IoError> = try {
+            let port_res = ready_ch.recv_timeout(5_000_000_000)
+            let bound = match port_res {
+                .Ok(p) => p,
+                .Err(_) => fail std.sys.io(.TimedOut, "pgwire listener readiness"),
+            }
+            if bound == 0 { fail std.sys.io(.Invalid, "pgwire listener bind failed") }
+            PgLifecycle.ready(bound)?
+            pg_db_loop(mut slots, req_ch, reg, config)?
+        }
+        pg_flag_write(stop_flag, true)
+        let joined = std.tasks.Task.join_ok(move acc)
+        let _ = joined
+        outcome
+    }
+
+    pg_dispose_all_slots(move slots, reg)
+    req_tx.release()
+    req_ch.close_drain(|move r: PgDbReq| -> () { let PgDbReq { reply, .. } = move r; reply.release() })
+    jobs.close_drain(|move j: PgJob| -> () { let PgJob { fd, .. } = move j; std.sys.Net.close_quiet(move fd) })
+    ready_tx.release()
+    ready_ch.release()
+    pg_reg_release(move reg)
+    stop_flag.release_atomic()
+    match loop_outcome {
+        .Ok(_) => {},
+        .Err(e) => fail e,
+    }
+}
+
+/// Serve a journal-backed database over an opt-in loopback PostgreSQL v3 endpoint.
+/// Prints `READY 127.0.0.1:<port> ...` and serves until SIGINT or SIGTERM.
+pub fn serve_file(path: str, config: ServerConfig)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+    fails { sql.Error, std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { let _ = try std.sys.Signals.close(move signals) }
+    provide { hemocortex.Open(path), PgSignals(signals) } { pg_run_server(config)? }
+}
+
+/// Serve a page-backed catalog over an opt-in loopback PostgreSQL v3 endpoint.
+pub fn serve_pages(path: str, identity: u64, create: bool, config: ServerConfig)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+    fails { sql.Error, std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { let _ = try std.sys.Signals.close(move signals) }
+    provide { hemocortex.Paged(path, identity, create), PgSignals(signals) } { pg_run_server(config)? }
+}
+
+/// Managed journal server for hosts and tests that supply lifecycle control.
+pub fn serve_managed_file(path: str, ports: std.sync.Channel<u16>, stop: std.sync.Atomic<bool>, config: ServerConfig = ServerConfig {})
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+    fails { sql.Error, std.sys.IoError } {
+    provide { hemocortex.Open(path), PgManaged(ports, stop) } { pg_run_server(config)? }
+}
+
+/// Managed page-backed server for hosts and tests that supply lifecycle control.
+pub fn serve_managed_pages(path: str, identity: u64, create: bool,
+    ports: std.sync.Channel<u16>, stop: std.sync.Atomic<bool>, config: ServerConfig = ServerConfig {})
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+    fails { sql.Error, std.sys.IoError } {
+    provide { hemocortex.Paged(path, identity, create), PgManaged(ports, stop) } { pg_run_server(config)? }
+}

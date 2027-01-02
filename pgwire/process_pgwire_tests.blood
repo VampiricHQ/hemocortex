@@ -1,0 +1,303 @@
+namespace hc_pgwire
+
+priv fn pgt_build_release_bin(slot: str, out_path: str) -> () needs { std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError } {
+    let build = std.sys.command("blood")
+    build.args = ["build", "hc_pgwire_cli.main", "--release", "--frozen", "--slot", slot.clone(), "-o", out_path.clone()]
+    build.timeout_ns = 300_000_000_000
+    let r = try std.sys.Process.run_status(build)
+    match r {
+        .Ok(res) => {
+            if res.status != .Code(0) {
+                std.r#test.fail_msg("pgwire release build failed stderr=${res.stderr}")
+            }
+            if res.status != .Code(0) { fail std.sys.io(.Invalid, "release build failed") }
+        },
+        .Err(e) => {
+            std.r#test.fail_msg("pgwire release build IoError kind=${e.kind} path=${e.path}")
+            fail std.sys.io(e.kind, e.path)
+        },
+    }
+}
+
+priv fn pgt_psql_check() -> () needs { std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError } {
+    let cmd = std.sys.command("psql")
+    cmd.args = ["--version"]
+    cmd.timeout_ns = 15_000_000_000
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status != .Code(0) || !out.stdout.contains("PostgreSQL") {
+        std.r#test.fail_msg("psql client unavailable or wrong output: ${out.stdout}")
+    }
+}
+
+priv fn pgt_run_status_l(label: str, cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError } {
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => o,
+        .Err(e) => {
+            std.r#test.fail_msg("${label} process error kind=${e.kind} path=${e.path}")
+            fail std.sys.io(e.kind, "${label}: ${e.path}")
+        },
+    }
+}
+
+priv fn pgt_spawn_l(label: str, exe: str, args: [str]) -> std.sys.IoChild needs { std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError } {
+    let cmd = std.sys.command(exe)
+    let owned = Vec.new<str>()
+    for a in args { owned.push(a.clone()) }
+    cmd.args = owned
+    cmd.timeout_ns = 0
+    match try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) {
+        .Ok(c) => c,
+        .Err(e) => {
+            std.r#test.fail_msg("${label} spawn error kind=${e.kind} path=${e.path}")
+            fail std.sys.io(e.kind, e.path)
+        },
+    }
+}
+
+priv fn pgt_ready_l(label: str, mut child: std.sys.IoChild) -> u16 needs { std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 20_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        match try child.read_stdout_within(mut data, deadline - now) {
+            .Ok(0) => {
+                std.r#test.fail_msg("${label} server closed stdout before READY, bytes=${data.len()}")
+                fail std.sys.io(.Invalid, label)
+            },
+            .Ok(_) => {
+                if data.len() > 512 {
+                    std.r#test.fail_msg("${label} readiness line oversized")
+                    fail std.sys.io(.Invalid, label)
+                }
+                if data.byte(data.len() - 1) == 10 { break }
+            },
+            .Err(e) => {
+                std.r#test.fail_msg("${label} readiness read error kind=${e.kind}")
+                fail std.sys.io(e.kind, e.path)
+            },
+        }
+    }
+    let line = data.to_str() ?? ""
+    let parts = std.text.split(line.trim(), " ")
+    if parts.len() != 4 || parts[0] != "READY" || parts[2] != hemocortex.version() {
+        std.r#test.fail_msg("${label} bad READY line: [${line}]")
+        fail std.sys.io(.Invalid, label)
+    }
+    let ep = std.text.split(parts[1], ":")
+    if ep.len() != 2 || ep[0] != "127.0.0.1" {
+        std.r#test.fail_msg("${label} bad endpoint: ${parts[1]}")
+        fail std.sys.io(.Invalid, label)
+    }
+    let p = std.num.parse_u16(ep[1]) ?? 0
+    if p == 0 {
+        std.r#test.fail_msg("${label} zero port in ${line}")
+        fail std.sys.io(.Invalid, label)
+    }
+    p
+}
+
+priv fn pgt_psql_c_l(label: str, port: u16, extra: [str]) -> std.sys.Output needs { std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError } {
+    let cmd = std.sys.command("psql")
+    let args = Vec.new<str>()
+    for a in ["-X", "-w", "-h", "127.0.0.1", "-p", "${port}", "-U", "alice", "-d", "appdb"] { args.push(a.clone()) }
+    for e in extra { args.push(e.clone()) }
+    cmd.args = args
+    cmd.timeout_ns = 40_000_000_000
+    pgt_run_status_l(label, cmd)?
+}
+
+priv fn pgt_psql_stdin_l(label: str, port: u16, script: str) -> std.sys.Output needs { std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError } {
+    let cmd = std.sys.command("psql")
+    cmd.args = ["-X", "-q", "-A", "-t", "-w", "-h", "127.0.0.1", "-p", "${port}", "-U", "alice", "-d", "appdb"]
+    cmd.timeout_ns = 40_000_000_000
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let w = try child.write_all(pg_bytes_of(script).view_of())
+    let _ = w
+    pgt_run_status_close(label, child)?
+}
+
+priv fn pgt_run_status_close(label: str, move child: std.sys.IoChild) -> std.sys.Output needs { std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError } {
+    match try child.close() {
+        .Ok(o) => o,
+        .Err(e) => {
+            std.r#test.fail_msg("${label} close error kind=${e.kind}")
+            fail std.sys.io(e.kind, label)
+        },
+    }
+}
+
+priv fn pgt_lines_join(lines: [str]) -> str {
+    let s = ""
+    for l in lines { s.push(l); s.push(" | ") }
+    s
+}
+
+priv fn pgt_expect_lines(label: str, out: std.sys.Output, want: [str]) -> () needs { std.r#test.Asserts } {
+    let t = out.stdout.trim()
+    let got: Vec<str> = if t.is_empty() { Vec.new<str>() } else {
+        let ps = std.text.split(t, "\n")
+        let c = Vec.new<str>()
+        for p in ps { c.push(p.trim().clone()) }
+        c
+    }
+    if got != want {
+        std.r#test.fail_msg("${label}: got lines [${pgt_lines_join(got)}] want [${pgt_lines_join(want)}] stderr=[${out.stderr}] status=${out.status}")
+    }
+}
+
+priv fn pgt_expect_ok(label: str, out: std.sys.Output) -> () needs { std.r#test.Asserts } {
+    if out.status != .Code(0) {
+        std.r#test.fail_msg("${label}: psql status=${out.status} stderr=[${out.stderr}] stdout=[${out.stdout}]")
+    }
+}
+
+priv fn pgt_expect_exit0(label: str, w: Option<std.sys.Exit>) -> () needs { std.r#test.Asserts } {
+    if w != .Some(.Code(0)) { std.r#test.fail_msg("${label}: expected clean exit code(0), got ${w}") }
+}
+
+fn pgt_phase_cli(exe: str, empty_dir: str) -> () needs { std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError } {
+    pgt_build_release_bin("pgwire-rel-all", exe)?
+    pgt_psql_check()?
+
+    let v = std.sys.command(exe)
+    v.args = ["--version"]
+    let rv = pgt_run_status_l("version", v)?
+    pgt_expect_ok("version", rv)
+    assert rv.stdout.trim() == "hemocortex ${hemocortex.version()}"
+
+    let vj = std.sys.command(exe)
+    vj.args = ["--version", "--json"]
+    let rj = pgt_run_status_l("version json", vj)?
+    pgt_expect_ok("version json", rj)
+    assert rj.stdout.contains("\"component\":\"hc_pgwire\"") && rj.stdout.contains("\"pg_protocol\":3")
+    assert rj.stdout.contains(hemocortex.version())
+
+    let bad0 = std.sys.command(exe)
+    bad0.args = ["--bogus"]
+    assert pgt_run_status_l("bad0", bad0)?.status == .Code(2)
+    let bad1 = std.sys.command(exe)
+    bad1.args = ["onearg"]
+    assert pgt_run_status_l("bad1", bad1)?.status == .Code(2)
+    let bad2 = std.sys.command(exe)
+    bad2.args = [empty_dir.clone(), "notaport"]
+    assert pgt_run_status_l("bad2", bad2)?.status == .Code(2)
+    let bad3 = std.sys.command(exe)
+    bad3.args = ["--pages", "${empty_dir}/p0", "0", "0"]
+    assert pgt_run_status_l("bad3", bad3)?.status == .Code(2)
+    assert !(std.sys.Fs.exists("${empty_dir}/p0")?)
+}
+
+fn pgt_phase_journal(exe: str, db: str) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.r#test.Asserts } fails { std.sys.IoError, sql.Error } {
+    let child = pgt_spawn_l("j-server1", exe, [db.clone(), "0"])? // server opens new journal path on demand
+    defer child.abort()
+    let port = pgt_ready_l("j-ready1", mut child)?
+
+    pgt_expect_ok("j create", pgt_psql_c_l("jc", port, ["-v", "ON_ERROR_STOP=1", "-c", "CREATE TABLE stories (id INTEGER PRIMARY KEY, title TEXT NOT NULL, author TEXT)"])?)
+    pgt_expect_ok("j insert", pgt_psql_c_l("ji", port, ["-v", "ON_ERROR_STOP=1", "-c", "INSERT INTO stories VALUES (1, 'Harbor', 'mira'), (2, 'Field', 'sol')"])?)
+    let r2 = pgt_psql_c_l("j multi", port, ["-A", "-t", "-v", "ON_ERROR_STOP=1", "-c", "INSERT INTO stories VALUES (3, 'Canal', 'ren'); SELECT id, title FROM stories ORDER BY id"])?
+    pgt_expect_ok("j multi", r2)
+    pgt_expect_lines("j multi lines", r2, ["INSERT 0 1", "1|Harbor", "2|Field", "3|Canal"])
+
+    // Default SSL negotiation and extended \bind queries with Sync recovery after error.
+    let script = "SELECT id, title FROM stories WHERE id = $1\\bind 2\n\\g\nINSERT INTO stories VALUES ($1, 'CANARY_DUP_LABEL_77', 'x')\\bind 1\n\\g\nSELECT id, title FROM stories WHERE id = $1\\bind 3\n\\g\n"
+    let rs = pgt_psql_stdin_l("j ext script", port, script)?
+    pgt_expect_ok("j ext script", rs)
+    if !rs.stderr.contains("duplicate key") {
+        std.r#test.fail_msg("expected duplicate key error on stderr, got [${rs.stderr}]")
+    }
+    pgt_expect_lines("j ext lines", rs, ["2|Field", "3|Canal"])
+    if rs.stderr.contains("CANARY_DUP_LABEL_77") {
+        std.r#test.fail_msg("error output leaked SQL literal: ${rs.stderr}")
+    }
+
+    let rv = pgt_psql_c_l("j verbose err", port, ["-v", "VERBOSITY=verbose", "-c", "INSERT INTO stories VALUES (1, 'SECRET_TITLE_CANARY', 'x')"])?
+    if rv.status != .Code(1) || !rv.stderr.contains("23505") || rv.stderr.contains("SECRET_TITLE_CANARY") || rv.stderr.contains("INSERT INTO") {
+        std.r#test.fail_msg("verbose SQLSTATE/redaction mismatch: status=${rv.status} stderr=[${rv.stderr}]")
+    }
+
+    // Savepoint recovery on failed explicit transaction in one psql session.
+    let sp_script = "BEGIN;\nSAVEPOINT s1;\nINSERT INTO stories VALUES (10, 'temp', 'x');\nINSERT INTO stories VALUES (1, 'dup', 'y');\nROLLBACK TO SAVEPOINT s1;\nINSERT INTO stories VALUES (11, 'kept', 'z');\nCOMMIT;\nSELECT id, title FROM stories WHERE id >= 10 ORDER BY id;\n"
+    let rsp = pgt_psql_stdin_l("j savepoint script", port, sp_script)?
+    pgt_expect_lines("j savepoint lines", rsp, ["11|kept"])
+
+    // SIGKILL with an uncommitted transaction open, then embedded reopen and cross-mode handoff.
+    scope {
+        let (raw_tcp, _, _) = pgt_handshake(port, true, false)?
+        defer pgt_tcp_close(move raw_tcp)
+        assert pgt_z_seq(raw_tcp.query("BEGIN")) == ['T']
+        assert pgt_error_count(raw_tcp.query("INSERT INTO stories VALUES (99, 'uncommitted', 'x')")) == 0
+        let _ = try std.sys.Process.kill(child.pid().to_u64(), std.sys.SIGKILL)
+        let dead = child.wait_within(5_000_000_000)?
+        assert dead is .Some(_)
+    }
+
+    provide { hemocortex.Open(db) } {
+        let c99 = sql.Db.run(.Auto, .Query, "SELECT COUNT(*) FROM stories WHERE id = 99", [], 0)?
+        assert c99 == (.Rows { rows: .{ columns: ["count"], items: [.{ vals: [.Int(0)] }] } })
+        let _ = sql.Db.run(.Auto, .Exec, "INSERT INTO stories VALUES ($$1, $$2, $$3)", [.Int(7), .Text("Embedded"), .Text("local")], 0)?
+        let ids = sql.Db.run(.Auto, .Query, "SELECT id FROM stories ORDER BY id", [], 0)?
+        assert ids == (.Rows { rows: .{ columns: ["id"], items: [
+            .{ vals: [.Int(1)] }, .{ vals: [.Int(2)] }, .{ vals: [.Int(3)] },
+            .{ vals: [.Int(7)] }, .{ vals: [.Int(11)] },
+        ] } })
+    }
+
+    let child2 = pgt_spawn_l("j-server2", exe, [db.clone(), "0"])?
+    defer child2.abort()
+    let port2 = pgt_ready_l("j-ready2", mut child2)?
+    let rf = pgt_psql_c_l("j after restart", port2, ["-A", "-t", "-v", "ON_ERROR_STOP=1", "-c", "SELECT id, title FROM stories ORDER BY id"])?
+    pgt_expect_ok("j after restart", rf)
+    pgt_expect_lines("j after restart lines", rf, ["1|Harbor", "2|Field", "3|Canal", "7|Embedded", "11|kept"])
+    pgt_expect_ok("j insert post", pgt_psql_c_l("j post ins", port2, ["-v", "ON_ERROR_STOP=1", "-c", "INSERT INTO stories VALUES (8, 'Restart', 'post')"])?)
+    let _ = try std.sys.Process.kill(child2.pid().to_u64(), std.os.SIGTERM)
+    let w2 = child2.wait_within(5_000_000_000)?
+    pgt_expect_exit0("journal SIGTERM", w2)
+}
+
+fn pgt_phase_pages(exe: str, pages: str) -> () needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.r#test.Asserts } fails { std.sys.IoError } {
+    let child = pgt_spawn_l("p-server1", exe, ["--create-pages", pages.clone(), "314", "0"])? // create explicit page store
+    defer child.abort()
+    let port = pgt_ready_l("p-ready1", mut child)?
+
+    pgt_expect_ok("p create", pgt_psql_c_l("pc", port, ["-v", "ON_ERROR_STOP=1", "-c", "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)"])?)
+    pgt_expect_ok("p insert", pgt_psql_c_l("pi", port, ["-v", "ON_ERROR_STOP=1", "-c", "INSERT INTO notes VALUES (1, 'alpha'), (2, 'beta')"])?)
+    let rb = pgt_psql_stdin_l("p bind", port, "SELECT id, body FROM notes WHERE id = $1\\bind 2\n\\g\n")?
+    pgt_expect_lines("p bind lines", rb, ["2|beta"])
+
+    scope {
+        let (raw, _, _) = pgt_handshake(port, false, false)?
+        defer pgt_tcp_close(move raw)
+        assert pgt_z_seq(raw.query("BEGIN")) == ['T']
+        assert pgt_error_count(raw.query("INSERT INTO notes VALUES (99, 'uncommitted')")) == 0
+        let _ = try std.sys.Process.kill(child.pid().to_u64(), std.sys.SIGKILL)
+        let _ = child.wait_within(5_000_000_000)?
+    }
+
+    let wrong = pgt_spawn_l("p wrong identity", exe, ["--pages", pages.clone(), "999", "0"])? // wrong identity exits 1 without touching store
+    defer wrong.abort()
+    let wexit = wrong.wait_within(15_000_000_000)?
+    assert wexit is .Some(.Code(1))
+
+    let child2 = pgt_spawn_l("p-server2", exe, ["--pages", pages.clone(), "314", "0"])? // reopen existing pages
+    defer child2.abort()
+    let port2 = pgt_ready_l("p-ready2", mut child2)?
+    let rf = pgt_psql_c_l("p after crash", port2, ["-A", "-t", "-v", "ON_ERROR_STOP=1", "-c", "SELECT id, body FROM notes ORDER BY id"])?
+    pgt_expect_lines("p after crash lines", rf, ["1|alpha", "2|beta"])
+    pgt_expect_ok("p ins3", pgt_psql_c_l("p ins3", port2, ["-v", "ON_ERROR_STOP=1", "-c", "INSERT INTO notes VALUES (3, 'gamma')"])?)
+    let _ = try std.sys.Process.kill(child2.pid().to_u64(), std.os.SIGTERM)
+    let w2 = child2.wait_within(5_000_000_000)?
+    pgt_expect_exit0("pages SIGTERM", w2)
+}
+
+@timeout(ms: 600_000)
+test "pgwire release binary psql journeys crash recovery handoff and CLI limits" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let exe = dir.join("hc_pgwire")?
+        pgt_phase_cli(exe, dir.join("scratch")?)?
+        pgt_phase_journal(exe, dir.join("journal.hcx")?)?
+        pgt_phase_pages(exe, dir.join("pages")?)?
+    }
+}

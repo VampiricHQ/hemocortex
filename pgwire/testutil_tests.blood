@@ -1,0 +1,339 @@
+namespace hc_pgwire
+
+/// Shared test-only PostgreSQL frame builders and response readers.
+fn pgt_cstr(mut b: std.bytes.Bytes, s: str) {
+    b.push_str(s)
+    b.push_byte(0)
+}
+
+fn pgt_frame(tag: u8, body: std.bytes.Bytes) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(tag)
+    out.push_u32_be((body.len() + 4).to_u32())
+    out.push_bytes(body.view_of())
+    out
+}
+
+fn pgt_startup(user: str, db: str) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(PG_PROTOCOL_V3)
+    pgt_cstr(mut body, "user")
+    pgt_cstr(mut body, user)
+    if !db.is_empty() {
+        pgt_cstr(mut body, "database")
+        pgt_cstr(mut body, db)
+    }
+    body.push_byte(0)
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be((body.len() + 4).to_u32())
+    out.push_bytes(body.view_of())
+    out
+}
+
+fn pgt_ssl_request() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(8)
+    b.push_u32_be(PG_SSL_REQUEST)
+    b
+}
+
+fn pgt_gss_request() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(8)
+    b.push_u32_be(PG_GSSENC_REQUEST)
+    b
+}
+
+fn pgt_cancel_frame(pid: u32, secret: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(16)
+    b.push_u32_be(PG_CANCEL_REQUEST)
+    b.push_u32_be(pid)
+    b.push_u32_be(secret)
+    b
+}
+
+fn pgt_query(sql: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    pgt_cstr(mut b, sql)
+    pgt_frame('Q', b)
+}
+
+fn pgt_parse(name: str, sql: str, oids: [u32]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    pgt_cstr(mut b, name)
+    pgt_cstr(mut b, sql)
+    b.push_u16_be(oids.len().to_u16())
+    for oid in oids { b.push_u32_be(oid) }
+    pgt_frame('P', b)
+}
+
+fn pgt_bind(portal: str, stmt: str, formats: [u16], params: [Option<std.bytes.Bytes>], rfmts: [u16]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    pgt_cstr(mut b, portal)
+    pgt_cstr(mut b, stmt)
+    b.push_u16_be(formats.len().to_u16())
+    for f in formats { b.push_u16_be(f) }
+    b.push_u16_be(params.len().to_u16())
+    for p in params {
+        match p {
+            .None => b.push_u32_be(0xffff_ffff),
+            .Some(data) => {
+                b.push_u32_be(data.len().to_u32())
+                b.push_bytes(data.view_of())
+            },
+        }
+    }
+    b.push_u16_be(rfmts.len().to_u16())
+    for f in rfmts { b.push_u16_be(f) }
+    pgt_frame('B', b)
+}
+
+fn pgt_ptext(s: str) -> Option<std.bytes.Bytes> {
+    .Some(pg_bytes_of(s))
+}
+
+fn pgt_pbin_int8(v: i64) -> Option<std.bytes.Bytes> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(v.cast_unsigned())
+    .Some(b)
+}
+
+fn pgt_pbin_bool(v: bool) -> Option<std.bytes.Bytes> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(if v { 1u8 } else { 0u8 })
+    .Some(b)
+}
+
+fn pgt_describe(kind: u8, name: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(kind)
+    pgt_cstr(mut b, name)
+    pgt_frame('D', b)
+}
+
+fn pgt_execute(portal: str, max_rows: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    pgt_cstr(mut b, portal)
+    b.push_u32_be(max_rows)
+    pgt_frame('E', b)
+}
+
+fn pgt_close(kind: u8, name: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(kind)
+    pgt_cstr(mut b, name)
+    pgt_frame('C', b)
+}
+
+fn pgt_tag_only(tag: u8) -> std.bytes.Bytes {
+    pgt_frame(tag, std.bytes.Bytes.new())
+}
+
+fn pgt_append_parts(parts: [std.bytes.Bytes]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for p in parts { out.push_bytes(p.view_of()) }
+    out
+}
+
+struct PgtMsg {
+    tag: u8,
+    pid: u32 = 0,
+    secret: u32 = 0,
+    text: str = "",
+    val: str = "",
+    code: str = "",
+    severity: str = "",
+    position: u32 = 0,
+    z: u8 = 0,
+    cols: Vec<str> = [],
+    oids: Vec<u32> = [],
+    formats: Vec<u16> = [],
+    row: Vec<Option<Vec<u8>>> = [],
+}
+
+fn pgt_read_cstr(bs: [u8], pos: u64) -> (str, u64) {
+    let end = std.bytes.find_byte(bs, pos, bs.len(), 0)
+    assert end < bs.len()
+    let s = std.bytes.to_str(bs[pos..end]) ?? ""
+    (s, end + 1)
+}
+
+fn pgt_parse_backend(bytes: std.bytes.Bytes) -> Vec<PgtMsg> {
+    let raw = bytes.view_of()
+    let msgs = Vec.new<PgtMsg>()
+    let pos = 0u64
+    while pos < raw.len() {
+        assert raw.len() - pos >= 5
+        let tag = raw[pos]
+        let len = std.bytes.load_u32_be(raw, pos + 1).to_u64()
+        assert len >= 4 && pos + 1 + len <= raw.len()
+        let body = raw[pos + 5..pos + 1 + len]
+        let m = PgtMsg { tag: tag }
+        pos += 1 + len
+        if tag == 'K' {
+            assert body.len() == 8
+            m.pid = std.bytes.load_u32_be(body, 0)
+            m.secret = std.bytes.load_u32_be(body, 4)
+        } else if tag == 'Z' {
+            assert body.len() == 1
+            m.z = body[0]
+        } else if tag == 'C' {
+            let (s, next) = pgt_read_cstr(body, 0)
+            assert next == body.len()
+            m.text = s
+        } else if tag == 'S' {
+            let (name, p1) = pgt_read_cstr(body, 0)
+            let (value, p2) = pgt_read_cstr(body, p1)
+            assert p2 == body.len()
+            m.text = name
+            m.val = value
+        } else if tag == 'E' || tag == 'N' {
+            let bpos = 0u64
+            while bpos < body.len() {
+                let kind = body[bpos]
+                if kind == 0 {
+                    assert bpos + 1 == body.len()
+                    break
+                }
+                let (v, next) = pgt_read_cstr(body, bpos + 1)
+                bpos = next
+                if kind == 'V' || (kind == 'S' && m.severity.is_empty()) { m.severity = v }
+                else if kind == 'C' { m.code = v }
+                else if kind == 'M' { m.text = v }
+                else if kind == 'P' { m.position = std.num.parse_u32(v) ?? 0 }
+            }
+        } else if tag == 'T' {
+            assert body.len() >= 2
+            let n = std.bytes.load_u16_be(body, 0).to_u64()
+            let bpos = 2u64
+            for _ in 0u64..n {
+                let (name, next) = pgt_read_cstr(body, bpos)
+                bpos = next
+                assert body.len() - bpos >= 18
+                let oid = std.bytes.load_u32_be(body, bpos + 6)
+                let fmt = std.bytes.load_u16_be(body, bpos + 16)
+                bpos += 18
+                m.cols.push(name)
+                m.oids.push(oid)
+                m.formats.push(fmt)
+            }
+            assert bpos == body.len()
+        } else if tag == 'D' {
+            assert body.len() >= 2
+            let n = std.bytes.load_u16_be(body, 0).to_u64()
+            let bpos = 2u64
+            for _ in 0u64..n {
+                assert body.len() - bpos >= 4
+                let l = std.bytes.load_u32_be(body, bpos)
+                bpos += 4
+                if l == 0xffff_ffff { m.row.push(.None) }
+                else {
+                    let nlen = l.to_u64()
+                    assert nlen <= body.len() - bpos
+                    m.row.push(.Some(body[bpos..bpos + nlen].to_vec()))
+                    bpos += nlen
+                }
+            }
+            assert bpos == body.len()
+        } else if tag == 't' {
+            assert body.len() >= 2
+            let n = std.bytes.load_u16_be(body, 0).to_u64()
+            let bpos = 2u64
+            for _ in 0u64..n {
+                m.oids.push(std.bytes.load_u32_be(body, bpos))
+                bpos += 4
+            }
+            assert bpos == body.len()
+        }
+        msgs.push(m)
+    }
+    msgs
+}
+
+fn pgt_tag_seq(msgs: [PgtMsg]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for m in msgs { out.push(m.tag) }
+    out
+}
+
+fn pgt_cc_tags(msgs: [PgtMsg]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for m in msgs { if m.tag == 'C' { out.push(m.text.clone()) } }
+    out
+}
+
+fn pgt_z_seq(msgs: [PgtMsg]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for m in msgs { if m.tag == 'Z' { out.push(m.z) } }
+    out
+}
+
+fn pgt_error_count(msgs: [PgtMsg]) -> u64 {
+    let n = 0u64
+    for m in msgs { if m.tag == 'E' { n += 1 } }
+    n
+}
+
+fn pgt_first_error_code(msgs: [PgtMsg]) -> str {
+    for m in msgs { if m.tag == 'E' { return m.code.clone() } }
+    ""
+}
+
+fn pgt_rows_strings(msgs: [PgtMsg]) -> Vec<Vec<Option<str>>> {
+    let out = Vec.new<Vec<Option<str>>>()
+    for m in msgs {
+        if m.tag != 'D' { continue }
+        let r = Vec.new<Option<str>>()
+        for cell in m.row {
+            match cell {
+                .None => r.push(.None),
+                .Some(bytes) => r.push(.Some(std.bytes.to_str(bytes.view_of()) ?? "<non-utf8>")),
+            }
+        }
+        out.push(r)
+    }
+    out
+}
+
+fn pgt_hex_of(data: [u8]) -> str {
+    let s = ""
+    for b in data {
+        std.enc.push_hex(mut s, [b], 1)
+    }
+    s
+}
+
+fn pgt_startup_keys(pairs: [(str, str)]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(PG_PROTOCOL_V3)
+    for kv in pairs {
+        pgt_cstr(mut b, kv.0)
+        pgt_cstr(mut b, kv.1)
+    }
+    b.push_byte(0)
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be((b.len() + 4).to_u32())
+    out.push_bytes(b.view_of())
+    out
+}
+
+fn pgt_body_slice(frame: std.bytes.Bytes, tag_bytes: u64) -> [u8] {
+    let raw = frame.view_of()
+    raw[tag_bytes..raw.len()]
+}
+
+fn pgt_bvec(s: str) -> Vec<u8> {
+    pg_bytes_of(s).view_of().to_vec()
+}
+
+fn pgt_body_vec(frame: std.bytes.Bytes, hdr: u64) -> Vec<u8> {
+    frame.view_of()[hdr..frame.len()].to_vec()
+}
+
+fn pgt_backend_key(msgs: [PgtMsg]) -> (u32, u32) {
+    for m in msgs {
+        if m.tag == 'K' { return (m.pid, m.secret) }
+    }
+    (0, 0)
+}

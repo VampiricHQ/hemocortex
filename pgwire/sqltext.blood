@@ -1,0 +1,611 @@
+namespace hc_pgwire
+
+/// Lexical token classes matching Hemocortex's SQL lexer plus `;` boundaries.
+@derive(Copy, Eq)
+pub enum PgTokKind { Word, Quoted, Str, Num, Bind, Sym }
+
+pub struct PgTok {
+    pub kind: PgTokKind,
+    pub text: str,
+    pub at: u64,
+    pub slot: u64 = 0,
+}
+
+/// A non-empty statement segment and its half-open token range.
+pub struct PgPiece {
+    pub text: str,
+    pub start_tok: u64,
+    pub end_tok: u64,
+}
+
+pub struct PgScan {
+    pub tokens: Vec<PgTok>,
+    pub pieces: Vec<PgPiece>,
+}
+
+priv fn pg_word_byte(c: u8) -> bool {
+    std.text.is_ascii_alpha(c) || c == 95 || c >= 128
+}
+
+priv fn pg_scan_quote(s: str, start: u64) -> (u64, str) fails { PgError } {
+    let quote = s.byte(start)
+    let i = start + 1
+    let part = i
+    let value = ""
+    loop {
+        if i == s.len() { fail pg_syntax(start) }
+        if s.byte(i) != quote {
+            i += 1
+            continue
+        }
+        value.push(s[part..i])
+        i += 1
+        if i == s.len() || s.byte(i) != quote { break }
+        value.push(s[start..start + 1])
+        i += 1
+        part = i
+    }
+    (i, value)
+}
+
+priv fn pg_skip_digits(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && std.text.is_ascii_digit(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+/// Tokenize SQL text using the same string, identifier, comment and bind rules
+/// as Hemocortex. Question-mark placeholders and `::` casts are refused with
+/// SQLSTATE 42601 so protocol parameters always use numbered `$1` slots.
+fn pg_lex_sql(sql: str) -> Vec<PgTok> fails { PgError } {
+    if sql.len() > 1_048_576 { fail pg_error("54000", "SQL text exceeds 1 MiB limit") }
+    let tokens = Vec.new<PgTok>()
+    let i = 0u64
+    while i < sql.len() {
+        let at = i
+        let c = sql.byte(i)
+        i += 1
+        if std.text.is_ascii_space(c) { continue }
+        if c == 45 && i < sql.len() && sql.byte(i) == 45 {
+            while i < sql.len() && sql.byte(i) != 10 {
+                i += 1
+            }
+            continue
+        }
+        if c == 47 && i < sql.len() && sql.byte(i) == 42 {
+            i += 1
+            let depth = 1u64
+            while depth > 0 {
+                if i + 1 >= sql.len() { fail pg_syntax(at) }
+                if sql.byte(i) == 42 && sql.byte(i + 1) == 47 {
+                    i += 2
+                    depth -= 1
+                } else if sql.byte(i) == 47 && sql.byte(i + 1) == 42 {
+                    i += 2
+                    depth += 1
+                } else {
+                    i += 1
+                }
+            }
+            continue
+        }
+        if tokens.len() >= 65_536 { fail pg_error("54000", "SQL token limit exceeded") }
+        if c == 39 || c == 34 {
+            let (next, text) = pg_scan_quote(sql, at)?
+            if c == 34 && text.is_empty() { fail pg_syntax(at) }
+            tokens.push(PgTok {
+                kind: if c == 39 { .Str } else { .Quoted },
+                text: text,
+                at: at,
+            })
+            i = next
+            continue
+        }
+        if pg_word_byte(c) {
+            while i < sql.len() {
+                let b = sql.byte(i)
+                if !pg_word_byte(b) && !std.text.is_ascii_digit(b) && b != 36 { break }
+                i += 1
+            }
+            tokens.push(PgTok { kind: .Word, text: std.text.ascii_lower_str(sql[at..i].clone()), at: at })
+            continue
+        }
+        if std.text.is_ascii_digit(c) {
+            i = pg_skip_digits(sql, i)
+            if i < sql.len() && sql.byte(i) == 46 { i = pg_skip_digits(sql, i + 1) }
+            if i < sql.len() && (pg_word_byte(sql.byte(i)) || std.text.is_ascii_digit(sql.byte(i))) {
+                fail pg_syntax(i)
+            }
+            tokens.push(PgTok { kind: .Num, text: sql[at..i].clone(), at: at })
+            continue
+        }
+        if c == 36 {
+            i = pg_skip_digits(sql, i)
+            if i == at + 1 { fail pg_syntax(at) }
+            if i < sql.len() && (pg_word_byte(sql.byte(i)) || std.text.is_ascii_digit(sql.byte(i))) { fail pg_syntax(i) }
+            let n = std.num.parse_u64(sql[at + 1..i].clone()) ?? fail pg_syntax(at)
+            if n == 0 { fail pg_syntax(at) }
+            if n > PG_MAX_PARAMS { fail pg_error("54000", "parameter position exceeds 1024") }
+            tokens.push(PgTok { kind: .Bind, text: "", at: at, slot: n - 1 })
+            continue
+        }
+        if c == 63 { fail pg_syntax(at) }
+        if !",();.*+-/=<>!".contains(sql[at..i]) { fail pg_syntax(at) }
+        if i < sql.len() && ((sql.byte(i) == 61 && (c == 60 || c == 62 || c == 33)) ||
+                             (c == 60 && sql.byte(i) == 62)) {
+            i += 1
+        }
+        tokens.push(PgTok { kind: .Sym, text: sql[at..i].clone(), at: at })
+    }
+    tokens
+}
+
+/// Split a SQL string into non-empty top-level statements separated by `;`
+/// outside strings, quoted identifiers and nested comments.
+fn pg_scan_script(sql: str) -> PgScan fails { PgError } {
+    let tokens = pg_lex_sql(sql)?
+    let pieces = Vec.new<PgPiece>()
+    let depth = 0i64
+    let seg_start = 0u64
+    let seg_tokens = 0u64
+    let index = 0u64
+    while index < tokens.len() {
+        let t = tokens[index]
+        if t.kind == .Sym {
+            if t.text == "(" { depth += 1 }
+            else if t.text == ")" {
+                depth -= 1
+                if depth < 0 { fail pg_syntax(t.at) }
+            } else if t.text == ";" && depth == 0 {
+                if seg_tokens > 0 {
+                    let first = tokens[seg_start].at
+                    pieces.push(PgPiece {
+                        text: sql[first..t.at].clone(),
+                        start_tok: seg_start,
+                        end_tok: index,
+                    })
+                }
+                seg_start = index + 1
+                seg_tokens = 0
+                index += 1
+                continue
+            }
+        }
+        seg_tokens += 1
+        index += 1
+    }
+    if depth != 0 { fail pg_syntax(sql.len()) }
+    if seg_tokens > 0 {
+        let first = tokens[seg_start].at
+        pieces.push(PgPiece { text: sql[first..sql.len()].clone(), start_tok: seg_start, end_tok: tokens.len() })
+    }
+    PgScan { tokens, pieces }
+}
+
+fn pg_tok_word(t: PgTok, word: str) -> bool {
+    t.kind == .Word && t.text == word
+}
+
+@derive(Copy)
+priv struct PgCursor {
+    tokens: [PgTok],
+    pos: u64 = 0,
+}
+
+priv fn pc_at_end(c: PgCursor) -> bool {
+    c.pos >= c.tokens.len()
+}
+
+priv fn pc_peek_word(c: PgCursor, word: str) -> bool {
+    !pc_at_end(c) && pg_tok_word(c.tokens[c.pos], word)
+}
+
+priv fn pc_take_word(mut c: PgCursor, word: str) -> bool {
+    if pc_peek_word(c, word) {
+        c.pos += 1
+        return true
+    }
+    false
+}
+
+priv fn pc_expect_word(mut c: PgCursor, word: str) fails { PgError } {
+    if !pc_take_word(mut c, word) {
+        let at = if pc_at_end(c) { (c.tokens.last() ?? fail pg_syntax(0)).at + 1 } else { c.tokens[c.pos].at }
+        fail pg_syntax(at)
+    }
+}
+
+priv fn pc_ident(mut c: PgCursor) -> str fails { PgError } {
+    if pc_at_end(c) { fail pg_syntax(0) }
+    let t = c.tokens[c.pos]
+    if t.kind != .Word && t.kind != .Quoted {
+        fail pg_syntax(t.at)
+    }
+    c.pos += 1
+    if t.text.len() > 128 { fail pg_error("42602", "identifier name exceeds 128 bytes") }
+    t.text.clone()
+}
+
+priv fn pc_expect_end(c: PgCursor) fails { PgError } {
+    if !pc_at_end(c) { fail pg_syntax(c.tokens[c.pos].at) }
+}
+
+/// Statement execution class used by Session.run.
+@derive(Copy, Eq)
+pub enum PgStmtClass { Query, Exec, Returning }
+
+pub struct PgStmtMeta {
+    pub class: PgStmtClass,
+    pub param_count: u64,
+    pub words: Vec<str>,
+}
+
+/// Analyze one non-empty statement's parameter slots and execution class.
+/// Parameter slots must be contiguous `$1..$n` outside strings and comments.
+fn pg_stmt_meta(tokens: [PgTok]) -> PgStmtMeta fails { PgError } {
+    if tokens.is_empty() { fail pg_syntax(0) }
+    let max_slot = 0u64
+    for t in tokens {
+        if t.kind == .Bind && t.slot + 1 > max_slot { max_slot = t.slot + 1 }
+    }
+    let seen = Vec.filled<bool>(1025, false)
+    for t in tokens {
+        if t.kind == .Bind {
+            if seen[t.slot] { continue }
+            seen[t.slot] = true
+        }
+    }
+    let distinct = 0u64
+    for i in 0u64..max_slot {
+        if seen[i] { distinct += 1 }
+    }
+    if distinct != max_slot {
+        fail pg_error("42P18", "prepared statement parameters must be numbered contiguously starting at $1")
+    }
+    let first = tokens[0]
+    if first.kind != .Word { fail pg_syntax(first.at) }
+    let depth = 0i64
+    let words = Vec.new<str>()
+    let returning = false
+    for t in tokens {
+        if t.kind == .Sym {
+            if t.text == "(" { depth += 1 }
+            else if t.text == ")" { depth -= 1 }
+        } else if t.kind == .Word && depth == 0 && words.len() < 32 {
+            words.push(t.text.clone())
+            if t.text == "returning" { returning = true }
+        }
+    }
+    let class: PgStmtClass = match first.text {
+        "select" | "show" => .Query,
+        "insert" | "update" | "delete" => if returning { .Returning } else { .Exec },
+        "create" | "alter" => .Exec,
+        _ => fail pg_unsupported("statement keyword is outside the supported SQL subset"),
+    }
+    PgStmtMeta { class, param_count: max_slot, words: words }
+}
+
+pub enum PgControl {
+    Begin(sql.TxMode),
+    Commit,
+    Rollback,
+    RollbackTo(str),
+    Savepoint(str),
+    Release(str),
+    SetOption { name: str, value: str },
+    ResetOption(str),
+    DiscardAll,
+    Deallocate(Option<str>),
+    Sql,
+}
+
+priv fn pc_begin_options(mut c: PgCursor) -> sql.TxMode fails { PgError } {
+    if !pc_take_word(mut c, "work") { let _ = pc_take_word(mut c, "transaction") }
+    let mode: sql.TxMode = .Deferred
+    let has_mode = false
+    loop {
+        if pc_take_word(mut c, "isolation") {
+            pc_expect_word(mut c, "level")?
+            if pc_take_word(mut c, "serializable") { continue }
+            fail pg_unsupported("only SERIALIZABLE or default transaction isolation is supported")
+        }
+        if pc_take_word(mut c, "read") {
+            if has_mode { fail pg_syntax(c.tokens[c.pos - 1].at) }
+            if pc_take_word(mut c, "only") {
+                mode = .ReadOnly
+                has_mode = true
+                continue
+            }
+            if pc_take_word(mut c, "write") {
+                mode = .Deferred
+                has_mode = true
+                continue
+            }
+            fail pg_syntax(c.tokens[c.pos - 1].at)
+        }
+        break
+    }
+    pc_expect_end(c)?
+    mode
+}
+
+priv fn pc_value_token(mut c: PgCursor) -> str fails { PgError } {
+    if pc_at_end(c) { fail pg_syntax(0) }
+    let t = c.tokens[c.pos]
+    if t.kind != .Str && t.kind != .Word && t.kind != .Quoted && t.kind != .Num {
+        fail pg_syntax(t.at)
+    }
+    c.pos += 1
+    t.text.clone()
+}
+
+/// Parse transaction and session-control statements strictly, or return
+/// `.Sql` for ordinary data statements executed by Hemocortex.
+fn pg_parse_control(tokens: [PgTok]) -> PgControl fails { PgError } {
+    if tokens.is_empty() { return .Sql }
+    let first = tokens[0]
+    if first.kind != .Word { return .Sql }
+    let c = PgCursor { tokens: tokens }
+    match first.text {
+        "begin" => {
+            c.pos = 1
+            return .Begin(pc_begin_options(mut c)?)
+        },
+        "start" => {
+            c.pos = 1
+            pc_expect_word(mut c, "transaction")?
+            return .Begin(pc_begin_options(mut c)?)
+        },
+        "commit" | "end" => {
+            c.pos = 1
+            if !pc_take_word(mut c, "work") { let _ = pc_take_word(mut c, "transaction") }
+            if pc_peek_word(c, "and") { fail pg_unsupported("COMMIT AND CHAIN is not supported") }
+            pc_expect_end(c)?
+            return .Commit
+        },
+        "rollback" => {
+            c.pos = 1
+            if !pc_take_word(mut c, "work") { let _ = pc_take_word(mut c, "transaction") }
+            if pc_take_word(mut c, "to") {
+                let _ = pc_take_word(mut c, "savepoint")
+                let name = pc_ident(mut c)?
+                pc_expect_end(c)?
+                return .RollbackTo(name)
+            }
+            pc_expect_end(c)?
+            return .Rollback
+        },
+        "savepoint" => {
+            c.pos = 1
+            let name = pc_ident(mut c)?
+            pc_expect_end(c)?
+            return .Savepoint(name)
+        },
+        "release" => {
+            c.pos = 1
+            let _ = pc_take_word(mut c, "savepoint")
+            let name = pc_ident(mut c)?
+            pc_expect_end(c)?
+            return .Release(name)
+        },
+        "set" => {
+            c.pos = 1
+            let _ = pc_take_word(mut c, "session")
+            if pc_peek_word(c, "local") { fail pg_unsupported("SET LOCAL is not supported") }
+            if pc_peek_word(c, "names") {
+                pc_expect_word(mut c, "names")?
+                let v = pc_value_token(mut c)?
+                pc_expect_end(c)?
+                if v != "UTF8" && v != "UTF-8" { fail pg_unsupported("only UTF8 NAMES encoding is supported") }
+                return .SetOption { name: "client_encoding", value: "UTF8" }
+            }
+            if pc_peek_word(c, "time") {
+                pc_expect_word(mut c, "time")?
+                pc_expect_word(mut c, "zone")?
+                let value = pc_value_token(mut c)?
+                pc_expect_end(c)?
+                let lower = std.text.ascii_lower_str(value)
+                if lower != "utc" && value != "+00:00" { fail pg_unsupported("only UTC time_zone is supported") }
+                return .SetOption { name: "time_zone", value: "UTC" }
+            }
+            if pc_at_end(c) { fail pg_syntax(0) }
+            let nt = c.tokens[c.pos]
+            if nt.kind != .Word && nt.kind != .Quoted { fail pg_syntax(nt.at) }
+            let raw_name = nt.text.clone()
+            let tname = nt.at
+            c.pos += 1
+            if raw_name == "session" || raw_name == "role" || raw_name == "authorization" {
+                fail pg_unsupported("SET SESSION AUTHORIZATION or ROLE is not supported")
+            }
+            if !pc_take_word(mut c, "to") {
+                if pc_at_end(c) || c.tokens[c.pos].kind != .Sym || c.tokens[c.pos].text != "=" {
+                    fail pg_syntax(if pc_at_end(c) { tname } else { c.tokens[c.pos].at })
+                }
+                c.pos += 1
+            }
+            let value = pc_value_token(mut c)?
+            pc_expect_end(c)?
+            return .SetOption { name: std.text.ascii_lower_str(raw_name), value: value }
+        },
+        "reset" => {
+            c.pos = 1
+            if pc_take_word(mut c, "all") {
+                pc_expect_end(c)?
+                return .ResetOption("*")
+            }
+            let name = pc_ident(mut c)?
+            pc_expect_end(c)?
+            return .ResetOption(std.text.ascii_lower_str(name))
+        },
+        "discard" => {
+            c.pos = 1
+            if !pc_take_word(mut c, "all") { fail pg_unsupported("only DISCARD ALL is supported") }
+            pc_expect_end(c)?
+            return .DiscardAll
+        },
+        "deallocate" => {
+            c.pos = 1
+            let _ = pc_take_word(mut c, "prepare")
+            if pc_take_word(mut c, "all") {
+                pc_expect_end(c)?
+                return .Deallocate(.None)
+            }
+            let name = pc_ident(mut c)?
+            pc_expect_end(c)?
+            return .Deallocate(.Some(name))
+        },
+        _ => return .Sql,
+    }
+}
+
+pub struct PgColType {
+    pub table: str,
+    pub name: str,
+    pub oid: u32,
+}
+
+priv fn pg_cmp_op(t: PgTok) -> bool {
+    t.kind == .Sym && (t.text == "=" || t.text == "<" || t.text == ">" || t.text == "<=" ||
+                      t.text == ">=" || t.text == "<>" || t.text == "!=")
+}
+
+/// Infer unspecified (OID 0) text parameter types from deterministic SQL
+/// context: neighboring literals, arithmetic keywords and typed catalog columns.
+/// Returns resolved hints (0 when still unknown) and whether catalog column
+/// metadata could resolve remaining column-reference slots.
+fn pg_context_param_oids(tokens: [PgTok], declared: [u32], cols: [PgColType]) -> (Vec<u32>, bool) {
+    let hints = Vec.new<u32>()
+    let need_catalog = false
+    for slot in 0u64..declared.len() {
+        if declared[slot] != 0 {
+            hints.push(declared[slot])
+            continue
+        }
+        let mut_h = 0u32
+        for k in 0u64..tokens.len() {
+            if tokens[k].kind != .Bind || tokens[k].slot != slot { continue }
+            let op_left = k > 0 && pg_cmp_op(tokens[k - 1])
+            let op_right = k + 1 < tokens.len() && pg_cmp_op(tokens[k + 1])
+            if k > 0 && (pg_tok_word(tokens[k - 1], "limit") || pg_tok_word(tokens[k - 1], "offset")) {
+                mut_h = PG_OID_INT8
+                break
+            }
+            if (k > 0 && pg_tok_word(tokens[k - 1], "like")) || (k + 1 < tokens.len() && pg_tok_word(tokens[k + 1], "like")) {
+                mut_h = PG_OID_TEXT
+                break
+            }
+            let operand = if op_left {
+                if k < 2 { 0u64 } else { k - 2 }
+            } else if op_right {
+                k + 2
+            } else {
+                tokens.len()
+            }
+            if operand >= tokens.len() || (op_left && k < 2) { break }
+            let o = tokens[operand]
+            if o.kind == .Num {
+                mut_h = if o.text.contains(".") { PG_OID_FLOAT8 } else { PG_OID_INT8 }
+            } else if o.kind == .Str {
+                mut_h = PG_OID_TEXT
+            } else if o.kind == .Word && (o.text == "true" || o.text == "false") {
+                mut_h = PG_OID_BOOL
+            } else if (o.kind == .Word || o.kind == .Quoted) && o.text != "null" {
+                let qual = if operand >= 2 && tokens[operand - 1].kind == .Sym && tokens[operand - 1].text == "." &&
+                    (tokens[operand - 2].kind == .Word || tokens[operand - 2].kind == .Quoted) {
+                    tokens[operand - 2].text
+                } else { "" }
+                let found = 0u32
+                let mixed = false
+                for c in cols {
+                    if c.name != o.text { continue }
+                    if !qual.is_empty() && c.table != qual { continue }
+                    if found == 0 { found = c.oid }
+                    else if found != c.oid { mixed = true }
+                }
+                if found != 0 && !mixed { mut_h = found }
+                else if cols.is_empty() { need_catalog = true }
+            }
+            break
+        }
+        hints.push(mut_h)
+    }
+    // Second pass: map INSERT ... [(columns)] VALUES ($n, ...) positions to target column types.
+    if tokens.len() >= 3 && pg_tok_word(tokens[0], "insert") {
+        let found_into = for i in 1u64..tokens.len() {
+            if pg_tok_word(tokens[i], "into") { break i + 1 }
+        } else { 0u64 }
+        let tn_idx = found_into
+        let has_into = found_into > 0
+        if has_into && tn_idx < tokens.len() && (tokens[tn_idx].kind == .Word || tokens[tn_idx].kind == .Quoted) {
+            let tname = tokens[tn_idx].text.clone()
+            let col_names = Vec.new<str>()
+            let after_cols = tn_idx + 1
+            if after_cols < tokens.len() && tokens[after_cols].kind == .Sym && tokens[after_cols].text == "(" {
+                let p = after_cols + 1
+                while p < tokens.len() {
+                    let tk = tokens[p]
+                    if tk.kind == .Sym && tk.text == ")" { break }
+                    if tk.kind == .Sym && tk.text == "," { p += 1; continue }
+                    if tk.kind != .Word && tk.kind != .Quoted { break }
+                    col_names.push(tk.text.clone())
+                    p += 1
+                }
+            } else {
+                for c in cols {
+                    if c.table == tname { col_names.push(c.name.clone()) }
+                }
+            }
+            // Locate VALUES keyword outside the column list.
+            let vi = after_cols
+            let v_start = tokens.len()
+            while vi < tokens.len() {
+                if pg_tok_word(tokens[vi], "values") { v_start = vi + 1; break }
+                vi += 1
+            }
+            if v_start < tokens.len() && !col_names.is_empty() {
+                let depth = 0u64
+                let item_pos = 0u64
+                let k = v_start
+                while k < tokens.len() {
+                    let tk = tokens[k]
+                    if tk.kind == .Sym && tk.text == "(" {
+                        if depth == 0 { item_pos = 0 }
+                        depth += 1
+                    } else if tk.kind == .Sym && tk.text == ")" {
+                        if depth > 0 { depth -= 1 }
+                    } else if tk.kind == .Sym && tk.text == "," && depth == 1 {
+                        item_pos += 1
+                    } else if tk.kind == .Bind && depth == 1 && item_pos < col_names.len() {
+                        let slot = tk.slot
+                        if slot < hints.len() && hints[slot] == 0 {
+                            let cn = col_names[item_pos]
+                            let oid = pg_insert_col_oid(cols, tname, cn)
+                            if oid != 0 {
+                                hints[slot] = oid
+                            } else if cols.is_empty() {
+                                need_catalog = true
+                            }
+                        }
+                    }
+                    k += 1
+                }
+            } else if col_names.is_empty() && cols.is_empty() {
+                need_catalog = true
+            }
+        }
+    }
+    (hints, need_catalog)
+}
+
+priv fn pg_insert_col_oid(cols: [PgColType], table: str, col_name: str) -> u32 {
+    let found = 0u32
+    let mixed = false
+    for c in cols {
+        if c.table == table && c.name == col_name {
+            if found == 0 { found = c.oid } else if found != c.oid { mixed = true }
+        }
+    }
+    if mixed { 0u32 } else { found }
+}
