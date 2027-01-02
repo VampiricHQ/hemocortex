@@ -74,6 +74,8 @@ fn pg_clone_control(c: PgControl) -> PgControl {
         },
         .Copy(sp) => .Copy(pg_clone_copy_spec(sp)),
         .CatalogType(k) => .CatalogType(k),
+        .Prepare(sp) => .Prepare(pg_clone_prepare_spec(sp)),
+        .Execute(es) => .Execute(pg_clone_exec_spec(es)),
         .Sql => .Sql,
     }
 }
@@ -101,6 +103,8 @@ priv fn pg_ctl_tag(c: PgControl) -> str {
         .Deallocate(_) => "DEALLOCATE",
         .Copy(_) => "COPY",
         .CatalogType(_) => "SELECT",
+        .Prepare(_) => "PREPARE",
+        .Execute(_) => "EXECUTE",
         .Sql => "",
     }
 }
@@ -660,7 +664,8 @@ priv fn pg_on_parse(mut s: PgSession, body: [u8]) -> std.bytes.Bytes fails { PgE
         scan.tokens[scan.pieces[0].start_tok..scan.pieces[0].end_tok]
     }
     let control = pg_parse_control(piece_tokens, msg.sql)?
-    let is_sql = control is .Sql || (control is .ShowGuc)
+    let is_prep_ctl = control is .Prepare || control is .Execute
+    let is_sql = control is .Sql || (control is .ShowGuc) || (control is .Execute)
     // PostgreSQL permits transaction-exit/recovery statements (ROLLBACK, COMMIT
     // which rolls back, ROLLBACK TO SAVEPOINT) via extended Parse in a failed tx.
     if s.explicit_tx && s.failed && (control is .Sql || !pg_control_allows_recovery(control)) {
@@ -668,12 +673,19 @@ priv fn pg_on_parse(mut s: PgSession, body: [u8]) -> std.bytes.Bytes fails { PgE
     }
     let meta: PgStmtMeta = if scan.pieces.is_empty() {
         PgStmtMeta { class: .Query, param_count: 0, words: [] }
+    } else if control is .Prepare {
+        PgStmtMeta { class: .Exec, param_count: 0, words: ["prepare"] }
+    } else if control is .Execute {
+        // Target statement is resolved when Describe/Execute runs so Parse can
+        // precede PREPARE of the target just as PostgreSQL defers EXECUTE lookup.
+        PgStmtMeta { class: .Query, param_count: 0, words: ["select"] }
     } else if is_sql {
         pg_stmt_meta(piece_tokens)?
     } else {
         PgStmtMeta { class: .Exec, param_count: 0, words: [] }
     }
-    let n_params = if is_sql { meta.param_count } else { pg_count_param_values(piece_tokens) }
+    // SQL PREPARE inner $n slots belong to the prepared query, never to outer Bind.
+    let n_params = if is_prep_ctl { 0u64 } else if is_sql { meta.param_count } else { pg_count_param_values(piece_tokens) }
     if !is_sql && n_params > 0 {
         fail pg_unsupported("parameters are not supported in transaction or session control statements")
     }
@@ -954,6 +966,18 @@ priv fn pg_on_describe(mut s: PgSession, body: [u8]) -> std.bytes.Bytes
             },
             _ => {},
         }
+        let stmt_exec: Option<PgExecuteSpec> = match s.stmts[si].control {
+            .Execute(es) => .Some(pg_clone_exec_spec(es)),
+            _ => .None,
+        }
+        match stmt_exec {
+            .Some(es) => {
+                let b = pg_describe_exec_statement(mut s, es)?
+                out.push_bytes(b.view_of())
+                return out
+            },
+            .None => {},
+        }
         if !is_sql || s.stmts[si].meta.class == .Exec {
             out.push_bytes(pg_empty_frame('n').view_of()) // NoData
             return out
@@ -991,6 +1015,14 @@ priv fn pg_on_describe(mut s: PgSession, body: [u8]) -> std.bytes.Bytes
             s.portals[pi].tag = "SELECT ${n}"
             return pg_row_description_oids(cols.view_of(), oids.view_of(), formats.view_of())?
         },
+        .None => {},
+    }
+    let pexec: Option<PgExecuteSpec> = match s.portals[pi].control {
+        .Execute(es) => .Some(pg_clone_exec_spec(es)),
+        _ => .None,
+    }
+    match pexec {
+        .Some(es) => return pg_describe_exec_portal(mut s, pi, es)?,
         .None => {},
     }
     let is_sql = s.portals[pi].is_sql
@@ -1082,6 +1114,365 @@ priv fn pg_append_data_rows(mut out: std.bytes.Bytes, rows: sql.Rows, from: u64,
         let frame = pg_data_row_values(vals)?
         out.push_bytes(frame.view_of())
     }
+}
+
+priv struct PgExecBound {
+    sql_text: str,
+    inner_param_count: u64,
+    meta: PgStmtMeta,
+    params: Vec<sql.Val>,
+}
+
+priv fn pg_str_to_bytes_vec(s: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for i in 0u64..s.len() { out.push(s.byte(i)) }
+    out
+}
+
+/// Decode one literal-only EXECUTE argument using the prepared parameter OID's
+/// text codec (never concatenated into SQL text). Mismatched typed literals
+/// (numeric into BOOLEAN, boolean into non-boolean/text) report 42804 like PG.
+priv fn pg_decode_exec_arg(oid: u32, arg: PgExecArg) -> sql.Val fails { PgError } {
+    match arg {
+        .Null => .Null,
+        .Str(s) => pg_decode_param(oid, 0, .Some(pg_str_to_bytes_vec(s)))?,
+        .Num(n) => {
+            if oid == PG_OID_BOOL {
+                fail pg_error("42804", "EXECUTE numeric argument does not match boolean parameter type")
+            }
+            pg_decode_param(oid, 0, .Some(pg_str_to_bytes_vec(n)))?
+        },
+        .Bool(b) => {
+            if oid == PG_OID_BOOL { return .Bool(b) }
+            if oid == PG_OID_TEXT || oid == PG_OID_VARCHAR {
+                return .Text(if b { "true" } else { "false" })
+            }
+            fail pg_error("42804", "EXECUTE boolean argument does not match prepared parameter type")
+        },
+        .BindRef(_) => fail pg_error("42P02", "EXECUTE argument references a bind parameter with no outer parameter value"),
+    }
+}
+
+/// Resolve target prepared statement for SQL EXECUTE and bind literal arguments.
+/// Name lookup failure -> 26000, argument count mismatch -> 42601 (PG SQLSTATEs).
+priv fn pg_bind_exec_params(mut s: PgSession, espec: PgExecuteSpec) -> PgExecBound
+    needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    if s.explicit_tx && s.failed {
+        fail pg_error("25P02", "current transaction is aborted, commands ignored until end of transaction block")
+    }
+    let idx = match pg_find_stmt(s, espec.name) {
+        .Some(i) => i,
+        .None => fail pg_error("26000", "prepared statement does not exist"),
+    }
+    if !s.stmts[idx].is_sql || !(s.stmts[idx].control is .Sql) {
+        fail pg_unsupported("EXECUTE only supports prepared SQL data statements")
+    }
+    let sql_text = s.stmts[idx].sql.clone()
+    let inner_meta = pg_stmt_meta(pg_lex_sql(sql_text)?.view_of())?
+    let expected_args = s.stmts[idx].meta.param_count
+    if espec.args.len() != expected_args {
+        fail pg_error("42601", "wrong number of parameters for prepared statement in EXECUTE")
+    }
+    let eff_oids = pg_effective_param_oids(mut s, sql_text, s.stmts[idx].oids.view_of(), expected_args, true)?
+    let params = Vec.new<sql.Val>()
+    for i in 0u64..expected_args {
+        params.push(pg_decode_exec_arg(eff_oids[i], espec.args[i])?)
+    }
+    PgExecBound {
+        sql_text: sql_text,
+        inner_param_count: inner_meta.param_count,
+        meta: inner_meta,
+        params: params,
+    }
+}
+
+/// Non-null typed placeholder values used only for PREPARE-time planning probes.
+priv fn pg_dummy_exec_params(mut s: PgSession, sql_text: str, parse_oids: [u32], count: u64) -> Vec<sql.Val>
+    needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let oids = pg_effective_param_oids(mut s, sql_text, parse_oids, count, true)?
+    let out = Vec.new<sql.Val>()
+    for oid in oids {
+        match oid {
+            PG_OID_BOOL => out.push(.Bool(false)),
+            PG_OID_INT2 | PG_OID_INT4 | PG_OID_INT8 => out.push(.Int(1)),
+            PG_OID_FLOAT4 | PG_OID_FLOAT8 => out.push(.Real(1.0)),
+            PG_OID_BYTEA => out.push(.Bytes(Vec.new<u8>())),
+            _ => out.push(.Text("")),
+        }
+    }
+    out
+}
+
+/// Constraint/data-value errors caused by placeholder dummy values do not
+/// invalidate a prepared plan; syntax (42601), missing items (42703), unsupported
+/// shapes (0A000) and cancellation errors remain fatal at PREPARE time.
+priv fn pg_prepare_probe_error_fatal(code: str) -> bool {
+    match code {
+        "22003" | "22P02" | "23000" | "23502" | "23503" | "23505" => false,
+        _ => true,
+    }
+}
+
+/// Run a DML statement inside a fresh temporary transaction (rolled back) or a
+/// savepoint inside the active transaction (rolled back and released) so
+/// PREPARE-time semantic probes never leave side effects.
+priv fn pg_probe_dml_sql(mut s: PgSession, sql_text: str, kind: sql.BatchKind, params: [sql.Val])
+    -> () needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let existing = s.session.active()
+    if existing is .None {
+        let tx = pg_begin_engine(mut s, .Deferred)?
+        let probed = try pg_run_sql(mut s, .In(tx), kind, sql_text, params)
+        pg_rollback_engine(mut s, tx)?
+        match probed {
+            .Ok(_) => return,
+            .Err(e) => fail e,
+        }
+    }
+    let id = match existing {
+        .Some(v) => v,
+        .None => fail pg_error("25000", "missing transaction for probe"),
+    }
+    let seq = s.next_save_seq
+    s.next_save_seq += 1
+    match try s.session.savepoint(id, .Save, seq) {
+        .Ok(_) => {},
+        .Err(e) => fail pg_from_sql(e, false),
+    }
+    let probed = try pg_run_sql(mut s, .In(id), kind, sql_text, params)
+    let rb = try s.session.savepoint(id, .Rollback, seq)
+    let rel = try s.session.savepoint(id, .Release, seq)
+    match rb {
+        .Ok(_) => {},
+        .Err(e) => fail pg_from_sql(e, false),
+    }
+    let _ = rel
+    match probed {
+        .Ok(_) => {},
+        .Err(e) => fail e,
+    }
+}
+
+/// SQL PREPARE execution: non-transactional (stored in session statement table,
+/// survives ROLLBACK/COMMIT like PostgreSQL), shared namespace with wire Parse
+/// (42P05 on duplicate name; DEALLOCATE/DISCARD ALL/Close remove it).
+priv fn pg_run_prepare(mut s: PgSession, sp: PgPrepareSpec) needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    if s.explicit_tx && s.failed {
+        fail pg_error("25P02", "current transaction is aborted, commands ignored until end of transaction block")
+    }
+    if pg_find_stmt(s, sp.name) is .Some(_) {
+        fail pg_error("42P05", "prepared statement name already exists")
+    }
+    let inner_tokens = pg_lex_sql(sp.inner_sql)?
+    let inner_meta = pg_stmt_meta(inner_tokens)?
+    if inner_tokens.is_empty() || inner_tokens[0].kind != .Word ||
+       !(inner_tokens[0].text == "select" || inner_tokens[0].text == "insert" ||
+         inner_tokens[0].text == "update" || inner_tokens[0].text == "delete") {
+        let at = if inner_tokens.is_empty() { 0u64 } else { inner_tokens[0].at }
+        fail pg_syntax(at)
+    }
+    let type_count = sp.type_oids.len()
+    let n_params = if type_count > inner_meta.param_count { type_count } else { inner_meta.param_count }
+    let oids = Vec.new<u32>()
+    for i in 0u64..n_params {
+        let oid = if i < type_count { sp.type_oids[i] } else { 0u32 }
+        if !pg_supported_param_oid(oid) {
+            fail pg_unsupported("PREPARE parameter type OID is outside the supported pgwire type set")
+        }
+        oids.push(oid)
+    }
+
+    // Plan/semantic validation at PREPARE time (PostgreSQL resolves columns and
+    // rejects unsupported SQL at PREPARE, not first EXECUTE). Probes are strictly
+    // side-effect-free: reads discard rows, writes roll back before committing.
+    if inner_meta.class == .Query {
+        let dparams = pg_dummy_exec_params(mut s, sp.inner_sql, oids.view_of(), inner_meta.param_count)?
+        let qres = try pg_run_sql(mut s, pg_scope(s), .Query, sp.inner_sql, dparams.view_of())
+        match qres {
+            .Ok(_) => {},
+            .Err(e) => { if pg_prepare_probe_error_fatal(e.code) { fail e } },
+        }
+    } else if !s.tx_read_only {
+        // In READ ONLY transactions PostgreSQL still permits PREPARE of DML.
+        let dparams = pg_dummy_exec_params(mut s, sp.inner_sql, oids.view_of(), inner_meta.param_count)?
+        let pres = try pg_probe_dml_sql(mut s, sp.inner_sql, pg_batch_kind(inner_meta.class), dparams.view_of())
+        match pres {
+            .Ok(_) => {},
+            .Err(e) => { if pg_prepare_probe_error_fatal(e.code) { fail e } },
+        }
+    }
+
+    pg_put_statement(mut s, PgPrepared {
+        name: sp.name.clone(),
+        sql: sp.inner_sql.clone(),
+        oids: oids,
+        meta: PgStmtMeta { class: inner_meta.class, param_count: n_params, words: inner_meta.words.clone() },
+        is_sql: true,
+        control: .Sql,
+    })?
+}
+
+priv fn pg_simple_exec_statement(mut s: PgSession, espec: PgExecuteSpec, implicit_block: bool)
+    -> std.bytes.Bytes needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let bound = pg_bind_exec_params(mut s, espec)?
+    pg_ensure_writable(s, true, bound.meta.class)?
+    if implicit_block && !s.explicit_tx && !s.implicit_tx {
+        let entry = pg_guc_snapshot(s)
+        let _ = pg_begin_engine(mut s, .Deferred)?
+        pg_note_tx_gucs(mut s, move entry)
+        s.implicit_tx = true
+        s.implicit_failed = false
+    }
+    let tx_scope: sql.TxScope = if s.session.active() is .Some(id) { .In(id) } else { .Auto }
+    let run_params = bound.params.view_of()[0..bound.inner_param_count]
+    let result = pg_run_sql(mut s, tx_scope, pg_batch_kind(bound.meta.class), bound.sql_text, run_params)?
+    let tag = pg_command_tag(bound.meta, result)
+    let out = std.bytes.Bytes.new()
+    match result {
+        .Rows { rows } => {
+            let oids = pg_resolve_result_oids(mut s, rows)
+            let formats = Vec.filled<u16>(oids.len(), 0u16)
+            out.push_bytes(pg_row_description_oids(rows.columns, oids, formats)?.view_of())
+            let total = rows.items.len()
+            pg_append_data_rows(mut out, rows, 0, total, oids, formats)?
+            pg_append_command_complete(mut out, tag)?
+            return out
+        },
+        .Exec { .. } => {},
+    }
+    pg_append_command_complete(mut out, tag)?
+    out
+}
+
+priv fn pg_exec_target_is_row_stmt(s: PgSession, name: str) -> Option<bool> {
+    match pg_find_stmt(s, name) {
+        .None => .None,
+        .Some(idx) => {
+            if !s.stmts[idx].is_sql || !(s.stmts[idx].control is .Sql) { return .None }
+            .Some(s.stmts[idx].meta.class != .Exec)
+        },
+    }
+}
+
+priv fn pg_describe_exec_statement(mut s: PgSession, espec: PgExecuteSpec)
+    -> std.bytes.Bytes needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    // PostgreSQL Describe on EXECUTE with an unknown target returns NoData and
+    // defers 26000 to Execute; non-returning DML also reports NoData.
+    let ret_rows: Option<bool> = pg_exec_target_is_row_stmt(s, espec.name)
+    match ret_rows {
+        .Some(true) => {},
+        _ => return pg_empty_frame('n'),
+    }
+    let bound = pg_bind_exec_params(mut s, espec)?
+    if bound.meta.class == .Query {
+        let run_params = bound.params.view_of()[0..bound.inner_param_count]
+        let result = pg_run_sql(mut s, pg_scope(s), .Query, bound.sql_text, run_params)?
+        let rows = pg_rows_from(move result)?
+        let oids = pg_resolve_result_oids(mut s, rows)
+        let formats = Vec.filled<u16>(oids.len(), 0u16)
+        return pg_row_description_oids(rows.columns, oids, formats)?
+    }
+    let run_params2 = bound.params.view_of()[0..bound.inner_param_count]
+    let (cols, oids) = pg_describe_sql(mut s, bound.sql_text, .Returning, run_params2)?
+    let formats = Vec.filled<u16>(oids.len(), 0u16)
+    pg_row_description_oids(cols, oids, formats)?
+}
+
+priv fn pg_describe_exec_portal(mut s: PgSession, pi: u64, espec: PgExecuteSpec)
+    -> std.bytes.Bytes needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let ret_rows: Option<bool> = pg_exec_target_is_row_stmt(s, espec.name)
+    let has_rows = match ret_rows { .Some(b) => b, .None => false }
+    if !has_rows {
+        s.portals[pi].described = true
+        return pg_empty_frame('n')
+    }
+    if !s.portals[pi].described {
+        let bound = pg_bind_exec_params(mut s, espec)?
+        let rfmts = s.portals[pi].result_formats.clone()
+        if bound.meta.class == .Query {
+            let run_params = bound.params.view_of()[0..bound.inner_param_count]
+            let result = pg_run_sql(mut s, pg_scope(s), .Query, bound.sql_text, run_params)?
+            let tag = pg_command_tag(bound.meta, result)
+            let rows = pg_rows_from(move result)?
+            let oids = pg_resolve_result_oids(mut s, rows)
+            let formats = pg_result_formats(oids.len(), rfmts)?
+            pg_check_result_formats(oids.view_of(), formats.view_of())?
+            s.portals[pi].columns = rows.columns.clone()
+            s.portals[pi].oids = oids
+            s.portals[pi].formats = formats
+            s.portals[pi].tag = tag
+            s.portals[pi].cached = .Some(rows)
+        } else {
+            let run_params = bound.params.view_of()[0..bound.inner_param_count]
+            let (cols, oids) = pg_describe_sql(mut s, bound.sql_text, .Returning, run_params)?
+            let formats = pg_result_formats(oids.len(), rfmts)?
+            pg_check_result_formats(oids.view_of(), formats.view_of())?
+            s.portals[pi].columns = cols
+            s.portals[pi].oids = oids
+            s.portals[pi].formats = formats
+        }
+        s.portals[pi].described = true
+    }
+    pg_row_description_oids(s.portals[pi].columns.view_of(), s.portals[pi].oids.view_of(), s.portals[pi].formats.view_of())?
+}
+
+priv fn pg_execute_exec_portal(mut s: PgSession, pi: u64, espec: PgExecuteSpec, max_rows: u32)
+    -> std.bytes.Bytes needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    if s.explicit_tx && s.failed {
+        fail pg_error("25P02", "current transaction is aborted, commands ignored until end of transaction block")
+    }
+    if s.portals[pi].done && !s.portals[pi].tag.is_empty() {
+        return pg_command_complete(s.portals[pi].tag)?
+    }
+    let bound = pg_bind_exec_params(mut s, espec)?
+    pg_ensure_writable(s, true, bound.meta.class)?
+    // Extended pipelines outside an explicit transaction share one implicit
+    // transaction until Sync so mid-pipeline failures roll back EXECUTE writes too.
+    if s.session.active() is .None {
+        pg_ensure_implicit(mut s)?
+    }
+    let run_params = bound.params.view_of()[0..bound.inner_param_count]
+    if bound.meta.class == .Exec {
+        let result = pg_run_sql(mut s, pg_scope(s), .Exec, bound.sql_text, run_params)?
+        let tag = pg_command_tag(bound.meta, result)
+        s.portals[pi].tag = tag.clone()
+        s.portals[pi].done = true
+        return pg_command_complete(tag)?
+    }
+    if s.portals[pi].cached is .None {
+        let result = pg_run_sql(mut s, pg_scope(s), pg_batch_kind(bound.meta.class), bound.sql_text, run_params)?
+        let tag = pg_command_tag(bound.meta, result)
+        let rows = pg_rows_from(move result)?
+        if !s.portals[pi].described {
+            let oids = pg_resolve_result_oids(mut s, rows)
+            let formats = pg_result_formats(oids.len(), s.portals[pi].result_formats)?
+            pg_check_result_formats(oids.view_of(), formats.view_of())?
+            s.portals[pi].oids = oids
+            s.portals[pi].formats = formats
+            s.portals[pi].columns = rows.columns.clone()
+        }
+        s.portals[pi].tag = tag
+        s.portals[pi].cached = .Some(rows)
+    }
+    let total = match s.portals[pi].cached {
+        .Some(rr) => rr.items.len(),
+        .None => 0,
+    }
+    if s.portals[pi].tag.is_empty() { s.portals[pi].tag = pg_rows_tag(bound.meta, total) }
+    let start_row = s.portals[pi].next_row
+    let end_row = if max_rows == 0 || (max_rows.to_u64() >= total - start_row) { total } else { start_row + max_rows.to_u64() }
+    let out = std.bytes.Bytes.new()
+    match s.portals[pi].cached {
+        .Some(rr) => pg_append_data_rows(mut out, rr, start_row, end_row, s.portals[pi].oids.view_of(), s.portals[pi].formats.view_of())?,
+        .None => {},
+    }
+    s.portals[pi].next_row = end_row
+    if end_row < total {
+        out.push_bytes(pg_empty_frame('s').view_of()) // PortalSuspended
+    } else {
+        pg_append_command_complete(mut out, s.portals[pi].tag)?
+        s.portals[pi].done = true
+    }
+    out
 }
 
 priv fn pg_find_savepoint(s: PgSession, name: str) -> Option<u64> {
@@ -1283,7 +1674,7 @@ priv fn pg_show_guc_rows(s: PgSession, name: str) -> sql.Rows {
     sql.Rows { columns: [name.clone()], items: [.{ vals: [.Text(val)] }] }
 }
 
-priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs { sql.Db } fails { PgError } {
+priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     if !(c is .Sql) && s.explicit_tx && s.failed && !pg_control_allows_recovery(c) {
         fail pg_error("25P02", "current transaction is aborted, commands ignored until end of transaction block")
     }
@@ -1578,8 +1969,13 @@ priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs 
             let dtag = if target_is_all { "DEALLOCATE ALL" } else { "DEALLOCATE" }
             return PgControlResult { frames: frames, tag: dtag }
         },
+        .Prepare(sp) => {
+            pg_run_prepare(mut s, sp)?
+            return PgControlResult { frames: frames, tag: "PREPARE" }
+        },
         .Copy(_) => fail pg_error("XX000", "COPY control dispatched through session COPY runner"),
         .CatalogType(_) => fail pg_error("XX000", "catalog introspection dispatched through session catalog path"),
+        .Execute(_) => fail pg_error("XX000", "EXECUTE dispatched through session EXECUTE runner"),
         .Sql => fail pg_error("XX000", "internal control dispatch mismatch"),
     }
 }
@@ -2237,7 +2633,11 @@ priv fn pg_execute_copy_portal(mut s: PgSession, pi: u64, spec: PgCopySpec, port
 priv fn pg_simple_statement_inner(mut s: PgSession, tokens: [PgTok], text: str, implicit_block: bool) -> std.bytes.Bytes
     needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     let out = std.bytes.Bytes.new()
-    let control = pg_parse_control(tokens)?
+    let control = pg_parse_control(tokens, text)?
+    match control {
+        .Execute(es) => return pg_simple_exec_statement(mut s, es, implicit_block)?,
+        _ => {},
+    }
     if !(control is .Sql) {
         if implicit_block && !s.explicit_tx && !s.implicit_tx && (control is .SetOption || control is .ResetOption) {
             let entry = pg_guc_snapshot(s)
@@ -2507,6 +2907,14 @@ priv fn pg_on_execute(mut s: PgSession, body: [u8]) -> std.bytes.Bytes
     }
     match portal_copy {
         .Some(sp) => return pg_execute_copy_portal(mut s, pi, sp, msg.portal)?,
+        .None => {},
+    }
+    let portal_exec: Option<PgExecuteSpec> = match s.portals[pi].control {
+        .Execute(es) => .Some(pg_clone_exec_spec(es)),
+        _ => .None,
+    }
+    match portal_exec {
+        .Some(es) => return pg_execute_exec_portal(mut s, pi, es, msg.max_rows)?,
         .None => {},
     }
     if !s.portals[pi].is_sql {
