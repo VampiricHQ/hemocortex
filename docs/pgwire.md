@@ -50,7 +50,7 @@ Rules and exit codes:
   ```text
   READY 127.0.0.1:<actual-port> <hemocortex-version> <pid>
   ```
-- **Graceful shutdown:** `SIGINT` or `SIGTERM` stops accepting new connections, rolls back uncommitted client transactions, closes the store and listener, and exits with status **`0`**. Stop with Ctrl+C or `SIGTERM`, never by deleting `.head` files.
+- **Graceful shutdown:** `SIGINT` or `SIGTERM` stops accepting new connections, rolls back uncommitted client transactions, closes the store and listener, and exits with status **`0`**. Workers waiting on database replies or socket writes poll the stop flag on 1–2 ms slices and frame/startup reads check it on their read slices, so shutdown does not block on idle or unresponsive sockets. Stop with Ctrl+C or `SIGTERM`, never by deleting `.head` files.
 - **Crash behavior:** `SIGKILL` or a process crash abandons open transactions; acknowledged committed transactions recover on the next open. Recovery and crash handoff are covered by native process tests with `psql`.
 
 Example session with PostgreSQL's client:

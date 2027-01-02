@@ -521,3 +521,81 @@ fn pgt_tcp_body_4(port: u16) -> () needs { std.sys.Net, std.sys.Clock, std.tasks
         assert pgt_col1(b.query("SELECT COUNT(*) FROM conc")) == ["3"]
     }
 }
+
+
+
+@timeout(ms: 60_000)
+test "pgwire server stops promptly with connected idle and partial clients" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("shutdown.hcx")?
+        let ready = std.sync.Channel.new<u16>(1)
+        defer ready.release()
+        let stop = std.sync.Atomic.new<bool>(false)
+        scope {
+            let srv = fork {
+                let served: Option<()> = try serve_managed_file(path, ready, stop, ServerConfig {
+                    port: 0, max_clients: 12, idle_timeout_ms: 30_000
+                })
+                served is .Some(_)
+            }
+            let partials = Vec.new_linear<PgtTcp>()
+            defer {
+                for pc in move partials { pgt_tcp_close(move pc) }
+            }
+            let t0 = std.sys.Clock.now()
+            let setup: Result<(), std.sys.IoError> = try {
+                let port = match ready.recv_timeout(5_000_000_000) { .Ok(p) => p, .Err(_) => fail std.sys.io(.TimedOut, "ready") }
+                assert port != 0
+
+                // Session 1: committed baseline row.
+                let (c1, _, _) = pgt_handshake(port, false, false)?
+                defer pgt_tcp_close(move c1)
+                assert pgt_z_seq(c1.query("CREATE TABLE notes (id INTEGER PRIMARY KEY)")) == ['I']
+                assert pgt_z_seq(c1.query("INSERT INTO notes VALUES (1)")) == ['I']
+
+                // Session 2: idle inside an explicit transaction with uncommitted row 77.
+                let (c2, _, _) = pgt_handshake(port, true, false)?
+                defer pgt_tcp_close(move c2)
+                assert pgt_z_seq(c2.query("BEGIN")) == ['T']
+                assert pgt_error_count(c2.query("INSERT INTO notes VALUES (77)")) == 0
+
+                // Session 3: partial Query frame header (2 of 5 bytes), blocked in frame read.
+                let (c3, _, _) = pgt_handshake(port, false, false)?
+                defer pgt_tcp_close(move c3)
+                assert pgt_tcp_send_deadline(c3, [81u8, 0u8], std.sys.Clock.now() + 5_000_000_000)
+
+                // Sessions 4-7: partial startup length prefix (3 bytes), stalled pre-startup.
+                for _ in 0u64..4 {
+                    let pc = pgt_tcp_connect_open(port)?
+                    assert pgt_tcp_send_deadline(pc, [0u8, 0u8, 0u8], std.sys.Clock.now() + 5_000_000_000)
+                    partials.push_linear(move pc)
+                }
+
+                // Session 8: pipelined burst of writes in an explicit transaction not yet drained by client.
+                let (c4, _, _) = pgt_handshake(port, true, false)?
+                defer pgt_tcp_close(move c4)
+                assert pgt_z_seq(c4.query("BEGIN")) == ['T']
+                let burst = std.bytes.Bytes.new()
+                for _ in 0u64..32 {
+                    burst.push_bytes(pgt_query("INSERT INTO notes VALUES (1000)").view_of())
+                }
+                assert c4.send_frame(burst)
+
+                stop.store(true, .SeqCst)
+            }
+            stop.store(true, .SeqCst)
+            let joined_ok = std.tasks.Task.join_ok(move srv)
+            let elapsed = std.sys.Clock.now() - t0
+            setup?
+            assert joined_ok
+            // Bounded well below startup (15 s) or statement (600 s) reply deadlines.
+            assert elapsed < 3_000_000_000
+        }
+        provide { hemocortex.Open(path) } {
+            let committed = sql.Db.run(.Auto, .Query, "SELECT id FROM notes ORDER BY id", [], 0)?
+            assert committed == (.Rows { rows: .{ columns: ["id"], items: [.{ vals: [.Int(1)] }] } })
+        }
+    }
+}

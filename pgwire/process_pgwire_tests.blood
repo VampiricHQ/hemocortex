@@ -250,9 +250,22 @@ fn pgt_phase_journal(exe: str, db: str) -> () needs { std.sys.Net, std.sys.Fs, s
     pgt_expect_ok("j after restart", rf)
     pgt_expect_lines("j after restart lines", rf, ["1|Harbor", "2|Field", "3|Canal", "7|Embedded", "11|kept"])
     pgt_expect_ok("j insert post", pgt_psql_c_l("j post ins", port2, ["-v", "ON_ERROR_STOP=1", "-c", "INSERT INTO stories VALUES (8, 'Restart', 'post')"])?)
-    let _ = try std.sys.Process.kill(child2.pid().to_u64(), std.os.SIGTERM)
-    let w2 = child2.wait_within(5_000_000_000)?
-    pgt_expect_exit0("journal SIGTERM", w2)
+    scope {
+        let (raw2, _, _) = pgt_handshake(port2, true, false)?
+        defer pgt_tcp_close(move raw2)
+        assert pgt_z_seq(raw2.query("BEGIN")) == ['T']
+        assert pgt_error_count(raw2.query("INSERT INTO stories VALUES (98, 'uncommitted-sigterm', 'x')")) == 0
+        let _ = try std.sys.Process.kill(child2.pid().to_u64(), std.os.SIGTERM)
+        let w2 = child2.wait_within(5_000_000_000)?
+        pgt_expect_exit0("journal SIGTERM with open transaction", w2)
+    }
+    let verify_j = pgt_spawn_l("j-server3 verify", exe, [db.clone(), "0"])?
+    defer verify_j.abort()
+    let port3 = pgt_ready_l("j-ready3 verify", mut verify_j)?
+    let rj3 = pgt_psql_c_l("j after sigterm", port3, ["-A", "-t", "-v", "ON_ERROR_STOP=1", "-c", "SELECT id FROM stories WHERE id IN (8, 98) ORDER BY id"])?
+    pgt_expect_lines("j after sigterm lines", rj3, ["8"])
+    let _ = try std.sys.Process.kill(verify_j.pid().to_u64(), std.os.SIGTERM)
+    pgt_expect_exit0("journal verify SIGTERM", verify_j.wait_within(5_000_000_000)?)
 }
 
 fn pgt_phase_pages(exe: str, pages: str) -> () needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.r#test.Asserts } fails { std.sys.IoError } {
@@ -285,9 +298,23 @@ fn pgt_phase_pages(exe: str, pages: str) -> () needs { std.sys.Net, std.sys.Proc
     let rf = pgt_psql_c_l("p after crash", port2, ["-A", "-t", "-v", "ON_ERROR_STOP=1", "-c", "SELECT id, body FROM notes ORDER BY id"])?
     pgt_expect_lines("p after crash lines", rf, ["1|alpha", "2|beta"])
     pgt_expect_ok("p ins3", pgt_psql_c_l("p ins3", port2, ["-v", "ON_ERROR_STOP=1", "-c", "INSERT INTO notes VALUES (3, 'gamma')"])?)
-    let _ = try std.sys.Process.kill(child2.pid().to_u64(), std.os.SIGTERM)
-    let w2 = child2.wait_within(5_000_000_000)?
-    pgt_expect_exit0("pages SIGTERM", w2)
+    scope {
+        let (raw2, _, _) = pgt_handshake(port2, false, false)?
+        defer pgt_tcp_close(move raw2)
+        assert pgt_z_seq(raw2.query("BEGIN")) == ['T']
+        assert pgt_error_count(raw2.query("INSERT INTO notes VALUES (98, 'uncommitted-sigterm')")) == 0
+        let _ = try std.sys.Process.kill(child2.pid().to_u64(), std.os.SIGTERM)
+        let w2 = child2.wait_within(5_000_000_000)?
+        pgt_expect_exit0("pages SIGTERM with open transaction", w2)
+    }
+    // Graceful SIGTERM rolled back row 98 from the interrupted explicit transaction.
+    let verify_after = pgt_spawn_l("p-server3 verify", exe, ["--pages", pages.clone(), "314", "0"])?
+    defer verify_after.abort()
+    let port3 = pgt_ready_l("p-ready3 verify", mut verify_after)?
+    let r3 = pgt_psql_c_l("p after sigterm", port3, ["-A", "-t", "-v", "ON_ERROR_STOP=1", "-c", "SELECT id FROM notes ORDER BY id"])?
+    pgt_expect_lines("p after sigterm lines", r3, ["1", "2", "3"])
+    let _ = try std.sys.Process.kill(verify_after.pid().to_u64(), std.os.SIGTERM)
+    pgt_expect_exit0("pages verify SIGTERM", verify_after.wait_within(5_000_000_000)?)
 }
 
 @timeout(ms: 600_000)

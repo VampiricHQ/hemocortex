@@ -214,11 +214,12 @@ priv fn pg_safe_error_frame(e: PgError) -> std.bytes.Bytes {
     }
 }
 
-priv fn pg_send_all(fd: std.os.Fd, bytes: std.bytes.Bytes, deadline_ns: u64) -> bool
+priv fn pg_send_all(fd: std.os.Fd, bytes: std.bytes.Bytes, deadline_ns: u64,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool
     needs { std.sys.Net, std.sys.Clock } {
     let sent = 0u64
     while sent < bytes.len() {
-        if std.sys.Clock.now() >= deadline_ns { return false }
+        if pg_flag_read(stop) || std.sys.Clock.now() >= deadline_ns { return false }
         match try std.sys.Net.send_from(fd, bytes, sent) {
             .Ok(0) => return false,
             .Ok(n) => { sent += n },
@@ -271,6 +272,7 @@ priv fn pg_send_db_req(req_tx: std.sync.Sink<PgDbReq>, move req: PgDbReq) -> boo
 priv fn pg_recv_reply(reply_ch: std.sync.Channel<PgDbResp>, seq: u64, deadline_ns: u64,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Option<PgDbResp> needs { std.sys.Clock } {
     while std.sys.Clock.now() < deadline_ns {
+        if pg_flag_read(stop) { return .None }
         match reply_ch.recv_timeout(2_000_000) {
             .Ok(r) => {
                 if r.seq == seq { return .Some(r) }
@@ -330,7 +332,7 @@ priv fn pg_worker_body(client_id: u64, fd: std.os.Fd, req_tx: std.sync.Sink<PgDb
         let msg_len = std.bytes.load_u32_be(buf.view_of(), 0).to_u64()
         if msg_len < 8 || msg_len > PG_MAX_STARTUP {
             let ebuf = pg_safe_error_frame(pg_protocol("startup message length outside bounds"))
-            let _ = pg_send_all(fd, ebuf, std.sys.Clock.now() + 2_000_000_000)
+            let _ = pg_send_all(fd, ebuf, std.sys.Clock.now() + 2_000_000_000, stop)
             return
         }
         if !pg_fill_buf(fd, mut buf, msg_len, std.sys.Clock.now() + 5_000_000_000, stop) { return }
@@ -340,7 +342,7 @@ priv fn pg_worker_body(client_id: u64, fd: std.os.Fd, req_tx: std.sync.Sink<PgDb
             let (_, rest) = pg_prefix_rest(buf, 8)
             buf = move rest
             let reply = pg_bytes_of("N")
-            if !pg_send_all(fd, reply, std.sys.Clock.now() + 5_000_000_000) { return }
+            if !pg_send_all(fd, reply, std.sys.Clock.now() + 5_000_000_000, stop) { return }
             continue
         }
         if code == PG_CANCEL_REQUEST {
@@ -384,7 +386,7 @@ priv fn pg_worker_body(client_id: u64, fd: std.os.Fd, req_tx: std.sync.Sink<PgDb
         match open_reply {
             .None => { return },
             .Some(r) => {
-                if !pg_send_all(fd, r.bytes, std.sys.Clock.now() + 30_000_000_000) { return }
+                if !pg_send_all(fd, r.bytes, std.sys.Clock.now() + 30_000_000_000, stop) { return }
                 if r.close { return }
                 let seq = 2u64
                 let idle_deadline = std.sys.Clock.now() + idle_ms * 1_000_000
@@ -396,7 +398,7 @@ priv fn pg_worker_body(client_id: u64, fd: std.os.Fd, req_tx: std.sync.Sink<PgDb
                     let frame_len = std.bytes.load_u32_be(buf.view_of(), 1).to_u64()
                     if frame_len < 4 || frame_len - 4 > max_frame {
                         let err = pg_safe_error_frame(pg_protocol("frontend message length outside bounds"))
-                        let _ = pg_send_all(fd, err, std.sys.Clock.now() + 5_000_000_000)
+                        let _ = pg_send_all(fd, err, std.sys.Clock.now() + 5_000_000_000, stop)
                         return
                     }
                     let wire_len = frame_len + 1
@@ -425,7 +427,7 @@ priv fn pg_worker_body(client_id: u64, fd: std.os.Fd, req_tx: std.sync.Sink<PgDb
                     seq += 1
                     match f_reply {
                         .Some(r) => {
-                            if !pg_send_all(fd, r.bytes, std.sys.Clock.now() + 30_000_000_000) { return }
+                            if !pg_send_all(fd, r.bytes, std.sys.Clock.now() + 30_000_000_000, stop) { return }
                             if r.close { return }
                         },
                         .None => return,
