@@ -22,7 +22,8 @@ With [Vamp CLI 0.0.19](https://github.com/VampiricHQ/cli/releases/tag/v0.0.19) a
 
 Hemocortex has published experimental pre-releases (all keep SQLite as Vampiric's default):
 
-- **[Try Hemocortex 0.0.8](releases/0.0.8/QUICKSTART.md)** — latest preview: `hc_pgwire` adds bounded PostgreSQL `COPY FROM STDIN` and `COPY TO STDOUT` (text and CSV, simple and extended protocol, both stores), verified against PostgreSQL 18 differentially and with `psql`/`\copy`, Ruby `pg` `copy_data` and `psycopg` `cur.copy`. [Release evidence](releases/0.0.8/).
+- **[Try Hemocortex 0.0.9](releases/0.0.9/QUICKSTART.md)** — latest preview: `hc_pgwire` adds a bounded, read-only `pg_catalog.pg_type` projection (two exact allowlisted queries) so `postgres.js` works with default `fetch_types: true` and Ruby `pg` basic type maps initialize and decode native types ([evidence](releases/0.0.9/)).
+- [0.0.8](releases/0.0.8/QUICKSTART.md) — bounded PostgreSQL `COPY FROM STDIN` and `COPY TO STDOUT` (text and CSV, simple and extended protocol, both stores), verified against PostgreSQL 18 differentially and with `psql`/`\copy`, Ruby `pg` `copy_data` and `psycopg` `cur.copy` ([evidence](releases/0.0.8/)).
 - [0.0.7](releases/0.0.7/QUICKSTART.md) — PostgreSQL transactional GUC semantics (`SET`/`SET LOCAL`/savepoint reversion) and 7 client stacks including `node-postgres` Pool and `postgres.js` ([evidence](releases/0.0.7/)).
 - [0.0.6](releases/0.0.6/QUICKSTART.md) — connection-pool lifecycle fidelity (`Close` idempotency, `DISCARD ALL` GUC reset, `25001` handling) and pool churn stress ([evidence](releases/0.0.6/)).
 - [0.0.5](releases/0.0.5/QUICKSTART.md) — session GUCs, `SET TRANSACTION` / `SET SESSION CHARACTERISTICS` and idle-in-transaction timeout ([evidence](releases/0.0.5/)).
