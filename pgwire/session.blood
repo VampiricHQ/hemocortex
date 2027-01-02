@@ -97,12 +97,11 @@ pub linear struct PgSession {
     failed: bool = false,
     tx_read_only: bool = false,
     skip_until_sync: bool = false,
-    seen_cancel_seq: u64 = 0,
+    cancel_applied: u64 = 0,
     savepoints: Vec<PgSavepoint> = [],
     next_save_seq: u64 = 1,
     stmts: Vec<PgPrepared> = [],
     portals: Vec<PgPortal> = [],
-    catalog_cols: Vec<PgColType> = [],
 }
 
 fn PgSession.open(user: str, database: str, application_name: str, pid: u32, secret: u32) -> PgSession {
@@ -128,18 +127,72 @@ pub fn PgSession.cancel_share(s: PgSession) -> std.sync.Shared<std.sync.Atomic<u
     s.cancel.share()
 }
 
-/// Request cancellation of the currently executing or next SQL statement.
-pub fn PgSession.cancel_in_flight(s: PgSession) {
-    s.cancel.with(|a| pg_seq_inc_place(a))
+// Bit 63 (EXEC) is set on T_db while a SQL statement runs. Bit 62 (QUEUED) is set by
+// the socket worker when it enqueues a frame for T_db and cleared on T_db at the
+// atomic end of request handling. Low 62 bits count cancel requests against queued
+// or executing work. Idle sessions (both bits clear) ignore cancels so an idle
+// CancelRequest can never cancel a later statement, and end-of-request consumption
+// ensures tail cancels never leak into the next command.
+const PG_CANCEL_EXEC: u64 = 0x8000_0000_0000_0000u64
+const PG_CANCEL_NOT_EXEC: u64 = 0x7fff_ffff_ffff_ffffu64
+const PG_CANCEL_QUEUED: u64 = 0x4000_0000_0000_0000u64
+const PG_CANCEL_NOT_QUEUED: u64 = 0xbfff_ffff_ffff_ffffu64
+const PG_CANCEL_SEQ_MASK: u64 = 0x3fff_ffff_ffff_ffffu64
+
+fn pg_cancel_request_place(a: std.sync.Atomic<u64>) -> () {
+    loop {
+        let cur = a.load(.SeqCst)
+        if (cur & (PG_CANCEL_EXEC | PG_CANCEL_QUEUED)) == 0 { return }
+        let (_, stored) = a.compare_exchange(cur, cur + 1u64, .SeqCst, .SeqCst)
+        if stored { return }
+    }
 }
 
-priv fn pg_seq_inc_place(a: std.sync.Atomic<u64>) { let _ = a.fetch_add(1, .SeqCst) }
+priv fn pg_cancel_enter_place(a: std.sync.Atomic<u64>) -> u64 {
+    loop {
+        let cur = a.load(.SeqCst)
+        let next = cur | PG_CANCEL_EXEC
+        let (_, stored) = a.compare_exchange(cur, next, .SeqCst, .SeqCst)
+        if stored { return next & PG_CANCEL_SEQ_MASK }
+    }
+}
+
+priv fn pg_cancel_leave_exec_place(a: std.sync.Atomic<u64>) {
+    loop {
+        let cur = a.load(.SeqCst)
+        let (_, stored) = a.compare_exchange(cur, cur & PG_CANCEL_NOT_EXEC, .SeqCst, .SeqCst)
+        if stored { return }
+    }
+}
+
+/// Socket-worker notification that a frontend frame is queued for T_db, or T_db
+/// clearing QUEUED atomically and returning the exact cancel counter at that point.
+fn pg_cancel_queue_place(a: std.sync.Atomic<u64>, on: bool) -> u64 {
+    loop {
+        let cur = a.load(.SeqCst)
+        let next = if on { cur | PG_CANCEL_QUEUED } else { cur & PG_CANCEL_NOT_QUEUED }
+        let (_, stored) = a.compare_exchange(cur, next, .SeqCst, .SeqCst)
+        if stored { return next & PG_CANCEL_SEQ_MASK }
+    }
+}
+
+/// Mark the session's queued frame complete on T_db before replying to its worker.
+/// Absorbs any cancels counted up to this atomic transition into cancel_applied.
+fn PgSession.end_queued(mut s: PgSession) -> () {
+    s.cancel_applied = s.cancel.with(|a| pg_cancel_queue_place(a, false))
+}
+
+/// Request cancellation of work already queued or executing on this session.
+/// Ignored when the session is idle at ReadyForQuery.
+pub fn PgSession.cancel_in_flight(s: PgSession) {
+    s.cancel.with(|a| pg_cancel_request_place(a))
+}
 
 priv fn pg_seq_load(s: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
     s.with(|a| pg_seq_load_place(a))
 }
 
-priv fn pg_seq_load_place(a: std.sync.Atomic<u64>) -> u64 { a.load(.SeqCst) }
+priv fn pg_seq_load_place(a: std.sync.Atomic<u64>) -> u64 { a.load(.SeqCst) & PG_CANCEL_SEQ_MASK }
 
 priv fn pg_flag_load(flag: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
     flag.with(|a| pg_atomic_load(a))
@@ -180,18 +233,22 @@ priv fn pg_batch_kind(class: PgStmtClass) -> sql.BatchKind {
 /// A cancel counter increment since the previous statement cancels immediately.
 priv fn pg_run_sql(mut s: PgSession, tx: sql.TxScope, kind: sql.BatchKind, text: str, params: [sql.Val])
     -> sql.BatchOut needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
-    let start_seq = pg_seq_load(s.cancel)
-    if start_seq != s.seen_cancel_seq {
-        s.seen_cancel_seq = start_seq
+    // Set EXEC on T_db (preserving job_id ownership). If a cancel already targeted
+    // this queued or executing command since cancel_applied, cancel before running.
+    let enter_seq = s.cancel.with(|a| pg_cancel_enter_place(a))
+    if enter_seq != s.cancel_applied {
+        s.cancel.with(|a| pg_cancel_leave_exec_place(a))
+        s.cancel_applied = enter_seq
         fail pg_error("57014", "canceling statement due to user request")
     }
     let done = std.sync.Shared.new_atomic(false)
     let cancel_w = s.cancel_share()
     let outcome: Result<sql.BatchOut, PgError> = scope {
         let tok = std.tasks.scope_token()
-        let w = fork { pg_cancel_watcher(tok, done.share(), cancel_w.share(), start_seq) }
+        let w = fork { pg_cancel_watcher(tok, done.share(), cancel_w.share(), enter_seq) }
         let out = try s.session.run(tx, kind, text, params)
         pg_flag_store(done, true)
+        s.cancel.with(|a| pg_cancel_leave_exec_place(a))
         let was_cancelled = std.tasks.Task.join_ok(move w)
         match out {
             .Ok(v) => .Ok(v),
@@ -204,7 +261,10 @@ priv fn pg_run_sql(mut s: PgSession, tx: sql.TxScope, kind: sql.BatchKind, text:
             },
         }
     }
-    s.seen_cancel_seq = pg_seq_load(s.cancel)
+    // Leave EXEC clear on all paths and absorb cancels that targeted this statement
+    // so they can never leak into the next statement on the same session.
+    s.cancel.with(|a| pg_cancel_leave_exec_place(a))
+    s.cancel_applied = pg_seq_load(s.cancel)
     done.release_atomic()
     cancel_w.release_atomic()
     match outcome {
@@ -215,7 +275,9 @@ priv fn pg_run_sql(mut s: PgSession, tx: sql.TxScope, kind: sql.BatchKind, text:
 
 priv fn pg_startup_bytes(s: PgSession) -> std.bytes.Bytes fails { PgError } {
     let out = pg_auth_ok()?
-    out.push_bytes(pg_parameter_status("server_version", hemocortex.version())?.view_of())
+    // libpq and drivers gate v3 features on a PostgreSQL-style major.minor; real engine identity
+    // stays in hemocortex_engine, hemocortex_version, --version and the READY line.
+    out.push_bytes(pg_parameter_status("server_version", "16.0")?.view_of())
     out.push_bytes(pg_parameter_status("server_encoding", "UTF8")?.view_of())
     out.push_bytes(pg_parameter_status("client_encoding", "UTF8")?.view_of())
     out.push_bytes(pg_parameter_status("application_name", s.application_name)?.view_of())
@@ -478,19 +540,90 @@ priv fn pg_load_catalog_cols(mut s: PgSession) -> Vec<PgColType> needs { sql.Db,
                 let tn = match r.vals[0] { .Text(t) => t, _ => continue }
                 let cn = match r.vals[1] { .Text(c) => c, _ => continue }
                 let dt = match r.vals[2] { .Text(d) => d, _ => continue }
-                let oid = match dt {
-                    "integer" => PG_OID_INT8,
-                    "boolean" => PG_OID_BOOL,
-                    "real" => PG_OID_FLOAT8,
-                    "bytes" => PG_OID_BYTEA,
-                    _ => PG_OID_TEXT,
-                }
+                let oid = pg_col_type_oid(dt)
                 out.push(PgColType { table: tn.clone(), name: cn.clone(), oid: oid })
             }
         },
         _ => {},
     }
-    s.catalog_cols = out.clone()
+    out
+}
+
+priv fn pg_col_type_oid(dt: str) -> u32 {
+    match dt {
+        "integer" => PG_OID_INT8,
+        "boolean" => PG_OID_BOOL,
+        "real" => PG_OID_FLOAT8,
+        "bytes" => PG_OID_BYTEA,
+        _ => PG_OID_TEXT,
+    }
+}
+
+/// Resolve effective non-zero parameter OIDs shared by Describe('S') and Bind so
+/// ParameterDescription never disagrees with how Bind decodes parameters.
+priv fn pg_effective_param_oids(mut s: PgSession, sql_text: str, parse_oids: [u32], param_count: u64, is_sql: bool)
+    -> Vec<u32> needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let base = Vec.new<u32>()
+    for i in 0u64..param_count {
+        let o = if i < parse_oids.len() { parse_oids[i] } else { 0u32 }
+        base.push(o)
+    }
+    let resolved = Vec.new<u32>()
+    if param_count == 0 { return resolved }
+    if !is_sql {
+        for o in base { resolved.push(pg_resolved_param_oid(o)) }
+        return resolved
+    }
+    let mut_has_unspecified = false
+    for o in base { if o == 0 { mut_has_unspecified = true } }
+    if !mut_has_unspecified {
+        for o in base { resolved.push(pg_resolved_param_oid(o)) }
+        return resolved
+    }
+    // Always read fresh catalog columns so cross-session DDL is never hidden by a cache.
+    let cat = pg_load_catalog_cols(mut s)
+    let all_tokens = pg_lex_sql(sql_text)?
+    let (hints, _) = pg_context_param_oids(all_tokens.view_of(), base.view_of(), cat.view_of())
+    for h in hints { resolved.push(pg_resolved_param_oid(h)) }
+    resolved
+}
+
+/// Resolve result RowDescription OIDs. Non-null consistent value types always win
+/// (so formatting can never disagree with the declared OID). Columns that are all
+/// NULL or have zero rows use a uniform catalog column type hint before TEXT.
+priv fn pg_resolve_result_oids(mut s: PgSession, rows: sql.Rows) -> Vec<u32> needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    let obs = pg_infer_result_oids(rows)
+    let n = rows.columns.len()
+    let null_only = Vec.new<bool>()
+    let mut_need_catalog = false
+    for c in 0u64..n {
+        let any_nonnull = for r in rows.items {
+            if r.vals.len() > c && !(r.vals[c] is .Null) { break true }
+        } else { false }
+        null_only.push(!any_nonnull)
+        if !any_nonnull { mut_need_catalog = true }
+    }
+    let out = Vec.new<u32>()
+    if !mut_need_catalog {
+        for o in obs { out.push(o) }
+        return out
+    }
+    let cat = pg_load_catalog_cols(mut s)
+    for c in 0u64..n {
+        if !null_only[c] {
+            out.push(obs[c])
+        } else {
+            let label = rows.columns[c]
+            let found = 0u32
+            let mixed = false
+            for cc in cat {
+                if cc.name == label {
+                    if found == 0 { found = cc.oid } else if found != cc.oid { mixed = true }
+                }
+            }
+            out.push(if found != 0 && !mixed { found } else { PG_OID_TEXT })
+        }
+    }
     out
 }
 
@@ -510,22 +643,7 @@ priv fn pg_on_bind(mut s: PgSession, body: [u8]) -> std.bytes.Bytes needs { sql.
     if msg.params.len() != param_count {
         fail pg_error("08P01", "Bind parameter count does not match prepared statement")
     }
-    let eff_oids = Vec.new<u32>()
-    let has_unspecified = false
-    for o in s.stmts[si].oids { if o == 0 { has_unspecified = true } }
-    if has_unspecified && s.stmts[si].is_sql {
-        let prep_sql = s.stmts[si].sql.clone()
-        let all_tokens = pg_lex_sql(prep_sql)?
-        let (hints1, need_cat) = pg_context_param_oids(all_tokens.view_of(), s.stmts[si].oids.view_of(), [])
-        let final_hints = if need_cat {
-            let cols = pg_load_catalog_cols(mut s)
-            let (h2, _) = pg_context_param_oids(all_tokens.view_of(), s.stmts[si].oids.view_of(), cols.view_of())
-            h2
-        } else { hints1 }
-        for i in 0u64..param_count { eff_oids.push(final_hints[i]) }
-    } else {
-        for o in s.stmts[si].oids { eff_oids.push(o) }
-    }
+    let eff_oids = pg_effective_param_oids(mut s, s.stmts[si].sql.clone(), s.stmts[si].oids.view_of(), param_count, s.stmts[si].is_sql)?
     let params = Vec.new<sql.Val>()
     for i in 0u64..param_count {
         let fmt = if msg.formats.is_empty() { 0u16 } else if msg.formats.len() == 1 { msg.formats[0] } else { msg.formats[i] }
@@ -575,8 +693,8 @@ priv fn pg_describe_sql(mut s: PgSession, sql_text: str, class: PgStmtClass, par
             .Rows { rows } => rows,
             _ => fail pg_error("XX000", "query execution returned non-row output"),
         }
+        let oids = pg_resolve_result_oids(mut s, rows)
         let cols = rows.columns.clone()
-        let oids = pg_infer_result_oids(rows)
         return (cols, oids)
     }
     // DML RETURNING: probe inside a rolled-back savepoint or fresh transaction
@@ -594,7 +712,8 @@ priv fn pg_describe_sql(mut s: PgSession, sql_text: str, class: PgStmtClass, par
             .Ok(_) => fail pg_error("XX000", "RETURNING execution returned non-row output"),
             .Err(e) => fail e,
         }
-        return (out.columns.clone(), pg_infer_result_oids(out))
+        let oids = pg_resolve_result_oids(mut s, out)
+        return (out.columns.clone(), oids)
     }
     let id = match existing {
         .Some(v) => v,
@@ -615,7 +734,10 @@ priv fn pg_describe_sql(mut s: PgSession, sql_text: str, class: PgStmtClass, par
     }
     let _ = rel
     match probed {
-        .Ok(.Rows { rows }) => (rows.columns.clone(), pg_infer_result_oids(rows)),
+        .Ok(.Rows { rows }) => {
+            let oids = pg_resolve_result_oids(mut s, rows)
+            (rows.columns.clone(), oids)
+        },
         .Ok(_) => fail pg_error("XX000", "RETURNING execution returned non-row output"),
         .Err(e) => fail e,
     }
@@ -634,8 +756,7 @@ priv fn pg_on_describe(mut s: PgSession, body: [u8]) -> std.bytes.Bytes
             .None => fail pg_error("26000", "prepared statement does not exist"),
         }
         let is_sql = s.stmts[si].is_sql
-        let p_oids = Vec.new<u32>()
-        for o in s.stmts[si].oids { p_oids.push(pg_resolved_param_oid(o)) }
+        let p_oids = pg_effective_param_oids(mut s, s.stmts[si].sql.clone(), s.stmts[si].oids.view_of(), s.stmts[si].meta.param_count, is_sql)?
         let out = pg_parameter_description(p_oids.view_of())?
         if !is_sql || s.stmts[si].meta.class == .Exec {
             out.push_bytes(pg_empty_frame('n').view_of()) // NoData
@@ -672,7 +793,7 @@ priv fn pg_on_describe(mut s: PgSession, body: [u8]) -> std.bytes.Bytes
             .Rows { rows } => rows,
             _ => fail pg_error("XX000", "query returned non-row output"),
         }
-        let oids = pg_infer_result_oids(rows)
+        let oids = pg_resolve_result_oids(mut s, rows)
         let cols = rows.columns.clone()
         s.portals[pi].tag = pg_rows_tag(s.portals[pi].meta, rows.items.len())
         s.portals[pi].cached = .Some(rows)
@@ -973,7 +1094,7 @@ priv fn pg_simple_statement_inner(mut s: PgSession, tokens: [PgTok], text: str, 
     let tag = pg_command_tag(meta, result)
     match result {
         .Rows { rows } => {
-            let oids = pg_infer_result_oids(rows)
+            let oids = pg_resolve_result_oids(mut s, rows)
             let formats = Vec.filled<u16>(oids.len(), 0u16)
             out.push_bytes(pg_row_description_oids(rows.columns, oids, formats)?.view_of())
             let total = rows.items.len()
@@ -1071,10 +1192,6 @@ priv fn pg_on_execute(mut s: PgSession, body: [u8]) -> std.bytes.Bytes
     if s.portals[pi].stmt_sql.is_empty() && s.portals[pi].is_sql {
         return pg_empty_frame('I') // EmptyQueryResponse
     }
-    if pg_seq_load(s.cancel) != s.seen_cancel_seq {
-        s.seen_cancel_seq = pg_seq_load(s.cancel)
-        fail pg_error("57014", "canceling statement due to user request")
-    }
     pg_ensure_writable(s, s.portals[pi].is_sql, s.portals[pi].meta.class)?
     if !s.portals[pi].is_sql {
         if s.portals[pi].done {
@@ -1113,7 +1230,7 @@ priv fn pg_on_execute(mut s: PgSession, body: [u8]) -> std.bytes.Bytes
         s.portals[pi].tag = pg_command_tag(meta, result)
         let rows = pg_rows_from(move result)?
         if !s.portals[pi].described {
-            let oids = pg_infer_result_oids(rows)
+            let oids = pg_resolve_result_oids(mut s, rows)
             let formats = pg_result_formats(oids.len(), s.portals[pi].result_formats)?
             pg_check_result_formats(oids, formats)?
             s.portals[pi].oids = oids
@@ -1194,9 +1311,6 @@ priv fn pg_extended_error(mut s: PgSession, e: PgError) -> PgSessionOut fails { 
 /// Never leaks protocol state errors to the socket layer as exceptions.
 pub fn PgSession.handle(mut s: PgSession, tag: u8, body: [u8]) -> PgSessionOut
     needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
-    if tag == 'P' || tag == 'B' || tag == 'D' || tag == 'C' || tag == 'S' || tag == 'H' {
-        s.seen_cancel_seq = pg_seq_load(s.cancel)
-    }
     if tag == 'X' {
         return PgSessionOut { bytes: std.bytes.Bytes.new(), close: true }
     }
