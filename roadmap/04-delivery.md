@@ -60,6 +60,21 @@ Use the same commit path for the embedded library and server. The server owns lo
 
 **Stop** A reproducible violation blocks R01. Record untested platforms without inferring support.
 
+## N05 Serve a bounded PostgreSQL v3 loopback subset
+
+**Requires** N03
+
+**Files** In `hemocortex`, `pgwire/{package,error,wire,types,sqltext,session,server}.blood`, `pgwire/{wire,session,server,process_pgwire}_tests.blood`, `pgwire_cli/{package,main}.blood`, `engine/{read_limits,sql_reads}.blood`, `workspace.blood` and `docs/pgwire.md`.
+
+1. Frame PostgreSQL protocol 3.0 messages with checked lengths (`PG_MAX_FRAME` cap 16 MiB, startup cap 10,000 bytes) before allocation. Bind only IPv4 `127.0.0.1`. Answer `SSLRequest` and `GSSENCRequest` with `'N'` and send `AuthenticationOk` with no password exchange. Refuse non-loopback binding entirely and keep the endpoint opt-in beside the protocol-v1 `hc_server` rather than replacing it.
+2. Keep `sql.Db` and every `hemocortex.Session` on one database-owner task, because engine transactions bind to their opening task. Isolate socket I/O on a bounded pool of `max_clients + 8` worker tasks communicating over bounded channels, pass one long-lived producer `Sink` per reply channel so idle sockets never observe a premature close, enforce `max_clients` in the owner task with SQLSTATE `53300` on excess startups, roll back on idle timeout or abrupt disconnect, and handle `CancelRequest` on workers without touching the database task.
+3. Support simple multi-statement `Query` (atomic implicit block on multi-statement scripts), extended `Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Sync`/`Flush`/`Terminate`, unnamed and named handles with PostgreSQL-style replacement/duplicate rules, explicit `BEGIN`/`COMMIT`/`ROLLBACK`, failed-transaction `25P02` and failed-`COMMIT`-as-`ROLLBACK` behavior, up to 16 savepoints, implicit pipeline transactions settled at `Sync`, `max_rows` suspension with `PortalSuspended` and cached portal rows, session `SET`/`RESET`/`DISCARD ALL`/`DEALLOCATE` for the fixed local GUC subset, and OID 0 parameter decoding hints plus scalar text/binary codecs. Map engine failures to static redacted SQLSTATEs that never echo SQL text or parameter values, and surface unknown commit outcomes as `40003` that closes the connection and never replays a write.
+4. Cancel long reads cooperatively with `CancelRequest` using a per-session monotonic counter and a scoped cancel token on the same task. Place cancellation checkpoints only in engine read scan/group/result loops, never in write, commit or sync paths. Document every limit and command in `docs/pgwire.md`.
+
+**Verify** With Blood 0.0.30 run `blood check --frozen`, `blood lint --frozen` (0 findings), `blood test -k pgwire --frozen` and `blood test -k pgwire --engine native --frozen` (20/20 each), and full workspace `blood test --frozen` and `blood test --engine native --frozen` (368 passed, 1 opt-in `HC_STUDIO_BROWSER` skip, 0 failed on each engine). Native tests must include real `psql` (libpq) sessions against the release `hc_pgwire` binary covering default SSL negotiation, `\bind` extended parameters, `VERBOSITY=verbose` `23505` and canary redaction, savepoint recovery, `SIGKILL` with an open transaction followed by embedded `hemocortex.Open` and restart handoff on both journal and page stores, wrong page identity exit 1, usage error exit 2 without creating files, and clean `SIGTERM` exit 0. Fault-injection tests must show `CommitDropsAck` returning `40003` and closing while the row is durable exactly once. Native cancellation tests must pass repeatedly without leaks into later statements.
+
+**Stop** No TLS, SCRAM/password authentication, `pg_hba.conf` or non-loopback listener; never forward the port off-host. No `COPY`, replication connections, PostgreSQL system catalogs (`pg_catalog`) or general ORM introspection compatibility. `server_version` reports Hemocortex's version, not a PostgreSQL major version. Local `psql` qualification is not differential equivalence against a PostgreSQL server and not a production or remote deployment claim. Close `hc_pgwire` before opening the same store in embedded, `hc_server` or Studio modes. Durability settings, journal format rules, the SQLite default and the R01/R04 adoption gates are unchanged.
+
 ## V01 Map Blood’s SQL interface to Hemocortex
 
 **Requires** F02 N03

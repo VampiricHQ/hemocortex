@@ -27,6 +27,18 @@ to stdout.
 READY 127.0.0.1:<port> <engine-version> <pid>
 ```
 
+### PostgreSQL v3 wire endpoint (separate binary)
+
+`hc_server` speaks Hemocortex wire v1 for `hc_client` and Studio. `psql` and other libpq clients cannot connect to it. For standard PostgreSQL v3 client tools use the separate opt-in binary built from `hc_pgwire_cli.main`:
+
+```sh
+blood build hc_pgwire_cli.main --release -o tmp/hc_pgwire
+tmp/hc_pgwire ./example.hcx 0
+psql "host=127.0.0.1 port=<printed-port> user=alice dbname=appdb sslmode=disable"
+```
+
+It binds IPv4 loopback with no TLS and no password authentication, serves either a journal path or `--pages`/`--create-pages <dir> <identity> <port>`, and implements only the documented [pgwire subset and limits](../docs/pgwire.md). Never open the same store in `hc_server` and `hc_pgwire` at the same time; stop one cleanly before starting the other.
+
 ### Experimental page-backed SQL
 
 Pass an explicit directory and a nonzero store identity to run the [ordered page catalog](../spec/catalog.md) instead of the logical journal. Use the create flag only once. Stop the first server before running the second command.

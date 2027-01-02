@@ -1,0 +1,1253 @@
+namespace hc_pgwire
+
+/// Response bytes and connection disposition returned to the socket layer.
+pub struct PgSessionOut {
+    pub bytes: std.bytes.Bytes,
+    pub close: bool = false,
+}
+
+struct PgSavepoint {
+    name: str,
+    seq: u64,
+}
+
+struct PgPrepared {
+    name: str,
+    sql: str,
+    oids: Vec<u32>,
+    meta: PgStmtMeta,
+    is_sql: bool,
+    control: PgControl,
+}
+
+struct PgPortal {
+    name: str,
+    stmt_name: str,
+    stmt_sql: str,
+    params: Vec<sql.Val>,
+    result_formats: Vec<u16>,
+    meta: PgStmtMeta,
+    is_sql: bool,
+    control: PgControl,
+    columns: Vec<str> = [],
+    oids: Vec<u32> = [],
+    formats: Vec<u16> = [],
+    described: bool = false,
+    cached: Option<sql.Rows> = .None,
+    tag: str = "",
+    next_row: u64 = 0,
+    done: bool = false,
+}
+
+fn pg_clone_control(c: PgControl) -> PgControl {
+    match c {
+        .Begin(m) => .Begin(m),
+        .Commit => .Commit,
+        .Rollback => .Rollback,
+        .RollbackTo(n) => .RollbackTo(n.clone()),
+        .Savepoint(n) => .Savepoint(n.clone()),
+        .Release(n) => .Release(n.clone()),
+        .SetOption { name, value } => .SetOption { name: name.clone(), value: value.clone() },
+        .ResetOption(n) => .ResetOption(n.clone()),
+        .DiscardAll => .DiscardAll,
+        .Deallocate(n) => match n {
+            .Some(s) => .Deallocate(.Some(s.clone())),
+            .None => .Deallocate(.None),
+        },
+        .Sql => .Sql,
+    }
+}
+
+priv fn pg_ctl_tag(c: PgControl) -> str {
+    match c {
+        .Begin(_) => "BEGIN",
+        .Commit => "COMMIT",
+        .Rollback => "ROLLBACK",
+        .RollbackTo(_) => "ROLLBACK",
+        .Savepoint(_) => "SAVEPOINT",
+        .Release(_) => "RELEASE",
+        .SetOption { .. } => "SET",
+        .ResetOption(_) => "RESET",
+        .DiscardAll => "DISCARD ALL",
+        .Deallocate(_) => "DEALLOCATE",
+        .Sql => "",
+    }
+}
+
+priv fn pg_count_bind_tokens(tokens: [PgTok]) -> u64 {
+    let n = 0u64
+    for t in tokens { if t.kind == .Bind { n += 1 } }
+    n
+}
+
+/// One PostgreSQL session over one ambient Hemocortex `sql.Db`.
+/// All methods run on a single owner task so engine transaction ownership
+/// (`job_id`) stays consistent for the whole session lifetime.
+pub linear struct PgSession {
+    session: hemocortex.Session,
+    cancel: std.sync.Shared<std.sync.Atomic<u64>>,
+    backend_pid: u32,
+    secret_key: u32,
+    user: str,
+    database: str,
+    application_name: str,
+    explicit_tx: bool = false,
+    implicit_tx: bool = false,
+    implicit_failed: bool = false,
+    failed: bool = false,
+    tx_read_only: bool = false,
+    skip_until_sync: bool = false,
+    seen_cancel_seq: u64 = 0,
+    savepoints: Vec<PgSavepoint> = [],
+    next_save_seq: u64 = 1,
+    stmts: Vec<PgPrepared> = [],
+    portals: Vec<PgPortal> = [],
+    catalog_cols: Vec<PgColType> = [],
+}
+
+fn PgSession.open(user: str, database: str, application_name: str, pid: u32, secret: u32) -> PgSession {
+    PgSession {
+        session: hemocortex.Session.open(false),
+        cancel: std.sync.Shared.new_atomic(0u64),
+        backend_pid: pid,
+        secret_key: secret,
+        user: user.clone(),
+        database: database.clone(),
+        application_name: application_name.clone(),
+    }
+}
+
+fn PgSession.dispose(move s: PgSession) needs { sql.Db } {
+    let PgSession { session, cancel, .. } = move s
+    hemocortex.Session.dispose(move session)
+    cancel.release_atomic()
+}
+
+/// Share the per-session cancel flag with the loopback server's cancel registry.
+pub fn PgSession.cancel_share(s: PgSession) -> std.sync.Shared<std.sync.Atomic<u64>> {
+    s.cancel.share()
+}
+
+/// Request cancellation of the currently executing or next SQL statement.
+pub fn PgSession.cancel_in_flight(s: PgSession) {
+    s.cancel.with(|a| pg_seq_inc_place(a))
+}
+
+priv fn pg_seq_inc_place(a: std.sync.Atomic<u64>) { let _ = a.fetch_add(1, .SeqCst) }
+
+priv fn pg_seq_load(s: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    s.with(|a| pg_seq_load_place(a))
+}
+
+priv fn pg_seq_load_place(a: std.sync.Atomic<u64>) -> u64 { a.load(.SeqCst) }
+
+priv fn pg_flag_load(flag: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    flag.with(|a| pg_atomic_load(a))
+}
+
+priv fn pg_atomic_load(a: std.sync.Atomic<bool>) -> bool { a.load(.SeqCst) }
+
+priv fn pg_flag_store(flag: view std.sync.Shared<std.sync.Atomic<bool>>, value: bool) {
+    flag.with(|a| pg_atomic_store(a, value))
+}
+
+priv fn pg_atomic_store(a: std.sync.Atomic<bool>, value: bool) { a.store(value, .SeqCst) }
+
+priv fn pg_cancel_watcher(tok: std.tasks.CancelToken, move done: std.sync.Shared<std.sync.Atomic<bool>>,
+    move cancel: std.sync.Shared<std.sync.Atomic<u64>>, start_seq: u64) -> u64 needs { std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        if pg_flag_load(done) { done.release_atomic(); cancel.release_atomic(); return 0u64 }
+        if pg_seq_load(cancel) != start_seq {
+            tok.cancel()
+            done.release_atomic()
+            cancel.release_atomic()
+            return 1u64
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn pg_batch_kind(class: PgStmtClass) -> sql.BatchKind {
+    match class {
+        .Query => .Query,
+        .Exec => .Exec,
+        .Returning => .Returning,
+    }
+}
+
+/// Run one SQL statement inside a fresh child cancellation scope on the same
+/// task (`job_id` is unchanged, preserving engine transaction ownership).
+/// A cancel counter increment since the previous statement cancels immediately.
+priv fn pg_run_sql(mut s: PgSession, tx: sql.TxScope, kind: sql.BatchKind, text: str, params: [sql.Val])
+    -> sql.BatchOut needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let start_seq = pg_seq_load(s.cancel)
+    if start_seq != s.seen_cancel_seq {
+        s.seen_cancel_seq = start_seq
+        fail pg_error("57014", "canceling statement due to user request")
+    }
+    let done = std.sync.Shared.new_atomic(false)
+    let cancel_w = s.cancel_share()
+    let outcome: Result<sql.BatchOut, PgError> = scope {
+        let tok = std.tasks.scope_token()
+        let w = fork { pg_cancel_watcher(tok, done.share(), cancel_w.share(), start_seq) }
+        let out = try s.session.run(tx, kind, text, params)
+        pg_flag_store(done, true)
+        let was_cancelled = std.tasks.Task.join_ok(move w)
+        match out {
+            .Ok(v) => .Ok(v),
+            .Err(e) => {
+                if e is .Timeout && was_cancelled == 1 {
+                    .Err(pg_error("57014", "canceling statement due to user request"))
+                } else {
+                    .Err(pg_from_sql(e, false))
+                }
+            },
+        }
+    }
+    s.seen_cancel_seq = pg_seq_load(s.cancel)
+    done.release_atomic()
+    cancel_w.release_atomic()
+    match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn pg_startup_bytes(s: PgSession) -> std.bytes.Bytes fails { PgError } {
+    let out = pg_auth_ok()?
+    out.push_bytes(pg_parameter_status("server_version", hemocortex.version())?.view_of())
+    out.push_bytes(pg_parameter_status("server_encoding", "UTF8")?.view_of())
+    out.push_bytes(pg_parameter_status("client_encoding", "UTF8")?.view_of())
+    out.push_bytes(pg_parameter_status("application_name", s.application_name)?.view_of())
+    out.push_bytes(pg_parameter_status("DateStyle", "ISO")?.view_of())
+    out.push_bytes(pg_parameter_status("TimeZone", "UTC")?.view_of())
+    out.push_bytes(pg_parameter_status("integer_datetimes", "on")?.view_of())
+    out.push_bytes(pg_parameter_status("standard_conforming_strings", "on")?.view_of())
+    out.push_bytes(pg_parameter_status("is_superuser", "off")?.view_of())
+    out.push_bytes(pg_parameter_status("session_authorization", s.user)?.view_of())
+    out.push_bytes(pg_parameter_status("IntervalStyle", "postgres")?.view_of())
+    out.push_bytes(pg_parameter_status("hemocortex_engine", "hemocortex")?.view_of())
+    out.push_bytes(pg_parameter_status("hemocortex_version", hemocortex.version())?.view_of())
+    out.push_bytes(pg_backend_key(s.backend_pid, s.secret_key)?.view_of())
+    out.push_bytes(pg_ready_for_query('I')?.view_of())
+    out
+}
+
+pub fn PgSession.startup(s: PgSession) -> std.bytes.Bytes fails { PgError } {
+    pg_startup_bytes(s)?
+}
+
+priv fn pg_tx_byte(s: PgSession) -> u8 {
+    if s.explicit_tx {
+        if s.failed { return 'E' }
+        return 'T'
+    }
+    'I'
+}
+
+priv fn pg_active_tx(s: PgSession) -> u64 fails { PgError } {
+    match s.session.active() {
+        .Some(id) => id,
+        .None => fail pg_error("25000", "session has no active transaction handle"),
+    }
+}
+
+priv fn pg_scope(s: PgSession) -> sql.TxScope {
+    match s.session.active() {
+        .Some(id) => .In(id),
+        .None => .Auto,
+    }
+}
+
+priv fn pg_begin_engine(mut s: PgSession, mode: sql.TxMode) -> u64 needs { sql.Db } fails { PgError } {
+    match try s.session.begin(mode) {
+        .Ok(id) => id,
+        .Err(e) => fail pg_from_sql(e, false),
+    }
+}
+
+priv fn pg_rollback_engine(mut s: PgSession, id: u64) needs { sql.Db } fails { PgError } {
+    match try s.session.rollback(id) {
+        .Ok(_) => {},
+        .Err(e) => fail pg_from_sql(e, false),
+    }
+}
+
+/// Settle an open implicit extended/pipeline transaction before ReadyForQuery.
+priv fn pg_settle_implicit(mut s: PgSession) needs { sql.Db } fails { PgError } {
+    if !s.implicit_tx { return }
+    s.implicit_tx = false
+    if s.session.active() is .None {
+        s.implicit_failed = false
+        return
+    }
+    let id = pg_active_tx(s)?
+    let rollback = s.implicit_failed
+    s.implicit_failed = false
+    if rollback {
+        pg_rollback_engine(mut s, id)?
+        return
+    }
+    match s.session.commit(id) {
+        .Committed => {},
+        .Rejected(e) => {
+            match try s.session.rollback(id) {
+                .Ok(_) => {},
+                .Err(re) => fail pg_from_sql(re, false),
+            }
+            fail pg_from_sql(e, true)
+        },
+        .Unknown { .. } => {
+            pg_reset_after_unknown(mut s)
+            fail PgError {
+                code: "40003",
+                message: "transaction commit acknowledgement is unknown",
+                hint: "Reconnect and reconcile committed state by reading it before retrying any write.",
+                close: true,
+            }
+        },
+    }
+}
+
+/// Engine marks the session closed on an unknown commit. Replace it with a
+/// fresh session handle so disconnect cleanup stays well formed.
+priv fn pg_reset_after_unknown(mut s: PgSession) needs { sql.Db } {
+    let fresh = hemocortex.Session.open(false)
+    let old = std.mem.replace(mut s.session, fresh)
+    hemocortex.Session.dispose(move old)
+    s.explicit_tx = false
+    s.implicit_tx = false
+    s.implicit_failed = false
+    s.failed = false
+    s.tx_read_only = false
+    s.savepoints.truncate(0)
+    s.next_save_seq = 1
+    s.portals.truncate(0)
+}
+
+priv fn pg_ensure_implicit(mut s: PgSession) needs { sql.Db } fails { PgError } {
+    if s.session.active() is .Some(_) {
+        if !s.explicit_tx { s.implicit_tx = true }
+        return
+    }
+    let _ = pg_begin_engine(mut s, .Deferred)?
+    s.implicit_tx = true
+    s.implicit_failed = false
+}
+
+priv fn pg_ensure_writable(s: PgSession, is_sql: bool, class: PgStmtClass) fails { PgError } {
+    if s.explicit_tx && s.failed { fail pg_error("25P02", "current transaction is aborted, commands ignored until end of transaction block") }
+    if s.tx_read_only && is_sql && class != .Query {
+        fail pg_error("25006", "cannot execute write in a read-only transaction")
+    }
+}
+
+priv fn pg_find_stmt(s: PgSession, name: str) -> Option<u64> {
+    for i in 0u64..s.stmts.len() {
+        if s.stmts[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn pg_find_portal(s: PgSession, name: str) -> Option<u64> {
+    for i in 0u64..s.portals.len() {
+        if s.portals[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn pg_remove_stmt_at(mut s: PgSession, idx: u64) fails { PgError } {
+    let name = s.stmts[idx].name.clone()
+    let _ = s.stmts.swap_remove(idx) ?? fail pg_error("XX000", "statement index out of range")
+    // Remove portals bound to the dropped statement without skipping swaps.
+    let k = s.portals.len()
+    while k > 0 {
+        k -= 1
+        if s.portals[k].stmt_name == name { let _ = s.portals.swap_remove(k) ?? fail pg_error("XX000", "portal index out of range") }
+    }
+}
+
+priv fn pg_remove_portal_at(mut s: PgSession, idx: u64) fails { PgError } {
+    let _ = s.portals.swap_remove(idx) ?? fail pg_error("XX000", "portal index out of range")
+}
+
+priv fn pg_put_statement(mut s: PgSession, move prep: PgPrepared) fails { PgError } {
+    if prep.name.is_empty() {
+        match pg_find_stmt(s, "") {
+            .Some(i) => pg_remove_stmt_at(mut s, i)?,
+            .None => {},
+        }
+        match pg_find_portal(s, "") {
+            .Some(i) => pg_remove_portal_at(mut s, i)?,
+            .None => {},
+        }
+    } else if pg_find_stmt(s, prep.name) is .Some(_) {
+        fail pg_error("42P05", "prepared statement name already exists")
+    }
+    if s.stmts.len() >= PG_MAX_STMTS {
+        fail pg_error("54000", "prepared statement limit reached for session")
+    }
+    s.stmts.push(prep)
+}
+
+priv fn pg_put_portal(mut s: PgSession, move portal: PgPortal) fails { PgError } {
+    if portal.name.is_empty() {
+        match pg_find_portal(s, "") {
+            .Some(i) => pg_remove_portal_at(mut s, i)?,
+            .None => {},
+        }
+    } else if pg_find_portal(s, portal.name) is .Some(_) {
+        fail pg_error("42P03", "portal name already exists")
+    }
+    if s.portals.len() >= PG_MAX_PORTALS {
+        fail pg_error("54000", "portal limit reached for session")
+    }
+    s.portals.push(portal)
+}
+
+priv fn pg_count_param_values(tokens: [PgTok]) -> u64 {
+    pg_count_bind_tokens(tokens)
+}
+
+priv fn pg_on_parse(mut s: PgSession, body: [u8]) -> std.bytes.Bytes fails { PgError } {
+    let msg = pg_decode_parse(body)?
+    if s.explicit_tx && s.failed {
+        fail pg_error("25P02", "current transaction is aborted, commands ignored until end of transaction block")
+    }
+    let scan = pg_scan_script(msg.sql)?
+    if scan.pieces.len() > 1 {
+        fail pg_error("42601", "cannot insert multiple commands into a prepared statement")
+    }
+    let piece_tokens: [PgTok] = if scan.pieces.is_empty() {
+        []
+    } else {
+        scan.tokens[scan.pieces[0].start_tok..scan.pieces[0].end_tok]
+    }
+    let control = pg_parse_control(piece_tokens)?
+    let is_sql = control is .Sql
+    let meta: PgStmtMeta = if scan.pieces.is_empty() {
+        PgStmtMeta { class: .Query, param_count: 0, words: [] }
+    } else if is_sql {
+        pg_stmt_meta(piece_tokens)?
+    } else {
+        PgStmtMeta { class: .Exec, param_count: 0, words: [] }
+    }
+    let n_params = if is_sql { meta.param_count } else { pg_count_param_values(piece_tokens) }
+    if !is_sql && n_params > 0 {
+        fail pg_unsupported("parameters are not supported in transaction or session control statements")
+    }
+    if msg.oids.len() != 0 && msg.oids.len() != n_params {
+        fail pg_error("08P01", "Parse parameter OID count does not match statement parameter count")
+    }
+    let resolved = Vec.new<u32>()
+    for i in 0u64..n_params {
+        let oid = if msg.oids.is_empty() { 0u32 } else { msg.oids[i] }
+        if !pg_supported_param_oid(oid) {
+            fail pg_unsupported("Parse parameter type OID is outside the supported pgwire type set")
+        }
+        resolved.push(oid)
+    }
+    pg_put_statement(mut s, PgPrepared {
+        name: msg.name.clone(),
+        sql: if scan.pieces.is_empty() { "" } else { scan.pieces[0].text.clone() },
+        oids: resolved,
+        meta: meta,
+        is_sql: is_sql && !scan.pieces.is_empty(),
+        control: control,
+    })?
+    pg_empty_frame('1')
+}
+
+priv fn pg_bind_one_param(oid: u32, fmt: u16, raw: Option<Vec<u8>>) -> sql.Val fails { PgError } {
+    match raw {
+        .None => .Null,
+        .Some(bytes) => {
+            if bytes.len() > 1_048_576 { fail pg_error("54000", "bound parameter exceeds 1 MiB limit") }
+            pg_decode_param(oid, fmt, .Some(bytes.clone()))?
+        },
+    }
+}
+
+priv fn pg_load_catalog_cols(mut s: PgSession) -> Vec<PgColType> needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    let out = Vec.new<PgColType>()
+    let res = try pg_run_sql(mut s, pg_scope(s), .Query, "SHOW COLUMNS", [])
+    match res {
+        .Ok(.Rows { rows }) => {
+            for r in rows.items {
+                if r.vals.len() < 3 { continue }
+                let tn = match r.vals[0] { .Text(t) => t, _ => continue }
+                let cn = match r.vals[1] { .Text(c) => c, _ => continue }
+                let dt = match r.vals[2] { .Text(d) => d, _ => continue }
+                let oid = match dt {
+                    "integer" => PG_OID_INT8,
+                    "boolean" => PG_OID_BOOL,
+                    "real" => PG_OID_FLOAT8,
+                    "bytes" => PG_OID_BYTEA,
+                    _ => PG_OID_TEXT,
+                }
+                out.push(PgColType { table: tn.clone(), name: cn.clone(), oid: oid })
+            }
+        },
+        _ => {},
+    }
+    s.catalog_cols = out.clone()
+    out
+}
+
+priv fn pg_on_bind(mut s: PgSession, body: [u8]) -> std.bytes.Bytes needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let msg = pg_decode_bind(body)?
+    if s.explicit_tx && s.failed {
+        fail pg_error("25P02", "current transaction is aborted, commands ignored until end of transaction block")
+    }
+    let si = match pg_find_stmt(s, msg.stmt) {
+        .Some(i) => i,
+        .None => fail pg_error("26000", "prepared statement does not exist"),
+    }
+    let param_count = s.stmts[si].meta.param_count
+    if !s.stmts[si].is_sql && param_count > 0 {
+        fail pg_protocol("control statement cannot have bound parameters")
+    }
+    if msg.params.len() != param_count {
+        fail pg_error("08P01", "Bind parameter count does not match prepared statement")
+    }
+    let eff_oids = Vec.new<u32>()
+    let has_unspecified = false
+    for o in s.stmts[si].oids { if o == 0 { has_unspecified = true } }
+    if has_unspecified && s.stmts[si].is_sql {
+        let prep_sql = s.stmts[si].sql.clone()
+        let all_tokens = pg_lex_sql(prep_sql)?
+        let (hints1, need_cat) = pg_context_param_oids(all_tokens.view_of(), s.stmts[si].oids.view_of(), [])
+        let final_hints = if need_cat {
+            let cols = pg_load_catalog_cols(mut s)
+            let (h2, _) = pg_context_param_oids(all_tokens.view_of(), s.stmts[si].oids.view_of(), cols.view_of())
+            h2
+        } else { hints1 }
+        for i in 0u64..param_count { eff_oids.push(final_hints[i]) }
+    } else {
+        for o in s.stmts[si].oids { eff_oids.push(o) }
+    }
+    let params = Vec.new<sql.Val>()
+    for i in 0u64..param_count {
+        let fmt = if msg.formats.is_empty() { 0u16 } else if msg.formats.len() == 1 { msg.formats[0] } else { msg.formats[i] }
+        params.push(pg_bind_one_param(eff_oids[i], fmt, msg.params[i])?)
+    }
+    let meta = PgStmtMeta {
+        class: s.stmts[si].meta.class,
+        param_count: s.stmts[si].meta.param_count,
+        words: s.stmts[si].meta.words.clone(),
+    }
+    let prep_sql = s.stmts[si].sql.clone()
+    let is_sql = s.stmts[si].is_sql
+    let control = pg_clone_control(s.stmts[si].control)
+    pg_put_portal(mut s, PgPortal {
+        name: msg.portal.clone(),
+        stmt_name: msg.stmt.clone(),
+        stmt_sql: prep_sql,
+        params: params,
+        result_formats: msg.result_formats.clone(),
+        meta: meta,
+        is_sql: is_sql,
+        control: control,
+    })?
+    pg_empty_frame('2')
+}
+
+/// Validate negotiated result formats for the OIDs before emitting rows.
+priv fn pg_check_result_formats(oids: [u32], formats: [u16]) fails { PgError } {
+    for i in 0u64..oids.len() {
+        if formats[i] != 0 && formats[i] != 1 { fail pg_protocol("result format code must be 0 or 1") }
+        if formats[i] == 1 {
+            let oid = oids[i]
+            if oid != PG_OID_BOOL && oid != PG_OID_INT8 && oid != PG_OID_FLOAT8 &&
+               oid != PG_OID_BYTEA && oid != PG_OID_TEXT {
+                fail pg_unsupported("result column does not support requested binary format")
+            }
+        }
+    }
+}
+
+/// Run a read-only statement for metadata only and discard any rows.
+priv fn pg_describe_sql(mut s: PgSession, sql_text: str, class: PgStmtClass, params: [sql.Val]) -> (Vec<str>, Vec<u32>)
+    needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    if class == .Query {
+        let rows_out = pg_run_sql(mut s, pg_scope(s), .Query, sql_text, params)?
+        let rows = match rows_out {
+            .Rows { rows } => rows,
+            _ => fail pg_error("XX000", "query execution returned non-row output"),
+        }
+        let cols = rows.columns.clone()
+        let oids = pg_infer_result_oids(rows)
+        return (cols, oids)
+    }
+    // DML RETURNING: probe inside a rolled-back savepoint or fresh transaction
+    // so column labels and OIDs are exact without keeping side effects.
+    let existing = s.session.active()
+    if existing is .None {
+        let tx = pg_begin_engine(mut s, .Deferred)?
+        let probed = try pg_run_sql(mut s, .In(tx), .Returning, sql_text, params)
+        match try pg_rollback_engine(mut s, tx) {
+            .Ok(_) => {},
+            .Err(e) => fail e,
+        }
+        let out = match probed {
+            .Ok(.Rows { rows }) => rows,
+            .Ok(_) => fail pg_error("XX000", "RETURNING execution returned non-row output"),
+            .Err(e) => fail e,
+        }
+        return (out.columns.clone(), pg_infer_result_oids(out))
+    }
+    let id = match existing {
+        .Some(v) => v,
+        .None => fail pg_error("25000", "missing transaction for probe"),
+    }
+    let seq = s.next_save_seq
+    s.next_save_seq += 1
+    match try s.session.savepoint(id, .Save, seq) {
+        .Ok(_) => {},
+        .Err(e) => fail pg_from_sql(e, false),
+    }
+    let probed = try pg_run_sql(mut s, .In(id), .Returning, sql_text, params)
+    let rb = try s.session.savepoint(id, .Rollback, seq)
+    let rel = try s.session.savepoint(id, .Release, seq)
+    match rb {
+        .Ok(_) => {},
+        .Err(e) => fail pg_from_sql(e, false),
+    }
+    let _ = rel
+    match probed {
+        .Ok(.Rows { rows }) => (rows.columns.clone(), pg_infer_result_oids(rows)),
+        .Ok(_) => fail pg_error("XX000", "RETURNING execution returned non-row output"),
+        .Err(e) => fail e,
+    }
+}
+
+priv fn pg_null_params(count: u64) -> Vec<sql.Val> {
+    Vec.filled<sql.Val>(count, .Null)
+}
+
+priv fn pg_on_describe(mut s: PgSession, body: [u8]) -> std.bytes.Bytes
+    needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let target = pg_decode_target(body, "Describe")?
+    if target.kind == 'S' {
+        let si = match pg_find_stmt(s, target.name) {
+            .Some(i) => i,
+            .None => fail pg_error("26000", "prepared statement does not exist"),
+        }
+        let is_sql = s.stmts[si].is_sql
+        let p_oids = Vec.new<u32>()
+        for o in s.stmts[si].oids { p_oids.push(pg_resolved_param_oid(o)) }
+        let out = pg_parameter_description(p_oids.view_of())?
+        if !is_sql || s.stmts[si].meta.class == .Exec {
+            out.push_bytes(pg_empty_frame('n').view_of()) // NoData
+            return out
+        }
+        let sql_text = s.stmts[si].sql.clone()
+        let class = s.stmts[si].meta.class
+        let np = s.stmts[si].meta.param_count
+        let params = pg_null_params(np)
+        let (cols, oids) = pg_describe_sql(mut s, sql_text, class, params)?
+        let formats = Vec.filled<u16>(oids.len(), 0u16)
+        out.push_bytes(pg_row_description_oids(cols.view_of(), oids.view_of(), formats.view_of())?.view_of())
+        return out
+    }
+    let pi = match pg_find_portal(s, target.name) {
+        .Some(i) => i,
+        .None => fail pg_error("34000", "portal does not exist"),
+    }
+    let is_sql = s.portals[pi].is_sql
+    if !is_sql || s.portals[pi].meta.class == .Exec {
+        s.portals[pi].described = true
+        return pg_empty_frame('n')
+    }
+    if s.portals[pi].described {
+        return pg_row_description_oids(s.portals[pi].columns.view_of(), s.portals[pi].oids.view_of(), s.portals[pi].formats.view_of())?
+    }
+    let class = s.portals[pi].meta.class
+    let sql_text = s.portals[pi].stmt_sql.clone()
+    let params = s.portals[pi].params.clone()
+    let rfmts = s.portals[pi].result_formats.clone()
+    let (cols, oids) = if class == .Query {
+        let out = pg_run_sql(mut s, pg_scope(s), .Query, sql_text, params)?
+        let rows = match out {
+            .Rows { rows } => rows,
+            _ => fail pg_error("XX000", "query returned non-row output"),
+        }
+        let oids = pg_infer_result_oids(rows)
+        let cols = rows.columns.clone()
+        s.portals[pi].tag = pg_rows_tag(s.portals[pi].meta, rows.items.len())
+        s.portals[pi].cached = .Some(rows)
+        (cols, oids)
+    } else {
+        pg_describe_sql(mut s, sql_text, class, params)?
+    }
+    let formats = pg_result_formats(oids.len(), rfmts)?
+    pg_check_result_formats(oids, formats)?
+    s.portals[pi].columns = cols.clone()
+    s.portals[pi].oids = oids.clone()
+    s.portals[pi].formats = formats.clone()
+    s.portals[pi].described = true
+    pg_row_description_oids(cols.view_of(), oids.view_of(), formats.view_of())?
+}
+
+priv fn pg_rows_tag(meta: PgStmtMeta, total: u64) -> str {
+    let first = if meta.words.is_empty() { "" } else { meta.words[0] }
+    match first {
+        "select" => "SELECT ${total}",
+        "show" => "SHOW",
+        "insert" => "INSERT 0 ${total}",
+        "update" => "UPDATE ${total}",
+        "delete" => "DELETE ${total}",
+        _ => std.text.ascii_upper_str(first),
+    }
+}
+
+priv fn pg_command_tag(meta: PgStmtMeta, out: sql.BatchOut) -> str {
+    let first = if meta.words.is_empty() { "" } else { meta.words[0] }
+    let second = if meta.words.len() < 2 { "" } else { meta.words[1] }
+    match out {
+        .Exec { changes } => match first {
+            "insert" => "INSERT 0 ${changes}",
+            "update" => "UPDATE ${changes}",
+            "delete" => "DELETE ${changes}",
+            "create" => std.text.ascii_upper_str(if second.is_empty() { "CREATE" } else { "CREATE ${second}" }),
+            "alter" => std.text.ascii_upper_str(if second.is_empty() { "ALTER" } else { "ALTER ${second}" }),
+            _ => std.text.ascii_upper_str(first),
+        },
+        .Rows { rows } => pg_rows_tag(meta, rows.items.len()),
+    }
+}
+
+priv fn pg_rows_from(move out: sql.BatchOut) -> sql.Rows fails { PgError } {
+    match out {
+        .Rows { rows } => rows,
+        _ => fail pg_error("XX000", "statement expected to return rows"),
+    }
+}
+
+priv fn pg_append_data_rows(mut out: std.bytes.Bytes, rows: sql.Rows, from: u64, to: u64,
+    oids: [u32], formats: [u16]) fails { PgError } {
+    for r in from..to {
+        let record = rows.items[r]
+        if record.vals.len() != oids.len() {
+            fail pg_error("XX000", "row width does not match RowDescription")
+        }
+        let vals = Vec.new<Option<std.bytes.Bytes>>()
+        for c in 0u64..oids.len() {
+            vals.push(pg_format_result(record.vals[c], oids[c], formats[c])?)
+        }
+        let frame = pg_data_row_values(vals)?
+        out.push_bytes(frame.view_of())
+    }
+}
+
+priv fn pg_find_savepoint(s: PgSession, name: str) -> Option<u64> {
+    let i = s.savepoints.len()
+    while i > 0 {
+        i -= 1
+        if s.savepoints[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv struct PgControlResult {
+    frames: std.bytes.Bytes,
+    tag: str,
+}
+
+priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs { sql.Db } fails { PgError } {
+    let frames = std.bytes.Bytes.new()
+    match c {
+        .Begin(mode) => {
+            if s.explicit_tx {
+                let warn = pg_notice_frame(pg_error("25001", "there is already a transaction in progress"))?
+                return PgControlResult { frames: warn, tag: "BEGIN" }
+            }
+            if s.implicit_tx && s.session.active() is .Some(_) {
+                s.explicit_tx = true
+                s.implicit_tx = false
+                s.implicit_failed = false
+                s.failed = false
+                s.tx_read_only = mode == .ReadOnly
+                return PgControlResult { frames: frames, tag: "BEGIN" }
+            }
+            let _ = pg_begin_engine(mut s, mode)?
+            s.explicit_tx = true
+            s.failed = false
+            s.tx_read_only = mode == .ReadOnly
+            s.savepoints.truncate(0)
+            s.next_save_seq = 1
+            return PgControlResult { frames: frames, tag: "BEGIN" }
+        },
+        .Commit => {
+            if !s.explicit_tx {
+                if s.implicit_tx {
+                    pg_settle_implicit(mut s)?
+                    return PgControlResult { frames: frames, tag: "COMMIT" }
+                }
+                let warn = pg_notice_frame(pg_error("25P01", "there is no transaction in progress"))?
+                return PgControlResult { frames: warn, tag: "COMMIT" }
+            }
+            let id = pg_active_tx(s)?
+            if s.failed {
+                pg_rollback_engine(mut s, id)?
+                s.explicit_tx = false
+                s.failed = false
+                s.tx_read_only = false
+                s.savepoints.truncate(0)
+                s.next_save_seq = 1
+                return PgControlResult { frames: frames, tag: "ROLLBACK" }
+            }
+            match s.session.commit(id) {
+                .Committed => {
+                    s.explicit_tx = false
+                    s.failed = false
+                    s.tx_read_only = false
+                    s.savepoints.truncate(0)
+                    s.next_save_seq = 1
+                    // Portals cannot outlive their explicit transaction.
+                    s.portals.truncate(0)
+                    return PgControlResult { frames: frames, tag: "COMMIT" }
+                },
+                .Rejected(e) => {
+                    s.failed = true
+                    fail pg_from_sql(e, true)
+                },
+                .Unknown { .. } => {
+                    pg_reset_after_unknown(mut s)
+                    fail PgError {
+                        code: "40003",
+                        message: "transaction commit acknowledgement is unknown",
+                        hint: "Reconnect and reconcile committed state by reading it before retrying any write.",
+                        close: true,
+                    }
+                },
+            }
+        },
+        .Rollback => {
+            if s.session.active() is .Some(id) {
+                pg_rollback_engine(mut s, id)?
+            }
+            s.explicit_tx = false
+            s.implicit_tx = false
+            s.implicit_failed = false
+            s.failed = false
+            s.tx_read_only = false
+            s.savepoints.truncate(0)
+            s.next_save_seq = 1
+            s.portals.truncate(0)
+            return PgControlResult { frames: frames, tag: "ROLLBACK" }
+        },
+        .RollbackTo(name) => {
+            if !s.explicit_tx { fail pg_error("25P01", "ROLLBACK TO SAVEPOINT can only be used in transaction blocks") }
+            let idx = match pg_find_savepoint(s, name) {
+                .Some(i) => i,
+                .None => fail pg_error("3B001", "savepoint does not exist"),
+            }
+            let id = pg_active_tx(s)?
+            let seq = s.savepoints[idx].seq
+            match try s.session.savepoint(id, .Rollback, seq) {
+                .Ok(_) => {},
+                .Err(e) => fail pg_from_sql(e, false),
+            }
+            s.savepoints.truncate(idx + 1)
+            s.failed = false
+            return PgControlResult { frames: frames, tag: "ROLLBACK" }
+        },
+        .Savepoint(name) => {
+            if !s.explicit_tx { fail pg_error("25P01", "SAVEPOINT can only be used in transaction blocks") }
+            if s.tx_read_only { fail pg_unsupported("savepoints are not supported in read-only transactions") }
+            if s.savepoints.len() >= 16 { fail pg_error("54000", "too many active savepoints (limit 16)") }
+            let id = pg_active_tx(s)?
+            let seq = s.next_save_seq
+            match try s.session.savepoint(id, .Save, seq) {
+                .Ok(_) => {},
+                .Err(e) => fail pg_from_sql(e, false),
+            }
+            s.next_save_seq += 1
+            s.savepoints.push(PgSavepoint { name: name.clone(), seq: seq })
+            return PgControlResult { frames: frames, tag: "SAVEPOINT" }
+        },
+        .Release(name) => {
+            if !s.explicit_tx { fail pg_error("25P01", "RELEASE SAVEPOINT can only be used in transaction blocks") }
+            let idx = match pg_find_savepoint(s, name) {
+                .Some(i) => i,
+                .None => fail pg_error("3B001", "savepoint does not exist"),
+            }
+            let id = pg_active_tx(s)?
+            let seq = s.savepoints[idx].seq
+            match try s.session.savepoint(id, .Release, seq) {
+                .Ok(_) => {},
+                .Err(e) => fail pg_from_sql(e, false),
+            }
+            s.savepoints.truncate(idx)
+            return PgControlResult { frames: frames, tag: "RELEASE" }
+        },
+        .SetOption { name, value } => {
+            let lower_v = std.text.ascii_lower_str(value)
+            if name == "client_encoding" {
+                if value != "UTF8" && value != "UTF-8" { fail pg_unsupported("only UTF8 client_encoding is supported") }
+            } else if name == "standard_conforming_strings" {
+                if lower_v != "on" && lower_v != "true" { fail pg_unsupported("only standard_conforming_strings=on is supported") }
+            } else if name == "time_zone" {
+                if lower_v != "utc" && value != "+00:00" { fail pg_unsupported("only UTC time_zone is supported") }
+            } else if name == "datestyle" {
+                if value != "ISO" && value != "ISO, MDY" { fail pg_unsupported("only ISO DateStyle is supported") }
+            } else if name == "application_name" {
+                if value.len() > 128 { fail pg_error("22023", "application_name must be at most 128 bytes") }
+                let bs: [u8] = value
+                if std.bytes.find_byte(bs, 0, bs.len(), 0) < bs.len() { fail pg_protocol("NUL in application_name") }
+                s.application_name = value.clone()
+                frames.push_bytes(pg_parameter_status("application_name", value)?.view_of())
+            } else {
+                fail pg_error("42704", "configuration parameter is not supported by pgwire")
+            }
+            return PgControlResult { frames: frames, tag: "SET" }
+        },
+        .ResetOption(name) => {
+            if name == "*" {
+                if s.application_name != "" {
+                    s.application_name = ""
+                    frames.push_bytes(pg_parameter_status("application_name", "")?.view_of())
+                }
+                return PgControlResult { frames: frames, tag: "RESET" }
+            }
+            if name != "application_name" && name != "client_encoding" && name != "time_zone" &&
+               name != "datestyle" && name != "standard_conforming_strings" {
+                fail pg_error("42704", "configuration parameter is not supported by pgwire")
+            }
+            if name == "application_name" && s.application_name != "" {
+                s.application_name = ""
+                frames.push_bytes(pg_parameter_status("application_name", "")?.view_of())
+            }
+            return PgControlResult { frames: frames, tag: "RESET" }
+        },
+        .DiscardAll => {
+            if s.session.active() is .Some(_) { fail pg_error("2D000", "DISCARD ALL cannot run inside a transaction block") }
+            s.stmts.truncate(0)
+            s.portals.truncate(0)
+            return PgControlResult { frames: frames, tag: "DISCARD ALL" }
+        },
+        .Deallocate(target) => {
+            match target {
+                .None => {
+                    s.stmts.truncate(0)
+                    s.portals.truncate(0)
+                },
+                .Some(name) => {
+                    let idx = match pg_find_stmt(s, name) {
+                        .Some(i) => i,
+                        .None => fail pg_error("26000", "prepared statement does not exist"),
+                    }
+                    if name.is_empty() { fail pg_error("26000", "use named statements with DEALLOCATE") }
+                    pg_remove_stmt_at(mut s, idx)?
+                },
+            }
+            return PgControlResult { frames: frames, tag: "DEALLOCATE" }
+        },
+        .Sql => fail pg_error("XX000", "internal control dispatch mismatch"),
+    }
+}
+
+priv fn pg_simple_statement_inner(mut s: PgSession, tokens: [PgTok], text: str, implicit_block: bool) -> std.bytes.Bytes
+    needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let out = std.bytes.Bytes.new()
+    let control = pg_parse_control(tokens)?
+    if !(control is .Sql) {
+        let res = pg_run_control(mut s, control)?
+        out.push_bytes(res.frames.view_of())
+        pg_append_command_complete(mut out, res.tag)?
+        return out
+    }
+    let meta = pg_stmt_meta(tokens)?
+    pg_ensure_writable(s, true, meta.class)?
+    if meta.param_count > 0 {
+        fail pg_error("42P18", "simple Query cannot bind parameters; use extended Parse and Bind")
+    }
+    if implicit_block && !s.explicit_tx && !s.implicit_tx {
+        let _ = pg_begin_engine(mut s, .Deferred)?
+        s.implicit_tx = true
+        s.implicit_failed = false
+    }
+    let tx_scope: sql.TxScope = if s.session.active() is .Some(id) { sql.TxScope.In(id) } else { .Auto }
+    let result = pg_run_sql(mut s, tx_scope, pg_batch_kind(meta.class), text, [])?
+    let tag = pg_command_tag(meta, result)
+    match result {
+        .Rows { rows } => {
+            let oids = pg_infer_result_oids(rows)
+            let formats = Vec.filled<u16>(oids.len(), 0u16)
+            out.push_bytes(pg_row_description_oids(rows.columns, oids, formats)?.view_of())
+            let total = rows.items.len()
+            pg_append_data_rows(mut out, rows, 0, total, oids, formats)?
+            pg_append_command_complete(mut out, tag)?
+            return out
+        },
+        .Exec { .. } => {},
+    }
+    pg_append_command_complete(mut out, tag)?
+    out
+}
+
+priv fn pg_simple_statement(mut s: PgSession, tokens: [PgTok], text: str, implicit_block: bool, mut out: std.bytes.Bytes)
+    -> u8 needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    let r = try pg_simple_statement_inner(mut s, tokens, text, implicit_block)
+    match r {
+        .Ok(bytes) => {
+            out.push_bytes(bytes.view_of())
+            1u8
+        },
+        .Err(e) => {
+            let rb_failed = false
+            if s.implicit_tx && !s.explicit_tx {
+                if s.session.active() is .Some(id) {
+                    match try s.session.rollback(id) {
+                        .Ok(_) => {},
+                        .Err(_) => { rb_failed = true },
+                    }
+                }
+                s.implicit_tx = false
+                s.implicit_failed = false
+            } else if s.explicit_tx && e.code != "40003" {
+                s.failed = true
+            }
+            match try pg_append_error(mut out, e) {
+                .Ok(_) => {},
+                .Err(_) => return 2u8,
+            }
+            if e.close || rb_failed { 2u8 } else { 0u8 }
+        },
+    }
+}
+
+fn pg_simple_query(mut s: PgSession, body: [u8]) -> PgSessionOut needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let sql_text = pg_decode_cstr_only(body, "Query")?
+    let out = std.bytes.Bytes.new()
+    if s.skip_until_sync {
+        return PgSessionOut { bytes: out, close: false }
+    }
+    let scan = try pg_scan_script(sql_text)
+    let parsed = match scan {
+        .Ok(sc) => sc,
+        .Err(e) => {
+            if s.explicit_tx { s.failed = true }
+            let res = std.bytes.Bytes.new()
+            pg_append_error(mut res, e)?
+            pg_append_ready(mut res, pg_tx_byte(s))
+            return PgSessionOut { bytes: res }
+        },
+    }
+    if parsed.pieces.is_empty() {
+        out.push_bytes(pg_empty_frame('I').view_of()) // EmptyQueryResponse
+        pg_append_ready(mut out, pg_tx_byte(s))
+        return PgSessionOut { bytes: out }
+    }
+    let implicit_block = parsed.pieces.len() > 1
+    for piece in parsed.pieces {
+        let toks: [PgTok] = parsed.tokens[piece.start_tok..piece.end_tok]
+        let code = pg_simple_statement(mut s, toks, piece.text, implicit_block, mut out)
+        if code == 2u8 { return PgSessionOut { bytes: out, close: true } }
+        if code == 0u8 { break }
+    }
+    if s.implicit_tx && !s.explicit_tx {
+        let committed = try pg_settle_implicit(mut s)
+        match committed {
+            .Ok(_) => {},
+            .Err(e) => {
+                pg_append_error(mut out, e)?
+                if e.close { return PgSessionOut { bytes: out, close: true } }
+            },
+        }
+    }
+    pg_append_ready(mut out, pg_tx_byte(s))
+    PgSessionOut { bytes: out }
+}
+
+priv fn pg_on_execute(mut s: PgSession, body: [u8]) -> std.bytes.Bytes
+    needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let msg = pg_decode_execute(body)?
+    let pi = match pg_find_portal(s, msg.portal) {
+        .Some(i) => i,
+        .None => fail pg_error("34000", "portal does not exist"),
+    }
+    if s.portals[pi].stmt_sql.is_empty() && s.portals[pi].is_sql {
+        return pg_empty_frame('I') // EmptyQueryResponse
+    }
+    if pg_seq_load(s.cancel) != s.seen_cancel_seq {
+        s.seen_cancel_seq = pg_seq_load(s.cancel)
+        fail pg_error("57014", "canceling statement due to user request")
+    }
+    pg_ensure_writable(s, s.portals[pi].is_sql, s.portals[pi].meta.class)?
+    if !s.portals[pi].is_sql {
+        if s.portals[pi].done {
+            return pg_command_complete(s.portals[pi].tag)?
+        }
+        let control = pg_clone_control(s.portals[pi].control)
+        let res = pg_run_control(mut s, control)?
+        let out = res.frames
+        pg_append_command_complete(mut out, res.tag)?
+        s.portals[pi].tag = res.tag.clone()
+        s.portals[pi].done = true
+        return out
+    }
+    let class = s.portals[pi].meta.class
+    let sql_text = s.portals[pi].stmt_sql.clone()
+    let params = s.portals[pi].params.clone()
+    let meta = s.portals[pi].meta
+
+    // Extended pipelines outside an explicit transaction share one implicit
+    // transaction until Sync; a mid-pipeline error rolls back the whole group.
+    if s.session.active() is .None {
+        pg_ensure_implicit(mut s)?
+    }
+
+    if class == .Exec {
+        if s.portals[pi].done { return pg_command_complete(s.portals[pi].tag)? }
+        let result = pg_run_sql(mut s, pg_scope(s), .Exec, sql_text, params)?
+        let tag = pg_command_tag(meta, result)
+        s.portals[pi].tag = tag.clone()
+        s.portals[pi].done = true
+        return pg_command_complete(tag)?
+    }
+
+    if s.portals[pi].cached is .None {
+        let result = pg_run_sql(mut s, pg_scope(s), pg_batch_kind(class), sql_text, params)?
+        s.portals[pi].tag = pg_command_tag(meta, result)
+        let rows = pg_rows_from(move result)?
+        if !s.portals[pi].described {
+            let oids = pg_infer_result_oids(rows)
+            let formats = pg_result_formats(oids.len(), s.portals[pi].result_formats)?
+            pg_check_result_formats(oids, formats)?
+            s.portals[pi].oids = oids
+            s.portals[pi].formats = formats
+            s.portals[pi].columns = rows.columns.clone()
+        }
+        s.portals[pi].cached = .Some(rows)
+    }
+    let total = match s.portals[pi].cached {
+        .Some(rr) => rr.items.len(),
+        .None => 0,
+    }
+    if s.portals[pi].tag.is_empty() { s.portals[pi].tag = pg_rows_tag(meta, total) }
+    let start_row = s.portals[pi].next_row
+    let end_row = if msg.max_rows == 0 || (msg.max_rows.to_u64() >= total - start_row) { total } else { start_row + msg.max_rows.to_u64() }
+    let out = std.bytes.Bytes.new()
+    match s.portals[pi].cached {
+        .Some(rr) => pg_append_data_rows(mut out, rr, start_row, end_row, s.portals[pi].oids.view_of(), s.portals[pi].formats.view_of())?,
+        .None => {},
+    }
+    s.portals[pi].next_row = end_row
+    if end_row < total {
+        out.push_bytes(pg_empty_frame('s').view_of()) // PortalSuspended
+    } else {
+        pg_append_command_complete(mut out, s.portals[pi].tag)?
+        s.portals[pi].done = true
+    }
+    out
+}
+
+priv fn pg_on_close(mut s: PgSession, body: [u8]) -> std.bytes.Bytes fails { PgError } {
+    let target = pg_decode_target(body, "Close")?
+    if target.kind == 'S' {
+        match pg_find_stmt(s, target.name) {
+            .Some(i) => pg_remove_stmt_at(mut s, i)?,
+            .None => fail pg_error("26000", "prepared statement does not exist"),
+        }
+    } else {
+        match pg_find_portal(s, target.name) {
+            .Some(i) => pg_remove_portal_at(mut s, i)?,
+            .None => fail pg_error("34000", "portal does not exist"),
+        }
+    }
+    pg_empty_frame('3')
+}
+
+priv fn pg_on_sync(mut s: PgSession) -> PgSessionOut needs { sql.Db } fails { PgError } {
+    let out = std.bytes.Bytes.new()
+    if s.implicit_tx {
+        let settled = try pg_settle_implicit(mut s)
+        match settled {
+            .Ok(_) => {},
+            .Err(e) => {
+                pg_append_error(mut out, e)?
+                return PgSessionOut { bytes: out, close: e.close }
+            },
+        }
+    }
+    s.skip_until_sync = false
+    pg_append_ready(mut out, pg_tx_byte(s))
+    PgSessionOut { bytes: out, close: false }
+}
+
+priv fn pg_extended_error(mut s: PgSession, e: PgError) -> PgSessionOut fails { PgError } {
+    let close_flag = e.close
+    if !close_flag {
+        s.skip_until_sync = true
+        if s.explicit_tx { s.failed = true }
+        if s.implicit_tx { s.implicit_failed = true }
+    }
+    let out = std.bytes.Bytes.new()
+    pg_append_error(mut out, e)?
+    PgSessionOut { bytes: out, close: close_flag }
+}
+
+/// Handle one complete PostgreSQL frontend message body. Returns backend
+/// bytes and whether the server must close this socket after writing them.
+/// Never leaks protocol state errors to the socket layer as exceptions.
+pub fn PgSession.handle(mut s: PgSession, tag: u8, body: [u8]) -> PgSessionOut
+    needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    if tag == 'P' || tag == 'B' || tag == 'D' || tag == 'C' || tag == 'S' || tag == 'H' {
+        s.seen_cancel_seq = pg_seq_load(s.cancel)
+    }
+    if tag == 'X' {
+        return PgSessionOut { bytes: std.bytes.Bytes.new(), close: true }
+    }
+    if s.skip_until_sync {
+        if tag == 'S' {
+            let synced = try pg_on_sync(mut s)
+            return match synced {
+                .Ok(out) => out,
+                .Err(e) => PgSessionOut { bytes: pg_error_frame(e)?, close: true },
+            }
+        }
+        if tag == 'H' { return PgSessionOut { bytes: std.bytes.Bytes.new() } }
+        // Ignore extended and simple messages until Sync, as PostgreSQL does.
+        return PgSessionOut { bytes: std.bytes.Bytes.new() }
+    }
+    if tag == 'Q' {
+        let r = try pg_simple_query(mut s, body)
+        return match r {
+            .Ok(v) => v,
+            .Err(e) => PgSessionOut { bytes: pg_error_frame(e)?, close: true },
+        }
+    }
+    if tag == 'S' {
+        let r = try pg_on_sync(mut s)
+        return match r {
+            .Ok(out) => out,
+            .Err(e) => pg_extended_error(mut s, e)?,
+        }
+    }
+    if tag == 'H' {
+        return PgSessionOut { bytes: std.bytes.Bytes.new() }
+    }
+    let r: Result<std.bytes.Bytes, PgError> = match tag {
+        'P' => try pg_on_parse(mut s, body),
+        'B' => try pg_on_bind(mut s, body),
+        'D' => try pg_on_describe(mut s, body),
+        'E' => try pg_on_execute(mut s, body),
+        'C' => try pg_on_close(mut s, body),
+        _ => .Err(pg_protocol("unsupported frontend message type")),
+    }
+    match r {
+        .Ok(b) => PgSessionOut { bytes: b },
+        .Err(e) => {
+            // Simple query errors return ReadyForQuery themselves; only extended
+            // protocol and malformed Query framing reach this path.
+            if tag == 'Q' {
+                let out = pg_error_frame(e)?
+                if !e.close { pg_append_ready(mut out, pg_tx_byte(s)) }
+                return PgSessionOut { bytes: out, close: e.close }
+            }
+            pg_extended_error(mut s, e)?
+        },
+    }
+}

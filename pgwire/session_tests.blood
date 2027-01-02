@@ -1,0 +1,548 @@
+namespace hc_pgwire
+
+fn pgt_s_raw(mut s: PgSession, tag: u8, body: Vec<u8>) -> PgSessionOut needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    match try s.handle(tag, body.view_of()) {
+        .Ok(out) => out,
+        .Err(_) => PgSessionOut { bytes: std.bytes.Bytes.new(), close: true },
+    }
+}
+
+fn pgt_s_call(mut s: PgSession, tag: u8, body: Vec<u8>) -> Vec<PgtMsg> needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    pgt_parse_backend(pgt_s_raw(mut s, tag, body).bytes)
+}
+
+fn pgt_s_q(mut s: PgSession, sql: str) -> Vec<PgtMsg> needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    pgt_s_call(mut s, 'Q', pgt_body_vec(pgt_query(sql), 5))
+}
+
+fn pgt_s_sync(mut s: PgSession) -> Vec<PgtMsg> needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    pgt_s_call(mut s, 'S', [])
+}
+
+fn pgt_s_exec_rows(mut s: PgSession, sql: str) -> Vec<Vec<Option<str>>> needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    let msgs = pgt_s_q(mut s, sql)
+    assert pgt_error_count(msgs) == 0
+    pgt_rows_strings(msgs)
+}
+
+fn pgt_bt_frame(portal: str, stmt: str, vals: [str]) -> std.bytes.Bytes {
+    let params = Vec.new<Option<std.bytes.Bytes>>()
+    for v in vals { params.push(pgt_ptext(v)) }
+    pgt_bind(portal, stmt, [], params, [])
+}
+
+fn pgt_bt_body(portal: str, stmt: str, vals: [str]) -> Vec<u8> {
+    pgt_body_vec(pgt_bt_frame(portal, stmt, vals), 5)
+}
+
+fn pgt_frame_body(frame: std.bytes.Bytes) -> Vec<u8> {
+    pgt_body_vec(frame, 5)
+}
+
+/// Shared contract verified on both journal (`Open`) and page (`Paged`) providers.
+fn pgt_session_contract(mut s: PgSession) needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    let st = pgt_parse_backend(match try s.startup() {
+        .Ok(b) => b,
+        .Err(_) => { assert false; std.bytes.Bytes.new() },
+    })
+    assert st.len() >= 4 && st[0].tag == 'R'
+    assert st[st.len() - 2].tag == 'K' && st[st.len() - 1].tag == 'Z' && st[st.len() - 1].z == 'I'
+    let has_ver = false
+    let has_engine = false
+    for m in st {
+        if m.tag == 'S' && m.text == "server_version" {
+            assert m.val == hemocortex.version()
+            has_ver = true
+        }
+        if m.tag == 'S' && m.text == "standard_conforming_strings" { assert m.val == "on" }
+        if m.tag == 'S' && m.text == "client_encoding" { assert m.val == "UTF8" }
+        if m.tag == 'S' && m.text == "hemocortex_engine" && m.val == "hemocortex" { has_engine = true }
+    }
+    assert has_ver && has_engine
+
+    assert pgt_error_count(pgt_s_q(mut s, "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL, qty INTEGER, ok BOOLEAN, ratio REAL, raw BYTEA)")) == 0
+    let ins = pgt_s_q(mut s, "INSERT INTO items VALUES (1, 'Mira''s; $$1', -42, true, 0.5, NULL), (2, 'Sol', NULL, false, 1.25, NULL)")
+    assert pgt_error_count(ins) == 0 && pgt_cc_tags(ins) == ["INSERT 0 2"]
+    assert pgt_rows_strings(pgt_s_q(mut s, "SELECT id, label, qty, ok, ratio FROM items ORDER BY id")) == [
+        [.Some("1"), .Some("Mira's; $$1"), .Some("-42"), .Some("t"), .Some("0.5")],
+        [.Some("2"), .Some("Sol"), .None, .Some("f"), .Some("1.25")],
+    ]
+
+    let ret = pgt_s_q(mut s, "INSERT INTO items (id, label) VALUES (3, 'returning') RETURNING id, label")
+    assert pgt_cc_tags(ret) == ["INSERT 0 1"]
+    assert pgt_rows_strings(ret) == [[.Some("3"), .Some("returning")]]
+
+    for empty_sql in ["", "   ", ";;", "-- nothing here\n /* only ; comment */"] {
+        assert pgt_tag_seq(pgt_s_q(mut s, empty_sql)) == ['I', 'Z']
+    }
+
+    let fm = pgt_s_q(mut s, "INSERT INTO items (id, label) VALUES (10, 'a'); INSERT INTO items (id, label) VALUES (1, 'dup'); INSERT INTO items (id, label) VALUES (11, 'c')")
+    assert pgt_error_count(fm) == 1 && pgt_first_error_code(fm) == "23505"
+    assert pgt_cc_tags(fm) == ["INSERT 0 1"] && pgt_z_seq(fm) == ['I']
+    assert pgt_s_exec_rows(mut s, "SELECT COUNT(*) FROM items")[0][0] == .Some("3")
+
+    let okm = pgt_s_q(mut s, "INSERT INTO items (id, label) VALUES (10, 'ten'); INSERT INTO items (id, label) VALUES (11, 'eleven'); SELECT COUNT(*) FROM items")
+    assert pgt_error_count(okm) == 0
+    assert pgt_cc_tags(okm) == ["INSERT 0 1", "INSERT 0 1", "SELECT 1"]
+    assert pgt_z_seq(okm) == ['I']
+    assert pgt_s_exec_rows(mut s, "SELECT COUNT(*) FROM items")[0][0] == .Some("5")
+
+    let ftx = pgt_s_q(mut s, "BEGIN; INSERT INTO items (id, label) VALUES (20, 'twenty'); INSERT INTO items (id, label) VALUES (1, 'dup')")
+    assert pgt_z_seq(ftx) == ['E'] && pgt_first_error_code(ftx) == "23505"
+    assert pgt_first_error_code(pgt_s_q(mut s, "SELECT COUNT(*) FROM items")) == "25P02"
+    let cf = pgt_s_q(mut s, "COMMIT")
+    assert pgt_error_count(cf) == 0 && pgt_cc_tags(cf) == ["ROLLBACK"] && pgt_z_seq(cf) == ['I']
+    assert pgt_s_exec_rows(mut s, "SELECT COUNT(*) FROM items")[0][0] == .Some("5")
+
+    assert pgt_z_seq(pgt_s_q(mut s, "BEGIN")) == ['T']
+    assert pgt_cc_tags(pgt_s_q(mut s, "INSERT INTO items (id, label) VALUES (30, 'thirty')")) == ["INSERT 0 1"]
+    assert pgt_cc_tags(pgt_s_q(mut s, "SAVEPOINT beta")) == ["SAVEPOINT"]
+    assert pgt_error_count(pgt_s_q(mut s, "INSERT INTO items (id, label) VALUES (32, 'b')")) == 0
+    assert pgt_first_error_code(pgt_s_q(mut s, "INSERT INTO items (id, label) VALUES (1, 'dup')")) == "23505"
+    assert pgt_first_error_code(pgt_s_q(mut s, "INSERT INTO items (id, label) VALUES (33, 'x')")) == "25P02"
+    let rb_sp = pgt_s_q(mut s, "ROLLBACK TO SAVEPOINT beta")
+    assert pgt_error_count(rb_sp) == 0 && pgt_cc_tags(rb_sp) == ["ROLLBACK"] && pgt_z_seq(rb_sp) == ['T']
+    assert pgt_error_count(pgt_s_q(mut s, "ROLLBACK TO beta")) == 0
+    assert pgt_s_exec_rows(mut s, "SELECT id FROM items WHERE id = 30") == [[.Some("30")]]
+    assert pgt_s_exec_rows(mut s, "SELECT id FROM items WHERE id = 32") == []
+    assert pgt_error_count(pgt_s_q(mut s, "SAVEPOINT gamma")) == 0
+    assert pgt_error_count(pgt_s_q(mut s, "ROLLBACK TO beta")) == 0
+    assert pgt_first_error_code(pgt_s_q(mut s, "ROLLBACK TO gamma")) == "3B001"
+    assert pgt_z_seq(pgt_s_q(mut s, "ROLLBACK")) == ['I']
+    assert pgt_s_exec_rows(mut s, "SELECT COUNT(*) FROM items")[0][0] == .Some("5")
+
+    assert pgt_first_error_code(pgt_s_q(mut s, "SAVEPOINT outside")) == "25P01"
+    assert pgt_z_seq(pgt_s_q(mut s, "ROLLBACK TO outside")) == ['I']
+    assert pgt_first_error_code(pgt_s_q(mut s, "ROLLBACK TO outside")) == "25P01"
+
+    assert pgt_z_seq(pgt_s_q(mut s, "BEGIN")) == ['T']
+    let nested = pgt_s_q(mut s, "BEGIN")
+    assert pgt_error_count(nested) == 0 && pgt_cc_tags(nested) == ["BEGIN"] && pgt_z_seq(nested) == ['T']
+    let has_warn = false
+    for m in nested { if m.tag == 'N' && m.code == "25001" { has_warn = true } }
+    assert has_warn
+    assert pgt_z_seq(pgt_s_q(mut s, "ROLLBACK")) == ['I']
+    let idle_c = pgt_s_q(mut s, "COMMIT")
+    assert pgt_cc_tags(idle_c) == ["COMMIT"] && pgt_error_count(idle_c) == 0
+    assert pgt_cc_tags(pgt_s_q(mut s, "ROLLBACK")) == ["ROLLBACK"]
+
+    assert pgt_z_seq(pgt_s_q(mut s, "BEGIN READ ONLY")) == ['T']
+    assert pgt_first_error_code(pgt_s_q(mut s, "INSERT INTO items (id, label) VALUES (99, 'no')")) == "25006"
+    assert pgt_z_seq(pgt_s_q(mut s, "ROLLBACK")) == ['I']
+    assert pgt_z_seq(pgt_s_q(mut s, "BEGIN READ ONLY")) == ['T']
+    assert pgt_error_count(pgt_s_q(mut s, "SELECT COUNT(*) FROM items")) == 0
+    assert pgt_z_seq(pgt_s_q(mut s, "COMMIT")) == ['I']
+
+    let set_app = pgt_s_q(mut s, "SET application_name = 'StoryApp'")
+    assert pgt_tag_seq(set_app) == ['S', 'C', 'Z'] && set_app[0].val == "StoryApp"
+    assert pgt_cc_tags(set_app) == ["SET"]
+    assert pgt_first_error_code(pgt_s_q(mut s, "SET client_encoding = 'LATIN1'")) == "0A000"
+    assert pgt_first_error_code(pgt_s_q(mut s, "SET statement_timeout = 5")) == "42704"
+    assert pgt_error_count(pgt_s_q(mut s, "SET client_encoding = 'UTF8'")) == 0
+    assert pgt_cc_tags(pgt_s_q(mut s, "RESET application_name")) == ["RESET"]
+
+    let dup_raw = pgt_s_raw(mut s, 'Q', pgt_frame_body(pgt_query("INSERT INTO items (id, label) VALUES (1, 'TOP_SECRET_CANARY_991')")))
+    let dup_msgs = pgt_parse_backend(dup_raw.bytes)
+    assert !pgt_err_text_join(dup_msgs).contains("TOP_SECRET_CANARY_991")
+    assert pgt_first_error_code(dup_msgs) == "23505"
+    let syn_raw = pgt_s_raw(mut s, 'Q', pgt_frame_body(pgt_query("SELECT 'SQL_TEXT_CANARY_882' FROM")))
+    assert !pgt_err_text_join(pgt_parse_backend(syn_raw.bytes)).contains("SQL_TEXT_CANARY_882")
+
+    assert pgt_z_seq(pgt_s_q(mut s, "BEGIN")) == ['T']
+    for n in 1u64..17 {
+        assert pgt_error_count(pgt_s_q(mut s, "SAVEPOINT sp_${n}")) == 0
+    }
+    assert pgt_first_error_code(pgt_s_q(mut s, "SAVEPOINT sp_overflow")) == "54000"
+    assert pgt_z_seq(pgt_s_q(mut s, "ROLLBACK")) == ['I']
+}
+
+fn pgt_err_text_join(msgs: [PgtMsg]) -> str {
+    let s = ""
+    for m in msgs {
+        if m.tag == 'E' {
+            s.push(m.text)
+            s.push(" ")
+        }
+    }
+    s
+}
+
+fn pgt_extended_contract(mut s: PgSession) needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    assert pgt_error_count(pgt_s_q(mut s, "CREATE TABLE feed (id INTEGER PRIMARY KEY, author TEXT NOT NULL, score INTEGER, flag BOOLEAN)")) == 0
+    assert pgt_error_count(pgt_s_q(mut s, "INSERT INTO feed VALUES (1, 'mira', 10, true), (2, 'sol', 20, false), (3, 'ren', 30, NULL), (4, 'ann', 40, true), (5, 'eli', 50, false)")) == 0
+
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("q1", "SELECT id, author FROM feed WHERE id = $1", [PG_OID_INT8])))) == ['1']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_body_vec(pgt_bind("p1", "q1", [], [pgt_ptext("3")], []), 5))) == ['2']
+    let desc = pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('P', "p1")))
+    assert pgt_tag_seq(desc) == ['T'] && desc[0].cols == ["id", "author"] && desc[0].oids == [PG_OID_INT8, PG_OID_TEXT]
+    let ex = pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("p1", 0)))
+    assert pgt_tag_seq(ex) == ['D', 'C'] && pgt_cc_tags(ex) == ["SELECT 1"]
+    assert pgt_rows_strings(ex) == [[.Some("3"), .Some("ren")]]
+    let sy = pgt_s_sync(mut s)
+    assert pgt_tag_seq(sy) == ['Z'] && pgt_z_seq(sy) == ['I']
+
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("ins1", "INSERT INTO feed (id, author) VALUES ($1, $2)", [0, PG_OID_TEXT])))) == ['1']
+    let ds_ins = pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('S', "ins1")))
+    assert pgt_tag_seq(ds_ins) == ['t', 'n'] && ds_ins[0].oids == [PG_OID_TEXT, PG_OID_TEXT]
+    let ds_q = pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('S', "q1")))
+    assert pgt_tag_seq(ds_q) == ['t', 'T'] && ds_q[0].oids == [PG_OID_INT8]
+
+    let bin_params: Vec<Option<std.bytes.Bytes>> = [pgt_pbin_int8(4)]
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_body_vec(pgt_bind("pb", "q1", [1], bin_params, [1]), 5))) == ['2']
+    let bdesc = pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('P', "pb")))
+    assert bdesc[0].formats == [1u16, 1u16]
+    let bex = pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("pb", 0)))
+    assert pgt_tag_seq(bex) == ['D', 'C']
+    match bex[0].row[0] {
+        .Some(b) => assert b.len() == 8 && std.bytes.load_u64_be(b.view_of(), 0) == 4,
+        .None => assert false,
+    }
+    assert pgt_error_count(pgt_s_sync(mut s)) == 0
+
+    // OID 0 context inference resolves integer column from SHOW COLUMNS.
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("qctx", "SELECT author FROM feed WHERE id = $1", [0])))) == ['1']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_bt_body("pctx", "qctx", ["2"]))) == ['2']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('P', "pctx")))) == ['T']
+    assert pgt_rows_strings(pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("pctx", 0)))) == [[.Some("sol")]]
+    assert pgt_error_count(pgt_s_sync(mut s)) == 0
+
+    // Portal suspension and completed-portal idempotency.
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("qp", "SELECT id FROM feed ORDER BY id", [])))) == ['1']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_body_vec(pgt_bind("pp", "qp", [], [], []), 5))) == ['2']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('P', "pp")))) == ['T']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("pp", 2)))) == ['D', 'D', 's']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("pp", 2)))) == ['D', 'D', 's']
+    let page3 = pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("pp", 2)))
+    assert pgt_tag_seq(page3) == ['D', 'C'] && pgt_cc_tags(page3) == ["SELECT 5"]
+    assert pgt_rows_strings(page3) == [[.Some("5")]]
+    assert pgt_tag_seq(pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("pp", 2)))) == ['C']
+    assert pgt_error_count(pgt_s_sync(mut s)) == 0
+
+    // Describe('P') on DML RETURNING has zero side effects; Execute runs once across pages.
+    assert pgt_s_exec_rows(mut s, "SELECT COUNT(*) FROM feed")[0][0] == .Some("5")
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("insr", "INSERT INTO feed (id, author) VALUES ($1, $2), ($3, $4) RETURNING id", [PG_OID_INT8, PG_OID_TEXT, PG_OID_INT8, PG_OID_TEXT])))) == ['1']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_bt_body("pr", "insr", ["10", "a", "11", "b"]))) == ['2']
+    let rdesc = pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('P', "pr")))
+    assert pgt_tag_seq(rdesc) == ['T'] && rdesc[0].cols == ["id"]
+    assert pgt_s_exec_rows(mut s, "SELECT COUNT(*) FROM feed")[0][0] == .Some("5")
+    assert pgt_tag_seq(pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("pr", 1)))) == ['D', 's']
+    let rlast = pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("pr", 1)))
+    assert pgt_tag_seq(rlast) == ['D', 'C'] && pgt_cc_tags(rlast) == ["INSERT 0 2"]
+    assert pgt_error_count(pgt_s_sync(mut s)) == 0
+    assert pgt_s_exec_rows(mut s, "SELECT COUNT(*) FROM feed")[0][0] == .Some("7")
+
+    // Extended pipeline implicit transaction rolls back earlier Execute on error.
+    assert pgt_error_count(pgt_s_q(mut s, "CREATE TABLE pipe_t (id INTEGER PRIMARY KEY, v TEXT)")) == 0
+    assert pgt_error_count(pgt_s_q(mut s, "INSERT INTO pipe_t (id, v) VALUES (1, 'seed')")) == 0
+    let raw_all = std.bytes.Bytes.new()
+    let step0 = pgt_s_raw(mut s, 'P', pgt_frame_body(pgt_parse("pi1", "INSERT INTO pipe_t (id, v) VALUES ($1, $2)", [PG_OID_INT8, PG_OID_TEXT])))
+    raw_all.push_bytes(step0.bytes.view_of())
+    assert pgt_tag_seq(pgt_parse_backend(step0.bytes)) == ['1']
+    let seq_bodies: [(u8, Vec<u8>)] = [
+        ('B', pgt_bt_body("", "pi1", ["2", "two"])),
+        ('E', pgt_frame_body(pgt_execute("", 0))),
+        ('B', pgt_bt_body("", "pi1", ["1", "dup"])),
+        ('E', pgt_frame_body(pgt_execute("", 0))),
+        ('P', pgt_frame_body(pgt_parse("ignored", "SELECT 99", []))),
+        ('H', []),
+    ]
+    for item in seq_bodies {
+        let r = pgt_s_raw(mut s, item.0, item.1)
+        raw_all.push_bytes(r.bytes.view_of())
+    }
+    // Simple Query is also skipped until Sync.
+    assert pgt_s_raw(mut s, 'Q', pgt_frame_body(pgt_query("SELECT 123"))).bytes.len() == 0
+    let s_sync = pgt_s_raw(mut s, 'S', [])
+    raw_all.push_bytes(s_sync.bytes.view_of())
+    let stream_msgs = pgt_parse_backend(raw_all)
+    assert pgt_error_count(stream_msgs) == 1 && pgt_first_error_code(stream_msgs) == "23505"
+    assert pgt_cc_tags(stream_msgs) == ["INSERT 0 1"] // only the first Execute before error
+    assert pgt_z_seq(stream_msgs) == ['I'] // single ReadyForQuery from Sync only
+    // Implicit transaction rolled back id 2, leaving only committed seed id 1.
+    assert pgt_s_exec_rows(mut s, "SELECT id FROM pipe_t ORDER BY id") == [[.Some("1")]]
+
+    // Successful extended pipeline commits at Sync with status 'I' (not 'T').
+    assert pgt_error_count(pgt_s_call(mut s, 'B', pgt_bt_body("", "pi1", ["7", "seven"]))) == 0
+    assert pgt_error_count(pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("", 0)))) == 0
+    assert pgt_error_count(pgt_s_call(mut s, 'B', pgt_bt_body("", "pi1", ["8", "eight"]))) == 0
+    assert pgt_error_count(pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("", 0)))) == 0
+    let sync_ok = pgt_s_sync(mut s)
+    assert pgt_tag_seq(sync_ok) == ['Z'] && pgt_z_seq(sync_ok) == ['I']
+    assert pgt_s_exec_rows(mut s, "SELECT id FROM pipe_t ORDER BY id") == [[.Some("1")], [.Some("7")], [.Some("8")]]
+
+    // Parse and lifecycle error codes and recovery at Sync.
+    assert pgt_first_error_code(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("multi", "SELECT 1; SELECT 2", [])))) == "42601"
+    assert pgt_tag_seq(pgt_s_sync(mut s)) == ['Z']
+    assert pgt_first_error_code(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("bad_oid", "SELECT $1", [99999])))) == "0A000"
+    assert pgt_tag_seq(pgt_s_sync(mut s)) == ['Z']
+
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("dupstmt", "SELECT 1", [])))) == ['1']
+    assert pgt_first_error_code(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("dupstmt", "SELECT 1", [])))) == "42P05"
+    assert pgt_tag_seq(pgt_s_sync(mut s)) == ['Z']
+
+    assert pgt_first_error_code(pgt_s_call(mut s, 'C', pgt_frame_body(pgt_close('S', "missing_stmt")))) == "26000"
+    assert pgt_tag_seq(pgt_s_sync(mut s)) == ['Z']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'C', pgt_frame_body(pgt_close('S', "dupstmt")))) == ['3']
+    assert pgt_first_error_code(pgt_s_call(mut s, 'B', pgt_body_vec(pgt_bind("x", "dupstmt", [], [], []), 5))) == "26000"
+    assert pgt_tag_seq(pgt_s_sync(mut s)) == ['Z']
+
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("", "SELECT 41", [])))) == ['1']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("", "SELECT 42", [])))) == ['1']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_body_vec(pgt_bind("", "", [], [], []), 5))) == ['2']
+    assert pgt_rows_strings(pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("", 0)))) == [[.Some("42")]]
+    assert pgt_error_count(pgt_s_sync(mut s)) == 0
+
+    let b_mis = pgt_s_raw(mut s, 'B', pgt_bt_body("mis", "ins1", ["only-one"]))
+    assert !b_mis.close
+    let bm_msgs = pgt_parse_backend(b_mis.bytes)
+    assert pgt_first_error_code(bm_msgs) == "08P01"
+    assert pgt_tag_seq(pgt_s_sync(mut s)) == ['Z']
+    assert pgt_error_count(pgt_s_q(mut s, "SELECT 1")) == 0
+
+    assert pgt_cc_tags(pgt_s_q(mut s, "DISCARD ALL")) == ["DISCARD ALL"]
+    assert pgt_first_error_code(pgt_s_call(mut s, 'B', pgt_body_vec(pgt_bind("after_discard", "ins1", [], [], []), 5))) == "26000"
+    assert pgt_tag_seq(pgt_s_sync(mut s)) == ['Z']
+
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("keepme", "SELECT 1", [])))) == ['1']
+    assert pgt_cc_tags(pgt_s_q(mut s, "DEALLOCATE keepme")) == ["DEALLOCATE"]
+    assert pgt_first_error_code(pgt_s_call(mut s, 'B', pgt_body_vec(pgt_bind("z", "keepme", [], [], []), 5))) == "26000"
+    assert pgt_tag_seq(pgt_s_sync(mut s)) == ['Z']
+    assert pgt_first_error_code(pgt_s_q(mut s, "DEALLOCATE nonexistent")) == "26000"
+    assert pgt_z_seq(pgt_s_sync(mut s)) == ['I']
+    assert pgt_z_seq(pgt_s_q(mut s, "BEGIN")) == ['T']
+    assert pgt_first_error_code(pgt_s_q(mut s, "DISCARD ALL")) == "2D000"
+    assert pgt_z_seq(pgt_s_q(mut s, "ROLLBACK")) == ['I']
+}
+
+
+
+@timeout(ms: 180_000)
+test "pgwire session contract matches on journal and page stores" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let jp = dir.join("journal.hcx")?
+        provide { hemocortex.Open(jp) } {
+            let s = PgSession.open("alice", "appdb", "test", 9001, 111)
+            defer PgSession.dispose(move s)
+            pgt_session_contract(mut s)
+        }
+        let pp = dir.join("pages")?
+        provide { hemocortex.Paged(pp, 42, true) } {
+            let s = PgSession.open("alice", "appdb", "test", 9002, 222)
+            defer PgSession.dispose(move s)
+            pgt_session_contract(mut s)
+        }
+    }
+}
+
+@timeout(ms: 180_000)
+test "pgwire extended protocol matches on journal and page stores" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let jp = dir.join("journal.hcx")?
+        provide { hemocortex.Open(jp) } {
+            let s = PgSession.open("alice", "appdb", "test", 9003, 333)
+            defer PgSession.dispose(move s)
+            pgt_extended_contract(mut s)
+        }
+        let pp = dir.join("pages")?
+        provide { hemocortex.Paged(pp, 43, true) } {
+            let s = PgSession.open("alice", "appdb", "test", 9004, 444)
+            defer PgSession.dispose(move s)
+            pgt_extended_contract(mut s)
+        }
+    }
+}
+
+priv layer CommitDropsAck: sql.Db needs { sql.Db } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+
+    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(s)? }
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.begin(mode)? }
+
+    fn commit(tx_id: u64) fails { sql.Error } {
+        sql.Db.commit(tx_id)?
+        fail sql.Error.Connection
+    }
+
+    fn rollback(tx_id: u64) fails { sql.Error } { sql.Db.rollback(tx_id)? }
+
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        sql.Db.run_savepoint(tx_id, op, seq)?
+    }
+}
+
+@timeout(ms: 120_000)
+test "pgwire optimistic commit conflict reports 40001 and preserves other commit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("conflict.hcx")?
+        provide { hemocortex.Open(path) } {
+            let a = PgSession.open("a", "db", "test", 9101, 1111)
+            defer PgSession.dispose(move a)
+            let b = PgSession.open("b", "db", "test", 9102, 2222)
+            defer PgSession.dispose(move b)
+            assert pgt_error_count(pgt_s_q(mut a, "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT)")) == 0
+            assert pgt_error_count(pgt_s_q(mut a, "INSERT INTO docs VALUES (1, 'one'), (2, 'two')")) == 0
+
+            assert pgt_z_seq(pgt_s_q(mut a, "BEGIN")) == ['T']
+            assert pgt_z_seq(pgt_s_q(mut b, "BEGIN")) == ['T']
+            assert pgt_error_count(pgt_s_q(mut a, "UPDATE docs SET body = 'a-wins' WHERE id = 1")) == 0
+            assert pgt_error_count(pgt_s_q(mut b, "UPDATE docs SET body = 'b-wins' WHERE id = 2")) == 0
+            assert pgt_error_count(pgt_s_q(mut b, "COMMIT")) == 0
+            let ac = pgt_s_q(mut a, "COMMIT")
+            assert pgt_first_error_code(ac) == "40001" && pgt_z_seq(ac) == ['E']
+            // While aborted, statements rejected until rollback.
+            assert pgt_first_error_code(pgt_s_q(mut a, "SELECT * FROM docs")) == "25P02"
+            assert pgt_z_seq(pgt_s_q(mut a, "ROLLBACK")) == ['I']
+            assert pgt_s_exec_rows(mut a, "SELECT body FROM docs ORDER BY id") == [[.Some("one")], [.Some("b-wins")]]
+        }
+        // Reopen committed state to prove rollback and conflict handling persisted cleanly.
+        provide { hemocortex.Open(path) } {
+            let out = sql.Db.run(.Auto, .Query, "SELECT id, body FROM docs ORDER BY id", [], 0)?
+            assert out == (.Rows { rows: .{ columns: ["id", "body"], items: [
+                .{ vals: [.Int(1), .Text("one")] },
+                .{ vals: [.Int(2), .Text("b-wins")] },
+            ] } })
+        }
+    }
+}
+
+@timeout(ms: 120_000)
+test "pgwire unknown commit acknowledgement closes session and requires reconciliation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("unknown.hcx")?
+        provide { hemocortex.Open(path) } {
+            sql.exec_script("CREATE TABLE commits_seen (id INTEGER PRIMARY KEY, note TEXT)")?
+            // Explicit COMMIT loses acknowledgement after durable commit.
+            provide { CommitDropsAck } {
+                let s = PgSession.open("c", "db", "test", 9201, 1234)
+                defer PgSession.dispose(move s)
+                assert pgt_z_seq(pgt_s_q(mut s, "BEGIN")) == ['T']
+                assert pgt_error_count(pgt_s_q(mut s, "INSERT INTO commits_seen VALUES (11, 'first')")) == 0
+                let res = pgt_s_raw(mut s, 'Q', pgt_frame_body(pgt_query("COMMIT")))
+                assert res.close
+                let msgs = pgt_parse_backend(res.bytes)
+                assert pgt_first_error_code(msgs) == "40003"
+                assert pgt_z_seq(msgs).is_empty() // closed session never sends ReadyForQuery
+
+                // Extended implicit transaction commit losing acknowledgement at Sync.
+                let s2 = PgSession.open("c2", "db", "test", 9202, 5678)
+                defer PgSession.dispose(move s2)
+                assert pgt_tag_seq(pgt_s_call(mut s2, 'P', pgt_frame_body(pgt_parse("ins_u", "INSERT INTO commits_seen VALUES ($1, $2)", [PG_OID_INT8, PG_OID_TEXT])))) == ['1']
+                assert pgt_tag_seq(pgt_s_call(mut s2, 'B', pgt_bt_body("", "ins_u", ["22", "second"]))) == ['2']
+                assert pgt_error_count(pgt_s_call(mut s2, 'E', pgt_frame_body(pgt_execute("", 0)))) == 0
+                let sr = pgt_s_raw(mut s2, 'S', [])
+                assert sr.close
+                assert pgt_first_error_code(pgt_parse_backend(sr.bytes)) == "40003"
+            }
+            // Without the failure layer, committed data is visible once and sessions clean up safely.
+            let out = sql.Db.run(.Auto, .Query, "SELECT id, note FROM commits_seen ORDER BY id", [], 0)?
+            assert out == (.Rows { rows: .{ columns: ["id", "note"], items: [
+                .{ vals: [.Int(11), .Text("first")] },
+                .{ vals: [.Int(22), .Text("second")] },
+            ] } })
+        }
+        // Reopen from disk to prove both commits were durable despite the lost reply.
+        provide { hemocortex.Open(path) } {
+            let out2 = sql.Db.run(.Auto, .Query, "SELECT COUNT(*) FROM commits_seen", [], 0)?
+            assert out2 == (.Rows { rows: .{ columns: ["count"], items: [.{ vals: [.Int(2)] }] } })
+        }
+    }
+}
+
+priv fn pgt_shared_flag_write(flag: view std.sync.Shared<std.sync.Atomic<bool>>, v: bool) {
+    flag.with(|a| pgt_atomic_store_place(a, v))
+}
+
+priv fn pgt_atomic_store_place(a: std.sync.Atomic<bool>, v: bool) { a.store(v, .SeqCst) }
+
+priv fn pgt_atomic_add_place(a: std.sync.Atomic<u64>) { let _ = a.fetch_add(1, .SeqCst) }
+
+priv fn pg_cancel_flag_after(done: std.sync.Shared<std.sync.Atomic<bool>>, cancel: std.sync.Shared<std.sync.Atomic<u64>>, delay_ms: u64) -> u64
+    needs { std.sys.Clock } {
+    let step = 0u64
+    while step < delay_ms {
+        if done.with(|a| pgt_atomic_load_place(a)) { return 0u64 }
+        std.sys.Clock.sleep(std.time.millis(1))
+        step += 1
+    }
+    cancel.with(|a| pgt_atomic_add_place(a))
+    1u64
+}
+
+priv fn pgt_atomic_load_place(a: std.sync.Atomic<bool>) -> bool { a.load(.SeqCst) }
+
+fn pgt_run_slow_cancel(mut s: PgSession) -> Vec<PgtMsg> needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    let cancel_flag = s.cancel_share()
+    let done = std.sync.Shared.new_atomic(false)
+    let out: Vec<PgtMsg> = scope {
+        let timer = fork { pg_cancel_flag_after(done, cancel_flag, 10) }
+        let m = pgt_s_q(mut s, "SELECT COUNT(*) FROM big a JOIN big b ON length(a.v) > 1000000")
+        pgt_shared_flag_write(done, true)
+        let _ = std.tasks.Task.join_ok(move timer)
+        m
+    }
+    done.release_atomic()
+    cancel_flag.release_atomic()
+    out
+}
+
+@timeout(ms: 120_000)
+test "pgwire native CancelRequest flag cancels slow read and keeps session usable" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("cancel.hcx")?
+        provide { hemocortex.Open(path) } {
+            let s = PgSession.open("c", "db", "test", 9301, 99)
+            defer PgSession.dispose(move s)
+            assert pgt_error_count(pgt_s_q(mut s, "CREATE TABLE big (id INTEGER PRIMARY KEY, v TEXT NOT NULL)")) == 0
+            let base = 1i64
+            while base <= 1600 {
+                let q = "INSERT INTO big VALUES "
+                let j = 0i64
+                while j < 50 && base + j <= 1600 {
+                    if j > 0 { q.push(",") }
+                    q.push("(${base + j}, 'abcdefghij')")
+                    j += 1
+                }
+                assert pgt_error_count(pgt_s_q(mut s, q)) == 0
+                base += 50
+            }
+            // A cancel request recorded before a statement is consumed once by the next statement.
+            PgSession.cancel_in_flight(s)
+            let idle_cancel = pgt_s_q(mut s, "SELECT COUNT(*) FROM big")
+            assert pgt_first_error_code(idle_cancel) == "57014"
+            assert pgt_s_exec_rows(mut s, "SELECT COUNT(*) FROM big")[0][0] == .Some("1600")
+
+            // Autocommit slow read cancellation -> 57014 and idle ReadyForQuery.
+            let auto_cancel = pgt_run_slow_cancel(mut s)
+            if std.perf.steps() == 0 {
+                assert pgt_first_error_code(auto_cancel) == "57014"
+                assert pgt_z_seq(auto_cancel) == ['I']
+            }
+
+            // Explicit transaction cancellation -> 57014 and 'E' until ROLLBACK.
+            if std.perf.steps() == 0 {
+                assert pgt_z_seq(pgt_s_q(mut s, "BEGIN")) == ['T']
+                let tx_cancel = pgt_run_slow_cancel(mut s)
+                assert pgt_first_error_code(tx_cancel) == "57014"
+                assert pgt_z_seq(tx_cancel) == ['E']
+                assert pgt_first_error_code(pgt_s_q(mut s, "SELECT 1")) == "25P02"
+                assert pgt_z_seq(pgt_s_q(mut s, "ROLLBACK")) == ['I']
+            }
+            assert pgt_s_exec_rows(mut s, "SELECT COUNT(*) FROM big")[0][0] == .Some("1600")
+        }
+    }
+}

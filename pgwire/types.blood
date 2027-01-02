@@ -1,0 +1,283 @@
+namespace hc_pgwire
+
+/// Built-in PostgreSQL type OIDs supported by the pgwire value codecs.
+pub const PG_OID_BOOL: u32 = 16
+pub const PG_OID_BYTEA: u32 = 17
+pub const PG_OID_INT8: u32 = 20
+pub const PG_OID_INT2: u32 = 21
+pub const PG_OID_INT4: u32 = 23
+pub const PG_OID_TEXT: u32 = 25
+pub const PG_OID_FLOAT4: u32 = 700
+pub const PG_OID_FLOAT8: u32 = 701
+pub const PG_OID_VARCHAR: u32 = 1043
+
+fn pg_type_size(oid: u32) -> i16 {
+    match oid {
+        16 => 1i16,
+        20 => 8i16,
+        21 => 2i16,
+        23 => 4i16,
+        700 => 4i16,
+        701 => 8i16,
+        _ => -1i16,
+    }
+}
+
+fn pg_supported_param_oid(oid: u32) -> bool {
+    oid == 0 || oid == PG_OID_BOOL || oid == PG_OID_BYTEA || oid == PG_OID_INT8 ||
+    oid == PG_OID_INT2 || oid == PG_OID_INT4 || oid == PG_OID_TEXT ||
+    oid == PG_OID_FLOAT4 || oid == PG_OID_FLOAT8 || oid == PG_OID_VARCHAR
+}
+
+/// Parameter OID reported in ParameterDescription when the client left it at 0.
+/// Unspecified text parameters bind as TEXT so text never silently becomes a number.
+fn pg_resolved_param_oid(oid: u32) -> u32 {
+    if oid == 0 { PG_OID_TEXT } else { oid }
+}
+
+fn pg_bytes_of(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+fn pg_bytes_from_slice(data: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(data.len())
+    b.push_bytes(data)
+    b
+}
+
+fn pg_bytea_text(data: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(92)
+    b.push_byte('x')
+    for byte in data {
+        b.push_byte(std.enc.hex_digit_lower((byte >> 4).to_u64()))
+        b.push_byte(std.enc.hex_digit_lower((byte & 15).to_u64()))
+    }
+    b
+}
+
+fn pg_decode_bytea_text(bytes: [u8]) -> Vec<u8> fails { PgError } {
+    if bytes.len() < 2 || bytes[0] != 92 || bytes[1] != 'x' {
+        fail pg_invalid_text("bytea text input must use hex format starting with backslash-x")
+    }
+    if (bytes.len() & 1) != 0 { fail pg_invalid_text("bytea hex input has odd digit count") }
+    let out = Vec.with_capacity_u8((bytes.len() - 2) / 2)
+    let pos = 2u64
+    while pos < bytes.len() {
+        let hi = std.enc.hex_nibble(bytes[pos]) ?? fail pg_invalid_text("invalid hex digit in bytea")
+        let lo = std.enc.hex_nibble(bytes[pos + 1]) ?? fail pg_invalid_text("invalid hex digit in bytea")
+        out.push((hi << 4) | lo)
+        pos += 2
+    }
+    out
+}
+
+fn pg_bool_from_text(bytes: [u8]) -> bool fails { PgError } {
+    let s = std.bytes.to_str(bytes) ?? fail pg_error("22021", "boolean text is not valid UTF-8")
+    let lower = std.text.ascii_lower_str(s)
+    if lower == "t" || lower == "true" || lower == "1" { return true }
+    if lower == "f" || lower == "false" || lower == "0" { return false }
+    fail pg_invalid_text("boolean parameter must be t, f, true, false, 1 or 0")
+}
+
+fn pg_parse_i64_checked(bytes: [u8]) -> i64 fails { PgError } {
+    try {
+        std.num.parse_i64_bytes(bytes)?
+    } catch {
+        std.Overflow { .. } => { fail pg_error("22003", "integer parameter is out of range") },
+        _ => { fail pg_invalid_text("integer parameter is not a valid decimal integer") },
+    }
+}
+
+fn pg_parse_f64_checked(bytes: [u8]) -> f64 fails { PgError } {
+    let f = std.num.parse_f64_bytes(bytes) ?? fail pg_invalid_text("floating-point parameter is not a valid decimal")
+    if !f.is_finite() { fail pg_error("22003", "non-finite floating-point parameters are not supported") }
+    f
+}
+
+fn pg_check_int_range(value: i64, oid: u32) -> i64 fails { PgError } {
+    if oid == PG_OID_INT2 && (value < -32768 || value > 32767) {
+        fail pg_error("22003", "smallint parameter is out of range")
+    }
+    if oid == PG_OID_INT4 && (value < -2_147_483_648 || value > 2_147_483_647) {
+        fail pg_error("22003", "integer parameter is out of range")
+    }
+    value
+}
+
+/// Decode one Bind parameter into a typed Hemocortex SQL value.
+/// `None` represents SQL NULL and ignores the format code.
+fn pg_decode_param(oid: u32, format: u16, data: Option<Vec<u8>>) -> sql.Val fails { PgError } {
+    if format != 0 && format != 1 { fail pg_protocol("parameter format code must be 0 or 1") }
+    match data {
+        .None => .Null,
+        .Some(bytes) => {
+            let view = bytes.view_of()
+            if oid == 0 {
+                if format != 0 { fail pg_unsupported("binary parameter with unspecified OID 0 is not supported") }
+                let s = std.bytes.to_str(view) ?? fail pg_error("22021", "text parameter is not valid UTF-8")
+                return .Text(s)
+            }
+            if !pg_supported_param_oid(oid) {
+                fail pg_unsupported("parameter type OID is outside the supported pgwire type set")
+            }
+            if format == 0 {
+                return match oid {
+                    PG_OID_BOOL => .Bool(pg_bool_from_text(view)?),
+                    PG_OID_INT2 | PG_OID_INT4 | PG_OID_INT8 => .Int(pg_check_int_range(pg_parse_i64_checked(view)?, oid)?),
+                    PG_OID_FLOAT4 | PG_OID_FLOAT8 => .Real(pg_parse_f64_checked(view)?),
+                    PG_OID_BYTEA => .Bytes(pg_decode_bytea_text(view)?),
+                    _ => {
+                        let s = std.bytes.to_str(view) ?? fail pg_error("22021", "text parameter is not valid UTF-8")
+                        .Text(s)
+                    },
+                }
+            }
+            // Explicit binary formats negotiated per parameter.
+            match oid {
+                PG_OID_BOOL => {
+                    if view.len() != 1 { fail pg_invalid_binary("binary boolean must be exactly 1 byte") }
+                    if view[0] == 0 { .Bool(false) } else if view[0] == 1 { .Bool(true) }
+                    else { fail pg_invalid_binary("binary boolean byte must be 0 or 1") }
+                },
+                PG_OID_INT2 => {
+                    if view.len() != 2 { fail pg_invalid_binary("binary int2 must be exactly 2 bytes") }
+                    let r = std.bytes.Reader.new(view)
+                    let v = r.i16_be() ?? fail pg_invalid_binary("truncated int2")
+                    .Int(v.to_i64())
+                },
+                PG_OID_INT4 => {
+                    if view.len() != 4 { fail pg_invalid_binary("binary int4 must be exactly 4 bytes") }
+                    let r = std.bytes.Reader.new(view)
+                    let v = r.i32_be() ?? fail pg_invalid_binary("truncated int4")
+                    .Int(v.to_i64())
+                },
+                PG_OID_INT8 => {
+                    if view.len() != 8 { fail pg_invalid_binary("binary int8 must be exactly 8 bytes") }
+                    let r = std.bytes.Reader.new(view)
+                    .Int(r.i64_be() ?? fail pg_invalid_binary("truncated int8"))
+                },
+                PG_OID_FLOAT4 => {
+                    if view.len() != 4 { fail pg_invalid_binary("binary float4 must be exactly 4 bytes") }
+                    let r = std.bytes.Reader.new(view)
+                    let f = std.f32.from_bits(r.u32_be() ?? 0u32).to_f64()
+                    if !f.is_finite() { fail pg_error("22003", "non-finite float4 parameter is not supported") }
+                    .Real(f)
+                },
+                PG_OID_FLOAT8 => {
+                    if view.len() != 8 { fail pg_invalid_binary("binary float8 must be exactly 8 bytes") }
+                    let r = std.bytes.Reader.new(view)
+                    let f = std.f64.from_bits(r.u64_be() ?? 0u64)
+                    if !f.is_finite() { fail pg_error("22003", "non-finite float8 parameter is not supported") }
+                    .Real(f)
+                },
+                PG_OID_BYTEA => .Bytes(bytes.clone()),
+                PG_OID_TEXT | PG_OID_VARCHAR => {
+                    let s = std.bytes.to_str(view) ?? fail pg_error("22021", "binary text parameter is not valid UTF-8")
+                    .Text(s)
+                },
+                _ => fail pg_unsupported("parameter type OID is not supported in binary format"),
+            }
+        },
+    }
+}
+
+fn pg_val_text(value: sql.Val) -> std.bytes.Bytes fails { PgError } {
+    match value {
+        .Null => std.bytes.Bytes.new(),
+        .Bool(b) => pg_bytes_of(if b { "t" } else { "f" }),
+        .Int(i) => pg_bytes_of("${i}"),
+        .Real(f) => {
+            if !f.is_finite() { fail pg_error("22003", "non-finite result value cannot be sent") }
+            let s = ""
+            std.text.push_f64_shortest(mut s, f)
+            pg_bytes_of(s)
+        },
+        .Text(s) => pg_bytes_of(s),
+        .Bytes(data) => pg_bytea_text(data),
+        .Ext { .. } => fail pg_unsupported("extension SQL values cannot be sent over pgwire"),
+    }
+}
+
+fn pg_val_oid(value: sql.Val) -> u32 {
+    match value {
+        .Bool(_) => PG_OID_BOOL,
+        .Int(_) => PG_OID_INT8,
+        .Real(_) => PG_OID_FLOAT8,
+        .Bytes(_) => PG_OID_BYTEA,
+        _ => PG_OID_TEXT,
+    }
+}
+
+/// Infer one result type OID per column from non-null row values.
+/// All-null or mixed-type columns fall back to TEXT, whose text and binary
+/// representations are UTF-8 text bytes.
+fn pg_infer_result_oids(rows: sql.Rows) -> Vec<u32> {
+    let oids = Vec.new<u32>()
+    for c in 0u64..rows.columns.len() {
+        let found = 0u32
+        let consistent = true
+        for row in rows.items {
+            if c >= row.vals.len() { continue }
+            let v = row.vals[c]
+            if v is .Null { continue }
+            let oid = pg_val_oid(v)
+            if found == 0 { found = oid }
+            else if found != oid { consistent = false }
+        }
+        oids.push(if !consistent || found == 0 { PG_OID_TEXT } else { found })
+    }
+    oids
+}
+
+fn pg_format_result(value: sql.Val, oid: u32, format: u16) -> Option<std.bytes.Bytes> fails { PgError } {
+    if value is .Null { return .None }
+    if format == 0 { return .Some(pg_val_text(value)?) }
+    if format != 1 { fail pg_protocol("result format code must be 0 or 1") }
+    match oid {
+        PG_OID_BOOL => match value {
+            .Bool(b) => {
+                let bts = std.bytes.Bytes.new()
+                bts.push_byte(if b { 1u8 } else { 0u8 })
+                .Some(bts)
+            },
+            _ => fail pg_error("0A000", "result value type does not match negotiated binary boolean format"),
+        },
+        PG_OID_INT8 => match value {
+            .Int(i) => {
+                let bts = std.bytes.Bytes.new()
+                bts.push_u64_be(i.cast_unsigned())
+                .Some(bts)
+            },
+            _ => fail pg_error("0A000", "result value type does not match negotiated binary int8 format"),
+        },
+        PG_OID_FLOAT8 => match value {
+            .Real(f) => {
+                let bts = std.bytes.Bytes.new()
+                bts.push_u64_be(f.to_bits())
+                .Some(bts)
+            },
+            _ => fail pg_error("0A000", "result value type does not match negotiated binary float8 format"),
+        },
+        PG_OID_BYTEA => match value {
+            .Bytes(data) => .Some(pg_bytes_from_slice(data)),
+            _ => fail pg_error("0A000", "result value type does not match negotiated binary bytea format"),
+        },
+        PG_OID_TEXT => .Some(pg_val_text(value)?),
+        _ => fail pg_unsupported("result type OID does not support binary format"),
+    }
+}
+
+/// Resolve per-column result formats from Bind's result-format list.
+fn pg_result_formats(count: u64, requested: [u16]) -> Vec<u16> fails { PgError } {
+    if requested.is_empty() { return Vec.filled<u16>(count, 0u16) }
+    if requested.len() == 1 { return Vec.filled<u16>(count, requested[0]) }
+    if requested.len() != count {
+        fail pg_error("08P01", "Bind result format count does not match row description column count")
+    }
+    let out = Vec.new<u16>()
+    for f in requested { out.push(f) }
+    out
+}

@@ -1,0 +1,326 @@
+namespace hc_pgwire
+
+test "pgwire SQLSTATE mapping covers every engine error category" {
+    assert pg_from_sql(.Connection).code == "08006" && pg_from_sql(.Connection).close
+    assert pg_from_sql(.Busy).code == "55P03"
+    assert pg_from_sql(.Busy, true).code == "40001"
+    assert pg_from_sql(.Timeout).code == "57014"
+    assert pg_from_sql(.UniqueViolation).code == "23505"
+    assert pg_from_sql(.ForeignKeyViolation).code == "23503"
+    assert pg_from_sql(.Constraint).code == "23000"
+    let syn = pg_from_sql(.Syntax { at: 17 })
+    assert syn.code == "42601" && syn.position == 18
+    assert pg_from_sql(.NotFound).code == "42703"
+    assert pg_from_sql(.Decode).close && pg_from_sql(.Decode).code == "XX000"
+    assert pg_from_sql(.Transaction).code == "25000"
+    assert pg_from_sql(.MigrationMismatch { version: 3 }).code == "0A000"
+    assert pg_from_sql(.Usage).code == "0A000"
+    assert pg_from_sql(.Internal).close
+    assert pg_protocol("bad").severity == "FATAL" && pg_protocol("bad").close
+}
+
+test "pgwire startup and cancel decoders enforce protocol and bounds" {
+    let full = pgt_startup("alice", "appdb")
+    let st = pg_decode_startup(pgt_body_slice(full, 4))?
+    assert st.user == "alice" && st.database == "appdb"
+    assert (try pg_decode_startup(full.view_of())) is .Err(_)
+
+    let wrong_ver = pgt_body_slice(pgt_startup_keys([("user", "a")]), 4).to_vec()
+    wrong_ver[3] = 1u8
+    match try pg_decode_startup(wrong_ver.view_of()) {
+        .Err(e) => assert e.code == "0A000" && e.severity == "FATAL",
+        .Ok(_) => assert false,
+    }
+
+    assert (try pg_decode_startup(pgt_body_slice(pgt_startup_keys([("database", "d")]), 4))) is .Err(_)
+    assert (try pg_decode_startup(pgt_body_slice(pgt_startup_keys([("user", "a"), ("user", "b")]), 4))) is .Err(_)
+    assert (try pg_decode_startup(pgt_body_slice(pgt_startup_keys([("user", "a"), ("client_encoding", "LATIN1")]), 4))) is .Err(_)
+    assert (try pg_decode_startup(pgt_body_slice(pgt_startup_keys([("user", "a"), ("replication", "true")]), 4))) is .Err(_)
+    assert (try pg_decode_startup(pgt_body_slice(pgt_startup_keys([("user", "a"), ("unknown_key", "x")]), 4))) is .Err(_)
+    assert (try pg_decode_startup(pgt_body_slice(pgt_startup_keys([("user", "a"), ("options", "-c x=1")]), 4))) is .Err(_)
+    assert (try pg_decode_startup(pgt_body_slice(pgt_startup_keys([("user", "a"), ("client_encoding", "UTF8"), ("DateStyle", "ISO"), ("replication", "off")]), 4))) is .Ok(_)
+
+    let trail = pgt_body_slice(pgt_startup_keys([("user", "a")]), 4).to_vec()
+    trail.push(0)
+    assert (try pg_decode_startup(trail.view_of())) is .Err(_)
+    let bad_utf = [0u8, 3, 0, 0, 117u8, 0u8, 255u8, 0u8, 0u8]
+    assert (try pg_decode_startup(bad_utf)) is .Err(_)
+
+    let cf = pgt_cancel_frame(1234, 98765)
+    let (pid, secret) = pg_decode_cancel_body(pgt_body_slice(cf, 4))?
+    assert pid == 1234 && secret == 98765
+    assert (try pg_decode_cancel_body(pgt_body_slice(cf, 8))) is .Err(_)
+    assert (try pg_decode_cancel_body(pgt_body_slice(pgt_cancel_frame(0, 1), 4))) is .Err(_)
+}
+
+test "pgwire Parse Bind Describe Execute Close decoders reject malformed inputs" {
+    {
+    let p = pg_decode_parse(pgt_body_slice(pgt_parse("s1", "SELECT $1", [23]), 5))?
+    assert p.name == "s1" && p.sql == "SELECT $1" && p.oids.len() == 1 && p.oids[0] == 23
+    assert (try pg_decode_parse(pgt_body_slice(pgt_parse("s", "SELECT 1", [23]), 5))) is .Ok(_)
+    // Parse OID count truncation.
+    let badp = std.bytes.Bytes.new()
+    pgt_cstr(mut badp, "s")
+    pgt_cstr(mut badp, "SELECT 1")
+    badp.push_u16_be(2)
+    badp.push_u32_be(23)
+    assert (try pg_decode_parse(badp.view_of())) is .Err(_)
+
+    let b1 = pgt_bind("p", "s", [0, 1, 0], [pgt_ptext("abc"), pgt_pbin_int8(9), .None], [1])
+    let bm = pg_decode_bind(pgt_body_slice(b1, 5))?
+    assert bm.portal == "p" && bm.stmt == "s"
+    assert bm.formats.len() == 3 && bm.params.len() == 3 && bm.result_formats.len() == 1
+    assert bm.params[0] is .Some(_) && bm.params[1] is .Some(_) && bm.params[2] is .None
+
+    let bf = pgt_bind("p", "s", [2], [pgt_ptext("a")], [])
+    assert (try pg_decode_bind(pgt_body_slice(bf, 5))) is .Err(_)
+    let bf2 = pgt_bind("p", "s", [0, 0], [pgt_ptext("a"), pgt_ptext("b"), pgt_ptext("c")], [])
+    match try pg_decode_bind(pgt_body_slice(bf2, 5)) {
+        .Err(e) => assert e.code == "08P01",
+        .Ok(_) => assert false,
+    }
+    let raw_neg = std.bytes.Bytes.new()
+    pgt_cstr(mut raw_neg, "")
+    pgt_cstr(mut raw_neg, "s")
+    raw_neg.push_u16_be(0)
+    raw_neg.push_u16_be(1)
+    raw_neg.push_u32_be(0xffff_fffe)
+    raw_neg.push_u16_be(0)
+    assert (try pg_decode_bind(raw_neg.view_of())) is .Err(_)
+    let d = pg_decode_target(pgt_body_slice(pgt_describe('P', "portal"), 5), "Describe")?
+    assert d.kind == 'P' && d.name == "portal"
+    assert (try pg_decode_target(pgt_body_slice(pgt_describe('X', "p"), 5), "Describe")) is .Err(_)
+    assert (try pg_decode_target(pgt_body_slice(pgt_describe('S', "p"), 5)[0..2], "Describe")) is .Err(_)
+
+    assert (try pg_decode_execute(pgt_body_slice(pgt_execute("p", 0), 5))) is .Ok(_)
+    assert (try pg_decode_execute(pgt_body_slice(pgt_execute("p", 2_147_483_647), 5))) is .Ok(_)
+    assert (try pg_decode_execute(pgt_body_slice(pgt_execute("p", 2_147_483_648), 5))) is .Err(_)
+    let exec_trail = pgt_body_slice(pgt_execute("p", 0), 5).to_vec()
+    exec_trail.push(0)
+    assert (try pg_decode_execute(exec_trail.view_of())) is .Err(_)
+    assert pg_decode_cstr_only(pgt_body_slice(pgt_query("SELECT 1"), 5), "Query")? == "SELECT 1"
+    }
+}
+
+test "pgwire text parameter codecs enforce types, ranges and UTF-8" {
+    assert pg_decode_param(PG_OID_INT8, 1, .None)? == .Null
+    assert pg_decode_param(0, 0, .Some(pgt_bvec("42")))? == .Text("42")
+    assert (try pg_decode_param(0, 1, .Some([1u8, 2u8]))) is .Err(_)
+
+    assert pg_decode_param(PG_OID_INT8, 0, .Some(pgt_bvec("-9223372036854775808")))? == .Int(-9_223_372_036_854_775_808)
+    assert pg_decode_param(PG_OID_INT2, 0, .Some(pgt_bvec("32767")))? == .Int(32767)
+    assert (try pg_decode_param(PG_OID_INT2, 0, .Some(pgt_bvec("32768")))) is .Err(_)
+    assert (try pg_decode_param(PG_OID_INT4, 0, .Some(pgt_bvec("2147483648")))) is .Err(_)
+    assert (try pg_decode_param(PG_OID_INT8, 0, .Some(pgt_bvec("9223372036854775808")))) is .Err(_)
+    assert (try pg_decode_param(PG_OID_INT8, 0, .Some(pgt_bvec(" 12")))) is .Err(_)
+
+    let i8bin = std.bytes.Bytes.new()
+    i8bin.push_u64_be((-42i64).cast_unsigned())
+    assert pg_decode_param(PG_OID_INT8, 1, .Some(i8bin.view_of().to_vec()))? == .Int(-42)
+    assert (try pg_decode_param(PG_OID_INT8, 1, .Some([1u8, 2u8]))) is .Err(_)
+    let i4bin = std.bytes.Bytes.new()
+    i4bin.push_u32_be((-100_000i64 + 4_294_967_296).to_u32())
+    assert pg_decode_param(PG_OID_INT4, 1, .Some(i4bin.view_of().to_vec()))? == .Int(-100_000)
+    let i2bin = std.bytes.Bytes.new()
+    i2bin.push_u16_be(0xffff)
+    assert pg_decode_param(PG_OID_INT2, 1, .Some(i2bin.view_of().to_vec()))? == .Int(-1)
+
+    assert pg_decode_param(PG_OID_BOOL, 0, .Some(pgt_bvec("TRUE")))? == .Bool(true)
+    assert pg_decode_param(PG_OID_BOOL, 0, .Some(pgt_bvec("f")))? == .Bool(false)
+    assert (try pg_decode_param(PG_OID_BOOL, 0, .Some(pgt_bvec("yes")))) is .Err(_)
+    assert pg_decode_param(PG_OID_BOOL, 1, .Some([1u8]))? == .Bool(true)
+    assert (try pg_decode_param(PG_OID_BOOL, 1, .Some([2u8]))) is .Err(_)
+    assert (try pg_decode_param(PG_OID_BOOL, 1, .Some([0u8, 1u8]))) is .Err(_)
+
+    assert pg_decode_param(PG_OID_FLOAT8, 0, .Some(pgt_bvec("0.125")))? == .Real(0.125)
+    assert (try pg_decode_param(PG_OID_FLOAT8, 0, .Some(pgt_bvec("nan")))) is .Err(_)
+    assert (try pg_decode_param(PG_OID_FLOAT8, 0, .Some(pgt_bvec("inf")))) is .Err(_)
+    let f8 = std.bytes.Bytes.new()
+    f8.push_u64_be((1.5f64).to_bits())
+    assert pg_decode_param(PG_OID_FLOAT8, 1, .Some(f8.view_of().to_vec()))? == .Real(1.5)
+    let f4 = std.bytes.Bytes.new()
+    f4.push_u32_be((0.25f32).to_bits())
+    assert pg_decode_param(PG_OID_FLOAT4, 1, .Some(f4.view_of().to_vec()))? == .Real(0.25)
+
+    let hex = std.bytes.Bytes.new()
+    hex.push_byte(92)
+    hex.push_str("x00aFfF")
+    assert pg_decode_param(PG_OID_BYTEA, 0, .Some(hex.view_of().to_vec()))? == .Bytes([0u8, 0xafu8, 0xffu8])
+    assert (try pg_decode_param(PG_OID_BYTEA, 0, .Some(pgt_bvec("00ff")))) is .Err(_)
+    assert (try pg_decode_param(PG_OID_BYTEA, 0, .Some(pgt_bvec("\\xabc")))) is .Err(_)
+    assert pg_decode_param(PG_OID_BYTEA, 1, .Some([0u8, 255u8]))? == .Bytes([0u8, 255u8])
+
+    assert (try pg_decode_param(9999, 0, .Some(pgt_bvec("x")))) is .Err(_)
+    assert (try pg_decode_param(PG_OID_TEXT, 0, .Some([255u8, 254u8]))) is .Err(_)
+}
+
+test "pgwire result codecs and format negotiation produce exact bytes" {
+    assert (pg_format_result(.Null, PG_OID_INT8, 0)?) is .None
+    assert (pg_format_result(.Bool(true), PG_OID_BOOL, 0)?) is .Some(_)
+    let tb = (pg_format_result(.Bool(true), PG_OID_BOOL, 0)?) ?? fail pg_error("XX000", "missing")
+    assert tb.view_of() == pg_bytes_of("t").view_of()
+    let ibin = pg_format_result(.Int(258), PG_OID_INT8, 1)? ?? fail pg_error("XX000", "missing")
+    let exp = std.bytes.Bytes.new()
+    exp.push_u64_be(258)
+    assert ibin.view_of() == exp.view_of()
+
+    let fb = pg_format_result(.Real(2.5), PG_OID_FLOAT8, 1)? ?? fail pg_error("XX000", "missing")
+    assert std.bytes.load_u64_be(fb.view_of(), 0) == (2.5f64).to_bits()
+    let by = pg_format_result(.Bytes([1u8, 2u8]), PG_OID_BYTEA, 0)? ?? fail pg_error("XX000", "missing")
+    let by_raw = by.view_of()
+    assert by_raw.len() == 6 && by_raw[0] == 92 && by_raw[1] == 'x'
+
+    assert (try pg_format_result(.Text("x"), PG_OID_INT8, 1)) is .Err(_)
+    assert (pg_format_result(.Int(12), PG_OID_TEXT, 1)?) is .Some(_) // TEXT binary is UTF-8 text bytes
+
+    let r1 = pg_infer_result_oids(.{ columns: ["a", "b", "c"], items: [
+        .{ vals: [.Int(1), .Null, .Null] },
+        .{ vals: [.Int(2), .Text("x"), .Bool(true)] },
+    ] })
+    assert r1 == [PG_OID_INT8, PG_OID_TEXT, PG_OID_BOOL]
+
+    assert pg_result_formats(3, [])? == [0u16, 0u16, 0u16]
+    assert pg_result_formats(2, [1])? == [1u16, 1u16]
+    assert pg_result_formats(2, [0, 1])? == [0u16, 1u16]
+    assert (try pg_result_formats(2, [0, 1, 0])) is .Err(_)
+    assert pg_type_size(PG_OID_INT2) == 2i16 && pg_type_size(PG_OID_TEXT) == -1i16
+}
+
+test "pgwire SQL splitter handles quotes nested comments and semicolons" {
+    let s = pg_scan_script("SELECT 1; INSERT INTO t VALUES ('a;b', \"x;y\"); /* outer ; /* nested ; */ end */ SELECT 2; -- ; comment\n SELECT 3")?
+    assert s.pieces.len() == 4
+    assert s.pieces[0].text.trim() == "SELECT 1"
+    assert s.pieces[1].text.contains("'a;b'") && s.pieces[1].text.contains("\"x;y\"")
+    assert s.pieces[3].text.contains("SELECT 3")
+    assert pg_scan_script("  ; ; /* only comment */ -- line\n ;; ")?.pieces.is_empty()
+    assert pg_scan_script("SELECT 'it''s; fine'")?.pieces.len() == 1
+    assert (try pg_scan_script("SELECT 'unterminated")) is .Err(_)
+    assert (try pg_scan_script("SELECT \"unterminated")) is .Err(_)
+    assert (try pg_scan_script("SELECT /* unterminated /* nested */")) is .Err(_)
+    assert (try pg_scan_script("SELECT (1")) is .Err(_)
+    assert (try pg_scan_script("SELECT 1)")) is .Err(_)
+    assert (try pg_scan_script("SELECT a$1 FROM t WHERE x = ?")) is .Err(_) // `?` refused
+    let dollar_word = pg_scan_script("SELECT col$1 FROM t WHERE id = $1")?
+    assert dollar_word.pieces.len() == 1
+    let meta = pg_stmt_meta(dollar_word.tokens.view_of())?
+    assert meta.param_count == 1
+}
+
+test "pgwire statement metadata binds, classes and dialect boundaries" {
+    let m1 = pg_stmt_meta(pg_lex_sql("INSERT INTO t (a) VALUES ($1) RETURNING a, 'returning'")?.view_of())?
+    assert m1.class == .Returning && m1.param_count == 1
+        let m2 = pg_stmt_meta(pg_lex_sql("INSERT INTO t (a) VALUES ('$1')")?.view_of())?
+    assert m2.class == .Exec && m2.param_count == 0
+    assert (try pg_stmt_meta(pg_lex_sql("SELECT $2")?.view_of())) is .Err(_)
+    assert (try pg_lex_sql("SELECT $0")) is .Err(_)
+    assert (try pg_lex_sql("SELECT $1025")) is .Err(_)
+    assert (try pg_lex_sql("SELECT $1::int")) is .Err(_) // `::` outside subset
+    assert pg_stmt_meta(pg_lex_sql("SELECT 1")?.view_of())?.class == .Query
+    assert pg_stmt_meta(pg_lex_sql("SHOW COLUMNS")?.view_of())?.class == .Query
+    assert pg_stmt_meta(pg_lex_sql("UPDATE t SET a = 1")?.view_of())?.class == .Exec
+    assert pg_stmt_meta(pg_lex_sql("CREATE TABLE t (id INTEGER)")?.view_of())?.class == .Exec
+    assert (try pg_stmt_meta(pg_lex_sql("DROP TABLE t")?.view_of())) is .Err(_)
+    assert (try pg_stmt_meta(pg_lex_sql("TRUNCATE t")?.view_of())) is .Err(_)
+    assert (try pg_stmt_meta(pg_lex_sql("GRANT ALL ON t TO x")?.view_of())) is .Err(_)
+}
+
+test "pgwire strict transaction and session control grammar" {
+    match pg_parse_control(pg_lex_sql("BEGIN")?.view_of())? {
+        .Begin(m) => assert m == .Deferred,
+        _ => assert false,
+    }
+    match pg_parse_control(pg_lex_sql("START TRANSACTION READ ONLY")?.view_of())? {
+        .Begin(m) => assert m == .ReadOnly,
+        _ => assert false,
+    }
+    match pg_parse_control(pg_lex_sql("BEGIN WORK ISOLATION LEVEL SERIALIZABLE READ WRITE")?.view_of())? {
+        .Begin(m) => assert m == .Deferred,
+        _ => assert false,
+    }
+    assert (try pg_parse_control(pg_lex_sql("BEGIN READ COMMITTED")?.view_of())) is .Err(_)
+    assert (try pg_parse_control(pg_lex_sql("BEGIN ISOLATION LEVEL READ COMMITTED")?.view_of())) is .Err(_)
+    assert (try pg_parse_control(pg_lex_sql("BEGIN DEFERRABLE")?.view_of())) is .Err(_)
+    assert (try pg_parse_control(pg_lex_sql("COMMIT AND CHAIN")?.view_of())) is .Err(_)
+    assert (try pg_parse_control(pg_lex_sql("BEGIN READ ONLY EXTRA")?.view_of())) is .Err(_)
+    assert pg_parse_control(pg_lex_sql("COMMIT WORK")?.view_of())? is .Commit
+    assert pg_parse_control(pg_lex_sql("END TRANSACTION")?.view_of())? is .Commit
+    assert pg_parse_control(pg_lex_sql("ROLLBACK")?.view_of())? is .Rollback
+    match pg_parse_control(pg_lex_sql("ROLLBACK WORK TO SAVEPOINT \"MySave\"")?.view_of())? {
+        .RollbackTo(n) => assert n == "MySave",
+        _ => assert false,
+    }
+    match pg_parse_control(pg_lex_sql("SAVEPOINT MySave")?.view_of())? {
+        .Savepoint(n) => assert n == "mysave", // unquoted folds to lowercase
+        _ => assert false,
+    }
+    match pg_parse_control(pg_lex_sql("RELEASE SAVEPOINT sp")?.view_of())? {
+        .Release(n) => assert n == "sp",
+        _ => assert false,
+    }
+    match pg_parse_control(pg_lex_sql("SET client_encoding = 'UTF8'")?.view_of())? {
+        .SetOption { name, value } => assert name == "client_encoding" && value == "UTF8",
+        _ => assert false,
+    }
+    assert pg_parse_control(pg_lex_sql("SET NAMES 'UTF8'")?.view_of())? is .SetOption
+    assert pg_parse_control(pg_lex_sql("SET TIME ZONE 'UTC'")?.view_of())? is .SetOption
+    assert (try pg_parse_control(pg_lex_sql("SET TIME ZONE 'PST'")?.view_of())) is .Err(_)
+    assert (try pg_parse_control(pg_lex_sql("SET LOCAL client_encoding = 'UTF8'")?.view_of())) is .Err(_)
+    assert pg_parse_control(pg_lex_sql("RESET ALL")?.view_of())? is .ResetOption
+    assert pg_parse_control(pg_lex_sql("DISCARD ALL")?.view_of())? is .DiscardAll
+    assert pg_parse_control(pg_lex_sql("DEALLOCATE PREPARE foo")?.view_of())? is .Deallocate
+    assert pg_parse_control(pg_lex_sql("DEALLOCATE ALL")?.view_of())? is .Deallocate
+    assert pg_parse_control(pg_lex_sql("SELECT * FROM t")?.view_of())? is .Sql
+}
+
+test "pgwire context parameter type inference resolves common query shapes" {
+    let declared = [0u32, 0u32, 0u32]
+    let cols = [
+        PgColType { table: "feed", name: "id", oid: PG_OID_INT8 },
+        PgColType { table: "feed", name: "author", oid: PG_OID_TEXT },
+        PgColType { table: "feed", name: "active", oid: PG_OID_BOOL },
+        PgColType { table: "other", name: "id", oid: PG_OID_INT8 },
+    ]
+    let sql = "SELECT id FROM feed WHERE id = $1 AND author <> $2 AND active = $3"
+    let (h1, need1) = pg_context_param_oids(pg_lex_sql(sql)?.view_of(), declared, [])
+    assert need1
+    assert h1[0] == 0 && h1[1] == 0
+    let (h2, need2) = pg_context_param_oids(pg_lex_sql(sql)?.view_of(), declared, cols)
+    assert !need2
+    assert h2 == [PG_OID_INT8, PG_OID_TEXT, PG_OID_BOOL]
+
+    let (hnum, _) = pg_context_param_oids(pg_lex_sql("SELECT * FROM t WHERE n = $1")?.view_of(), [0u32],
+        [PgColType { table: "t", name: "n", oid: PG_OID_INT8 }])
+    assert hnum[0] == PG_OID_INT8
+    let (hlit, _) = pg_context_param_oids(pg_lex_sql("SELECT * FROM t WHERE $1 = 5")?.view_of(), [0u32], [])
+    assert hlit[0] == PG_OID_INT8
+    let (hfloat, _) = pg_context_param_oids(pg_lex_sql("SELECT * FROM t WHERE n = $1")?.view_of(), [0u32], [])
+    let _ = hfloat
+    let (hstr, _) = pg_context_param_oids(pg_lex_sql("SELECT * FROM t WHERE s = $1")?.view_of(), [0u32],
+        [PgColType { table: "t", name: "s", oid: PG_OID_TEXT }])
+    assert hstr[0] == PG_OID_TEXT
+    let (hlim, _) = pg_context_param_oids(pg_lex_sql("SELECT id FROM t LIMIT $1")?.view_of(), [0u32], [])
+    assert hlim[0] == PG_OID_INT8
+    let (hb, _) = pg_context_param_oids(pg_lex_sql("SELECT id FROM t WHERE b = $1")?.view_of(), [0u32],
+        [PgColType { table: "t", name: "b", oid: PG_OID_BOOL }])
+    assert hb[0] == PG_OID_BOOL
+    let (hqual, _) = pg_context_param_oids(pg_lex_sql("SELECT feed.id FROM feed WHERE feed.id = $1")?.view_of(), [0u32], cols)
+    assert hqual[0] == PG_OID_INT8
+}
+
+test "pgwire INSERT VALUES context infers target column types" {
+    let cols = [
+        PgColType { table: "stories", name: "id", oid: PG_OID_INT8 },
+        PgColType { table: "stories", name: "title", oid: PG_OID_TEXT },
+        PgColType { table: "stories", name: "flag", oid: PG_OID_BOOL },
+    ]
+    let toks = pg_lex_sql("INSERT INTO stories (id, title, flag) VALUES ($1, $2, $3), ($4, $5, $6)")?
+    let (h, need) = pg_context_param_oids(toks.view_of(), [0u32, 0u32, 0u32, 0u32, 0u32, 0u32], cols)
+    assert !need
+    assert h == [PG_OID_INT8, PG_OID_TEXT, PG_OID_BOOL, PG_OID_INT8, PG_OID_TEXT, PG_OID_BOOL]
+    // Implicit column list uses catalog column order; empty cols signals catalog lookup.
+    let t2 = pg_lex_sql("INSERT INTO stories VALUES ($1, 'x', $2)")?
+    let (h0, need0) = pg_context_param_oids(t2.view_of(), [0u32, 0u32], [])
+    assert need0 && h0[0] == 0
+    let (h2, need2) = pg_context_param_oids(t2.view_of(), [0u32, 0u32], cols)
+    assert !need2 && h2 == [PG_OID_INT8, PG_OID_BOOL]
+}
