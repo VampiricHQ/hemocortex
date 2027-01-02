@@ -1,0 +1,126 @@
+namespace hc_maintain
+
+priv fn keyed_search_fixture(root: str) needs { std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let live = "$root/live"
+    recovery_fixture(live)?
+    provide { hemocortex.Open(live) } {
+        sql.exec_script("CREATE TABLE drafts(project INT,owner INT,id TEXT,revision INT NOT NULL,
+            body TEXT,PRIMARY KEY(project,owner,id));
+            CREATE TABLE notes(project INT,owner INT,id INT,revision INT NOT NULL,
+            post TEXT NOT NULL,PRIMARY KEY(project,owner,id),FOREIGN KEY(project,owner,post) REFERENCES drafts);
+            INSERT INTO drafts VALUES (8,12,'draft-one',4,'Private content');
+            INSERT INTO notes VALUES (8,12,7,2,'draft-one')")?
+    }
+    let _ = hemocortex.backup(live,"$root/earlier")?
+    provide { hemocortex.Open(live) } { sql.exec_script("DELETE FROM notes; DELETE FROM drafts")? }
+    let _ = hemocortex.backup(live,"$root/current")?
+    std.sys.Fs.remove(live)?
+    let parent = hemocortex.TableGrant { role: 1,table: "drafts",visible: ["id","revision"] }
+    let child = hemocortex.TableGrant { role: 1,table: "notes",visible: ["id","revision","post"] }
+    let incoming = hemocortex.IncomingRequest { version: 2,project: 8,owner: 12,role: 1,parent: parent.clone(),
+        key: .Some([hemocortex.GraphKeyPart { field: "id",text: .Some("draft-one") }]),children: [child.clone()] }
+    let outgoing = hemocortex.OutgoingRequest { version: 2,project: 8,owner: 12,role: 1,child,row: 7,parents: [parent] }
+    replica_fixture_file("$root/access",DECISIONS)?
+    replica_fixture_file("$root/incoming",std.json.encode(incoming))?
+    replica_fixture_file("$root/outgoing",std.json.encode(outgoing))?
+}
+
+test "K04 private key exports pair one trusted report with exactly its authorized source keys" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let root = d.path()
+        keyed_search_fixture(root)?
+        let a = hemocortex.verify_backup("$root/earlier")?
+        let b = hemocortex.verify_backup("$root/current")?
+        for name in ["incoming","outgoing"] {
+            let n = std.sys.Fs.list(root)?.len()
+            let args: Vec<str> = ["graph-$name","$root/earlier","$root/current","$root/access","$root/$name"]
+            let report = recovery_command(args)?
+            for field in ["draft-one","drafts","notes","Private content","approval","grant","owner","role",root.clone()] {
+                assert !report.contains(field)
+            }
+            assert report.contains("\"entry\":1") && report.contains("\"key_widths\"")
+            assert std.sys.Fs.list(root)?.len() == n
+            let dest = "$root/$name-private"
+            args[0] = "graph-$name-keys"
+            assert (try recovery_command(args)) is .Err(.Usage)
+            args.push(dest.clone())
+            assert recovery_command(args)? == report
+            assert std.sys.Fs.list(root)?.len() == n+1 && std.sys.Fs.list(dest)?.len() == 1
+            let file = "$dest/keys.json"
+            assert (std.sys.Fs.lstat(dest)?.mode & 511) == 448 && (std.sys.Fs.lstat(file)?.mode & 511) == 384
+            let text = review_input(file,524_288)?
+            assert !text.contains("Private content") && !text.contains("grant") && !text.contains("approval")
+            let detail = std.json.decode<SearchKeys>(text)?
+            assert detail.keys.len() == 1 && detail.keys[0].table == "drafts"
+            assert detail.keys[0].source == [hemocortex.GraphKeyPart { field: "id",text: .Some("draft-one") }]
+            if name == "incoming" {
+                let r = detail.incoming ?? fail sql.Error.Decode
+                assert detail.outgoing.is_none() && std.json.encode(r) == report && r.matches[0].row == 7
+            } else {
+                let r = detail.outgoing ?? fail sql.Error.Decode
+                assert detail.incoming.is_none() && std.json.encode(r) == report && r.links[0].entry == .Some(1)
+            }
+            assert (try recovery_command(args)) is .Err(.Usage)
+            assert review_input(file,524_288)? == text
+        }
+        assert hemocortex.verify_backup("$root/earlier")? == a && hemocortex.verify_backup("$root/current")? == b
+    }
+}
+
+priv layer SearchExportFault(destination: str, corrupt: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.sync_dir_os(path)?
+        if (path.to_str() ?? "") == destination {
+            if !corrupt { fail std.sys.io(.Invalid,"key export sync") }
+            std.sys.write_text("$destination/keys.json","partial")?
+        }
+    }
+    ..
+}
+
+test "K04 a key export with a failed sync or changed output cannot report success or overwrite the directory" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let root = d.path()
+        keyed_search_fixture(root)?
+        for corrupt in [true,false] {
+            let dest = if corrupt { "$root/corrupt" } else { "$root/lost" }
+            let args: Vec<str> = ["graph-outgoing-keys","$root/earlier","$root/current","$root/access","$root/outgoing",dest.clone()]
+            let result = provide { SearchExportFault(dest,corrupt) } { try recovery_command(args) }
+            if corrupt { assert result is .Err(.Decode) }
+            else { assert result is .Err(.Connection) }
+            let prior = std.sys.Fs.read_text("$dest/keys.json")?
+            assert (try recovery_command(args)) is .Err(.Usage)
+            assert std.sys.Fs.read_text("$dest/keys.json")? == prior
+        }
+    }
+}
+
+test "K04 withdrawn access malformed search and invalid key destinations publish no material" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let root = d.path()
+        keyed_search_fixture(root)?
+        let input = "$root/outgoing"
+        let raw = review_input(input,65_536)?
+        let dest = "$root/output"
+        let args: Vec<str> = ["graph-outgoing-keys","$root/earlier","$root/current","$root/access",input.clone(),dest.clone()]
+        let n = std.sys.Fs.list(root)?.len()
+        for bad in [raw.replace("\"version\":2","\"version\":1"),raw.replace("\"row\":7","\"row\":7,\"key\":null"),
+            raw.replace("\"post\"","\"revision\""),raw.replace("\"row\":7","\"row\":70")] {
+            std.sys.write_text(input,bad)?
+            assert (try recovery_command(args)) is .Err(_) && !std.sys.Fs.exists(dest)?
+        }
+        std.sys.write_text(input,raw)?
+        args[5] = "$root/earlier/private"
+        assert (try recovery_command(args)) is .Err(.Usage)
+        args[5] = dest.clone()
+        std.sys.write_text("$root/access",DECISIONS.replace("12","19"))?
+        assert (try recovery_command(args)) is .Err(.NotFound)
+        assert !std.sys.Fs.exists(dest)? && std.sys.Fs.list(root)?.len() == n
+    }
+}

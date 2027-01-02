@@ -1,0 +1,307 @@
+namespace studio
+
+priv fn recovery_access_form(project: Project, token: str, status: u16 = 200) -> http.Response {
+    let warning = if status == 200 { html.Html.empty() } else {
+        html"""
+          <p role="alert">Use the complete access preview from hc_maintain. Keep the plan and approval outside Studio.</p>
+        """
+    }
+    let content = html"""
+      <main class="vc-wrap vc-recovery">
+        <a href="/local/backup/history">Encrypted history copies</a>
+        <h1>Preview access changes</h1>
+        <p>See how recovery would change access across all projects before the operator approves a plan.</p>
+        <p>On the operator host, save the output of <code>hc_maintain recovery plan</code> in a private file.
+          Run <code>hc_maintain recovery preview PLAN_FILE</code> to produce a summary.</p>
+        <p>To recover one Studio row, <a href="/local/backup/selection">find deleted rows</a> first.
+          Run <code>hc_maintain recovery row-preview PLAN_FILE</code> or
+          <code>vamp db recovery row-preview PLAN_FILE</code> on the private row plan.</p>
+        <p>For an embedded row linked to a parent, use <code>hc_maintain recovery related-preview PLAN_FILE</code>
+          or <code>vamp db recovery related-preview PLAN_FILE</code> on the operator host.</p>
+        <p>For a group of linked rows, run <code>hc_maintain recovery graph-preview PRIVATE_PLAN_FILE</code>
+          on the operator host. Keep the row selection and table names there.</p>
+        <form class="vc-panel" method="post" action="/local/backup/access" autocomplete="off">
+          ${cms_token(token)}
+          $warning
+          <label for="access-preview">Access preview JSON</label>
+          <p id="access-help">Paste only the preview, up to 8 KiB for linked groups or 4 KiB for other previews.
+            Keep the private plan, approval and access lists on the operator host. Studio cannot apply the plan
+            and does not save this summary.</p>
+          <textarea id="access-preview" name="preview" rows="10" spellcheck="false" maxlength="${hc_schema.GRAPH_PREVIEW_BYTES}"
+            aria-describedby="access-help" required></textarea>
+          <button class="primary" name="intent" value="review">Review access changes</button>
+        </form>
+      </main>
+    """
+    let response = studio_page(project, "database", content)
+    response.status = status
+    response.with_header("Cache-Control", "private, no-store")
+}
+
+priv fn studio_access_changes(s: hc_schema.StudioAccess) -> html.Html {
+    html"""
+      <p>These counts cover all projects, including staging. Projects reviewed · ${s.projects}</p>
+      <div class="vc-access-counts">
+        <section class="vc-panel" id="access-revoked">
+          <h2>Access to revoke</h2>
+          <dl>
+            <dt>Client registrations</dt><dd>${s.clients}</dd>
+            <dt>Sessions</dt><dd>${s.sessions}</dd>
+            <dt>Sign-in requests</dt><dd>${s.requests}</dd>
+            <dt>Download links</dt><dd>${s.file_links}</dd>
+          </dl>
+        </section>
+        <section class="vc-panel" id="access-paused">
+          <h2>Activities to pause</h2>
+          <dl>
+            <dt>Cleanup schedules</dt><dd>${s.cleanup_schedules}</dd>
+            <dt>Automated functions</dt><dd>${s.enabled_functions}</dd>
+            <dt>Recording windows</dt><dd>${s.recording_windows}</dd>
+          </dl>
+        </section>
+        <section class="vc-panel" id="access-retained">
+          <h2>Data to keep</h2>
+          <dl>
+            <dt>Users</dt><dd>${s.users}</dd>
+            <dt>App rows</dt><dd>${s.rows}</dd>
+            <dt>Files</dt><dd>${s.files}</dd>
+            <dt>Receipts</dt><dd>${s.receipts}</dd>
+          </dl>
+        </section>
+      </div>
+      <p>Clients would need to register again and users would need to sign in again.
+        Existing function runs and recorded requests would stay in the copy.</p>
+    """
+}
+
+priv fn embedded_access_changes(a: hc_schema.AccessCounts) -> html.Html {
+    let denied = if a.members == 0 {
+        html"""
+          <p role="alert" id="access-denied"><strong>No members would have access.</strong>
+            Confirm this is intended for every project. The application must retain the proposed epoch
+            because the recovered copy would have no membership rows to store it.</p>
+        """
+    } else { html.Html.empty() }
+    html"""
+      <p>The plan replaces memberships and read shares across all projects.
+        Equal counts can represent different people. Check the private lists on the operator host.</p>
+      $denied
+      <section class="vc-panel" id="access-comparison">
+        <h2 id="access-comparison-heading">Access before and after recovery</h2>
+        <div class="vc-review-table vc-query-table">
+          <table aria-labelledby="access-comparison-heading">
+            <thead><tr><th>Access</th><th>In archive</th><th>Planned copy</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">Memberships</th><td>${a.current_members}</td><td>${a.members}</td></tr>
+              <tr><th scope="row">Read shares</th><td>${a.current_shares}</td><td>${a.shares}</td></tr>
+              <tr><th scope="row">Access epoch</th><td>${a.current_epoch}</td><td>${a.epoch}</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>The archive shows the highest membership epoch it contains.
+          Verify that the proposed epoch exceeds every value the application has ever issued.</p>
+      </section>
+    """
+}
+
+priv fn studio_row_preview(row: hc_schema.StudioRowChange, earlier: u64) -> html.Html {
+    let owner = if row.app_owned { "App user" } else { "Studio" }
+    let access = if row.policy == "public" {
+        html"""
+          <p id="access-row-policy" role="alert"><strong>Public read access.</strong>
+            Anyone with a registered client ID could read the title, body and API-enabled values without signing in.</p>
+        """
+    } else if row.policy == "owner" && row.app_owned {
+        html"""
+          <p id="access-row-policy">Only the signed-in row owner could read the title, body and API-enabled values through the API.</p>
+        """
+    } else {
+        html"""
+          <p id="access-row-policy">No app user could read this row, even if individual columns allow API access.</p>
+        """
+    }
+    let feed = if !row.notified { "No change notification would be sent." }
+        else if row.policy == "public" { "The public change feed would receive one upsert." }
+        else { "Only the row owner’s change feed would receive one upsert." }
+    html"""
+      <section class="vc-panel" id="access-row">
+        <h2>Row to recover</h2>
+        <p>The copy would keep the current app rows listed below and add one row from the earlier backup.</p>
+        $access
+        <dl>
+          <dt>Earlier sequence</dt><dd>$earlier</dd>
+          <dt>Project ID</dt><dd>${row.pick.project}</dd>
+          <dt>Table ID</dt><dd>${row.pick.table}</dd>
+          <dt>Deleted row</dt><dd>${row.pick.row} · version ${row.source_version}</dd>
+          <dt>New row</dt><dd>${row.new_id} · version 1</dd>
+          <dt>Owner</dt><dd>$owner</dd>
+          <dt>Read policy</dt><dd>${row.policy}</dd>
+          <dt>Optional columns</dt><dd>${row.columns}</dd>
+          <dt>Values to copy</dt><dd>${row.cells}</dd>
+          <dt>API-enabled values</dt><dd>${row.exposed_cells}</dd>
+        </dl>
+        <p id="access-row-feed">$feed</p>
+      </section>
+    """
+}
+
+priv fn related_row_preview(row: hc_schema.RelatedRowPreview, earlier: u64) -> html.Html {
+    let receipts = if row.receipt_table_created { "Create a new table" } else { "Use the existing table" }
+    html"""
+      <section class="vc-panel" id="access-related">
+        <h2>Recover a linked row</h2>
+        <p>The copy would restore the deleted child under a new ID. It would keep the parent from the current
+          backup, including any later edits.</p>
+        <dl>
+          <dt>Earlier sequence</dt><dd>$earlier</dd>
+          <dt>Project ID</dt><dd>${row.project}</dd>
+          <dt>Deleted child</dt><dd>${row.row} · revision ${row.source_revision}</dd>
+          <dt>New child</dt><dd>${row.replacement} · revision 1</dd>
+          <dt>Fields to copy</dt><dd>${row.fields}</dd>
+          <dt>Parent ID</dt><dd>${row.parent_id}</dd>
+          <dt>Earlier parent revision</dt><dd>${row.earlier_parent_revision}</dd>
+          <dt>Parent revision to keep</dt><dd>${row.parent_revision}</dd>
+          <dt>Recovery receipts</dt><dd>$receipts</dd>
+        </dl>
+        <p>The child and its receipt would be saved together. The receipt prevents another recovery of the same
+          child in this copy.</p>
+      </section>
+    """
+}
+
+priv fn linked_row_entry(row: hc_schema.GraphRowPreview, slot: u64) -> html.Html {
+    let refs = Vec.new<str>()
+    for parent in row.parents { refs.push("$parent") }
+    let parents = if refs.is_empty() { "No parents" } else if refs.len() == 1 { "Parent entry ${refs[0]}" }
+        else { "Parent entries ${std.text.join(refs,", ")}" }
+    let earlier = if row.key is .Some(key) {
+        if key.columns == 1 { "Key with 1 field" } else { "Key with ${key.columns} fields" }
+    } else { "Earlier row ${row.row}" }
+    let result = if !row.restoring() {
+        let action = if row.key.is_some() { "Keep unchanged key" } else { "Keep row ${row.row}" }
+        html"<strong>$action · revision ${row.revision}</strong>"
+    } else {
+        let fields = if row.fields == 1 { "1 field to copy" } else { "${row.fields} fields to copy" }
+        let action = if row.key.is_some() { "Restore with a new key" } else { "Restore as row ${row.replacement}" }
+        html"""
+          <strong>$action · revision ${row.revision}</strong>
+          <small>$fields</small>
+        """
+    }
+    html"""
+      <tr>
+        <th scope="row">Entry $slot · Table ${row.table}</th>
+        <td>$earlier · revision ${row.source_revision}<small>$parents</small></td>
+        <td>$result</td>
+      </tr>
+    """
+}
+
+priv fn linked_graph_preview(graph: hc_schema.GraphPreview, earlier: u64) -> html.Html {
+    let receipts = if graph.receipt_table_created { "Create a new table" } else { "Use the existing table" }
+    let description = "Restored rows get new IDs. Kept rows retain their current values, including later edits."
+    if graph.key_receipt_table_created is .Some(created) {
+        description = "Review the private key values on the operator host. Restored rows get new keys or IDs. Kept rows with a text or composite key must match the earlier edition."
+        if created && graph.receipt_table_created { receipts = "Create two new tables" }
+        else if created { receipts = "Create a new key receipt table" }
+        else if graph.receipt_table_created { receipts = "Create a new ID receipt table" }
+        else { receipts = "Use existing receipts" }
+    }
+    let restored = 0u64
+    let entries = Vec.new<html.Html>()
+    for row in graph.rows {
+        if row.restoring() { restored += 1 }
+        entries.push(linked_row_entry(row,entries.len()+1))
+    }
+    html"""
+      <section class="vc-panel" id="access-graph">
+        <h2>Recover linked rows</h2>
+        <p>$description</p>
+        <dl>
+          <dt>Earlier sequence</dt><dd>$earlier</dd>
+          <dt>Project ID</dt><dd>${graph.project}</dd>
+          <dt>Rows to restore</dt><dd>$restored</dd>
+          <dt>Rows to keep</dt><dd>${graph.rows.len()-restored}</dd>
+          <dt>Recovery receipts</dt><dd>$receipts</dd>
+        </dl>
+        <p>Entries follow the request order. Tables are numbered as they first appear.
+          Parent numbers refer to entries in this list. Repeated numbers mean separate links to the same parent.</p>
+        <div class="vc-review-table" id="graph-rows" role="region" aria-label="Linked rows" tabindex="0">
+          <table>
+            <thead><tr><th scope="col">Selection</th><th scope="col">Earlier backup and links</th>
+              <th scope="col">Planned copy</th></tr></thead>
+            <tbody>${html.Html.concat(entries)}</tbody>
+          </table>
+        </div>
+        <p>Check the table names, field values and grants against the private plan on the operator host.</p>
+      </section>
+    """
+}
+
+priv fn recovery_access_review(p: hc_schema.AccessPreview) -> html.Html {
+    let (heading, changes) = if p.studio is .Some(s) { ("Studio access changes", studio_access_changes(s)) }
+        else if p.access is .Some(a) { ("Embedded access changes", embedded_access_changes(a)) }
+        else { return html.Html.empty() }
+    let row = if p.change is .Some(r) && p.earlier_sequence is .Some(before) {
+        studio_row_preview(r, before)
+    } else if p.related is .Some(linked) && p.earlier_sequence is .Some(sequence) {
+        related_row_preview(linked, sequence)
+    } else if p.graph is .Some(graph) && p.earlier_sequence is .Some(previous) {
+        linked_graph_preview(graph, previous)
+    } else { html.Html.empty() }
+    let command = if p.change.is_some() { "hc_maintain recovery row-preview PLAN_FILE" }
+        else if p.related.is_some() { "hc_maintain recovery related-preview PLAN_FILE" }
+        else if p.graph.is_some() { "hc_maintain recovery graph-preview PRIVATE_PLAN_FILE" }
+        else { "hc_maintain recovery preview PLAN_FILE" }
+    let files = if p.originals is .Some(count) {
+        html"""
+          <section class="vc-panel" id="access-originals">
+            <h2>External originals</h2>
+            <dl>
+              <dt>Committed versions to copy</dt><dd>$count</dd>
+              <dt>Unfinished uploads to cancel</dt><dd>${p.cancelled_uploads}</dd>
+            </dl>
+            <p>Only the recovered copy would cancel unfinished uploads. The source would stay unchanged.</p>
+          </section>
+        """
+    } else { html.Html.empty() }
+    let checks: Vec<html.Html> = []
+    for check in p.checks {
+        let label = check.replace("_", " ")
+        checks.push(html"<li>$label</li>")
+    }
+    html"""
+      <main id="access-review" class="vc-wrap vc-recovery">
+        <a href="/local/backup/access">Preview another plan</a>
+        <h1>$heading</h1>
+        <p><strong>Preview only.</strong> Studio has not applied these changes.</p>
+        $row
+        $changes
+        $files
+        <section class="vc-panel" id="access-summary">
+          <h2>Confirm on the operator host</h2>
+          <p>Archive sequence ${p.sequence} · Rehearsal sequence ${p.prepared_sequence} · Records ${p.records}</p>
+          <details><summary>Reported checks on the isolated copy</summary><ul>${html.Html.concat(checks)}</ul></details>
+          <p>Studio cannot verify who supplied this preview. Run <code>$command</code>
+            again on the operator host and compare the counts and review ID.</p>
+          <p>Review ID<br><code id="access-review-id">${p.review_id}</code></p>
+          <p>Stop if anything differs. Applying the plan requires separate operator approval.</p>
+        </section>
+      </main>
+    """
+}
+
+priv fn local_access_preview(req: http.Request, name: str, token: str) -> http.Response {
+    let title = if name.is_empty() { "Local database" } else { name.clone() }
+    let project = Project { id: 2, name: move title, kind: "backend" }
+    if !req.query().is_empty() { return recovery_access_form(project, token, 422) }
+    if req.head.method == .Get {
+        if !req.body_bytes().is_empty() { return recovery_access_form(project, token, 422) }
+        return recovery_access_form(project, token)
+    }
+    let fields = form_fields(req, ["preview","intent"]) ?? return recovery_access_form(project, token, 422)
+    if fields[1] != "review" { return recovery_access_form(project, token, 422) }
+    let error_status = if fields[0].len() > hc_schema.ACCESS_PREVIEW_BYTES { 413u16 } else { 422u16 }
+    let preview = hc_schema.parse_access_preview(fields[0]) ?? return recovery_access_form(project, token, error_status)
+    studio_page(project, "database", recovery_access_review(preview)).with_header("Cache-Control", "private, no-store")
+}

@@ -379,11 +379,18 @@ priv fn review_access_tables(source: i64, target: i64, tables: Vec<i64>, actor: 
     if source == target { fail .NotFound }
     let plan = schema_plan(source, target, actor)?
     if plan.link.is_empty() { fail .NotFound }
+    access_audience(target, actor, plan.access, tables, "access/${plan.link}/${plan.fingerprint}")?
+}
+
+// Staging and portable files must bind the same audience, live row versions
+// and optional host dependencies. The caller supplies a source-specific basis.
+priv fn access_audience(target: i64, actor: i64, changes: [SchemaAccess], tables: Vec<i64>, basis: str)
+    -> Vec<AccessReview> needs { sql.Db } fails { sql.Error } {
     let clients = sql"SELECT id,origin FROM api_clients WHERE project=$target ORDER BY id".query_as<AccessClient>()?
     let audience = std.json.encode(clients)
     let reviews: Vec<AccessReview> = []
     let pending = false
-    for diff in plan.access {
+    for diff in changes {
         let table = diff.table.id
         if !tables.contains(table) { continue }
         if diff.blocked { fail .Transaction }
@@ -392,7 +399,7 @@ priv fn review_access_tables(source: i64, target: i64, tables: Vec<i64>, actor: 
             ORDER BY id".query_as<AccessRow>()?
         let user_rows = 0i64
         for row in rows { if row.owner > 0 { user_rows += 1 } }
-        let scope = "access/${plan.link}/${plan.fingerprint}/$table"
+        let scope = "$basis/$table"
         let approval = backend_digest("$scope/${std.json.encode(rows)}/$audience")
         let verb = if diff.wider { "WIDEN" } else { "APPLY" }
         reviews.push(AccessReview {
@@ -415,14 +422,14 @@ priv fn review_access(source: i64, target: i64, table: i64, actor: i64) -> Acces
 
 // The host holds one immediate transaction. The ordinary setters also
 // invalidate change cursors and record each policy or exposure change.
-priv fn apply_access_diff(target: i64, diff: SchemaAccess) needs { sql.Db } fails { sql.Error } {
+priv fn apply_access_diff(target: i64, diff: SchemaAccess, by: i64 = 0) needs { sql.Db } fails { sql.Error } {
     let table = diff.table.id
     for change in diff.fields {
         if change.proposed != change.field.exposed {
-            field_expose(target, table, change.field.id, change.proposed == 1)?
+            field_expose(target, table, change.field.id, change.proposed == 1, by)?
         }
     }
-    if diff.table.policy != diff.proposed { backend_policy(target, table, diff.proposed)? }
+    if diff.table.policy != diff.proposed { backend_policy(target, table, diff.proposed, by)? }
 }
 
 // The activity entry is also a receipt. Bind the exact submission to the
@@ -470,6 +477,11 @@ priv fn review_access_group(source: i64, target: i64, tables: [i64], actor: i64)
         ids.push(table)
     }
     let reviews = review_access_tables(source, target, ids, actor)?
+    access_summary(move reviews, "access-group/v1/$source/$target/$actor")?
+}
+
+priv fn access_summary(move reviews: Vec<AccessReview>, scope: str) -> AccessGroup fails { sql.Error } {
+    if reviews.is_empty() { fail .Usage }
     let group = AccessGroup { reviews, approval: "", confirmation: "", wider: 0, changed: 0,
         rows: 0, user_rows: 0, clients: 0 }
     let approvals: Vec<str> = []
@@ -482,10 +494,10 @@ priv fn review_access_group(source: i64, target: i64, tables: [i64], actor: i64)
     }
     group.clients = group.reviews[0].clients
     let verb = if group.wider > 0 { "WIDEN" } else { "APPLY" }
-    group.confirmation = "$verb ${tables.len()} TABLES"
+    group.confirmation = "$verb ${group.reviews.len()} TABLES"
     // Each approval includes its table ID and both schemas. The ordered
     // list binds the exact selection even when impact totals are identical.
-    group.approval = backend_digest("access-group/v1/$source/$target/$actor/${std.json.encode(approvals)}")
+    group.approval = backend_digest("$scope/${std.json.encode(approvals)}")
     group
 }
 

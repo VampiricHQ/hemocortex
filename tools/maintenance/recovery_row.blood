@@ -1,0 +1,167 @@
+namespace hc_maintain
+
+// Both backups remain immutable. Only the current backup supplies the
+// database, its access settings and the identities that may own the new row.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct RowRecoveryReview {
+    version: i64 = 1
+    status: str = "review"
+    earlier: hemocortex.BackupInfo
+    current: hemocortex.BackupInfo
+    output: hemocortex.BackupInfo
+    binding: str
+    studio: hc_schema.StudioAccess
+    change: hc_schema.StudioRowChange
+    checks: Vec<str>
+    @std.Json(omit_empty) approval: str = ""
+}
+
+priv struct RowRecoveryInputs {
+    source: str
+    current: RecoveryInputs
+    binding: str
+}
+
+priv fn recovery_row_id(raw: str) -> i64 fails { sql.Error } {
+    let value = std.num.parse_i64(raw) ?? fail sql.Error.Usage
+    if value < 1 || raw != "$value" { fail .Usage }
+    value
+}
+
+priv fn row_recovery_inputs(args: [str], apply: bool) -> RowRecoveryInputs
+    needs { std.sys.Fs } fails { sql.Error } {
+    let target = args[3]
+    let earlier = recovery_inputs(RecoveryRequest { source: args[1].clone(), target: target.clone(),
+        mode: "studio", media: "" },apply)?
+    let current = recovery_inputs(RecoveryRequest { source: args[2].clone(), target: target.clone(),
+        mode: "studio", media: "" },apply)?
+    if earlier.destination != current.destination || in_tree(earlier.archive,current.archive) ||
+        in_tree(current.archive,earlier.archive) { fail .Usage }
+    let binding = std.enc.hex_32(std.crypto.sha256("hc-row-recovery-input-1/${earlier.binding}/${current.binding}"))
+    RowRecoveryInputs { source: earlier.archive.clone(), current, binding }
+}
+
+priv fn rehearse_row_recovery(inputs: RowRecoveryInputs, pick: hc_schema.StudioPick, work: str, comparison: str)
+    -> RowRecoveryReview
+    needs { std.sys.Fs } fails { sql.Error } {
+    let (earlier,current) = hemocortex.verify_backup_ancestor(inputs.source,inputs.current.archive)?
+    if !comparison.is_empty() && comparison != row_comparison_id(earlier,current,pick.project,pick.table) {
+        fail .Constraint
+    }
+    let source = "$work/earlier"
+    if hemocortex.restore(inputs.source,source)? != earlier { fail .Constraint }
+    let selection = provide { hemocortex.Open("$source/database.hcx") } {
+        require_studio_catalog()?
+        read_studio_row(pick)?
+    }
+    std.sys.Fs.remove_tree(source) ?? fail .Connection
+
+    let ready = "$work/prepared"
+    let base = rehearse_recovery(inputs.current,ready)?
+    if base.archive != current { fail .Constraint }
+    let studio = base.studio ?? fail sql.Error.Usage
+    let journal = "$ready/database.hcx"
+    let change = provide { hemocortex.Open(journal) } { restore_studio_row(selection)? }
+    let checks = provide { hemocortex.Open(journal) } {
+        let expected = paused_studio(studio)
+        expected.rows += 1
+        if review_studio_access()? != expected { fail sql.Error.Decode }
+        verify_studio_row(selection,change)?
+        check_restored_sql(false,false)?
+    }
+    checks.push("clients_invalidated")
+    checks.push("automations_paused")
+    if checks != base.checks { fail .Decode }
+    checks.push("journal_ancestor")
+    checks.push("studio_row")
+    // Bind the exact resulting bytes as well as the selection and the two
+    // inputs. A lost success reply can be reconciled without another write.
+    let output = hemocortex.backup(journal,"$work/result")?
+    if output.sequence <= base.prepared_sequence || output.sequence - base.prepared_sequence != 1 ||
+        output.journal_bytes <= current.journal_bytes || output.tables != current.tables ||
+        output.journal != current.journal { fail .Decode }
+    checks.push("output_backup")
+    let review = RowRecoveryReview {
+        earlier, current, output, binding: inputs.binding.clone(), studio, change, checks
+    }
+    review.approval = recovery_row_approval(review)
+    move review
+}
+
+priv fn recovery_row_approval(review: RowRecoveryReview) -> str {
+    std.enc.hex_32(std.crypto.sha256("hc-row-recovery-1/${std.json.encode(review)}"))
+}
+
+// A retry may acknowledge an exact completed publication, never fill in a
+// partial directory or restore over any live file. Check the physical length
+// too, since a logical backup deliberately ignores unpublished journal tails.
+priv fn published_row_matches(inputs: RecoveryInputs, output: hemocortex.BackupInfo, work: str) -> bool
+    needs { std.sys.Fs } fails { sql.Error } {
+    let directory = inputs.destination
+    match try std.sys.Fs.lstat(directory) {
+        .Ok(info) => if info.kind != .Dir || (info.mode & 63) != 0 { fail sql.Error.Usage },
+        .Err(e) => {
+            if e.kind == .NotFound { return false }
+            fail sql.Error.Connection
+        },
+    }
+    let listing = std.sys.Fs.list_lossless(directory) ?? fail sql.Error.Connection
+    if !listing.invalid.is_empty() || listing.entries.len() != 2 { fail .Constraint }
+    let journal = "$directory/database.hcx"
+    let file = std.sys.Fs.lstat(journal) ?? fail sql.Error.Constraint
+    let head = std.sys.Fs.lstat("$journal.head") ?? fail sql.Error.Constraint
+    if file.kind != .File || file.nlink != 1 || file.len != output.journal_bytes || (file.mode & 63) != 0 ||
+        (head.mode & 63) != 0 || (output.journal == 1 && (head.kind != .File || head.nlink != 1)) ||
+        (output.journal == 2 && head.kind != .Dir) { fail .Constraint }
+    if hemocortex.backup(journal,"$work/published")? != output { fail .Constraint }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(directory)) ?? fail .Connection
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(inputs.parent)) ?? fail .Connection
+    true
+}
+
+priv fn recovery_row_command(args: [str]) -> str needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    let apply = args[0] == "row-apply"
+    if (args.len() != 8 && (apply || args.len() != 7)) || (args.len() == 8 && !hex_id(args[7],64)) {
+        fail .Usage
+    }
+    let comparison = if !apply && args.len() == 8 { args[7].clone() } else { "" }
+    let pick = hc_schema.StudioPick { project: recovery_row_id(args[4])?, table: recovery_row_id(args[5])?,
+        row: recovery_row_id(args[6])? }
+    let inputs = row_recovery_inputs(args,apply)?
+    let work = scratch_directory(inputs.current.parent)?
+    errdefer discard_scratch(work)
+    let review = rehearse_row_recovery(inputs,pick,work,comparison)?
+    if apply && review.approval != args[7] { fail .Constraint }
+    let final_inputs = row_recovery_inputs(args,apply)?
+    if final_inputs.binding != inputs.binding || hemocortex.verify_backup(inputs.source)? != review.earlier ||
+        hemocortex.verify_backup(inputs.current.archive)? != review.current { fail .Constraint }
+    if apply {
+        if published_row_matches(inputs.current,review.output,work)? {
+            review.status = "replayed"
+        } else {
+            publish_recovery(inputs.current,"$work/prepared")?
+            review.status = "prepared"
+        }
+        review.approval = ""
+    }
+    std.sys.Fs.remove_tree(work) ?? fail .Connection
+    std.json.encode(review)
+}
+
+priv fn recovery_row_error(reason: sql.Error) -> u8 needs { std.sys.Stdio } {
+    if reason == .Usage {
+        std.sys.Stdio.eprintln("HC_ROW_INPUT Use two successive standalone Studio backups and a private destination.")
+        std.sys.Stdio.eprintln("hc_maintain recovery row-list EARLIER CURRENT PROJECT TABLE [TITLE_FILE]")
+        std.sys.Stdio.eprintln("hc_maintain recovery row-plan EARLIER CURRENT NEW_DIRECTORY PROJECT TABLE_ID ROW_ID [COMPARISON_ID]")
+        std.sys.Stdio.eprintln("hc_maintain recovery row-preview PRIVATE_PLAN_FILE")
+        std.sys.Stdio.eprintln("hc_maintain recovery row-apply EARLIER CURRENT NEW_DIRECTORY PROJECT TABLE_ID ROW_ID APPROVAL")
+        return 2
+    }
+    if reason == .Constraint || reason == .Transaction || reason == .NotFound {
+        std.sys.Stdio.eprintln("HC_ROW_REVIEW Check journal ancestry, deletion, ownership, schema, access and approval. Review again before applying.")
+        return 2
+    }
+    std.sys.Stdio.eprintln("HC_ROW_FAILED Check backup integrity, file ownership and space. Keep both backups and isolate any incomplete copy.")
+    1
+}

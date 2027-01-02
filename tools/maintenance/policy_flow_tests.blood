@@ -1,0 +1,235 @@
+namespace hc_maintain
+
+priv layer PolicyEnv(base: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        match name {
+            "HC_BACKUP_DEST_OFFSITE" => .Some("$base/vault"),
+            "HC_BACKUP_DEST_ALTERNATE" => .Some("$base/other"),
+            "HC_BACKUP_KEY_BACKUP_KEY" => .Some("$base/key"),
+            "HC_BACKUP_KEY_ROTATED" => .Some("$base/new"),
+            "HC_BACKUP_ORIGINALS_MEDIA" => .Some("$base/media"),
+            _ => .None,
+        }
+    }
+    ..
+}
+
+priv fn policy_fixture(base: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in ["state","vault","other"] { std.sys.Fs.create_dir_mode("$base/$name", 448)? }
+    std.sys.Fs.write("$base/key", std.bytes.of_str(std.text.repeat("f", 32)))?
+    std.sys.Fs.write("$base/new", std.bytes.of_str(std.text.repeat("k", 32)))?
+    std.sys.write_text("$base/policy", DAILY)?
+    std.sys.Fs.write("$base/live", std.sys.Fs.read("test/fixtures/likes-v1.bin")?)?
+    std.sys.Fs.write("$base/live.head", std.sys.Fs.read("test/fixtures/likes-v1-head.bin")?)?
+}
+
+priv fn review_fixture(base: str, now: i64) -> BackupPlan
+    needs { std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    let text = review_policy(["plan", "$base/policy", "$base/live", "$base/state"], now)?
+    std.json.decode<BackupPlan>(text) ?? fail .Internal
+}
+
+priv fn apply_fixture(base: str, plan: BackupPlan, now: i64)
+    needs { std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    let result = review_policy(["apply", "$base/policy", "$base/live", "$base/state", plan.approval.clone()], now)?
+    if (std.json.decode<BackupPlan>(result) ?? fail sql.Error.Internal).status != "applied" { fail .Internal }
+}
+
+priv fn action(args: [str], now: i64) -> PolicyResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    std.json.decode<PolicyResult>(policy_command(args, now)?) ?? fail .Internal
+}
+
+test "K01 plan is read-only and binds policy, key, destination and scheduled slot" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        policy_fixture(base)?
+        provide { PolicyEnv(base) } {
+            let plan = review_fixture(base, 100)?
+            assert plan.next_run == 7200 && plan.projects.is_empty() && plan.sequence == 4
+            assert plan.estimated_archive_bytes >= plan.source_bytes && plan.expires.is_empty()
+            assert std.sys.Fs.list("$base/state")?.is_empty() && std.sys.Fs.list("$base/vault")?.is_empty()
+            assert (try apply_fixture(base, plan, 7201)) is .Err(.Constraint)
+            std.sys.write_text("$base/policy", DAILY.replace("offsite","alternate"))?
+            assert (try apply_fixture(base, plan, 101)) is .Err(.Constraint)
+            std.sys.write_text("$base/policy", DAILY)?
+            std.sys.Fs.write("$base/key", std.sys.Fs.read("$base/new")?)?
+            assert (try apply_fixture(base, plan, 101)) is .Err(.Constraint)
+            let second = review_fixture(base, 101)?
+            std.sys.Fs.rename("$base/vault", "$base/old")?
+            std.sys.Fs.create_dir_mode("$base/vault", 448)?
+            assert (try apply_fixture(base, second, 101)) is .Err(.Constraint)
+            assert std.sys.Fs.list("$base/state")?.is_empty()
+            apply_fixture(base, review_fixture(base, 101)?, 101)?
+            let lock = policy_lock("$base/state")?
+            defer std.sys.Fs.close_quiet(move lock)
+            assert (try review_fixture(base, 101)) is .Err(.Busy)
+        }
+    }
+}
+
+test "K01 tick runs once, reports missed windows and verifies rotated copies before expiry" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        policy_fixture(base)?
+        provide { PolicyEnv(base) } {
+            let at = 7200i64
+            apply_fixture(base, review_fixture(base, 10)?, 11)?
+            assert action(["tick",root.clone()], at-1)?.status == "not_due"
+            let first = action(["tick",root.clone()], at)?
+            assert first.status == "verified" && first.sequence == 4 && first.checks.contains("reciprocal_matches")
+            assert action(["tick",root.clone()], at+1)?.status == "not_due"
+            assert action(["run",root.clone()], at+2)?.id == first.id && std.sys.Fs.list("$base/vault")?.len() == 1
+            let second = action(["tick",root.clone()], at+DAY)?
+            assert second.checks == ["authenticated", "restored"]
+            assert (try action(["tick",root.clone()], at+2*DAY+WINDOW)) is .Err(.Timeout)
+            assert read_state(root)?.missed == 1
+            let rotated = DAILY.replace("backup-key", "rotated")
+            std.sys.write_text("$base/policy", rotated)?
+            let plan = review_fixture(base, at+2*DAY+WINDOW)?
+            assert plan.expires == [first.id.clone()]
+            apply_fixture(base, plan, at+2*DAY+WINDOW)?
+            std.sys.Fs.rename("$base/new", "$base/unavailable")?
+            assert (try action(["tick",root.clone()], at+3*DAY)) is .Err(.Connection)
+            assert read_state(root)?.receipts.len() == 2 && read_state(root)?.missed == 2
+            std.sys.Fs.rename("$base/unavailable", "$base/new")?
+            let third = action(["run",root.clone()], at+3*DAY+1)?
+            assert third.checks.contains("reciprocal_matches")
+            assert !std.sys.Fs.exists(archive_path("$base/vault", first.id))?
+            assert std.sys.Fs.list("$base/vault")?.len() == 2 && std.sys.Fs.list(root)?.len() == 1
+            let _ = policy_command(["cancel",root.clone()], at+3*DAY+2)?
+            assert action(["tick",root.clone()], at+4*DAY)?.status == "cancelled"
+            assert (try action(["run",root.clone()], at+4*DAY)) is .Err(.Usage)
+            std.sys.Fs.remove("$base/live")?
+            let old = action(["restore",root.clone(),second.id.clone(),"$base/recovered"], at+4*DAY)?
+            assert old.sequence == 4
+            assert drill_checks("$base/recovered", 0)?.contains("reciprocal_matches")
+            let previous = read_state(root)?.last_drill
+            assert action(["drill",root.clone(),third.id.clone()], at+4*DAY)?.checks.contains("sql_reopen")
+            let again = read_state(root)?.last_drill
+            assert previous.id == again.id && !previous.instance.is_empty() && previous.instance != again.instance
+            assert std.sys.Fs.list(root)?.len() == 1
+            assert (try action(["restore",root.clone(),third.id.clone(),"$base/recovered"], at+4*DAY)) is .Err(.Usage)
+        }
+    }
+}
+
+test "K01 busy owner, changed scope and bad bytes preserve the good copy" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        policy_fixture(base)?
+        provide { PolicyEnv(base) } {
+            apply_fixture(base, review_fixture(base, 100)?, 101)?
+            let first = action(["run",root.clone()], 7200)?
+            provide { hemocortex.Open("$base/live") } {
+                assert (try action(["tick",root.clone()], DAY+7200)) is .Err(.Busy)
+                assert read_state(root)?.last_result == "HC_BACKUP_BUSY"
+                sql.exec_script("CREATE TABLE hc_studio_backend (id INTEGER PRIMARY KEY, catalog TEXT);
+                    CREATE TABLE projects(id INTEGER PRIMARY KEY);
+                    INSERT INTO projects VALUES(2)")?
+            }
+            assert (try action(["run",root.clone()], DAY+7201)) is .Err(.Usage)
+            assert read_state(root)?.receipts.len() == 1
+            assert action(["drill",root.clone(),first.id.clone()], DAY+7202)?.checks.contains("sql_reopen")
+            let path = archive_path("$base/vault", first.id)
+            let saved = std.sys.Fs.read(path)?
+            std.sys.Fs.write(path, [1,2,3])?
+            assert (try action(["restore",root.clone(),first.id.clone(),"$base/fresh"], DAY+7203)) is .Err(.Decode)
+            assert !std.sys.Fs.exists("$base/fresh")?
+            std.sys.Fs.write(path, saved)?
+            assert action(["restore",root.clone(),first.id.clone(),"$base/fresh"], DAY+7204)?.sequence == 4
+        }
+    }
+}
+
+test "K01 encrypted daily policy checks the actual SQL page or v2 copy after deleting the source" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        for paged in [true, false] {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let base = dir.path()
+            let state = "$base/state"
+            let db = "$base/fixture"
+            let restored = "$base/restored"
+            policy_fixture(base)?
+            let ddl = "CREATE TABLE stories(id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+                INSERT INTO stories VALUES (7, 'Moonrise')"
+            if paged {
+                provide { hemocortex.Paged(db, 42, true) } { sql.exec_script(ddl)? }
+            } else {
+                provide { hemocortex.Open(db) } { sql.exec_script(ddl)? }
+            }
+            provide { PolicyEnv(base) } {
+                let args: Vec<str> = ["plan", "$base/policy", db.clone(), state.clone()]
+                if paged { args.push("42") }
+                let plan = std.json.decode<BackupPlan>(policy_command(args, 100)?) ?? fail sql.Error.Internal
+                args[0] = "apply"
+                args.insert(4, plan.approval.clone()) ?? fail sql.Error.Internal
+                let _ = policy_command(args, 101)?
+                let record = action(["run", state.clone()], 102)?
+                assert plan.sequence > 0 && record.sequence == plan.sequence && record.checks.contains("sql_reopen")
+                if paged { std.sys.Fs.remove_tree(db)? }
+                else {
+                    std.sys.Fs.remove(db)?
+                    std.sys.Fs.remove_tree("$db.head")?
+                }
+                let recovered = action(["restore", state.clone(), record.id.clone(), restored.clone()], 103)?
+                assert recovered.sequence == plan.sequence
+                if paged {
+                    provide { hemocortex.Paged(restored, 42, false) } {
+                        assert sql"SELECT name FROM stories WHERE id=7".scalar<str>()? == "Moonrise"
+                    }
+                } else {
+                    provide { hemocortex.Open("$restored/database.hcx") } {
+                        assert sql"SELECT name FROM stories WHERE id=7".scalar<str>()? == "Moonrise"
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "K01 a replaced expiration candidate is never removed and a retry checks the new copy again" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        policy_fixture(base)?
+        std.sys.write_text("$base/policy", DAILY.replace(":2,", ":1,"))?
+        provide { PolicyEnv(base) } {
+            apply_fixture(base, review_fixture(base, 100)?, 101)?
+            let one = action(["run",root.clone()], 7200)?
+            let old = archive_path("$base/vault", one.id)
+            std.sys.Fs.rename(old, "$base/original")?
+            std.sys.write_text(old, "unrelated")?
+            assert (try action(["tick",root.clone()], DAY+7200)) is .Err(.Decode)
+            assert std.sys.Fs.read_text(old)? == "unrelated"
+            let state = read_state(root)?
+            assert state.retiring.len() == 1 && state.retiring[0].id == one.id
+            assert state.receipts.len() == 1 && state.receipts[0].id != one.id
+            std.sys.Fs.rename(old, "$base/unrelated")?
+            std.sys.Fs.rename("$base/original", old)?
+            let newest = archive_path("$base/vault", state.receipts[0].id)
+            std.sys.Fs.rename(newest, "$base/preserved")?
+            assert (try action(["run",root.clone()], DAY+7201)) is .Err(_)
+            assert std.sys.Fs.exists(old)?
+            let report = std.json.decode<PolicyStatus>(policy_command(["status", root.clone()], DAY+7201)?) ?? fail sql.Error.Internal
+            assert report.pending_cleanup == 1 && report.retiring[0].id == one.id
+            let saved = action(["restore", root.clone(), one.id.clone(), "$base/salvaged"], DAY+7201)?
+            assert saved.sequence == one.sequence && saved.status == "restored"
+            std.sys.Fs.rename("$base/preserved", newest)?
+            assert action(["run",root.clone()], DAY+7202)?.status == "replayed"
+            assert !std.sys.Fs.exists(old)? && read_state(root)?.retiring.is_empty()
+            assert std.sys.Fs.read_text("$base/unrelated")? == "unrelated"
+        }
+    }
+}

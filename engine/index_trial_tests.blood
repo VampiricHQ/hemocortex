@@ -1,0 +1,99 @@
+namespace hemocortex
+
+priv fn trial_fixture(root: str) -> BackupInfo needs { std.sys.Fs } fails { sql.Error } {
+    let path = "$root/news"
+    provide { Open(path) } {
+        sql.exec_script("CREATE TABLE reports (id INTEGER PRIMARY KEY, headline TEXT, score INTEGER);
+            CREATE TABLE readers (id INTEGER PRIMARY KEY, nickname TEXT);
+            INSERT INTO reports VALUES (7,'Frost',9),(1,'Rain',NULL),(2,'Rain',8),(3,'Rain',8),(8,'Fog',1)")?
+    }
+    backup(path,"$root/before")?
+}
+
+test "X01 a proposed index changes the candidate path on just one replay and returns the same ordered rows" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let b = dir.path()
+        let original = trial_fixture(b)?
+        let source = "$b/before"
+        let statement = "SELECT r.id,r.score FROM reports AS r WHERE r.headline='Rain' ORDER BY r.id"
+        let proposal = "CREATE INDEX report_lookup ON reports(headline,score)"
+        let trial = trial_index(source, statement, proposal)?
+        assert trial.same_rows && trial.before.sequence == original.sequence && trial.after.sequence == original.sequence
+        assert trial.index_columns == 2 && trial.index_entries == 5 && trial.order_bytes == 40
+        let .Some(first) = trial.before.measured else { fail sql.Error.Internal }
+        let .Some(second) = trial.after.measured else { fail sql.Error.Internal }
+        assert first.request == 1 && second.request == 1 && first.shape == second.shape
+        assert first.access == ["scan"] && first.visited == 5 && first.returned == 3
+        assert second.access == ["prefix"] && second.visited == 3 && second.returned == 3 && second.index_steps > 0
+        let raw = std.json.encode(trial)
+        for value in ["reports","report_lookup","headline","Rain","score","SELECT",source.clone()] {
+            assert !raw.contains(value)
+        }
+        let unchanged = trial_index(source, "SELECT id FROM reports WHERE score=9", proposal)?
+        assert unchanged.after.measured is .Some(trace) && trace.access == ["scan"]
+        let empty = trial_index(source, "SELECT id FROM readers WHERE nickname='absent'",
+            "CREATE INDEX empty_lookup ON readers(nickname)")?
+        assert empty.same_rows && empty.index_entries == 0 && empty.order_bytes == 0
+        let again = explain_backup(source,statement,true)?
+        assert again.measured is .Some(prior) && prior.access == ["scan"] && prior.visited == 5
+        assert verify_backup(source)? == original
+    }
+}
+
+test "X01 trial is limited to one nonunique new index on the queried table and cannot accept a script" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let original = trial_fixture(base)?
+        let source = "$base/before"
+        let read = "SELECT id FROM reports WHERE score=1"
+        let proposal = "CREATE INDEX proposed ON reports(score)"
+        for sql_text in ["DELETE FROM reports", "UPDATE reports SET score=0", "SELECT 1",
+            "SELECT * FROM reports; DELETE FROM reports", "SELECT * FROM reports WHERE score=?",
+            "SELECT r.id FROM reports r JOIN readers p ON r.id=p.id", "SELECT 1/0 FROM reports"] {
+            assert (try trial_index(source,sql_text,proposal)) is .Err(_)
+        }
+        for ddl in ["CREATE TABLE extra (id INTEGER)", "CREATE UNIQUE INDEX x ON reports(headline)",
+            "CREATE INDEX IF NOT EXISTS x ON reports(score)", "CREATE INDEX x ON reports(id)",
+            "CREATE INDEX x ON readers(nickname)", "CREATE INDEX x ON reports(missing)",
+            "CREATE INDEX x ON reports(score,score)", "CREATE INDEX x ON reports(score); DELETE FROM reports",
+            "INSERT INTO reports VALUES (99,'Now',0)", "SELECT * FROM reports", "ALTER TABLE reports ADD COLUMN x TEXT"] {
+            assert (try trial_index(source,read,ddl)) is .Err(_)
+        }
+        let too_large = std.text.repeat(" ",16384)
+        assert (try trial_index(source,"$too_large$read",proposal)) is .Err(.Usage)
+        assert (try trial_index(source,read,"$too_large$proposal")) is .Err(.Usage)
+        assert verify_backup(source)? == original
+        std.sys.Fs.write("$source/manifest.json",b"changed")?
+        assert (try trial_index(source,read,proposal)) is .Err(.Decode)
+    }
+}
+
+test "X01 index trials bound the complete source even for a one-row result" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("daily")?
+        let exact = dir.join("exact")?
+        let over = dir.join("over")?
+        let read = "SELECT id FROM items WHERE code=123"
+        let proposal = "CREATE INDEX trial ON items(code)"
+        provide { Open(path) } {
+            sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY, room INTEGER, code INTEGER)")?
+            for i in 0i64..64 { sql.exec_script(delta_batch(i * 64))? }
+        }
+        let _ = backup(path,exact)?
+        let result = trial_index(exact,read,proposal)?
+        assert result.index_entries == 4096 && result.order_bytes == 32768
+        assert parse_explanation(std.json.encode(result.before)).is_some()
+        assert parse_explanation(std.json.encode(result.after)).is_some()
+        assert result.before.measured is .Some(first) && first.visited == 4096 && first.returned == 1
+        assert result.after.measured is .Some(second) && second.visited == 1 && second.returned == 1
+        provide { Open(path) } { sql.exec_script("INSERT INTO items VALUES (4096,1,4096)")? }
+        let _ = backup(path,over)?
+        assert (try trial_index(over, "SELECT id FROM items WHERE id=1", proposal)) is .Err(.Usage)
+    }
+}

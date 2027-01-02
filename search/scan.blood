@@ -1,0 +1,123 @@
+namespace hc_search
+
+// The authorized query is fixed. The untrusted search text never becomes
+// SQL, and even the first page needs the whole permitted result to rank it.
+priv const SCAN: str = "SELECT owner,id,revision,title,body FROM stories
+    WHERE published = TRUE ORDER BY owner,id LIMIT 1025"
+
+priv struct Pattern {
+    terms: Vec<Word>
+    grams: Vec<u64>
+    mode: Mode
+}
+
+priv fn prepare(query: Query) -> Pattern fails { sql.Error } {
+    if query.text.len() > 256 || query.limit == 0 || query.limit > 50 || query.offset > 1024 { fail .Usage }
+    let raw = words(query.text, query.fold_accents, 8)?
+    if raw.is_empty() || (query.mode == .Typo && raw.len() != 1) { fail .Usage }
+    let terms = Vec.new<Word>()
+    for word in move raw {
+        if query.mode == .Terms && terms.any(|old: Word| old.key == word.key) { continue }
+        terms.push(move word)
+    }
+    let grams = if query.mode == .Typo { trigrams(terms) } else { Vec.new<u64>() }
+    Pattern { terms, grams, mode: query.mode }
+}
+
+priv fn contains_phrase(tokens: [Word], at: u64, terms: [Word]) -> bool {
+    if at + terms.len() > tokens.len() { return false }
+    for i in 0u64..terms.len() {
+        if tokens[at+i].key != terms[i].key { return false }
+    }
+    true
+}
+
+priv fn rank_field(tokens: [Word], field: Field, pattern: Pattern, mut found: Vec<bool>, mut hit: Hit) {
+    let weight = if field == .Title { 4u64 } else { 1u64 }
+    for i in 0u64..tokens.len() {
+        let last = i
+        match pattern.mode {
+            .Terms => {
+                let matched = for j in 0u64..pattern.terms.len() {
+                    if tokens[i].key == pattern.terms[j].key { found[j] = true; break true }
+                } else { false }
+                if !matched { continue }
+            },
+            .Phrase => {
+                if !contains_phrase(tokens, i, pattern.terms) { continue }
+                last += pattern.terms.len() - 1
+            },
+            .Typo => {
+                let value = similarity_ppm(pattern.grams, trigrams(tokens[i..i+1]))
+                if value < 300_000 || value <= hit.score { continue }
+                hit.score = value
+            },
+        }
+        if hit.score == 0 || pattern.mode == .Typo {
+            hit.field = field
+            hit.start = tokens[i].start
+            hit.end = tokens[last].end
+        }
+        if pattern.mode != .Typo { hit.score += weight }
+    }
+}
+
+priv fn rank_all(query: Query, pattern: Pattern, rows: sql.Rows) -> Vec<Hit> fails { sql.Error } {
+    if rows.items.len() > 1024 { fail .Usage }
+    let hits = Vec.new<Hit>()
+    let bytes = 0u64
+    let count = 0u64
+    let previous = (0i64,0i64)
+    for row in rows.items {
+        if row.vals.len() != 5 { fail .Decode }
+        let .Int(owner) = row.vals[0] else { fail sql.Error.Decode }
+        let .Int(id) = row.vals[1] else { fail sql.Error.Decode }
+        let .Int(revision) = row.vals[2] else { fail sql.Error.Decode }
+        let .Text(title) = row.vals[3] else { fail sql.Error.Decode }
+        let .Text(body) = row.vals[4] else { fail sql.Error.Decode }
+        if owner <= 0 || id <= 0 || revision <= 0 || previous == (owner,id) { fail .Decode }
+        previous = (owner,id)
+        if title.len() > 2048 || body.len() > 32_768 { fail .Usage }
+        bytes += title.len() + body.len()
+        if bytes > 1_048_576 { fail .Usage }
+        let heading = words(title, query.fold_accents, 4096)?
+        let content = words(body, query.fold_accents, 4096 - heading.len())?
+        count += heading.len() + content.len()
+        if count > 65_536 { fail .Usage }
+        let hit = Hit { owner, id, revision, score: 0, field: .Title, start: 0, end: 0 }
+        let found = Vec.new<bool>()
+        for _ in pattern.terms { found.push(false) }
+        rank_field(heading, .Title, pattern, mut found, mut hit)
+        rank_field(content, .Body, pattern, mut found, mut hit)
+        if hit.score == 0 || (pattern.mode == .Terms && found.contains(false)) { continue }
+        hits.push(hit)
+    }
+    hits.sort_by(|a: Hit, b: Hit| -> std.Ordering {
+        if a.score != b.score { return b.score.cmp(a.score) }
+        if a.owner != b.owner { return a.owner.cmp(b.owner) }
+        a.id.cmp(b.id)
+    })
+    hits
+}
+
+priv fn rank(query: Query, pattern: Pattern, rows: sql.Rows) -> Page fails { sql.Error } {
+    let hits = rank_all(query, pattern, rows)?
+    let start = std.num.min(hits.len(), query.offset)
+    let end = std.num.min(hits.len(), start + query.limit)
+    Page { total: hits.len(), hits: hits[start..end].to_vec() }
+}
+
+/// Each page is a fresh authorized snapshot. A changed share or membership
+/// is checked again even when the caller repeats the same query.
+pub fn search(store: hemocortex.Store, session: hemocortex.AppSession, query: Query)
+    -> Page needs { std.sys.Fs } fails { sql.Error } {
+    let pattern = prepare(query)?
+    rank(query, pattern, store.query_as(session, SCAN, [])?)?
+}
+
+/// The same search for a live journal with a history owner.
+pub fn search_history(db: hemocortex.HistoryDb, session: hemocortex.AppSession, query: Query)
+    -> Page needs { std.sys.Fs } fails { sql.Error } {
+    let pattern = prepare(query)?
+    rank(query, pattern, db.query_as(session, SCAN, [])?)?
+}

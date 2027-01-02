@@ -1,0 +1,145 @@
+namespace hc_schema
+
+// Content v2 is a separate host contract. Studio's v1 importer must never
+// accept an unknown kind or silently create scalar columns in its place.
+@derive(Eq)
+pub struct ContentColumn { pub name: str, pub kind: str, pub asset: Option<AssetField> = .None }
+
+@derive(Eq)
+pub struct ContentTable {
+    pub name: str
+    pub kind: str
+    pub rich: Option<RichField> = .None
+    pub columns: Vec<ContentColumn>
+}
+
+@derive(Eq)
+pub struct ContentSchema { pub tables: Vec<ContentTable> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ContentInput {
+    format: str
+    version: i64
+    tables: Vec<ContentTableInput>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ContentTableInput {
+    name: str
+    kind: str
+    @std.Json(omit_empty) blocks: std.FieldPatch<Vec<str>> = .Unchanged
+    @std.Json(omit_empty) marks: std.FieldPatch<Vec<str>> = .Unchanged
+    columns: Vec<AssetColumn>
+}
+
+priv fn content_column(input: AssetColumn) -> Option<ContentColumn> {
+    let column = ContentColumn { name: input.name.clone(), kind: input.kind.clone() }
+    if supported(input.kind) {
+        if input.alt is .Unchanged && input.many is .Unchanged &&
+            input.max is .Unchanged && input.accept is .Unchanged { return .Some(move column) }
+        return .None
+    }
+    column.asset = .Some(parse_asset_field(std.json.encode(input)) ?? return .None)
+    .Some(move column)
+}
+
+priv fn content_table(input: ContentTableInput) -> Option<ContentTable> {
+    if !identifier(input.name) || input.columns.len() > 12 { return .None }
+    let table = ContentTable { name: input.name.clone(), kind: input.kind.clone(), columns: [] }
+    if input.kind == "rich_text" {
+        let .Set { value: blocks } = input.blocks else { return .None }
+        let .Set { value: marks } = input.marks else { return .None }
+        let field = RichField { blocks: blocks.clone(), marks: marks.clone() }
+        if !valid_rich_field(field) { return .None }
+        table.rich = .Some(move field)
+    } else if !supported(input.kind) || !(input.blocks is .Unchanged) || !(input.marks is .Unchanged) {
+        return .None
+    }
+    let names: Vec<str> = ["id","title","body","owner","version","fields","project","collection"]
+    for col in input.columns {
+        if !identifier(col.name) || names.contains(col.name) { return .None }
+        names.push(col.name.clone())
+        table.columns.push(content_column(col) ?? return .None)
+    }
+    .Some(move table)
+}
+
+/// Review a complete declaration before checking host capabilities. This
+/// performs no catalog writes, permission grants or migration of v1 files.
+pub fn parse_content(raw: str) -> Option<ContentSchema> {
+    if raw.len() > MAX_BYTES { return .None }
+    let source = std.json.decode<ContentInput>(raw) ?? return .None
+    if source.format != "hemocortex-schema" || source.version != 2 ||
+        source.tables.is_empty() || source.tables.len() > 32 { return .None }
+    let schema = ContentSchema { tables: [] }
+    let names = Vec.new<str>()
+    for table in source.tables {
+        if names.contains(table.name) { return .None }
+        names.push(table.name.clone())
+        schema.tables.push(content_table(table) ?? return .None)
+    }
+    .Some(move schema)
+}
+
+/// Canonical output preserves declaration order. Check typed edits by a
+/// full round trip so no unsupported option can be lost in conversion.
+pub fn encode_content(document: ContentSchema) -> Option<str> {
+    if document.tables.len() > 32 { return .None }
+    let source = ContentInput { format: "hemocortex-schema", version: 2, tables: [] }
+    for table in document.tables {
+        if table.columns.len() > 12 || !identifier(table.name) { return .None }
+        let input = ContentTableInput { name: table.name.clone(), kind: table.kind.clone(), columns: [] }
+        if table.rich is .Some(field) {
+            if !valid_rich_field(field) { return .None }
+            input.blocks = .Set { value: field.blocks.clone() }
+            input.marks = .Set { value: field.marks.clone() }
+        }
+        for col in table.columns {
+            if col.asset is .Some(field) {
+                let raw = encode_asset_field(field) ?? return .None
+                input.columns.push(std.json.decode<AssetColumn>(raw) ?? return .None)
+            } else {
+                if !supported(col.kind) || !identifier(col.name) { return .None }
+                input.columns.push(AssetColumn { name: col.name.clone(), kind: col.kind.clone() })
+            }
+        }
+        source.tables.push(move input)
+    }
+    let raw = std.json.encode(source)
+    if (parse_content(raw) ?? return .None) != document { return .None }
+    .Some(move raw)
+}
+
+/// Scalar fields are part of the base contract. All other capabilities
+/// must be explicitly supported by the consuming host before use.
+pub fn content_requirements(document: ContentSchema) -> Vec<str> {
+    let needed = Vec.new<str>()
+    for table in document.tables {
+        if table.rich is .Some(field) {
+            if !needed.contains("rich_text") { needed.push("rich_text") }
+            if field.marks.contains("row") && !needed.contains("row_links") { needed.push("row_links") }
+            if field.blocks.contains("image") && !needed.contains("image") { needed.push("image") }
+        }
+        for col in table.columns {
+            if col.asset is .Some(field) {
+                if !needed.contains(col.kind) { needed.push(col.kind.clone()) }
+                if field.many {
+                    let list = if field.kind == .Image { "gallery" } else { "file_list" }
+                    if !needed.contains(list) { needed.push(list.clone()) }
+                }
+            }
+        }
+    }
+    move needed
+}
+
+pub fn negotiate_content(raw: str, capabilities: [str]) -> Option<ContentSchema> {
+    let document = parse_content(raw) ?? return .None
+    for name in content_requirements(document) {
+        let present = for capability in capabilities { if capability == name { break true } } else { false }
+        if !present { return .None }
+    }
+    .Some(move document)
+}

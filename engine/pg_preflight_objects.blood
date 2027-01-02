@@ -1,0 +1,160 @@
+namespace hemocortex
+
+priv fn pg_calls(tokens: [PgToken], at: u64) -> bool {
+    pg_named(tokens, at) && (pg_is(tokens, at+1, "(") ||
+        (pg_is(tokens, at+1, ".") && pg_named(tokens, at+2) && pg_is(tokens, at+3, "(")))
+}
+
+priv fn pg_defaults(mut report: PgPreflight, tokens: [PgToken], object: str) -> bool {
+    let found = false
+    for i in 0u64..tokens.len() {
+        if !pg_is(tokens, i, "default") { continue }
+        let at = i+1
+        while pg_is(tokens, at, "(") { at += 1 }
+        if pg_calls(tokens, at) {
+            pg_finding(mut report, tokens[at], object, "default", .Blocked,
+                "function_default", pg_name(tokens, at))
+            found = true
+        }
+    }
+    found
+}
+
+priv fn pg_view(mut report: PgPreflight, tokens: [PgToken], object: str) {
+    let dependency = pg_after(tokens, "from")
+    pg_finding(mut report, tokens[0], object, "view", .Blocked, "unsupported_view", dependency)
+    let prior = report.findings.len()-1
+    for i in 1u64..tokens.len() {
+        if pg_is(tokens, i, "from") || pg_is(tokens, i, "join") {
+            let table = pg_name(tokens, i+1)
+            if table.is_empty() { continue }
+            for n in 0u64..prior {
+                if report.findings[n].object != table || report.findings[n].status != "blocked" { continue }
+                let cause = report.findings[n].dependency.clone()
+                pg_finding(mut report, tokens[i], object, "dependency", .Blocked,
+                    "blocked_view_source", if cause.is_empty() { table.clone() } else { cause.clone() })
+                break
+            }
+        }
+        if pg_calls(tokens, i) {
+            let name = pg_name(tokens, i)
+            for n in 0u64..prior {
+                if report.findings[n].object == name && report.findings[n].feature == "function" {
+                    pg_finding(mut report, tokens[i], object, "dependency", .Blocked, "view_function", name)
+                    break
+                }
+            }
+        }
+    }
+}
+
+// A type mapping is advice for an application author. Keep the original
+// table blocked and never bind dependent SQL to a guessed replacement.
+priv fn pg_scalar_advice(mut report: PgPreflight, tokens: [PgToken], object: str) {
+    let depth = 0u64
+    for i in 0u64..tokens.len() {
+        if pg_is(tokens, i, "(") { depth += 1; continue }
+        if pg_is(tokens, i, ")") {
+            if depth == 0 { return }
+            depth -= 1
+            continue
+        }
+        if i == 0 || depth != 1 || !pg_named(tokens, i) || i+1 >= tokens.len() ||
+            (!pg_is(tokens, i-1, "(") && !pg_is(tokens, i-1, ",")) { continue }
+        let at = i+1
+        if tokens[at].kind != .Word || pg_is(tokens, at+1, ".") { continue }
+        let reason = match tokens[at].text {
+            "uuid" => "review_canonical_uuid_text",
+            "date" => "review_unix_days",
+            "timestamptz" => "review_utc_microseconds",
+            "numeric" | "decimal" => "review_scaled_integer_bounds",
+            _ => continue,
+        }
+        pg_finding(mut report, tokens[at], "$object.${tokens[i].text}", tokens[at].text, .Translation, reason)
+    }
+}
+
+priv fn pg_error(mut report: PgPreflight, tokens: [PgToken], object: str, feature: str, error: sql.Error) {
+    let where_at = 0u64
+    if error is .Syntax { at } {
+        for i in 0u64..tokens.len() {
+            if tokens[i].at >= at + tokens[0].at { where_at = i; break }
+        }
+    }
+    if feature == "table" && where_at > 1 && pg_named(tokens, where_at) &&
+        pg_named(tokens, where_at-1) && (pg_is(tokens, where_at-2, "(") || pg_is(tokens, where_at-2, ",")) {
+        pg_finding(mut report, tokens[where_at], object, "type", .Blocked,
+            "unsupported_column_type", pg_name(tokens, where_at))
+        return
+    }
+    if feature == "index" {
+        for i in 0u64..tokens.len() {
+            if pg_is(tokens, i, "where") {
+                pg_finding(mut report, tokens[i], object, "index", .Blocked, "partial_index", pg_after(tokens, "on"))
+                return
+            }
+        }
+    }
+    let reason = match error {
+        .Constraint | .ForeignKeyViolation => "incompatible_constraint",
+        .NotFound => "unresolved_reference",
+        .Usage => "unsupported_shape_or_limit",
+        _ => "unsupported_grammar",
+    }
+    pg_finding(mut report, tokens[where_at], object, feature, .Blocked, reason)
+}
+
+priv fn pg_statement(mut report: PgPreflight, mut db: Catalog, tokens: [PgToken], text: str) {
+    if pg_is(tokens, 0, "select") {
+        pg_select(mut report, db, tokens, text)
+        return
+    }
+    let alter = pg_is(tokens, 0, "alter")
+    if !pg_is(tokens, 0, "create") && !alter {
+        let write = pg_is(tokens, 0, "insert") || pg_is(tokens, 0, "update") || pg_is(tokens, 0, "delete")
+        pg_finding(mut report, tokens[0], "", "statement", .Blocked,
+            if write { "data_statement" } else { "unsupported_statement" })
+        return
+    }
+    let kind = 1u64
+    if pg_is(tokens, kind, "or") && pg_is(tokens, kind+1, "replace") { kind += 2 }
+    if pg_is(tokens, kind, "unique") || pg_is(tokens, kind, "materialized") { kind += 1 }
+    let name = kind+1
+    if pg_is(tokens, name, "if") && pg_is(tokens, name+1, "not") && pg_is(tokens, name+2, "exists") { name += 3 }
+    if pg_is(tokens, name, "only") { name += 1 }
+    let object = pg_name(tokens, name)
+    if pg_is(tokens, kind, "table") && pg_defaults(mut report, tokens, object) {
+        pg_scalar_advice(mut report, tokens, object)
+        return
+    }
+    if alter {
+        pg_finding(mut report, tokens[0], object, "alter", .Blocked, "alter_requires_review")
+        return
+    }
+    if pg_is(tokens, kind, "view") { pg_view(mut report, tokens, object); return }
+    for feature in ["function", "procedure", "extension", "trigger", "policy", "sequence", "schema", "type", "rule"] {
+        if pg_is(tokens, kind, feature) {
+            let dependency = if feature == "trigger" || feature == "policy" { pg_after(tokens, "on") } else { "" }
+            pg_finding(mut report, tokens[kind], object, feature, .Blocked, "unsupported_$feature", dependency)
+            return
+        }
+    }
+    if !pg_is(tokens, kind, "table") && !pg_is(tokens, kind, "index") {
+        pg_finding(mut report, tokens[0], "", "statement", .Blocked, "unsupported_grammar")
+        return
+    }
+    let feature = tokens[kind].text
+    let tree = match try hc_parse(.Exec, text, []) {
+        .Ok(value) => move value,
+        .Err(reason) => {
+            pg_error(mut report, tokens, object, feature, reason)
+            if feature == "table" { pg_scalar_advice(mut report, tokens, object) }
+            return
+        },
+    }
+    match move tree {
+        .CreateTable { table, .. } => pg_table(mut report, mut db, tokens, move table),
+        .CreateIndex { index, .. } => pg_index(mut report, mut db, tokens, move index),
+        _ => pg_finding(mut report, tokens[0], object, feature, .Blocked, "unsupported_grammar"),
+    }
+}

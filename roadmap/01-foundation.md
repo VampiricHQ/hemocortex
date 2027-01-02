@@ -6,6 +6,8 @@ Start with one outcome a second process can check. A reciprocal like and its mat
 
 ## F01 Pin the workspace and build both entry points
 
+**Verified work.** [Native consumer and server](../README.md#try-a-transaction).
+
 **Requires** none
 
 **Files** In `hemocortex`, the current `lib.blood` and `package.blood`, proposed `workspace.blood`, `engine/`, `server/`, `client/`, `protocol/`, `test/`, `package.lock` and `README.md`.
@@ -19,6 +21,8 @@ Start with one outcome a second process can check. A reciprocal like and its mat
 **Stop** Version output proves packaging only. Neither entry point accepts database work yet.
 
 ## F02 Establish five independent public repositories
+
+**Verified work.** [Five public checkouts](../spec/integration.md).
 
 **Requires** F01
 
@@ -34,6 +38,8 @@ Start with one outcome a second process can check. A reciprocal like and its mat
 
 ## F03 Freeze the observable examples and failure rules
 
+**Verified work.** [Versioned traces](../spec/workloads.md).
+
 **Requires** F01
 
 **Files** In `hemocortex`, proposed `spec/workloads.md`, `spec/outcomes.md`, `test/fixtures.blood` and `test/outcome_tests.blood`. Use the existing Vampiric [database contract](https://github.com/VampiricHQ/web/blob/main/framework/web/database_tests.blood) for comparison.
@@ -47,6 +53,8 @@ Start with one outcome a second process can check. A reciprocal like and its mat
 **Stop** Record expected behavior first. This fixture does not measure performance or require all providers to use the same physical schema.
 
 ## F04 Exercise embedded and standalone calls before storage is ready
+
+**Verified work.** [Lifecycle tests](../server/process_tests.blood).
 
 **Requires** F01
 

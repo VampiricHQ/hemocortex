@@ -1,0 +1,161 @@
+namespace hc_assets
+
+priv fn hit(target: Target, key: str, ordinal: u64) -> Usage {
+    Usage { target: target.clone(), key: key.clone(), ordinal }
+}
+
+priv layer RejectGallery(reason: sql.Error): Host needs { Host } {
+    fn access(tx: u64, who: Subject, target: Target, expected: Option<i64>) -> Access fails { sql.Error } {
+        if target.field == "gallery" { fail reason }
+        Host.access(tx, who, target, expected)?
+    }
+    ..
+}
+
+priv layer UnavailableLinks: RichHost needs { RichHost } {
+    fn follow(tx: u64, who: Subject, link: hc_schema.RichRow) fails { sql.Error } {
+        fail .Connection
+    }
+    ..
+}
+
+// Publish a competing edit from the outer connection after version lookup
+// and before Host checks the row. The reader must still see the same file.
+priv layer RetireDuringRead(version: hc_schema.AssetRef): Host needs { sql.Db, Host } {
+    fn access(tx: u64, who: Subject, target: Target, expected: Option<i64>) -> Access fails { sql.Error } {
+        let _ = edit(target, 2, [])?
+        remove(version)?
+        Host.access(tx, who, target, expected)?
+    }
+    ..
+}
+
+test "C01 used by reads file ownership, parent and placement from one snapshot" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("file-usage")?
+        let target = field("download")
+        provide { hemocortex.Open(file), Stories(1,11,false) } {
+            sql.exec_script(STORIES)?
+            sql.exec_script(SCHEMA)?
+            let version = save(notes())?.metadata.asset
+            assert edit(target, 1, [hc_schema.AssetPlacement { asset: version, key: "notes" }])? == 2
+            provide { RetireDuringRead(version) } {
+                assert used_by(version, [target.clone()])? == [hit(target, "notes", 0)]
+            }
+            assert expand(target)?.items.is_empty()
+            assert (try used_by(version, [target.clone()])) is .Err(.NotFound)
+        }
+    }
+}
+
+test "C01 used by follows exact versions, gallery order and the caller's current parent visibility" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("uses")?
+        let original = hc_schema.AssetRef { project: 1, id: 1, version: 1 }
+        let foreign = hc_schema.AssetRef { project: 2, id: 1, version: 1 }
+        let cover = field("cover")
+        let gallery = field("gallery")
+        let hidden = Target { table: "stories", row: 9, field: "cover" }
+        let absent = Target { table: "stories", row: 99, field: "cover" }
+        let scope = [hidden.clone(), gallery.clone(), absent.clone(), cover.clone(), gallery.clone()]
+        provide { hemocortex.Open(file) } {
+            sql.exec_script(STORIES)?
+            sql.exec_script(SCHEMA)?
+            sql.exec_script("INSERT INTO stories VALUES(1,9,11,1,'Earlier')")?
+            provide { Stories(2,11,false) } {
+                assert save(pixel(31))?.metadata.asset == foreign
+                assert edit(cover, 1, [image_use(foreign, "elsewhere")])? == 2
+            }
+            provide { Stories(1,11,false) } {
+                assert save(pixel(31))?.metadata.asset == original
+                let other = save(pixel(60))?.metadata.asset
+                let first = image_use(original, "first")
+                let last = image_use(original, "last")
+                let middle = image_use(other, "other")
+                assert edit(cover, 1, [image_use(original, "front")])? == 2
+                assert edit(gallery, 2, [first.clone(), middle.clone(), last.clone()])? == 3
+                let visible = [hit(gallery, "first", 0), hit(gallery, "last", 2), hit(cover, "front", 0)]
+                assert used_by(original, scope)? == visible
+                assert edit(hidden, 1, [image_use(original, "earlier")])? == 2
+                assert used_by(original, [hidden.clone()])? == [hit(hidden, "earlier", 0)]
+                let _ = sql"UPDATE stories SET owner=22 WHERE project=1 AND id=9".exec()?
+                assert used_by(original, scope)? == visible
+                assert used_by(original, [absent.clone(), hidden.clone()])?.is_empty()
+                assert used_by(original, Vec.filled<Target>(32, cover.clone()))? == [hit(cover, "front", 0)]
+                assert (try used_by(original, Vec.filled<Target>(33, cover.clone()))) is .Err(.Usage)
+                assert (try used_by(foreign, scope)) is .Err(.NotFound)
+                provide { RejectGallery(.Constraint) } { assert used_by(original, scope)? == [hit(cover, "front", 0)] }
+                let failures: Vec<sql.Error> = [.Connection, .Busy, .Timeout, .Internal, .Transaction]
+                for reason in failures {
+                    provide { RejectGallery(reason) } {
+                        assert (try used_by(original, [cover.clone(), gallery.clone()])) == .Err(reason)
+                    }
+                }
+                assert edit(gallery, 3, [middle.clone(), last.clone(), first.clone()])? == 4
+                assert used_by(original, scope)? == [hit(gallery, "last", 1), hit(gallery, "first", 2), hit(cover, "front", 0)]
+                let replacement = replace_here(gallery, 4, "last", pixel(89))?.metadata.asset
+                assert used_by(replacement, scope)? == [hit(gallery, "last", 1)]
+                assert used_by(original, scope)? == [hit(gallery, "first", 2), hit(cover, "front", 0)]
+                // A corrupt sibling belonging to another version cannot
+                // make this field partially visible or expose an error.
+                assert sql"UPDATE hc_asset_placements SET placement='{}'
+                    WHERE project=1 AND field_name='gallery' AND ordinal=0".exec()? == 1
+                assert used_by(original, scope)? == [hit(cover, "front", 0)]
+                assert used_by(replacement, scope)?.is_empty()
+                assert (try remove(replacement)) is .Err(.ForeignKeyViolation)
+            }
+            provide { Stories(1,22,true) } {
+                assert (try used_by(original, scope)) is .Err(.NotFound)
+                assert (try used_by(original, [])) is .Err(.NotFound)
+            }
+            provide { Stories(2,11,false) } {
+                assert used_by(foreign, scope)? == [hit(cover, "elsewhere", 0)]
+            }
+        }
+    }
+}
+
+test "C01 C04 rich used by withholds the entire source when a linked row or document is unavailable" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("rich-uses")?
+        let body = field("body")
+        let image = hc_schema.AssetRef { project: 1, id: 1, version: 1 }
+        provide { hemocortex.Open(file), Stories(1,11,false) } {
+            provide { StoryBody(true) } {
+                let _ = seed_body(body)?
+                assert used_by_rich(image, [body.clone(), body.clone()])? == [hit(body, "photo", 0)]
+                let next = save(pixel(222), .Some(image))?.metadata.asset
+                assert used_by_rich(next, [body.clone()])?.is_empty()
+                assert used_by_rich(image, [body.clone()])? == [hit(body, "photo", 0)]
+                provide { UnavailableLinks } {
+                    assert (try used_by_rich(image, [body.clone()])) is .Err(.Connection)
+                }
+            }
+            provide { StoryBody(false) } {
+                assert used_by_rich(image, [body.clone()])?.is_empty()
+            }
+            // A stale ordinary field definition must never expose a rich
+            // document via Host alone, even when that name is allowed.
+            let gallery = field("gallery")
+            let rich = hc_schema.RichField {}
+            let a = Authorized { who: Subject { project: 1, owner: 11 }, target: gallery.clone(),
+                field: hc_schema.rich_image_field(rich), revision: 3 }
+            let data = hc_schema.review_rich_text(story_body(true, 10), 1, rich) ?? fail sql.Error.Decode
+            persist_rich(a, data)?
+            assert used_by(image, [body.clone(), gallery.clone()])?.is_empty()
+            provide { StoryBody(true) } {
+                assert sql"UPDATE stories SET owner=22 WHERE project=1 AND id=7".exec()? == 1
+                assert used_by_rich(image, [body.clone()])?.is_empty()
+                assert sql"UPDATE stories SET owner=11 WHERE project=1 AND id=7".exec()? == 1
+                assert sql"UPDATE hc_rich_links SET target_row=9 WHERE field_name='body'".exec()? == 1
+                assert used_by_rich(image, [body.clone()])?.is_empty()
+            }
+        }
+    }
+}

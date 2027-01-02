@@ -1,0 +1,57 @@
+namespace hemocortex
+
+/// A proposed secondary index, built in memory on one verified backup.
+/// The ordinal size excludes allocator capacity, catalog and build scratch.
+@derive(std.Json)
+pub struct IndexTrial {
+    pub before: BackupExplanation
+    pub after: BackupExplanation
+    pub same_rows: bool
+    pub index_columns: u64
+    pub index_entries: u64
+    pub order_bytes: u64
+    pub build_ns: u64
+}
+
+priv fn trial_read(db: Catalog, sequence: u64, statement: str) -> (sql.Rows, BackupExplanation)
+    needs { std.sys.Clock } fails { sql.Error } {
+    let scope = DiagnosticScope { project: 1, role: 1 }
+    let meter = ReadMeter.open(scope, 1)?
+    let (rows, trace) = meter.measure(scope, db, statement, [], operator_read_limits())?
+    (move rows, BackupExplanation { sequence, measured: .Some(move trace) })
+}
+
+/// Run only the proposed index operation between the two identical reads.
+/// The caller cannot inject a script or alter either input on disk.
+pub fn trial_index(source: str, statement: str, proposal: str) -> IndexTrial
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if statement.len() > 16_384 || proposal.len() > 16_384 { fail .Usage }
+    let .Select(query) = hc_parse(.Query, statement, [])? else { fail sql.Error.Usage }
+    let .CreateIndex { index, optional } = hc_parse(.Exec, proposal, [])? else { fail sql.Error.Usage }
+    let columns = index.columns.len()
+    if optional || index.unique || columns == 0 || columns > 64 ||
+        query.sources.len() != 1 || query.sources[0].name != index.table { fail .Usage }
+    let (sequence, db) = diagnostic_snapshot(source)?
+    let id = hc_table(db, index.table)?
+    let entries = db.tables[id].rows.len()
+    if entries > operator_read_limits().rows { fail .Usage }
+    let slots = hc_slots(db.tables[id], index.columns)?
+    let position = db.tables[id].orders.len()
+    // A duplicate definition shares its order. Do not bill it a second
+    // time or label an existing access path as a newly built one.
+    for order in db.tables[id].orders {
+        if order.slots == slots { fail .Constraint }
+    }
+    let (original, before) = trial_read(db, sequence, statement)?
+    let start = std.sys.Clock.now()
+    hc_create_index(mut db, move index, false)?
+    let build_ns = std.sys.Clock.now() - start
+    if db.tables[id].orders.len() != position + 1 { fail .Internal }
+    let order = db.tables[id].orders[position]
+    if order.slots != slots { fail .Internal }
+    check_backup_order(db.tables[id], order)?
+    let (result, after) = trial_read(db, sequence, statement)?
+    if result != original { fail .Constraint }
+    IndexTrial { before, after, same_rows: true, index_columns: columns, index_entries: entries,
+        order_bytes: entries * 8, build_ns }
+}

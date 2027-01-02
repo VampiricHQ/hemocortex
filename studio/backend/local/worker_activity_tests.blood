@@ -1,0 +1,122 @@
+namespace studio
+
+priv fn worker_post(raw: str, action: str = "review") -> http.Response needs { http.App } {
+    import_post("/local/worker", [("report", raw.clone()), ("intent", action.clone())])
+}
+
+priv fn worker_fixture() -> hc_jobs.JobReport {
+    hc_jobs.JobReport { version: 1, project: 8, handler: "story-notice", handler_version: 2, sampled_at: 120,
+        total: 6, pending: 1, scheduled: 1, leased: 1, expired: 1, dead: 1, done: 1, attempts: 8, replays: 1,
+        oldest_age: 110, next_run: .Some(85), schedules: 1, next_tick: .Some(180), generation: 4,
+        max_attempts: 4, max_replays: 3, max_in_flight: 2, timeout_ms: 500, entries: [
+            hc_jobs.JobEntry { seq: 6, phase: "dead", attempts: 4, replays: 1, age_seconds: 110,
+                next_run: .None, expires_at: .None },
+            hc_jobs.JobEntry { seq: 5, phase: "done", attempts: 1, replays: 0, age_seconds: 120,
+                next_run: .None, expires_at: .None },
+            hc_jobs.JobEntry { seq: 4, phase: "pending", attempts: 0, replays: 0, age_seconds: 35,
+                next_run: .Some(85), expires_at: .None },
+            hc_jobs.JobEntry { seq: 3, phase: "scheduled", attempts: 0, replays: 0, age_seconds: 30,
+                next_run: .Some(150), expires_at: .None },
+            hc_jobs.JobEntry { seq: 2, phase: "leased", attempts: 1, replays: 0, age_seconds: 60,
+                next_run: .Some(150), expires_at: .Some(145) },
+            hc_jobs.JobEntry { seq: 1, phase: "expired", attempts: 2, replays: 0, age_seconds: 100,
+                next_run: .Some(100), expires_at: .Some(90) }
+        ] }
+}
+
+test "L03 the local owner can inspect worker deadlines and failures without an active database" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let host = "Host: 127.0.0.1:4121"
+        let path = "/local/worker"
+        let backup = listener_text("/local/backup", host)
+        assert backup.contains("href=\"$path\">Review worker activity</a>")
+        let home = listener_text(path, host)
+        assert home.contains("hc_maintain worker activity JOURNAL_BACKUP PROJECT HANDLER VERSION")
+        assert home.contains("Worker activity JSON") && home.contains("4 KiB")
+        assert import_header(home, "token")? == "fixture"
+        let report = worker_fixture()
+        let raw = std.json.encode(report)
+        let answer = worker_post(raw)
+        assert answer.status == 200 && answer.header("Cache-Control") == .Some("private, no-store")
+        let body = edit_response(answer)
+        assert body.contains("Worker activity report") && body.contains("id=\"worker-summary\"")
+        assert body.contains("Project 8") && body.contains("story-notice") && body.contains("Event version 2")
+        assert body.contains("Sampled at 1970-01-01 00:02:00 UTC")
+        assert body.contains("Total jobs · 6") && body.contains("Attempts</dt><dd>8")
+        assert body.contains("Dead letters</dt><dd>1") && body.contains("Oldest unfinished</dt><dd>110 s")
+        assert body.contains("Next job due</dt><dd>1970-01-01 00:01:25 UTC · Due at sample")
+        assert body.contains("Next tick</dt><dd>1970-01-01 00:03:00 UTC")
+        assert body.contains("Generation 4 · 500 ms timeout") && body.contains("Sequence 6")
+        assert body.contains("Age 110 s · Attempts 4 · Replays 1")
+        assert body.contains("Lease expiry · 1970-01-01 00:01:30 UTC")
+        assert body.contains("Possible retry · 1970-01-01 00:01:40 UTC · Due at sample")
+        assert body.contains("Review dead letters") && body.contains("Compare expired leases")
+        for entry in report.entries { assert body.contains("data-phase=\"${entry.phase}\"") }
+        assert !body.contains("<form") && !body.contains("fixture") && !body.contains("sampled_at")
+        report.next_tick = .None
+        let held = edit_response(worker_post(std.json.encode(report)))
+        assert held.contains("Check for unfinished earlier occurrences")
+        assert listener_text(path, host) == home
+    }
+}
+
+test "L03 worker snapshot distinguishes empty queues and a bounded newest-first sample" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let sample = hc_jobs.JobReport { version: 1, project: 1, handler: "digest", handler_version: 1, sampled_at: 120,
+            total: 0, pending: 0, scheduled: 0, leased: 0, expired: 0, dead: 0, done: 0, attempts: 0, replays: 0,
+            oldest_age: 0, next_run: .None, schedules: 0, next_tick: .None, generation: 0,
+            max_attempts: 4, max_replays: 3, max_in_flight: 2, timeout_ms: 0, entries: [] }
+        let empty = edit_response(worker_post(std.json.encode(sample)))
+        assert empty.contains("No jobs in this snapshot") && empty.contains("Default limits")
+        assert empty.contains("Oldest unfinished</dt><dd>None") && !empty.contains("What to inspect")
+        assert empty.contains("Next job due</dt><dd>None reported")
+        sample.total = 17
+        sample.done = 17
+        sample.attempts = 17
+        for n in 0i64..16 {
+            sample.entries.push(hc_jobs.JobEntry { seq: 17-n, phase: "done", attempts: 1, replays: 0, age_seconds: n,
+                next_run: .None, expires_at: .None })
+        }
+        let result = edit_response(worker_post(std.json.encode(sample)))
+        assert result.contains("newest 16 of 17") && result.contains("Sequence 17</h3>")
+        assert result.contains("Sequence 2</h3>") && !result.contains("Sequence 1</h3>")
+    }
+}
+
+test "L03 worker inspector rejects tampering, oversized reports, non-owners and any replay request" {
+    let host = "127.0.0.1:4121"
+    let path = "/local/worker"
+    let raw = std.json.encode(worker_fixture())
+    for route in app_routes(false).routes { assert route.info.pattern != path }
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase } {
+        provide { ListenerTest(LocalEditor { host: host.clone(), token: "" }) } {
+            assert http.call(.Get, path, "Host: $host").status == 303
+            assert worker_post(raw).status == 403
+        }
+        provide { ListenerTest(LocalEditor { host: host.clone(), token: "fixture" }) } {
+            let form = "Host: $host\r\nContent-Type: application/x-www-form-urlencoded"
+            let body = "token=fixture&report=%7B%7D&intent=review"
+            assert http.call(.Post, path, "$form\r\nOrigin: https://other.test", body).status == 403
+            assert http.call(.Post, path, "$form\r\nOrigin: http://$host", body.replace("fixture","wrong")).status == 403
+            assert http.call(.Get, "$path?activate=1", "Host: $host").status == 422
+            for action in ["activate", "replay", "tick", "download"] { assert worker_post(raw, action).status == 422 }
+            assert import_post(path, [("intent","review"),("report",raw.clone()),("report",raw.clone())]).status == 422
+            assert import_post(path, [("intent","review"),("report",raw.clone()),("activate","true")]).status == 422
+            for rejected in [raw.replace("story-notice", "</textarea><img src=x>"),
+                    raw.replace("\"total\":6", "\"total\":7"), raw.replace("\"dead\":1","\"dead\":0"),
+                    raw.replace("\"version\":1", "\"version\":1,\"payload\":\"private-activity\"")] {
+                let failure = worker_post(rejected)
+                assert failure.status == 422 && failure.header("Cache-Control") == .Some("private, no-store")
+                let result = edit_response(failure)
+                assert result.contains("role=\"alert\"") && !result.contains("id=\"worker-summary\"")
+                assert !result.contains("<img src=x>") && !result.contains("private-activity") && !result.contains("story-notice")
+            }
+            let padding = std.text.repeat(" ", hc_jobs.JOB_REPORT_BYTES - raw.len())
+            assert worker_post("$raw$padding").status == 200
+            let oversized = worker_post("$raw$padding ")
+            assert oversized.status == 413 && !edit_response(oversized).contains("story-notice")
+        }
+    }
+}

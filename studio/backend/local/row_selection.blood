@@ -1,0 +1,134 @@
+namespace studio
+
+priv fn row_selection_form(project: Project, token: str, status: u16 = 200) -> http.Response {
+    let error = if status == 200 { html.Html.empty() } else {
+        html"""
+          <p role="alert">Paste only the complete row-list comparison. Keep plans and approvals outside Studio.</p>
+        """
+    }
+    let content = html"""
+      <main class="vc-wrap vc-recovery vc-selection">
+        <a href="/local/backup/history">Encrypted history copies</a>
+        <h1>Find deleted rows</h1>
+        <p>Compare two backups of the same Studio database. On the operator host, run</p>
+        <code class="vc-command">hc_maintain recovery row-list EARLIER CURRENT PROJECT TABLE [TITLE_FILE]</code>
+        <p>Use the backup directories, project ID and the earlier table name or numeric ID.
+          To narrow the list, provide the exact title in an owner-only file with no trailing newline.
+          The filter applies only to deleted rows. Totals always cover the whole table.</p>
+        <form class="vc-panel" method="post" action="/local/backup/selection" autocomplete="off">
+          ${cms_token(token)}
+          $error
+          <label for="row-comparison">Row comparison JSON</label>
+          <p id="selection-help">Paste the redacted comparison, up to 16 KiB. Leave titles, paths, plans and approvals
+            on the operator host. Studio does not save the comparison.</p>
+          <textarea id="row-comparison" name="comparison" rows="8" spellcheck="false"
+            maxlength="${hc_schema.ROW_COMPARISON_BYTES}" aria-describedby="selection-help" required></textarea>
+          <button class="primary" name="intent" value="review">Review deleted rows</button>
+        </form>
+        <p>Already have a row preview? <a href="/local/backup/access">Preview access changes</a>.</p>
+      </main>
+    """
+    let response = studio_page(project, "database", content)
+    response.status = status
+    response.with_header("Cache-Control", "private, no-store")
+}
+
+// Only the checked IDs and digest come from the comparison. Leave paths and
+// all approvals with the operator. The owner page never executes this text.
+priv fn deleted_row_card(report: hc_schema.RowComparison, entry: hc_schema.DeletedRow) -> html.Html {
+    let owner = if entry.app_owned { "App user" } else { "Studio" }
+    let label = match entry.status {
+        "candidate" => "Candidate",
+        "owner_changed" => "Owner changed",
+        "already_recovered" => "Already recovered",
+        "schema_changed" => "Schema changed",
+        "table_full" => "Table full",
+        _ => return html.Html.empty(),
+    }
+    let action = if entry.status == "candidate" {
+        let command = "vamp db recovery row-plan EARLIER CURRENT NEW_DIRECTORY ${report.project} ${report.table} ${entry.row} ${report.comparison_id}"
+        html"""
+          <details>
+            <summary>Plan recovery of row ${entry.row}</summary>
+            <p>Check the comparison ID on the operator host. Replace the three paths with the same backup directories
+              and a new output directory. Run this command there to rehearse the recovery.</p>
+            <code class="vc-command">$command</code>
+            <p>Save the plan privately, then run <code>vamp db recovery row-preview PLAN_FILE</code>.
+              <a href="/local/backup/access">Preview access changes</a> with that summary before approving anything.</p>
+          </details>
+        """
+    } else { html.Html.empty() }
+    html"""
+      <article data-row="${entry.row}" data-status="${entry.status}">
+        <div class="vc-heading"><h3>Row ${entry.row} · version ${entry.source_version}</h3><span>$label</span></div>
+        <p>Owner · $owner &nbsp; Stored fields · ${entry.cells} &nbsp; API-enabled fields · ${entry.exposed_cells}</p>
+        $action
+      </article>
+    """
+}
+
+priv fn row_selection_review(report: hc_schema.RowComparison) -> html.Html {
+    let rows: Vec<html.Html> = []
+    for entry in report.entries { rows.push(deleted_row_card(report,entry)) }
+    let warning = if report.schema_changed {
+        html"""
+          <p role="alert">The schema or access policy changed. No row can be selected from this comparison.</p>
+        """
+    } else { html.Html.empty() }
+    let policy = if report.policy == "public" {
+        html"""
+          <p role="alert" id="row-public"><strong>Public read access.</strong>
+            Anyone with a registered client ID could read a recovered title, body and API-enabled fields without signing in.</p>
+        """
+    } else { html.Html.empty() }
+    let filter = if report.deleted == 0 {
+        html"<p>No rows were deleted.</p>"
+    } else if report.filtered {
+        html"""
+          <p id="row-filter">The exact title matched ${report.entries.len()} of ${report.deleted} deleted rows.
+            The totals above include the entire table.</p>
+        """
+    } else { html.Html.empty() }
+    html"""
+      <main id="row-selection" class="vc-wrap vc-recovery vc-selection">
+        <a href="/local/backup/selection">Review another comparison</a>
+        <h1>Deleted rows</h1>
+        <p>Preview only. Studio has not changed the database. Verify the comparison ID on the operator host.</p>
+        <section class="vc-panel">
+          <h2>Project ${report.project} · Table ${report.table}</h2>
+          <p>Earlier sequence ${report.earlier_sequence} · Current sequence ${report.sequence} · Read policy ${report.policy}</p>
+          <dl id="row-counts">
+            <div><dt>Earlier</dt><dd>${report.earlier_rows}</dd></div>
+            <div><dt>Current</dt><dd>${report.current_rows}</dd></div>
+            <div><dt>Added</dt><dd>${report.added}</dd></div>
+            <div><dt>Changed</dt><dd>${report.changed}</dd></div>
+            <div><dt>Deleted</dt><dd>${report.deleted}</dd></div>
+          </dl>
+          <p>Comparison ID<br><code id="row-comparison-id">${report.comparison_id}</code></p>
+          $policy
+          $warning
+        </section>
+        <section class="vc-panel" id="deleted-rows">
+          <h2>Missing from the current backup</h2>
+          $filter
+          ${html.Html.concat(rows)}
+        </section>
+        <p>Keep plans and approvals on the operator host. <a href="/local/backup/access">Preview access changes</a>.</p>
+      </main>
+    """
+}
+
+priv fn local_row_selection(req: http.Request, name: str, token: str) -> http.Response {
+    let title = if name.is_empty() { "Local database" } else { name.clone() }
+    let project = Project { id: 2, name: move title, kind: "backend" }
+    if !req.query().is_empty() { return row_selection_form(project, token, 422) }
+    if req.head.method == .Get {
+        if !req.body_bytes().is_empty() { return row_selection_form(project, token, 422) }
+        return row_selection_form(project, token)
+    }
+    let fields = form_fields(req, ["comparison","intent"]) ?? return row_selection_form(project, token, 422)
+    if fields[1] != "review" { return row_selection_form(project, token, 422) }
+    if fields[0].len() > hc_schema.ROW_COMPARISON_BYTES { return row_selection_form(project, token, 413) }
+    let report = hc_schema.parse_row_comparison(fields[0]) ?? return row_selection_form(project, token, 422)
+    studio_page(project, "database", row_selection_review(report)).with_header("Cache-Control", "private, no-store")
+}

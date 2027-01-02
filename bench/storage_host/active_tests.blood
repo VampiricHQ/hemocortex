@@ -1,0 +1,97 @@
+namespace hc_storage_host
+
+priv fn active_fixture() -> ActiveEvidence {
+    let trace = Vec.with_capacity<Ack>(ACTIVE_TOTAL)
+    for i in 0u64..ACTIVE_TOTAL {
+        let n = i/8
+        let start = if n == 0 { 500_000_000u64 } else { 1_250_000_000+(n-1)*500_000_000 }
+        trace.push(Ack { id: i.to_i64(),score: 17+1009*i.to_i64(), start_ns: start+i%8,
+            ack_ns: start+27-i%8, utc_ns: start.to_i64()+199_001_000_000 })
+    }
+    let points = Vec.new<ExportPoint>()
+    let hashes = Vec.new<str>()
+    for minute in 0u64..5u64 {
+        let prior = 968+minute*960
+        let shift = minute*60_000_000_000
+        let digest = std.enc.hex_32(std.crypto.sha256("observed-$minute"))
+        hashes.push(digest.clone())
+        let sampled = 370_000_000_000+minute*1_000_000_000
+        let earliest = trace[prior+7].ack_ns
+        let t = ExportTiming { first_due: 260+minute.to_i64()*60, final_due: 560, pace_start_ns: 1_000_000_000,
+            spawned_ns: 61_240_000_000+shift, last_running_ns: 61_400_000_000+shift, observed_ns: 61_500_000_000+shift,
+            overlap_acks: 8, observed_acks: prior+8, stopped_ns: 361_000_000_000, final_done_ns: 365_000_000_000 }
+        let sample = Sample { generation: digest, sample_ns: sampled, acknowledged: ACTIVE_TOTAL,
+            recovered: prior, sequence: prior+1, lag_ns: sampled-earliest }
+        points.push(ExportPoint { timing: t.clone(), through_ns: trace[prior-1].utc_ns-1000, window: minute+1,
+            restored: sample, missing_at_exit: 8, lag_at_exit_ns: t.observed_ns-earliest })
+    }
+    let id = std.text.repeat("b",64)
+    let end = Sample { generation: id.clone(), sample_ns: 380_000_000_000, sequence: ACTIVE_TOTAL+1,
+        acknowledged: ACTIVE_TOTAL, recovered: ACTIVE_TOTAL, lag_ns: 0 }
+    let past = Sample { generation: id.clone(), sample_ns: 390_000_000_000, sequence: 969,
+        acknowledged: ACTIVE_TOTAL, recovered: 968, lag_ns: 390_000_000_000-trace[975].ack_ns }
+    let run = ActiveRun { clients: 8, bursts: 721, windows: 6, elapsed_ns: 360_250_000_027,
+        captures: points, acknowledged_by_cutoff: 960, cutoff: past, final: end }
+    ActiveEvidence { run,trace,hashes,latest_hash: id,retained_hash: std.text.repeat("c",64) }
+}
+
+test "K02 detached sustained recovery checks all five captures and the final 300 second cutoff" {
+    let good = active_fixture()
+    assert validate_active(good)?.len() == 6
+    assert std.json.encode(good).len() < ACTIVE_LIMIT
+    let clocks = Vec.new<ExportTiming>()
+    for point in good.run.captures { clocks.push(point.timing.clone()) }
+    let text = "${std.json.encode(clocks)}\n"
+    check_export_times(good.run,text)?
+    let changed = good.run.clone()
+    changed.captures[1].timing.observed_ns += 1
+    changed.captures[1].lag_at_exit_ns += 1
+    assert (try check_export_times(changed,text)) is .Err(.Decode)
+    let impossible = good.clone()
+    impossible.run.captures[0].timing.observed_acks += 16
+    impossible.run.captures[0].timing.observed_ns += 1_000_000_000
+    impossible.run.captures[0].missing_at_exit += 16
+    impossible.run.captures[0].lag_at_exit_ns += 1_000_000_000
+    assert (try validate_active(impossible)) is .Err(.Decode)
+    for fault in 0u64..13u64 {
+        let e = good.clone()
+        match fault {
+            0 => e.run.captures[2].restored.generation = e.run.final.generation.clone(),
+            1 => e.run.captures[1].timing.first_due += 60,
+            2 => e.run.captures[2].timing.overlap_acks = std.u64.MAX,
+            3 => e.run.captures[4].missing_at_exit += 1,
+            4 => e.run.captures[4].window = 2,
+            5 => e.run.captures[3].timing.observed_acks += 8,
+            6 => e.run.cutoff.sequence += 1,
+            7 => e.trace[5010].score += 1,
+            8 => e.hashes[4] = "../other",
+            9 => e.run.captures[0].timing.pace_start_ns = std.u64.MAX,
+            10 => e.run.acknowledged_by_cutoff = 959,
+            11 => e.run.captures[2].restored.generation = e.run.captures[1].restored.generation.clone(),
+            _ => { for i in 5760u64..5768 { e.trace[i].utc_ns += 250_000_000 } },
+        }
+        assert (try validate_active(e)) is .Err(.Decode)
+    }
+}
+
+test "K02 lag in the transferred report must match the rows actually missing from a partial burst" {
+    let e = active_fixture()
+    let rows = Vec.new<Row>()
+    for i in 0u64..968 { rows.push(Row { id: e.trace[i].id, score: e.trace[i].score }) }
+    let point = e.run.captures[0].clone()
+    check_missing(rows,e.trace,point)?
+    let past = e.run.cutoff.clone()
+    assert oldest_missing(rows,e.trace,past)? == e.trace[975].ack_ns
+    past.lag_ns = 1
+    assert (try oldest_missing(rows,e.trace,past)) is .Err(.Decode)
+    rows.push(Row { id: 975, score: e.trace[975].score })
+    point.restored.recovered += 1
+    point.restored.sequence += 1
+    point.missing_at_exit -= 1
+    assert (try check_missing(rows,e.trace,point)) is .Err(.Decode)
+    point.restored.lag_ns -= 1
+    point.lag_at_exit_ns -= 1
+    check_missing(rows,e.trace,point)?
+    point.lag_at_exit_ns += 1
+    assert (try check_missing(rows,e.trace,point)) is .Err(.Decode)
+}

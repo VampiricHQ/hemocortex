@@ -1,0 +1,156 @@
+namespace hc_maintain
+
+// Pause a reader after writing the first payload, before syncing the copy.
+// Use an earlier SQL image, so the reader depends on a retired file even
+// though the live writer is closed and no primary capture is running.
+priv layer ConcurrentCollection(ready: std.sync.Channel<bool>, resume: std.sync.Channel<bool>): std.sys.Fs
+    needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, offset: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let written = std.sys.Fs.write_at(fd,offset,bytes)?
+        let _ = ready.send(bytes == b"morning")
+        if !(resume.recv_timeout(10_000_000_000) is .Ok(true)) {
+            fail std.sys.io(.TimedOut,"waiting to complete original")
+        }
+        written
+    }
+    ..
+}
+
+priv fn competing_copy(base: str, ready: std.sync.Channel<bool>, resume: std.sync.Channel<bool>)
+    -> u64 needs { std.sys.Fs } fails { sql.Error } {
+    provide { hemocortex.Open("$base/early/database.hcx") } {
+        provide { ConcurrentCollection(ready,resume) } {
+            hc_objects.copy_originals("$base/media","$base/snapshot")?
+        }
+    }
+}
+
+test "K03 an older point copy pins a retired payload through a competing collection" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        provide { PolicyEnv(base) } {
+            collection_fixture(base)?
+            let plan = collection_plan(base,200)?
+            let status = history_status("$base/status.json")?
+            let _ = hemocortex.restore_history("$base/archive",status.receipt,20_000_000_000,"$base/early")?
+            let ready = std.sync.Channel.new<bool>(1)
+            defer ready.release()
+            let resume = std.sync.Channel.new<bool>(1)
+            defer resume.release()
+            scope {
+                let work = fork { try competing_copy(base,ready,resume) }
+                let paused = ready.recv_timeout(10_000_000_000)
+                let competing = try collection_apply(base,plan,205)
+                let _ = resume.send(true)
+                let copied = std.tasks.Task.join_ok(move work)
+                assert paused is .Ok(true) && competing is .Err(.Busy) && copied is .Ok(1)
+            }
+            provide { hemocortex.Open("$base/early/database.hcx") } {
+                {
+                    let exclusive = policy_lock("$base/media")?
+                    defer std.sys.Fs.close_quiet(move exclusive)
+                    assert (try hc_objects.pack_originals("$base/media","$base/refused")) is .Err(.Busy)
+                    assert !std.sys.Fs.exists("$base/refused")?
+                }
+                assert collection_apply(base,plan,206)?.status == "collected"
+                assert hc_objects.verify_originals("$base/snapshot")? == 1
+                assert std.sys.Fs.read("$base/snapshot/p7-u1.blob")? == b"morning"
+            }
+        }
+    }
+}
+
+test "K03 an open owner, stale journal, altered backup and active upload ID cannot authorize reclamation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        let journal = "$base/db"
+        provide { PolicyEnv(base) } {
+            // At second 104, less than 64 full seconds have elapsed.
+            collection_windows(base,64,40_999_999_999)?
+            collection_exports(base,false)?
+            assert (try collection_plan(base,104)) is .Err(.Constraint)
+            let plan = collection_plan(base,105)?
+            assert plan.retired_at == 41 && plan.eligible_at == 105
+            assert (try collection_apply(base,plan,104)) is .Err(.Constraint)
+            for args in [ ["original-plan",root.clone(),journal.clone(),"7","2"],
+                ["original-plan",root.clone(),journal.clone(),"8","1"],
+                ["original-plan",root.clone(),journal.clone(),"07","1"],
+                ["original-plan",root.clone(),journal.clone(),"7","0"] ] {
+                assert (try protection_command(args,105)) is .Err(_)
+            }
+            let wrong = ["original-collect",root.clone(),journal.clone(),"7","1",std.text.repeat("a",64)]
+            assert (try protection_command(wrong,105)) is .Err(.Constraint)
+            std.sys.Fs.symlink(journal,"$base/link")?
+            assert (try protection_command(["original-plan",root.clone(),"$base/link","7","1"],105)) is .Err(.Usage)
+            {
+                let owner = hemocortex.Store.open(journal)?
+                defer hemocortex.Store.close(move owner)
+                assert (try collection_apply(base,plan,106)) is .Err(.Busy)
+            }
+            for file in [original_path("$base/vault",plan.protected_copy),
+                original_path("$base/vault",plan.replacement),history_copy_path("$base/vault",plan.replacement)] {
+                let saved = std.sys.Fs.read(file)?
+                let damaged = saved.clone()
+                damaged[91] = damaged[91] ^ 1
+                std.sys.Fs.write(file,damaged)?
+                assert (try collection_apply(base,plan,107)) is .Err(.Decode)
+                std.sys.Fs.write(file,saved)?
+            }
+            assert collection_plan(base,110)?.approval == plan.approval
+            provide { hemocortex.Open(journal) } {
+                assert sql"UPDATE article_downloads SET article=4 WHERE article=3".exec()? == 1
+            }
+            assert (try collection_apply(base,plan,111)) is .Err(.Constraint)
+            assert !std.sys.Fs.exists("$root/hc-original-7-1.json")?
+            assert std.sys.Fs.read("$base/media/p7-u1.blob")? == b"morning"
+        }
+    }
+}
+
+test "K03 a failed retirement export and a damaged required mirror keep the original pinned" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        let blob = "$base/media/p7-u1.blob"
+        provide { PolicyEnv(base), MirrorEnv(base) } {
+            collection_windows(base)?
+            for name in ["mirror","safe"] { std.sys.Fs.create_dir_mode("$base/$name",448)? }
+            let policy = mirrored_policy().replace("}",r#","originals":"media","retainSeconds":300}"#)
+            std.sys.write_text("$base/policy",policy)?
+            apply_live(base,review_live(base,100)?,100)?
+            std.sys.Fs.rename(blob,"$base/held")?
+            assert (try live_tick(base,100)) is .Err(_)
+            assert read_protection(root)?.copies.is_empty()
+            std.sys.Fs.rename("$base/held",blob)?
+            assert (try collection_plan(base,100)) is .Err(.Constraint)
+            let first = live_tick(base,100)?
+            assert (try collection_plan(base,100)) is .Err(.Constraint)
+            let _ = protection_pair(base,root,true)?
+            let plan = collection_plan(base,102)?
+            assert plan.protected_copy == first.id
+            let primary = original_path("$base/vault",first.id)
+            let mirror = original_path("$base/mirror",first.id)
+            let untouched = std.sys.Fs.read(mirror)?
+            assert untouched == std.sys.Fs.read(primary)?
+            std.sys.Fs.write(mirror,b"truncated")?
+            assert (try collection_apply(base,plan,105)) is .Err(_)
+            assert std.sys.Fs.read(blob)? == b"morning" && !std.sys.Fs.exists("$root/hc-original-7-1.json")?
+            std.sys.Fs.write(mirror,untouched)?
+            assert collection_apply(base,plan,106)?.status == "collected"
+            assert !std.sys.Fs.exists(blob)? && std.sys.Fs.read(mirror)? == untouched
+            let receipt = "$base/safe/${read_protection(root)?.last_replica}"
+            for name in ["state","media","vault","archive","next","db.head"] { std.sys.Fs.remove_tree("$base/$name")? }
+            std.sys.Fs.remove("$base/db")?
+            let _ = sealed_history_command(["recover",receipt,first.id.clone(),"20000000000","$base/old"])?
+            assert std.sys.Fs.read("$base/old/objects/p7-u1.blob")? == b"morning"
+            assert !std.sys.Fs.exists("$base/old/objects/p7-u2.blob")?
+        }
+    }
+}

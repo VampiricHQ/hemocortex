@@ -1,0 +1,189 @@
+namespace hc_jobs
+
+priv layer ReportOnly: sql.Db needs { sql.Db } {
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        if mode != .ReadOnly { fail .Usage }
+        sql.Db.begin(mode)?
+    }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, statement: str, params: [sql.Val], id: u64)
+        -> sql.BatchOut fails { sql.Error } {
+        if kind != .Query || tx is .Auto { fail .Usage }
+        sql.Db.run(tx, kind, statement, params, id)?
+    }
+    fn exec_script(_source: str) fails { sql.Error } { fail .Usage }
+    fn run_batch(_tx: sql.TxScope, _ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { fail .Usage }
+    ..
+}
+
+priv fn sample_queue(worker: Worker, now: i64) -> JobReport needs { std.sys.Fs } fails { sql.Error } {
+    provide { Local(worker), ReportOnly } { activity_report(stories(), now)? }
+}
+
+priv fn six_states(journal: str) -> JobReport
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { sql.Error } {
+    provide { hemocortex.Open(journal) } {
+        setup()?
+        for i in 1i64..5 { let _ = publish(stories(), change("private$i", 991000+i))? }
+        let _ = publish(stories(), change("secret_marker", 991005, 160))?
+        let _ = publish(stories(), change("due", 991006, 125))?
+        for scope in [Scope { project: 9, handler: "story_published", version: 1 },
+            Scope { project: 8, handler: "story_published", version: 2 },
+            Scope { project: 8, handler: "hidden", version: 1 }] {
+            let _ = sql.tx_with(.Immediate, |mut tx: sql.Tx| -> Cursor {
+                enqueue(tx, scope, change("elsewhere", 992000))?
+            })?
+        }
+    }
+    let worker = Worker.open(journal, stories())?
+    defer Worker.close(move worker)
+    let permit = approve(journal, stories())?
+    defer Approval.close(move permit)
+    worker.enable(permit)?
+    let first = claim(worker, 100)? ?? fail sql.Error.NotFound
+    assert complete(worker, first, .Accepted, 100)? == .Delivered
+    let denied = claim(worker, 100)? ?? fail sql.Error.NotFound
+    assert complete(worker, denied, .Reject, 100)? == .Dead
+    provide { At(100) } { assert worker.replay("private2", 0, 987654, .ReceiverFixed)? == 1 }
+    let retried = claim(worker, 100)? ?? fail sql.Error.NotFound
+    assert complete(worker, retried, .Reject, 100)? == .Dead
+    let _ = claim(worker, 100)? ?? fail sql.Error.NotFound
+    let _ = claim(worker, 120)? ?? fail sql.Error.NotFound
+    worker.pause()
+    let result = sample_queue(worker, 130)?
+    assert !worker.active()?
+    move result
+}
+
+test "L03 owner report is scoped and passive across backup, restore and expired leases" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("queue.hcx")?
+        let archive = dir.join("archive")?
+        let restored = dir.join("recovered")?
+        let report = six_states(file)?
+        assert report.total == 6 && report.pending == 1 && report.scheduled == 1
+        assert report.expired == 1 && report.leased == 1 && report.dead == 1 && report.done == 1
+        assert report.replays == 1 && report.attempts == 4 && report.oldest_age == 30
+        assert report.next_run == .Some(125) && report.next_tick.is_none() && report.generation == 0
+        assert report.max_attempts == MAX_ATTEMPTS && report.max_replays == MAX_REPLAYS
+        assert report.max_in_flight == MAX_IN_FLIGHT && report.timeout_ms == 0
+        let phases = ["pending","scheduled","leased","expired","dead","done"]
+        for i in 0u64..phases.len() {
+            assert report.entries[i].seq == 6-i.to_i64() && report.entries[i].phase == phases[i]
+        }
+        assert report.entries[2].expires_at == .Some(150) && report.entries[2].next_run == .Some(155)
+        assert report.entries[3].expires_at == .Some(130) && report.entries[3].next_run == .Some(135)
+        let raw = std.json.encode(report)
+        assert parse_job_report(raw) == .Some(report.clone())
+        for marker in ["event_id","secret_marker","private","99100","987654","receiver_fixed","hidden","elsewhere",
+            "row_id","operator_id","destination","revision","journal","approval","queue.hcx"] {
+            assert !raw.contains(marker)
+        }
+        let saved = hemocortex.backup(file, archive)?
+        assert hemocortex.restore(archive, restored)? == saved
+        let worker = Worker.open("$restored/database.hcx", stories())?
+        defer Worker.close(move worker)
+        assert !worker.active()? && sample_queue(worker,130)? == report
+        assert sample_queue(worker,220)?.expired == 2
+        assert sample_queue(worker,130)? == report && !worker.active()?
+    }
+}
+
+test "L03 activity report validates optional deployments and ignores unapproved or blocked schedule times" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, At(100) } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("scheduled.hcx")?
+        scheduled_store(file)?
+        provide { hemocortex.Open(file) } { sql.exec_script(DEPLOYMENT_SCHEMA)? }
+        {
+            let worker = Worker.open(file, stories())?
+            defer Worker.close(move worker)
+            let operator = Scheduler.open(file, stories(), 9)?
+            defer Scheduler.close(move operator)
+            let permit = approve(file, stories())?
+            defer Approval.close(move permit)
+            operator.create(worker, example_plan("reserved"))?
+            operator.create(worker, example_plan("removed"))?
+            operator.cancel(worker,"removed")?
+            let ready = example_plan("monthly")
+            ready.first_at = 200
+            operator.create(worker, ready)?
+            worker.enable(permit)?
+            let _ = operator.tick(worker,"reserved")?
+            let _ = claim(worker, 100)? ?? fail std.NotFound {}
+            worker.pause()
+            let manager = Deployer.open(file, stories(), 13)?
+            defer Deployer.close(move manager)
+            provide { At(140) } { let _ = manager.deploy(worker, 0, sample_build(5,1,0))? }
+            let report = sample_queue(worker, 150)?
+            assert report.expired == 1 && report.next_run.is_none() && report.entries[0].next_run.is_none()
+            assert report.generation == 1 && report.max_attempts == 1 && report.max_replays == 0
+            assert report.max_in_flight == 1 && report.timeout_ms == 100
+            assert report.schedules == 2 && report.next_tick == .Some(200)
+            assert !std.json.encode(report).contains("reserved") && !std.json.encode(report).contains("monthly")
+            assert parse_job_report(std.json.encode(report)) == .Some(report.clone())
+            assert !worker.active()? && observed(worker,"reserved")?.next_at == 110
+        }
+        provide { hemocortex.Open(file) } {
+            let _ = sql"UPDATE hc_deployments SET generation=2".exec()?
+            assert (try activity_report(stories(),150)) is .Err(.Decode)
+            let _ = sql"UPDATE hc_deployments SET generation=1".exec()?
+            let _ = sql"UPDATE hc_schedules SET skipped=99".exec()?
+            assert (try activity_report(stories(),150)) is .Err(.Decode)
+            let other = Scope { project: 9, handler: "story_published", version: 1 }
+            assert activity_report(other,150)?.total == 0
+        }
+    }
+}
+
+test "L03 owner report keeps complete totals across pages and rejects malformed exports and stored state" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { hemocortex.Open(dir.join("paged.hcx")?) } {
+            setup()?
+            let scope = stories()
+            let blank = activity_report(scope,140)?
+            assert blank.entries.is_empty() && blank.total == 0 && blank.next_run.is_none()
+            assert parse_job_report(std.json.encode(blank)) == .Some(blank.clone())
+            assert (try activity_report(scope,-1)) is .Err(.Usage)
+            let invalid = Scope { project: 8, handler: "../example", version: 1 }
+            assert (try activity_report(invalid,140)) is .Err(.Usage)
+            sql.tx_with(.Immediate, |mut tx: sql.Tx| -> () {
+                for i in 1i64..67 {
+                    let created = if i == 1 { 50i64 } else { 120i64 }
+                    let due = if i == 1 { 90i64 } else { 200+i }
+                    let _ = enqueue(tx,scope,Event { event_id: "sensitive$i", row_id: 9000+i, revision: 3,
+                        created_at: created, scheduled_at: due })?
+                }
+            })?
+            let report = activity_report(scope,140)?
+            assert report.total == 66 && report.entries.len() == 16
+            assert report.entries[0].seq == 66 && report.entries[15].seq == 51
+            assert report.entries[0].age_seconds == 20 && report.oldest_age == 90
+            assert report.pending == 1 && report.scheduled == 65 && report.next_run == .Some(90)
+            let raw = std.json.encode(report)
+            assert raw.len() <= JOB_REPORT_BYTES && !raw.contains("sensitive")
+            assert parse_job_report(raw) == .Some(report.clone())
+            for bad in [raw.replace("\"seq\":66","\"seq\":65"),raw.replace("\"total\":66","\"total\":65"),
+                raw.replace("\"pending\":1","\"pending\":0"),raw.replace("\"age_seconds\":20","\"age_seconds\":141"),
+                raw.replace("\"max_attempts\":4","\"max_attempts\":3"),raw.replace("\"timeout_ms\":0","\"timeout_ms\":1"),
+                raw.replace("\"next_run\":90","\"next_run\":300"),raw.replace("\"oldest_age\":90","\"oldest_age\":0"),
+                raw.replace("\"version\":1","\"version\":1,\"extra\":true"),
+                raw.replace("\"seq\":66","\"seq\":66,\"url\":\"secret\""),
+                raw.replace("story_published","<script>"),raw.replace("\"scheduled\"","\"future\""),
+                raw.replace("\"total\":66","\"total\":9223372036854775807"),std.text.repeat(" ",4097)] {
+                assert parse_job_report(bad).is_none()
+            }
+            // Even a row older than the visible page must be validated.
+            let _ = sql"UPDATE hc_outbox SET expires_at=7 WHERE seq=1".exec()?
+            assert (try activity_report(scope,140)) is .Err(.Decode)
+            let _ = sql"UPDATE hc_outbox SET expires_at=0,replays=1 WHERE seq=1".exec()?
+            assert (try activity_report(scope,140)) is .Err(.Decode)
+            let _ = sql"DELETE FROM hc_outbox WHERE seq=1".exec()?
+            assert (try activity_report(scope,140)) is .Err(.Decode)
+        }
+    }
+}

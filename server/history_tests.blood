@@ -1,0 +1,198 @@
+namespace hc_server
+
+priv fn history_status(root: str) -> hemocortex.HistoryStatus
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode<hemocortex.HistoryStatus>(std.sys.Fs.read_text("$root/status.json")?)?
+}
+
+priv fn stop_history(mut child: std.sys.IoChild) -> str
+    needs { std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError, std.os.Errno } {
+    std.sys.Process.kill(child.pid().to_u64(), std.os.SIGTERM)?
+    assert child.wait_within(5_000_000_000)? == .Some(.Code(0))
+    let bytes = std.bytes.Bytes.new()
+    while child.read_stderr_within(mut bytes, 1_000_000_000)? > 0 {
+        if bytes.len() > 4096 { fail std.sys.io(.Invalid, "unbounded history alerts") }
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn open_history(source: str, archive: str, root: str, anchor: std.sys.FileId)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
+    provide { HistoryFile(root, anchor), hemocortex.Archived(source, archive, 1048576, 60_000_000_000) } {
+        let _ = sql.Db.dialect()
+    }
+}
+
+test "K02 an unsafe first status cannot be replaced or leave a serving journal owner" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Null, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let source = dir.join("source")?
+        let root = dir.join("status")?
+        let untouched = dir.join("unrelated")?
+        std.sys.Fs.create_dir_mode(root, 448)?
+        let anchor = std.sys.Fs.lstat(root)?.file_id() ?? fail sql.Error.Connection
+        std.sys.write_text(untouched, "preserve")?
+        std.sys.Fs.symlink(untouched, "$root/status.json")?
+        let archive = dir.join("archive")?
+        assert (try open_history(source, archive, root, anchor)) is .Err(.Usage)
+        assert std.sys.Fs.read_text(untouched)? == "preserve" && std.sys.Fs.lstat("$root/status.json")?.kind == .Symlink
+        provide { hemocortex.Open(source) } { sql.exec_script(INITIAL)? }
+    }
+}
+
+// Queue two distinct loopback peers in the same poll turn. Lose the group's
+// confirmation after publication and then delete the row in another commit.
+test "K02 lost group replies and a later deletion restore at whole publication boundaries" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let source = dir.join("scores")?
+        let root = dir.join("status")?
+        let archive = dir.join("history")?
+        std.sys.Fs.create_dir_mode(root, 448)?
+        let anchor = std.sys.Fs.lstat(root)?.file_id() ?? fail sql.Error.Connection
+        provide { HistoryFile(root, anchor), hemocortex.Archived(source, archive, 1048576, 60_000_000_000) } {
+            sql.exec_script(INITIAL)?
+            let before = history_status(root)?
+            let listener = std.sys.Net.listen(hc_client.wire.loopback(0), .{})?
+            defer std.sys.Net.close_quiet(move listener)
+            let poll = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut poll) }
+            let peers = Vec.new<Peer>()
+            defer drain(move peers, mut poll)
+            let pending = PendingWrites {}
+            provide { ObserveGroups(true) } {
+                for i in 1u64..3 { feed(listener, mut peers, mut poll, mut pending, i, INCREASE)? }
+                flush_writes(mut peers, mut poll, mut pending)
+                assert GroupTrace.observed() == 2
+                for i in 1u64..3 { assert buffered(peers, i)? == .Error(.Connection) }
+            }
+            let middle = history_status(root)?
+            assert middle.points == before.points + 1 && middle.receipt.sequence == before.receipt.sequence + 2
+            assert sql"DELETE FROM scores WHERE id=1".exec()? == 1
+            let after = history_status(root)?
+            assert after.points == middle.points + 1 && after.receipt.sequence == middle.receipt.sequence + 1
+            for (point, score) in [(before, 0i64), (middle, 2i64), (after, -1i64)] {
+                let path = dir.join("restore-$score")?
+                let info = hemocortex.restore_history(archive, point.receipt, point.receipt.utc_ns, path)?
+                assert info.sequence == point.receipt.sequence
+                provide { hemocortex.Open("$path/database.hcx") } {
+                    if score < 0 { assert sql"SELECT COUNT(*) FROM scores".scalar<i64>()? == 0 }
+                    else { assert sql.scalar<i64>(SCORE, [])? == score }
+                }
+            }
+        }
+    }
+}
+
+@timeout(ms: 480_000)
+test "K02 opt-in listener reports live commits, rejects reused locations and alerts without replaying SQL" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let source = dir.join("entries.hcx")?
+        let root = dir.join("trusted")?
+        let archive = dir.join("archive")?
+        let exe = dir.join("hc_server")?
+        let build = std.sys.command("blood")
+        build.args = ["build", "--frozen", "--dev", "--opt", "0", "--slot", "hc-history-loopback", "hc_server.main", "-o", exe.clone()]
+        build.timeout_ns = 420_000_000_000
+        let result = std.sys.Process.run_status(build)?
+        std.r#test.assert_eq(result.stderr, result.status, .Code(0))
+
+        let cmd = std.sys.command(exe)
+        cmd.timeout_ns = 5_000_000_000
+        cmd.args = ["--history", source.clone(), archive.clone(), root.clone(), "1048576", "0"]
+        let valid = cmd.args.clone()
+        cmd.args.push("extra")
+        assert std.sys.Process.run_status(cmd)?.status == .Code(2)
+        cmd.args = valid.clone()
+        cmd.args[4] = "zero"
+        assert std.sys.Process.run_status(cmd)?.status == .Code(2)
+        let link = dir.join("alias")?
+        std.sys.Fs.symlink(dir.path(), link)?
+        for bad in [archive.clone(), "$link/status", dir.join("already")?, "$source.head", dir.join("checkpoint.bin")?] {
+            cmd.args = valid.clone()
+            cmd.args[3] = bad.clone()
+            if bad.ends_with("already") { std.sys.Fs.create_dir_mode(bad, 448)? }
+            let refused = std.sys.Process.run_status(cmd)?
+            assert refused.status == .Code(1) && refused.stdout.is_empty()
+        }
+        assert !std.sys.Fs.exists(source)? && !std.sys.Fs.exists(archive)? && !std.sys.Fs.exists(root)?
+        cmd.args = valid.clone()
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer child.abort()
+        let port = ready(mut child)?
+        let base = history_status(root)?
+        assert base.points == 1 && base.receipt.sequence == 0 && base.gap.is_empty()
+        assert std.sys.Fs.lstat(root)?.mode & 511 == 448
+        assert std.sys.Fs.lstat("$root/status.json")?.mode & 511 == 384
+        assert std.sys.Fs.lstat(archive)?.mode & 511 == 448
+        provide { hc_client.Open(port) } {
+            sql.exec_script("CREATE TABLE entries(id INTEGER PRIMARY KEY, label TEXT NOT NULL)")?
+            let created = history_status(root)?
+            let rolled = sql.Db.begin(.Immediate)?
+            insert_entry(rolled, 8)?
+            sql.Db.rollback(rolled)?
+            assert count_entries()? == 0 && history_status(root)?.receipt == created.receipt
+            drop_session(port, true)?
+            assert count_entries()? == 1
+            let committed = history_status(root)?
+            assert std.sys.Fs.lstat("$root/status.json")?.mode & 511 == 384
+            assert committed.points == 3 && committed.receipt.sequence == 2
+            let saved = dir.join("saved")?
+            std.sys.Fs.rename(archive, saved)?
+            assert sql"DELETE FROM entries WHERE id=7".exec()? == 1
+            let frozen = history_status(root)?
+            assert frozen.gap == "archive_unavailable" && frozen.receipt == committed.receipt
+            std.sys.Fs.rename(saved, archive)?
+            assert sql"INSERT INTO entries VALUES(3,'after gap')".exec()? == 1
+            assert count_entries()? == 1 && history_status(root)?.receipt == committed.receipt
+            let copy = dir.join("copy")?
+            let info = hemocortex.restore_history(archive, frozen.receipt, frozen.receipt.utc_ns, copy)?
+            assert info.sequence == 2
+            provide { hemocortex.Open("$copy/database.hcx") } {
+                assert count_entries()? == 1 && sql"SELECT id FROM entries".scalar<i64>()? == 7
+            }
+        }
+        let error = stop_history(mut child)?
+        assert error.starts_with("HC_HISTORY_GAP archive_unavailable") && error.lines().len() == 1
+        cmd.args[3] = dir.join("other")?
+        assert std.sys.Process.run_status(cmd)?.status == .Code(1)
+        cmd.args[2] = dir.join("replacement")?
+        cmd.args[3] = root.clone()
+        assert std.sys.Process.run_status(cmd)?.status == .Code(1)
+        cmd.args[3] = "$source.head/nested"
+        assert std.sys.Process.run_status(cmd)?.status == .Code(1)
+
+        let next = dir.join("trusted again")?
+        cmd.args[3] = next.clone()
+        let restarted = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer restarted.abort()
+        let again = ready(mut restarted)?
+        let fresh = history_status(next)?
+        assert fresh.lineage != base.lineage && fresh.receipt.sequence == 4
+        let held = dir.join("held")?
+        std.sys.Fs.rename(next, held)?
+        std.sys.Fs.create_dir_mode(next, 448)?
+        provide { hc_client.Open(again) } {
+            assert sql"UPDATE entries SET label='saved' WHERE id=3".exec()? == 1
+            assert sql"SELECT label FROM entries".scalar<str>()? == "saved"
+            assert std.sys.Fs.list(next)?.is_empty() && history_status(held)?.receipt == fresh.receipt
+            std.sys.Fs.rename(next, dir.join("unexpected")?)?
+            std.sys.Fs.rename(held, next)?
+            assert sql"INSERT INTO entries VALUES(5,'later')".exec()? == 1
+            let frozen = history_status(next)?
+            assert frozen.gap == "receipt_unavailable" && frozen.receipt.sequence == 5
+        }
+        let alert = stop_history(mut restarted)?
+        assert alert.starts_with("HC_HISTORY_STATUS ") && alert.contains("HC_HISTORY_GAP receipt_unavailable")
+        assert alert.lines().len() == 2
+        provide { hemocortex.Open(source) } {
+            assert count_entries()? == 2 && sql"SELECT label FROM entries WHERE id=3".scalar<str>()? == "saved"
+        }
+    }
+}

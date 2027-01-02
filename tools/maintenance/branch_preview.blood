@@ -1,0 +1,90 @@
+namespace hc_maintain
+
+/// A private recovery point for a trusted, local, read-only job. Do not
+/// expose the decrypted journal, inherited sessions or a writer to the app.
+pub linear struct BranchPreview {
+    reader: BranchReader
+    root: str
+    lease_id: str
+    work: str
+    identity: str
+    journal: str
+}
+
+/// Use the current application's own authorization for every range. The
+/// application receives neither a path to the journal nor a database handle.
+pub fn BranchPreview.segment(preview: BranchPreview, object: hc_objects.ObjectRef, offset: i64, size: i64)
+    -> hc_objects.Segment needs { hc_objects.Host, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    preview.reader.check()?
+    if fingerprint(preview.work)? != preview.identity ||
+        fingerprint("${preview.work}/point/database.hcx")? != preview.journal { fail .Constraint }
+    provide { hemocortex.Open("${preview.work}/point/database.hcx") } {
+        preview.reader.segment(object,offset,size)?
+    }
+}
+
+// A lease protects the original store only. Once the encrypted copy is
+// retired a new preview must not silently fall back to a later publication.
+priv fn start_preview(directory: str, branch: str, lease_id: str) -> BranchPreview
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    let reader = open_branch_reader(directory,branch,lease_id)?
+    errdefer BranchReader.close(move reader)
+    let root = private_directory(directory)?
+    let lock = policy_lock(root,true)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let state = read_protection(root)?
+    let _ = branch_scope(root,reader.media,state)?
+    let book = state.branch_book ?? fail sql.Error.NotFound
+    let pin = for held in book.pins {
+        if held.view.branch == branch && held.view.lease is .Some(term) && term.id == lease_id {
+            break held.clone()
+        }
+    } else { fail sql.Error.NotFound }
+    let vault = policy_lock(history_vault(root,state.policy.destination)?,true)?
+    defer std.sys.Fs.close_quiet(move vault)
+    let item = for copy in state.copies {
+        if copy.id == pin.view.copy_id { break copy.clone() }
+    } else { fail sql.Error.NotFound }
+    if std.json.encode(history_anchor(root,item.id)?) != std.json.encode(item) { fail .Constraint }
+    let ticket = reserve_preview(root,lease_id)?
+    let work = "${preview_path(root,lease_id)}/${ticket.nonce}"
+    errdefer { let _ = try drain_preview(root,lease_id,work) }
+    checked_window(root,item,work)?
+    let info = hemocortex.restore_history("$work/history",item.status.receipt,pin.view.at_ns,"$work/point")?
+    if info.sequence != pin.view.sequence || info.journal_sha256 != pin.journal_digest { fail .Constraint }
+    provide { hemocortex.Open("$work/point/database.hcx") } {
+        let (originals,selected) = hc_objects.branch_inventory(reader.media)?
+        if originals != pin.originals || selected != reader.selected { fail sql.Error.Constraint }
+    }
+    let journal = fingerprint("$work/point/database.hcx")?
+    reader.check()?
+    BranchPreview { reader: move reader, root, lease_id: lease_id.clone(), work, identity: ticket.identity, journal }
+}
+
+priv fn close_preview(move preview: BranchPreview) needs { std.sys.Fs } {
+    let BranchPreview { reader, .. } = move preview
+    BranchReader.close(move reader)
+}
+
+priv fn remove_preview(preview: BranchPreview) needs { std.sys.Fs } fails { sql.Error } {
+    if fingerprint(preview.work)? != preview.identity { fail .Constraint }
+    drain_preview(preview.root,preview.lease_id,preview.work)?
+}
+
+/// Restore once, admit only the reviewed originals and clean up before
+/// returning the job's output. Hold the read lock through cleanup, including
+/// on callback failure. Release or expiry drains a killed job's scratch.
+@inline
+pub fn inspect_branch<T>(directory: str, branch: str, lease_id: str,
+    job: |BranchPreview| -> T from { job } fails E) -> T
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { sql.Error, E } {
+    let preview = start_preview(directory,branch,lease_id)?
+    defer close_preview(move preview)
+    let removed = false
+    errdefer { if !removed { let _ = try remove_preview(preview) } }
+    let result = job(preview)?
+    remove_preview(preview)?
+    removed = true
+    preview.reader.check()?
+    move result
+}

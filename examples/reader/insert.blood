@@ -1,0 +1,91 @@
+namespace hc_story_reader
+
+// Match Studio's first unused key across every namespace in the document.
+priv fn fresh_key(doc: hc_schema.RichText, prefix: str) -> str {
+    let keys = Set.new<str>()
+    for block in doc.blocks {
+        let _ = keys.insert(block.key.clone())
+        for span in block.spans { let _ = keys.insert(span.key.clone()) }
+    }
+    for mark in doc.marks { let _ = keys.insert(mark.key.clone()) }
+    let i = 1u64
+    while keys.contains("${prefix}_$i") { i += 1 }
+    "${prefix}_$i"
+}
+
+priv fn add_text(mut doc: hc_schema.RichText, style: str, text: str, append: bool) fails { sql.Error } {
+    let span = hc_schema.RichSpan { key: fresh_key(doc,"span"), text: text.clone() }
+    if append {
+        for i in 0u64..doc.blocks.len() {
+            if doc.blocks[i].key == style && doc.blocks[i].image.is_none() {
+                doc.blocks[i].spans.push(move span)
+                return
+            }
+        }
+        fail sql.Error.Usage
+    }
+    let block = hc_schema.RichBlock { key: fresh_key(doc,"block"), kind: "paragraph", spans: [move span] }
+    editor_style(mut block,style)?
+    doc.blocks.push(move block)
+}
+
+priv fn add_image(mut doc: hc_schema.RichText, choices: Choices, name: str, alt: str) fails { sql.Error } {
+    let asset = for image in choices.images {
+        if image.name == name { break image.asset }
+    } else { fail sql.Error.NotFound }
+    let key = fresh_key(doc,"photo")
+    let placement = hc_schema.AssetPlacement { key: key.clone(), asset, alt: alt.clone() }
+    doc.blocks.push(hc_schema.RichBlock { key, kind: "image", image: .Some(move placement) })
+}
+
+priv fn row_uses(doc: hc_schema.RichText, key: str) -> u64 {
+    let n = 0u64
+    for block in doc.blocks {
+        for span in block.spans { if span.marks.contains(key) { n += 1 } }
+    }
+    n
+}
+
+// Never retarget another span sharing this definition. For a single use,
+// preserve the key. An explicit unlink prunes only the orphaned row mark.
+priv fn set_row(mut doc: hc_schema.RichText, mut span: hc_schema.RichSpan,
+    link: Option<hc_schema.RichTarget>) fails { sql.Error } {
+    for i in 0u64..doc.marks.len() {
+        let mark = doc.marks[i]
+        if mark.kind != "row" || !span.marks.contains(mark.key) { continue }
+        if mark.target == link { return }
+        let single = row_uses(doc,mark.key) == 1
+        if single && link.is_some() {
+            doc.marks[i].target = link.clone()
+            return
+        }
+        let at = for j in 0u64..span.marks.len() {
+            if span.marks[j] == mark.key { break j }
+        } else { fail sql.Error.Decode }
+        let _ = span.marks.remove(at) ?? fail sql.Error.Decode
+        if link.is_none() {
+            if single { let _ = doc.marks.remove(i) ?? fail sql.Error.Decode }
+            return
+        }
+        break
+    }
+    if link.is_none() { fail .Usage }
+    let key = fresh_key(doc,"row")
+    span.marks.push(key.clone())
+    doc.marks.push(hc_schema.RichMark { key, kind: "row", target: link.clone() })
+}
+
+priv fn edit_row(mut doc: hc_schema.RichText, key: str, link: Option<hc_schema.RichTarget>)
+    fails { sql.Error } {
+    for i in 0u64..doc.blocks.len() {
+        for j in 0u64..doc.blocks[i].spans.len() {
+            if doc.blocks[i].spans[j].key == key {
+                let span = doc.blocks[i].spans[j].clone()
+                set_row(mut doc,mut span,link)?
+                doc.blocks[i].spans[j] = move span
+                return
+            }
+        }
+    }
+    fail sql.Error.Usage
+}

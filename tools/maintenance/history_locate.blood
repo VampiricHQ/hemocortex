@@ -1,0 +1,66 @@
+namespace hc_maintain
+
+@derive(std.Json)
+priv struct LocatedHistory {
+    source: str
+    id: str
+    boundary_ns: i64
+    originals: bool
+    plan: hemocortex.HistoryPlan
+}
+
+priv fn checked_window(root: str, item: SealedHistory, work: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    let vault = history_vault(root, item.destination)?
+    let key = std.crypto.Secret.new(policy_key(item.key_ref, root, vault)?)
+    defer std.crypto.Secret.wipe(move key)
+    let copy = item.clone()
+    rehearse_window(vault, key.expose_bytes(), mut copy, work)?
+}
+
+// Verify the overlap from retrieved bytes, using an independent key and
+// trusted receipt for each window. Never consult a live status file.
+priv fn locate_locked(first: str, second: str, args: [str]) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    let prior = history_anchor(first, args[2])?
+    let next = history_anchor(second, args[4])?
+    let before = policy_lock(history_vault(first,prior.destination)?,true)?
+    defer std.sys.Fs.close_quiet(move before)
+    let after = policy_lock(history_vault(second,next.destination)?,true)?
+    defer std.sys.Fs.close_quiet(move after)
+    if prior.object_digest.is_empty() != next.object_digest.is_empty() ||
+        prior.status.database != next.status.database || prior.status.lineage == next.status.lineage { fail .Constraint }
+    let at = history_at(args[5], next.status)?
+    let old = scratch_directory(first)?
+    errdefer discard_scratch(old)
+    let new = scratch_directory(second)?
+    errdefer discard_scratch(new)
+    checked_window(first, prior, old)?
+    checked_window(second, next, new)?
+    let plan = hemocortex.plan_rotated_history("$old/history", prior.status, "$new/history", next.status, at)?
+    let earlier = plan.lineage == prior.status.lineage
+    let report = if args[0] == "retention" {
+        retention_review(old, prior, new, next, at)?
+    } else { std.json.encode(LocatedHistory {
+        source: if earlier { "first" } else { "second" },
+        id: if earlier { prior.id.clone() } else { next.id.clone() },
+        boundary_ns: prior.status.receipt.utc_ns, originals: !prior.object_digest.is_empty(), plan
+    }) }
+    std.sys.Fs.remove_tree(new) ?? fail .Connection
+    std.sys.Fs.remove_tree(old) ?? fail .Connection
+    move report
+}
+
+priv fn locate_history(args: [str]) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    if args.len() != 6 { fail .Usage }
+    let first = private_directory(args[1])?
+    let second = private_directory(args[3])?
+    let lock = policy_lock(first)?
+    defer std.sys.Fs.close_quiet(move lock)
+    if first == second { return locate_locked(first, second, args)? }
+    if in_tree(first, second) || in_tree(second, first) { fail .Usage }
+    let other = policy_lock(second)?
+    defer std.sys.Fs.close_quiet(move other)
+    locate_locked(first, second, args)?
+}

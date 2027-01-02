@@ -1,0 +1,72 @@
+namespace hc_search
+
+// SQL and the admission limit stay identical for both evaluation modes.
+// The relational input already excludes unauthorized rows and columns.
+priv const GEO_SCAN: str = "SELECT owner,id,revision,longitude_e6,latitude_e6,srid FROM venues
+    WHERE published=TRUE ORDER BY owner,id LIMIT 1025"
+
+@derive(Copy)
+priv struct GeoBounds { latitude: i64, longitude: i64, radius: u64 }
+
+// A spherical cap reaches at most asin(sin(angle) / cos(latitude)) in
+// longitude unless it touches a pole. Round outwards and include a guard
+// for radius quantization and angular arithmetic. A pole admits all meridians.
+priv fn geo_bounds(query: GeoQuery) -> GeoBounds fails { sql.Error } {
+    if !valid_point(query.center) || query.limit == 0 || query.limit > 50 || query.offset > 1024 { fail .Usage }
+    let radius = radius_um(query.radius_m)?
+    if query.mode == .Scan { return GeoBounds { latitude: 180_000_000, longitude: 180_000_000, radius } }
+    let angle = (radius+1).to_f64() / 1_000_000.0 / EARTH_M
+    let latitude = std.f64.ceil(angle / E6_RAD).to_i64()+1
+    let longitude = 180_000_000i64
+    let absolute = std.i64.abs(query.center.latitude_e6)
+    if absolute + latitude < 90_000_000 {
+        let ratio = std.f64.sin(angle) / std.f64.cos(absolute.to_f64() * E6_RAD)
+        if ratio < 1.0 {
+            longitude = std.f64.ceil(std.f64.asin(ratio) / E6_RAD).to_i64()+1
+        }
+    }
+    GeoBounds { latitude, longitude, radius }
+}
+
+priv fn geo_page(query: GeoQuery, bounds: GeoBounds, rows: sql.Rows) -> GeoPage fails { sql.Error } {
+    if rows.items.len() > 1024 { fail .Usage }
+    let hits = Vec.new<GeoHit>()
+    let previous = (0i64,0i64)
+    for row in rows.items {
+        if row.vals.len() != 6 { fail .Decode }
+        let .Int(owner) = row.vals[0] else { fail sql.Error.Decode }
+        let .Int(id) = row.vals[1] else { fail sql.Error.Decode }
+        let .Int(revision) = row.vals[2] else { fail sql.Error.Decode }
+        let .Int(x) = row.vals[3] else { fail sql.Error.Decode }
+        let .Int(y) = row.vals[4] else { fail sql.Error.Decode }
+        let .Int(srid) = row.vals[5] else { fail sql.Error.Decode }
+        let point = GeoPoint { longitude_e6: x, latitude_e6: y, srid }
+        if owner <= 0 || id <= 0 || revision <= 0 || previous == (owner,id) || !valid_point(point) { fail .Decode }
+        previous = (owner,id)
+        if query.mode == .Box && (std.i64.abs(y-query.center.latitude_e6) > bounds.latitude ||
+            longitude_gap(query.center, point) > bounds.longitude) { continue }
+        let distance_um = point_um(query.center, point)
+        if distance_um <= bounds.radius { hits.push(GeoHit { owner, id, revision, distance_um }) }
+    }
+    hits.sort_by(|a: GeoHit, b: GeoHit| -> std.Ordering {
+        if a.distance_um != b.distance_um { return a.distance_um.cmp(b.distance_um) }
+        if a.owner != b.owner { return a.owner.cmp(b.owner) }
+        a.id.cmp(b.id)
+    })
+    let start = std.num.min(query.offset, hits.len())
+    let end = std.num.min(start + query.limit, hits.len())
+    GeoPage { total: hits.len(), hits: hits[start..end].to_vec() }
+}
+
+/// Each request rechecks the session, role, grants and committed shares.
+pub fn nearby(store: hemocortex.Store, session: hemocortex.AppSession, query: GeoQuery)
+    -> GeoPage needs { std.sys.Fs } fails { sql.Error } {
+    let bounds = geo_bounds(query)?
+    geo_page(query, bounds, store.query_as(session, GEO_SCAN, [])?)?
+}
+
+pub fn nearby_history(db: hemocortex.HistoryDb, session: hemocortex.AppSession, query: GeoQuery)
+    -> GeoPage needs { std.sys.Fs } fails { sql.Error } {
+    let bounds = geo_bounds(query)?
+    geo_page(query, bounds, db.query_as(session, GEO_SCAN, [])?)?
+}

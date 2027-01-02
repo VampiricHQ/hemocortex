@@ -1,0 +1,85 @@
+namespace hc_example
+
+// Both language and address belong to the application's primary key.
+// No surrogate ID exists on the story. Only the comment uses one.
+priv fn edition_key(slug: str) -> Vec<hemocortex.GraphKeyPart> {
+    [hemocortex.GraphKeyPart { field: "language",text: .Some("en") },
+        hemocortex.GraphKeyPart { field: "slug",text: .Some(slug.clone()) }]
+}
+
+priv fn natural_request() -> hemocortex.GraphRequest {
+    let story = hemocortex.TableGrant { role: 1,table: "stories",create: true,
+        visible: ["revision","language","slug","title"],editable: ["language","slug","title"] }
+    let comment = hemocortex.TableGrant { role: 1,table: "comments",create: true,
+        visible: ["revision","id","language","address","body"],editable: ["language","address","body"] }
+    hemocortex.GraphRequest { version: 2,project: 8,owner: 12,role: 1,rows: [
+        hemocortex.GraphPick { grant: comment,row: 41,replacement: 73 },
+        hemocortex.GraphPick { grant: story,key: .Some(hemocortex.GraphKey {
+            source: edition_key("tide"),replacement: edition_key("morning-tide") }) }
+    ] }
+}
+
+priv fn natural_fixture(root: str) needs { std.sys.Fs } fails { sql.Error,std.sys.IoError } {
+    private_example_root(root)?
+    std.sys.Fs.create_dir_mode(root,448)?
+    let live = "$root/live.hcx"
+    provide { hemocortex.Open(live) } {
+        sql.exec_script("${hemocortex.ACCESS_SCHEMA};
+            INSERT INTO hc_role_members VALUES (8,12,1,1),(8,23,2,2);
+            INSERT INTO hc_read_shares VALUES (8,12,23);
+            CREATE TABLE stories(project INT,owner INT,language TEXT,slug TEXT,
+                revision INT NOT NULL,title TEXT NOT NULL,PRIMARY KEY(owner,project,language,slug));
+            CREATE TABLE comments(project INT,owner INT,id INT,revision INT NOT NULL,
+                language TEXT NOT NULL,address TEXT NOT NULL,body TEXT NOT NULL,
+                PRIMARY KEY(project,owner,id),FOREIGN KEY(owner,project,language,address) REFERENCES stories);
+            INSERT INTO stories VALUES (8,12,'en','tide',3,'Morning tide'),(8,12,'fr','tide',2,'La marée');
+            INSERT INTO comments VALUES (8,12,41,4,'en','tide','Seen from the pier'),
+                (8,12,42,1,'en','tide','Not selected')")?
+    }
+    let _ = hemocortex.backup(live,"$root/earlier")?
+    provide { hemocortex.Open(live) } {
+        sql.exec_script("DELETE FROM hc_read_shares WHERE project=8 AND reader=23;
+            DELETE FROM comments WHERE project=8 AND owner=12;
+            DELETE FROM stories WHERE project=8 AND owner=12 AND language='en' AND slug='tide';
+            UPDATE stories SET revision=6,title='Les marées' WHERE project=8 AND owner=12 AND language='fr'")?
+    }
+    let _ = hemocortex.backup(live,"$root/current")?
+    let access = r#"{"version":1,"epoch":17,"members":[{"project":8,"principal":12,"role":1},{"project":8,"principal":23,"role":2}],"shares":[]}"#
+    std.sys.write_text("$root/access.json",access)?
+    std.sys.write_text("$root/graph.json",std.json.encode(natural_request()))?
+    let story = hemocortex.TableGrant { role: 1,table: "stories",visible: ["revision","language","slug"] }
+    let comment = hemocortex.TableGrant { role: 1,table: "comments",visible: ["revision","id","language","address"] }
+    let incoming = hemocortex.IncomingRequest { version: 2,project: 8,owner: 12,role: 1,parent: story.clone(),
+        key: .Some(edition_key("tide")),children: [comment.clone()] }
+    let outgoing = hemocortex.OutgoingRequest { version: 2,project: 8,owner: 12,role: 1,child: comment,
+        row: 41,parents: [story] }
+    std.sys.write_text("$root/incoming.json",std.json.encode(incoming))?
+    std.sys.write_text("$root/outgoing.json",std.json.encode(outgoing))?
+}
+
+priv fn check_natural(root: str) needs { std.sys.Fs } fails { sql.Error } {
+    let path = "$root/database.hcx"
+    let _ = hemocortex.backup_scope(path,0)?
+    let store = hemocortex.Store.open(path)?
+    defer hemocortex.Store.close(move store)
+    let query = "SELECT c.id,s.slug,s.title,c.body FROM comments c JOIN stories s
+        ON c.address=s.slug AND c.language=s.language"
+    for role in [1i64,2i64] {
+        let who = hemocortex.AppPrincipal { project: 8,principal: if role == 1 { 12 } else { 23 },role,epoch: 17 }
+        let grants = [
+            hemocortex.TableGrant { role,table: "comments",visible: ["id","address","language","body"],shared_read: true },
+            hemocortex.TableGrant { role,table: "stories",visible: ["language","slug","title","revision"],shared_read: true }
+        ]
+        let session = store.key_reader(who,grants)?
+        defer hemocortex.AppSession.close(move session)
+        let rows = store.query_as(session,query,[])?
+        let stories = store.query_as(session,"SELECT revision,title FROM stories ORDER BY language",[])?
+        if role == 2 {
+            if !stories.items.is_empty() || !rows.items.is_empty() { fail .Decode }
+        } else if stories.items.len() != 2 || stories.items[1].vals != [.Int(6),.Text("Les marées")] ||
+            stories.items[0].vals != [.Int(1),.Text("Morning tide")] || rows.items.len() != 1 ||
+            rows.items[0].vals != [.Int(73),.Text("morning-tide"),.Text("Morning tide"),.Text("Seen from the pier")] {
+            fail .Decode
+        }
+    }
+}

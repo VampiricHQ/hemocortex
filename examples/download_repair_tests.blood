@@ -1,0 +1,82 @@
+namespace hc_example
+
+priv fn copy_edition(demo: str, status: hemocortex.HistoryStatus, target: str)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let _ = hemocortex.restore_history("$demo/history", status.receipt, status.receipt.utc_ns, target)?
+    provide { hemocortex.Open("$target/database.hcx") } {
+        let _ = hc_objects.copy_originals("$demo/objects", "$target/objects")?
+    }
+}
+
+test "K04 relink the selected download only when both stores verify and never copy historical jobs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        let demo = "$base/demo"
+        object_story(demo)?
+        let early = std.json.decode<hemocortex.HistoryStatus>(std.sys.Fs.read_text("$demo/morning.json")?)?
+        let late = std.json.decode<hemocortex.HistoryStatus>(std.sys.Fs.read_text("$demo/status.json")?)?
+        copy_edition(demo, early, "$base/early")?
+        copy_edition(demo, late, "$base/working")?
+        std.sys.Fs.remove_tree(demo)?
+        let source = "$base/early/database.hcx"
+        let target = "$base/working/database.hcx"
+        assert story_shared("$base/early")?
+        assert !story_shared("$base/working")?
+        let scope = hc_jobs.Scope { project: 8, handler: "publish", version: 1 }
+        provide { hemocortex.Open(source) } {
+            sql.exec_script(hc_jobs.SCHEMA)?
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                let _ = hc_jobs.enqueue(tx, scope, hc_jobs.Event { event_id: "historic", row_id: 3,
+                    revision: 3, created_at: 100, scheduled_at: 110 })?
+            })?
+        }
+        provide { hemocortex.Open(target) } {
+            sql.exec_script(hc_jobs.SCHEMA)?
+            let _ = sql"UPDATE stories SET title='New title',revision=2 WHERE id=4".exec()?
+        }
+        let stale = std.json.decode<StoryPlan>(story_recovery(target, source, .None)?)?
+        let preview = story_recovery(target, source, .None, true)?
+        let summary = hc_schema.parse_repair_preview(preview) ?? fail sql.Error.Decode
+        assert summary.review_id() == stale.review_id && summary.title == "Moonrise" && summary.text == "Visit Harbor"
+        assert summary.attachment is .Some(file) && file.revision == 1 && file.size == PARTS * PART
+        assert !preview.contains("approval") && !preview.contains(stale.approval) && !preview.contains(base)
+        assert (try story_recovery(target, source, .Some(stale.review_id.clone()))) is .Err(.Transaction)
+        provide { hemocortex.Open(target) } {
+            assert sql"UPDATE hc_role_members SET role_id=2,epoch=2 WHERE principal=12".exec()? == 1
+        }
+        assert (try story_recovery(target, source, .None)) is .Err(.NotFound)
+        assert (try story_recovery(target, source, .Some(stale.approval.clone()))) is .Err(.NotFound)
+        provide { hemocortex.Open(target) } {
+            assert sql"UPDATE hc_role_members SET role_id=1,epoch=3 WHERE principal=12".exec()? == 1
+        }
+        assert (try story_recovery(target, source, .Some(stale.approval.clone()))) is .Err(.Transaction)
+        let plan = std.json.decode<StoryPlan>(story_recovery(target, source, .None)?)?
+        assert plan.approval != stale.approval
+        assert plan.review_id != stale.review_id
+        let .Some(link) = plan.attachment else { fail sql.Error.Internal }
+        assert link.revision == 1 && link.size == PARTS * PART && plan.linked_revision == 2
+        let approved = Option<str>.Some(plan.approval.clone())
+        let before = hemocortex.backup_scope(target, 0)?
+        for name in ["early","working"] {
+            let file = "$base/$name/objects/p8-u1.blob"
+            std.sys.Fs.rename(file, "$base/removed")?
+            assert (try story_recovery(target, source, approved)) is .Err(_)
+            assert hemocortex.backup_scope(target, 0)? == before
+            std.sys.Fs.rename("$base/removed", file)?
+        }
+        assert story_recovery(target, source, approved)?.contains("recovered")
+        assert story_recovery(target, source, approved)?.contains("replayed")
+        read_object_story("$base/working")?
+        assert !story_shared("$base/working")?
+        provide { hemocortex.Open(target) } {
+            assert sql"SELECT title FROM stories WHERE id=4".scalar<str>()? == "New title"
+            assert sql"SELECT version FROM downloads WHERE story=3".scalar<i64>()? == 1
+            assert sql"SELECT COUNT(*) FROM hc_object_versions".scalar<i64>()? == 2
+            assert sql"SELECT epoch FROM hc_role_members WHERE principal=12".scalar<i64>()? == 3
+            assert sql"SELECT COUNT(*) FROM hc_read_shares".scalar<i64>()? == 0
+            assert hc_jobs.feed(scope,.None,10)?.items.is_empty()
+        }
+    }
+}

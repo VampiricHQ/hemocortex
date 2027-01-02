@@ -1,0 +1,170 @@
+namespace studio
+
+priv const DRAFT_PATH: str = "/local/rich-text"
+priv const DRAFT_STORY: str = r#"[
+    {"_type":"block","_key":"title","style":"h2",
+     "children":[{"_type":"span","_key":"headline","text":"Tide pool"}]},
+    {"_type":"block","_key":"intro","style":"normal",
+     "children":[{"_type":"span","_key":"first","text":"Read ","marks":["strong","guide"]},
+                 {"_type":"span","_key":"second","text":"next","marks":["guide"]}],
+     "markDefs":[{"_type":"link","_key":"guide","href":"https://docs.example.test/start"}]}
+]"#
+
+priv fn draft_fixture(page: str, action: str) -> Vec<(str, str)> fails { sql.Error } {
+    let state = import_header(page, "draft")?
+    let previous = import_header(page, "previous")?
+    let current = draft_load(state) ?? fail sql.Error.Decode
+    let fields: Vec<(str, str)> = [("draft", state.clone()), ("previous", previous.clone()),
+        ("intent", action.clone()), ("new_text", ""), ("new_style", "paragraph")]
+    for block in current.doc.blocks {
+        fields.push(("style_${block.key}", draft_style(block)))
+        for span in block.spans {
+            fields.push(("text_${span.key}", span.text.clone()))
+            fields.push(("href_${span.key}", draft_link(current.doc, span)))
+        }
+    }
+    move fields
+}
+
+priv fn draft_paste(page: str, source: str, intent: str = "load_portable")
+    -> http.Response needs { http.App } fails { sql.Error } {
+    import_post(DRAFT_PATH, [("draft", import_header(page, "draft")?), ("previous", import_header(page, "previous")?),
+        ("intent", intent.clone()), ("source", source.clone())])
+}
+
+test "C04 local owner imports Portable Text, edits keyed spans and one shared link, moves blocks and undoes" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let home = listener_text(DRAFT_PATH, "Host: 127.0.0.1:4121")
+        assert home.contains("href=\"/local/rich-text\"") && home.contains("Download a copy")
+        assert home.contains("Row links and images") && import_header(home, "token")? == "fixture"
+        let loaded = draft_paste(home, DRAFT_STORY)?
+        assert loaded.status == 200 && loaded.header("Cache-Control") == .Some("private, no-store")
+        let initial = edit_response(loaded)
+        assert initial.contains("<h2>Tide pool</h2>") && initial.contains("name=\"text_first\"")
+        assert initial.contains("value=\"up:intro\"") && initial.contains("aria-pressed=\"true\"")
+        let edit = draft_fixture(initial, "up:intro")?
+        edit[5] = ("style_title", "h3")
+        edit[9] = ("text_first", "<script>Unsafe</script> & ")
+        edit[10] = ("href_first", "https://docs.example.test/guide?a=1&b=2")
+        let moved = edit_response(import_post(DRAFT_PATH, edit))
+        assert !moved.contains("<script>Unsafe") && moved.contains("&lt;script&gt;Unsafe&lt;/script&gt;")
+        assert moved.contains("guide?a=1&amp;b=2") && moved.contains("https://docs.example.test/start")
+        assert moved.contains("</p><h3>Tide pool</h3>")
+        let undo = edit_response(import_post(DRAFT_PATH, draft_fixture(moved, "undo")?))
+        assert import_header(undo, "draft")? == import_header(initial, "draft")?
+        assert import_header(undo, "previous")? == ""
+        let italic = edit_response(import_post(DRAFT_PATH, draft_fixture(moved, "italic:second")?))
+        assert italic.contains("<em>next</em>")
+        let native = import_post(DRAFT_PATH, draft_fixture(italic, "native")?)
+        assert native.header("Content-Disposition") == .Some("attachment; filename=rich-text.json")
+        let raw = edit_response(native)
+        assert !raw.contains("fixture") && !raw.contains("data-hc-")
+        let doc = hc_schema.parse_rich_text(raw, 2, draft_field()) ?? fail std.NotFound {}
+        assert doc.blocks[0].key == "intro" && doc.blocks[1].key == "title"
+        assert doc.blocks[0].spans[1].key == "second" && doc.blocks[0].spans[1].marks[0] == "guide"
+        assert draft_link(doc, doc.blocks[0].spans[1]) == "https://docs.example.test/start"
+        assert draft_link(doc, doc.blocks[0].spans[0]) == "https://docs.example.test/guide?a=1&b=2"
+        let again = edit_response(draft_paste(home, raw, "load_native")?)
+        let exported = import_post(DRAFT_PATH, draft_fixture(again, "portable")?)
+        assert exported.header("Content-Disposition") == .Some("attachment; filename=portable-text.json")
+        let review = hc_schema.import_portable_text(edit_response(exported), 2, draft_field())?
+        assert review.text == "<script>Unsafe</script> & next\nTide pool"
+        assert listener_text(DRAFT_PATH, "Host: 127.0.0.1:4121") == home
+    }
+}
+
+test "C04 a local owner can author, format and delete a fresh draft without a database" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let home = listener_text(DRAFT_PATH, "Host: 127.0.0.1:4121")
+        let add = draft_fixture(home, "add")?
+        add[3] = ("new_text", "Map")
+        add[4] = ("new_style", "bullet1")
+        let first = edit_response(import_post(DRAFT_PATH, add))
+        assert first.contains("<ul><li>Map</li></ul>")
+        let second = draft_fixture(first, "add")?
+        second[3] = ("new_text", "North")
+        second[4] = ("new_style", "bullet2")
+        let nested = edit_response(import_post(DRAFT_PATH, second))
+        assert nested.contains("<ul><li>Map<ul><li>North</li></ul></li></ul>")
+        let refused = import_post(DRAFT_PATH, draft_fixture(nested, "up:block_2")?)
+        assert refused.status == 422 && import_header(edit_response(refused), "draft")? == import_header(nested, "draft")?
+        let marked = edit_response(import_post(DRAFT_PATH, draft_fixture(nested, "code:span_2")?))
+        assert marked.contains("<code>North</code>")
+        let removed = edit_response(import_post(DRAFT_PATH, draft_fixture(marked, "remove:block_2")?))
+        assert !removed.contains("North") && removed.contains("<ul><li>Map</li></ul>")
+        let restored = edit_response(import_post(DRAFT_PATH, draft_fixture(removed, "undo")?))
+        assert import_header(restored, "draft")? == import_header(marked, "draft")?
+        let bad_link = draft_fixture(restored, "native")?
+        bad_link[7] = ("href_span_1", "javascript:alert(1)")
+        let rejected = import_post(DRAFT_PATH, bad_link)
+        assert rejected.status == 422 && !edit_response(rejected).contains("javascript:")
+        assert rejected.header("Content-Disposition") is .None
+    }
+}
+
+test "C04 new inline spans toggle ordinary marks and remove orphaned definitions cleanly" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let page = listener_text(DRAFT_PATH, "Host: 127.0.0.1:4121")
+        let first = draft_fixture(page, "add")?
+        first[3] = ("new_text", "Meet ")
+        let one = edit_response(import_post(DRAFT_PATH, first))
+        assert one.contains("<select name=\"new_style\"><option value=\"paragraph\" selected>")
+        assert one.contains("<option value=\"append:block_1\">Append span to block_1</option>")
+        let append = draft_fixture(one, "add")?
+        append[3] = ("new_text", "outside")
+        append[4] = ("new_style", "append:block_1")
+        let two = edit_response(import_post(DRAFT_PATH, append))
+        assert two.contains("<p>Meet outside</p>")
+        let bold = edit_response(import_post(DRAFT_PATH, draft_fixture(two, "bold:span_2")?))
+        assert bold.contains("<p>Meet <strong>outside</strong></p>")
+        let raw = edit_response(import_post(DRAFT_PATH, draft_fixture(bold, "portable")?))
+        assert raw.contains(r#""marks":["strong"]"#) && !raw.contains("hcDecorator")
+        let reset = edit_response(import_post(DRAFT_PATH, draft_fixture(bold, "bold:span_2")?))
+        assert import_header(two, "draft")? == import_header(reset, "draft")?
+        let drop = edit_response(import_post(DRAFT_PATH, draft_fixture(bold, "remove_span:span_2")?))
+        assert import_header(one, "draft")? == import_header(drop, "draft")?
+    }
+}
+
+test "C04 standalone Studio refuses unknown or private references, forged fields and unauthorized requests" {
+    let host = "127.0.0.1:4121"
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase } {
+        provide { ListenerTest(LocalEditor { host: host.clone(), token: "" }) } {
+            assert http.call(.Get, DRAFT_PATH, "Host: $host").status == 303
+            assert import_post(DRAFT_PATH, [("intent", "preview")]).status == 403
+        }
+        provide { ListenerTest(LocalEditor { host: host.clone(), token: "fixture" }) } {
+            let form = "Host: $host\r\nContent-Type: application/x-www-form-urlencoded"
+            assert http.call(.Post, DRAFT_PATH, "$form\r\nOrigin: https://other.test", "token=fixture").status == 403
+            assert http.call(.Post, DRAFT_PATH, "$form\r\nOrigin: http://$host", "token=wrong").status == 403
+            assert http.call(.Get, "$DRAFT_PATH?source=hello", "Host: $host").status == 422
+            let home = listener_text(DRAFT_PATH, "Host: $host")
+            let old = edit_response(draft_paste(home, DRAFT_STORY)?)
+            let state = import_header(old, "draft")?
+            let hidden = r#"{"version":1,"blocks":[{"key":"photo","kind":"image","image":{"key":"photo","asset":{"project":2,"id":4,"version":1},"alt":"Private bay"}}]}"#
+            let foreign = DRAFT_STORY.replace(r#""_type":"link","_key":"guide","href":"https://docs.example.test/start""#,
+                r#""_type":"hcRow","_key":"guide","target":{"project":2,"table":"stories","row":5}"#).replace("Tide pool", "Private title")
+            for bad in [draft_paste(old, hidden, "load_native")?, draft_paste(old, foreign)?,
+                draft_paste(old, "[{\"_type\":\"video\",\"_key\":\"hidden\"}]")?] {
+                let page = edit_response(bad)
+                assert bad.status == 422 && import_header(page, "draft")? == state
+                assert !page.contains("Private bay") && !page.contains("Private title")
+            }
+            let limit = std.text.repeat(" ", PASTE_BYTES + 1)
+            assert draft_paste(old, limit)?.status == 413
+            let fake = draft_fixture(home, "native")?
+            fake[0] = ("draft", std.enc.base64_str(hidden, .UrlNoPad))
+            assert import_post(DRAFT_PATH, fake).status == 422
+            let prior = draft_fixture(old, "undo")?
+            prior[1] = ("previous", std.enc.base64_str(hidden, .UrlNoPad))
+            assert import_post(DRAFT_PATH, prior).status == 422
+            let extra = draft_fixture(old, "preview")?
+            extra.push(("text_first", "Duplicate"))
+            assert import_post(DRAFT_PATH, extra).status == 422
+            assert import_post(DRAFT_PATH, draft_fixture(old, "execute")?).status == 422
+        }
+    }
+}

@@ -1,0 +1,278 @@
+namespace hemocortex
+
+priv fn diagnostic_feed() -> Catalog fails { sql.Error } {
+    let db = empty_catalog()
+    for entry in move hc_script("$CTE_STORIES; $CTE_ROWS; $NAMED_AUTHORS; $MIXED_BADGES")? {
+        let _ = hc_execute(mut db,move entry.tree)?
+    }
+    move db
+}
+
+test "X01 mixed feed estimates the first source and measures every stored lookup and temporary scan" {
+    provide { std.sys.Clock.Fixed } {
+        let db = diagnostic_feed()?
+        let scope = DiagnosticScope { project: 17, role: 3 }
+        let meter = ReadMeter.open(scope)?
+        let limits = ReadLimits {}
+        let args: Vec<sql.Val> = [.Bool(true),.Bool(true),.Int(1),.Int(10),.Int(0)]
+        let first = db.explain(scope,MIXED_FEED,args,limits)?
+        assert first.source_rows == 8 && first.candidate_upper_bound == 8 && first.access == "scan"
+        let expected = db.inspect(MIXED_FEED,args)?
+        let (page,trace) = meter.measure(scope,db,MIXED_FEED,args,limits)?
+        assert page == expected.rows && page == db.inspect(MIXED_FEED,args,.Reference)?.rows
+        assert trace.access == ["scan","scan","primary_point","scan","primary_point"]
+        assert trace.shape == first.shape && trace.visited == expected.plan.rows_visited && trace.visited == 22
+        assert trace.returned == 1 && trace.probes == 11 && trace.index_steps > 0
+        let steps = 0u64
+        for i in 0u64..trace.access.len() {
+            assert trace.access[i] == access_label(expected.plan.sources[i].access)
+            steps += expected.plan.sources[i].index_steps
+        }
+        assert trace.index_steps == steps
+        args[1] = .Null
+        let (empty,miss) = meter.measure(scope,db,MIXED_FEED,args,limits)?
+        assert empty.items.is_empty() && miss.returned == 0 && miss.shape == first.shape
+        assert miss.visited == 20 && miss.probes == 10 && miss.access == trace.access
+        let summary = meter.snapshot(scope)?
+        assert summary.groups.len() == 1 && summary.groups[0].calls == 2 && summary.groups[0].visited == 42
+
+        let by_id = MIXED_FEED.replace("visible=$$1","id=$$1")
+        args[0] = .Int(1)
+        args[1] = .Bool(true)
+        let point = db.explain(scope,by_id,args,limits)?
+        assert point.access == "primary_point" && point.source_rows == 8 && point.candidate_upper_bound == 1
+        let (same,hit) = meter.measure(scope,db,by_id,args,limits)?
+        assert same == page && hit.shape == point.shape && hit.access[0] == point.access
+        assert hit.visited == 5 && hit.returned == 1
+
+        let reverse = "WITH ranked AS (SELECT author,ROW_NUMBER() OVER (PARTITION BY author ORDER BY id) AS pos
+            FROM stories WHERE visible=TRUE) SELECT a.label,r.pos FROM authors a
+            LEFT JOIN ranked r ON a.id=r.author ORDER BY a.label,r.pos"
+        let (authors,joined) = meter.measure(scope,db,reverse,[],limits)?
+        assert authors == db.inspect(reverse,[],.Reference)?.rows && joined.returned == 6 && joined.visited == 32
+        assert joined.access == ["scan","scan","scan"] && joined.shape == db.explain(scope,reverse,[],limits)?.shape
+        assert authors.items[5].vals == [.Text("Cedar"),.Null]
+    }
+}
+
+test "X01 mixed diagnostic budgets count repeated names across every stage before paging" {
+    provide { std.sys.Clock.Fixed } {
+        let db = diagnostic_feed()?
+        let scope = DiagnosticScope { project: 18, role: 3 }
+        let meter = ReadMeter.open(scope)?
+        let limits = operator_read_limits()
+        let eight = "WITH ranked AS (SELECT id,ROW_NUMBER() OVER (ORDER BY id) AS pos FROM stories WHERE id=1),
+            enriched AS (SELECT r.id,r.pos FROM ranked r JOIN stories s ON s.id=r.id)
+            SELECT e.pos FROM enriched e JOIN stories s ON s.id=e.id JOIN ranked z ON e.id=z.id
+            JOIN enriched b ON e.id=b.id JOIN stories t ON t.id=e.id"
+        let first = db.explain(scope,eight,[],limits)?
+        let (one,trace) = meter.measure(scope,db,eight,[],limits)?
+        assert trace.shape == first.shape && trace.visited == 8 && trace.probes == 8 && trace.returned == 1
+        assert trace.access.len() == 8 && one.items == [.{ vals: [.Int(1)] }]
+        round_trip_explanation(BackupExplanation { sequence: 1, measured: .Some(move trace) })?
+        let nine = "$eight JOIN ranked tail ON tail.id=e.id LIMIT 1"
+        assert db.inspect(nine,[])?.rows == one
+        assert (try db.explain(scope,nine,[],limits)) is .Err(.Usage)
+        assert (try meter.measure(scope,db,nine,[],limits)) is .Err(.Usage)
+
+        let _ = evaluate(mut db,.Exec,"CREATE TABLE ids(id INTEGER PRIMARY KEY)",[])?
+        let _ = evaluate(mut db,.Exec,"INSERT INTO ids VALUES (1),(2)",[])?
+        let joined = "WITH ranked AS (SELECT id,ROW_NUMBER() OVER (ORDER BY id) AS pos FROM ids)
+            SELECT r.id FROM ranked r JOIN ids i ON i.id=r.id WHERE r.pos=1 LIMIT 1"
+        // Temporary labels and rows cost 517 bytes. Two pairs cost 512.
+        let exact = ReadLimits { rows: 2,row_bytes: 256,workspace_bytes: 517,result_bytes: 194 }
+        let (small,read) = meter.measure(scope,db,joined,[],exact)?
+        assert small.items == one.items && read.peak_stage_bytes == 517 && read.visited == 6
+        for smaller in [ReadLimits { rows: 1 },ReadLimits { row_bytes: 255 },
+            ReadLimits { workspace_bytes: 516 },ReadLimits { result_bytes: 193 }] {
+            assert (try meter.measure(scope,db,joined,[],smaller)) is .Err(.Usage)
+        }
+        let .With(tree) = hc_parse(.Query,joined,[],true)? else { fail sql.Error.Internal }
+        assert (try execute_cte(db,bind_cte(db,move tree)?,.Automatic,exact,5)) is .Err(.Usage)
+    }
+}
+
+test "X01 diagnostics of grouped CTEs distinguish the first stage from later aggregation" {
+    provide { std.sys.Clock.Fixed } {
+        let db = diagnostic_feed()?
+        let scope = DiagnosticScope { project: 18, role: 3 }
+        let meter = ReadMeter.open(scope)?
+        let limits = operator_read_limits()
+        let grouped_first = "WITH counts AS (
+            SELECT author,COUNT(*) AS n FROM stories WHERE visible=TRUE GROUP BY author
+        ) SELECT a.label,c.n FROM counts c JOIN authors a ON a.id=c.author ORDER BY a.label"
+        for text in [grouped_first.clone(), MIXED_GROUP] {
+            let params: Vec<sql.Val> = if text == MIXED_GROUP { [.Int(0)] } else { [] }
+            let plan = db.explain(scope,text,params,limits)?
+            let expected = db.inspect(text,params,.Reference,limits)?
+            let (rows, measured) = meter.measure(scope,db,text,params,limits)?
+            assert plan.access == "scan" && plan.source_rows == 8 && plan.candidate_upper_bound == 8
+            assert plan.grouped == (text == grouped_first)
+            assert plan.shape == measured.shape && measured.access.len() == 3
+            let count = if text == grouped_first { 2u64 } else { 3u64 }
+            assert rows == expected.rows && measured.returned == rows.items.len() && measured.returned == count
+            let small = ReadLimits { rows: 1 }
+            assert db.explain(scope,text,params,small)?.candidate_upper_bound == 8
+            assert (try meter.measure(scope,db,text,params,small)) is .Err(.Usage)
+        }
+    }
+}
+
+test "X01 mixed estimates bind every join without evaluating it and refuse unsupported report shapes" {
+    provide { std.sys.Clock.Fixed } {
+        let db = diagnostic_feed()?
+        let scope = DiagnosticScope { project: 19, role: 3 }
+        let meter = ReadMeter.open(scope)?
+        let limits = ReadLimits {}
+        let root = "WITH x AS (SELECT id,ROW_NUMBER() OVER (ORDER BY id) AS pos FROM stories)"
+        let tail = "SELECT x.pos FROM x JOIN stories s ON x.id=s.id"
+        for text in ["$root $tail AND 1/0=1", "$root, y AS ($tail AND 1/0=1) SELECT pos FROM y",
+            "$root SELECT 1/0 FROM x LEFT JOIN authors a ON x.id=a.id"] {
+            assert db.explain(scope,text,[],limits)?.access == "scan"
+            assert (try meter.measure(scope,db,text,[],limits)) is .Err(_)
+        }
+        let missing = "$root, y AS ($tail AND 1/0=1) SELECT y.pos FROM y JOIN stories s ON s.hidden=y.pos LIMIT 0"
+        assert (try db.explain(scope,missing,[],limits)) is .Err(.NotFound)
+        assert (try meter.measure(scope,db,missing,[],limits)) is .Err(.NotFound)
+        let wrong = "$root SELECT x.id FROM x JOIN authors a ON x.pos=a.label WHERE FALSE"
+        assert (try db.explain(scope,wrong,[],limits)) is .Err(.Constraint)
+        assert (try meter.measure(scope,db,wrong,[],limits)) is .Err(.Constraint)
+        for text in [
+            "WITH x AS (SELECT s.id,ROW_NUMBER() OVER (ORDER BY s.id) AS pos FROM stories s
+                JOIN authors a ON a.id=s.author) SELECT pos FROM x",
+            "WITH x AS (SELECT 1 AS id), y AS (SELECT ROW_NUMBER() OVER (ORDER BY id) AS pos FROM x) SELECT * FROM y",
+            "WITH x AS (SELECT id FROM stories) SELECT x.id FROM x JOIN authors a ON x.id=a.id",
+            "$root, y AS (SELECT 1 AS k) SELECT x.id FROM x CROSS JOIN y",
+            "$root SELECT x.id FROM x WHERE EXISTS (SELECT 1 FROM stories s WHERE s.id=x.id)",
+            "$root SELECT x.id FROM x WHERE NOT EXISTS (SELECT 1 FROM stories s WHERE s.id=x.id)",
+            "$root SELECT DISTINCT x.pos FROM x JOIN stories s ON x.id=s.id"
+        ] {
+            let _ = db.inspect(text,[])?
+            assert (try db.explain(scope,text,[],limits)) is .Err(.Usage)
+            assert (try meter.measure(scope,db,text,[],limits)) is .Err(.Usage)
+        }
+        assert (try db.explain(scope,"$root $tail; DELETE FROM stories",[],limits)) is .Err(_)
+        assert (try meter.measure(scope,db,"$root $tail; DELETE FROM stories",[],limits)) is .Err(_)
+        assert db.tables[0].rows.len() == 8
+        for group in meter.snapshot(scope)?.groups {
+            assert group.calls == group.errors && group.last_success.is_none()
+        }
+    }
+}
+
+test "X01 mixed backup reports round trip without identifiers, predicates, row data or query text" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("stories")?
+        let archive = dir.join("verified")?
+        provide { Open(file) } { sql.exec_script("$CTE_STORIES; $CTE_ROWS; $NAMED_AUTHORS; $MIXED_BADGES")? }
+        let saved = backup(file,archive)?
+        let query = MIXED_FEED.replace("$$1","TRUE").replace("$$2","TRUE").replace("$$3","1")
+            .replace("$$4","10").replace("$$5","0")
+        let preview = explain_backup(archive,query,false)?
+        let analysis = explain_backup(archive,query,true)?
+        round_trip_explanation(preview)?
+        round_trip_explanation(analysis)?
+        let estimate = preview.estimate ?? fail sql.Error.Internal
+        let trace = analysis.measured ?? fail sql.Error.Internal
+        assert preview.sequence == analysis.sequence && estimate.shape == trace.shape
+        assert estimate.access == "scan" && estimate.source_rows == 8 && estimate.candidate_upper_bound == 8
+        assert trace.access == ["scan","scan","primary_point","scan","primary_point"]
+        assert trace.visited == 22 && trace.returned == 1 && trace.probes == 11
+        let private_read = query.replace("a.active=TRUE","a.active=TRUE AND a.label='Aster' /* private request */")
+        let extra = explain_backup(archive,private_read,true)?
+        round_trip_explanation(extra)?
+        let grouped = explain_backup(archive,MIXED_GROUP.replace("$$1","0"),true)?
+        round_trip_explanation(grouped)?
+        assert grouped.sequence == preview.sequence
+        assert (grouped.measured ?? fail sql.Error.Internal).returned == 3
+        let reports = "${std.json.encode(preview)}${std.json.encode(analysis)}${std.json.encode(extra)}${std.json.encode(grouped)}"
+        for secret in ["ranked","picked","stories","authors","badges","label","Aster","Builder","private request",
+            "SELECT","JOIN","TRUE","active","points","visible"] { assert !reports.contains(secret) }
+        assert (try trial_index(archive,query,"CREATE INDEX other ON stories(score)")) is .Err(_)
+        assert verify_backup(archive)? == saved
+    }
+}
+
+test "X01 mixed diagnostics bind fresh grants for the ranking and joined table and isolate the meter" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let store = Store.open(dir.join("app")?)?
+        defer Store.close(move store)
+        app_seed(store)?
+        let session = store.app_session(app_user(8,2),grants_for_test())?
+        defer AppSession.close(move session)
+        let scope = DiagnosticScope { project: 8, role: 3 }
+        let meter = ReadMeter.open(scope)?
+        let limits = ReadLimits {}
+        let text = "WITH notes AS (SELECT id,title,ROW_NUMBER() OVER (ORDER BY id) AS pos FROM notes)
+            SELECT n.title,t.title AS tag FROM notes n LEFT JOIN tags t ON n.id=t.id WHERE n.pos<=? ORDER BY n.id"
+        let args: Vec<sql.Val> = [.Int(1)]
+        let shared = cte_visible_catalog(store,session)?
+        let first = shared.explain(scope,text,args,limits)?
+        let (page,trace) = meter.measure(scope,shared,text,args,limits)?
+        assert page == store.query_as(session,text,args)? && page.items == [.{ vals: [.Text("Moon"),.Text("Lunar")] }]
+        assert first.source_rows == 2 && trace.shape == first.shape && trace.visited == 6
+        for other in [DiagnosticScope { project: 9,role: 3 },DiagnosticScope { project: 8,role: 4 }] {
+            assert shared.explain(other,text,args,limits)?.shape != first.shape
+            assert (try meter.measure(other,shared,text,args,limits)) is .Err(.Usage)
+            assert (try meter.snapshot(other)) is .Err(.Usage)
+        }
+        for hidden in [text.replace("ORDER BY id","ORDER BY secret"),text.replace("n.title","n.revision"),
+            text.replace("n.id=t.id","n.id=t.owner"),text.replace("JOIN tags","JOIN hc_role_members")] {
+            assert (try shared.explain(scope,hidden,args,limits)) is .Err(.NotFound)
+            assert (try meter.measure(scope,shared,hidden,args,limits)) is .Err(.NotFound)
+        }
+        store.exec_script("DELETE FROM hc_read_shares WHERE project=8 AND owner=1 AND reader=2")?
+        let own = cte_visible_catalog(store,session)?
+        let (after,smaller) = meter.measure(scope,own,text,args,limits)?
+        assert after.items == [.{ vals: [.Text("Sun"),.Null] }] && smaller.visited == 2
+        assert own.explain(scope,text,args,limits)?.source_rows == 1 && smaller.shape == first.shape
+        let summary = meter.snapshot(scope)?
+        assert summary.groups[0].calls == 2 && summary.groups[0].visited == 8
+        let raw = std.json.encode(summary)
+        for secret in ["Moon","Lunar","Sun","notes","tags","secret","title","owner","hc_role_members","SELECT"] {
+            assert !raw.contains(secret)
+        }
+        store.exec_script("UPDATE hc_role_members SET epoch=2 WHERE project=8 AND principal=2")?
+        assert (try cte_visible_catalog(store,session)) is .Err(.NotFound)
+    }
+}
+
+// Same two editions and one restored comment as examples/recovery_natural.blood.
+test "X01 the recovered comment example visits one prefix candidate, one ranked row and one composite key" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("live")?
+        let archive = dir.join("key-backup")?
+        provide { Open(file) } {
+            sql.exec_script("CREATE TABLE stories(project INT,owner INT,language TEXT,slug TEXT,
+                revision INT NOT NULL,title TEXT NOT NULL,PRIMARY KEY(owner,project,language,slug));
+                CREATE TABLE comments(project INT,owner INT,id INT,revision INT NOT NULL,
+                language TEXT NOT NULL,address TEXT NOT NULL,body TEXT NOT NULL,
+                PRIMARY KEY(project,owner,id),FOREIGN KEY(owner,project,language,address) REFERENCES stories);
+                INSERT INTO stories VALUES (8,12,'fr','tide',6,'Les marées'),(8,12,'en','morning-tide',1,'Morning tide');
+                INSERT INTO comments VALUES (8,12,73,1,'en','morning-tide','Seen from the pier')")?
+        }
+        let saved = backup(file,archive)?
+        let text = "WITH ranked AS (
+            SELECT project,owner,id,language,address,
+                ROW_NUMBER() OVER (PARTITION BY language,address ORDER BY revision DESC,id) AS pos
+            FROM comments WHERE project=8 AND owner=12)
+            SELECT c.id,s.title FROM ranked c JOIN stories s
+            ON s.owner=c.owner AND s.project=c.project AND s.language=c.language AND s.slug=c.address
+            WHERE c.pos=1 ORDER BY c.id"
+        let estimate = explain_backup(archive,text,false)?.estimate ?? fail sql.Error.Internal
+        let trace = explain_backup(archive,text,true)?.measured ?? fail sql.Error.Internal
+        assert estimate.shape == trace.shape && estimate.access == "prefix" && estimate.equality_columns == 2
+        assert trace.access == ["prefix","scan","primary_point"] && trace.visited == 3 && trace.returned == 1
+        let raw = std.json.encode(trace)
+        for secret in ["morning-tide","Morning tide","Seen from the pier","comments","stories","address"] {
+            assert !raw.contains(secret)
+        }
+        assert verify_backup(archive)? == saved
+    }
+}

@@ -1,0 +1,66 @@
+namespace hc_story_reader
+
+priv fn unique_key(key: str, mut seen: Vec<str>) fails { sql.Error } {
+    if !hc_schema.identifier(key) || seen.contains(key) { fail .Decode }
+    seen.push(key.clone())
+}
+
+priv fn paragraph_start(block: hc_assets.NativeBlock) -> str fails { sql.Error } {
+    if block.kind == "heading" && block.level >= 1 && block.level <= 6 {
+        let hashes = "######"
+        return "${hashes[0..block.level]} "
+    }
+    if block.kind == "list_item" && block.level >= 1 && block.level <= 4 {
+        let spaces = "      "
+        return "${spaces[0..(block.level-1)*2]}• "
+    }
+    if block.level != 0 { fail .Decode }
+    match block.kind {
+        "paragraph" => "",
+        "quote" => "│ ",
+        _ => fail sql.Error.Decode,
+    }
+}
+
+priv fn terminal_story(view: hc_assets.NativeRich) -> str fails { sql.Error } {
+    if view.version != 1 || view.revision < 1 || view.blocks.len() > hc_schema.MAX_RICH_BLOCKS ||
+        view.pngs.len() > hc_schema.MAX_PLACEMENTS || view.marks.len() > hc_schema.MAX_RICH_MARKS ||
+        view.text.len() > hc_schema.MAX_BYTES + 256 { fail .Decode }
+    let seen = Vec.new<str>()
+    for mark in view.marks {
+        unique_key(mark.key,mut seen)?
+        if mark.kind == "link" {
+            if !mark.href.starts_with("https://") || mark.href.len() > 2048 || !printable(mark.href) { fail .Decode }
+        } else if !mark.href.is_empty() { fail .Decode }
+    }
+    let output = ""
+    let cursor = Cursor {}
+    let spans = 0u64
+    let images = 0u64
+    for block in view.blocks {
+        unique_key(block.key,mut seen)?
+        if cursor.index != 0 && take_range(view.text,mut cursor,1)? != "\n" { fail .Decode }
+        if block.start_utf16 != cursor.units { fail .Decode }
+        if block.image is .Some(p) {
+            images += 1
+            if block.kind != "image" || block.level != 0 || !block.spans.is_empty() ||
+                images > hc_schema.MAX_PLACEMENTS || p.slot >= view.pngs.len() ||
+                !printable(p.alt) || !printable(p.caption) || take_range(view.text,mut cursor,1)? != "￼" { fail .Decode }
+            output.push(terminal_image(view.pngs[p.slot],p)?)
+            if !p.decorative && !p.alt.is_empty() { output.push("[${p.alt}]\n") }
+            if !p.caption.is_empty() { output.push("${p.caption}\n") }
+        } else {
+            spans += block.spans.len()
+            if block.spans.is_empty() || spans > hc_schema.MAX_RICH_SPANS { fail .Decode }
+            output.push(paragraph_start(block)?)
+            for span in block.spans {
+                unique_key(span.key,mut seen)?
+                output.push(span_text(view,span,mut cursor)?)
+            }
+            output.push("\n")
+        }
+        if cursor.units-block.start_utf16 != block.length_utf16 { fail .Decode }
+    }
+    if cursor.index != view.text.len() { fail .Decode }
+    move output
+}

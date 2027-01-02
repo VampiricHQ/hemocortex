@@ -1,11 +1,34 @@
 namespace studio
 
-priv fn explorer_result(response: http.Response) -> html.Html fails { sql.Error } {
+priv fn explorer_pages(project: i64, client: i64, query: ExplorerQuery, body: str) -> html.Html fails { sql.Error } {
+    let rows = std.json.decode<Vec<BackendVisibleRow>>(body) ?? fail sql.Error.Decode
+    let links: Vec<html.Html> = []
+    let base = "/backends/$project/explore/$client?table=${query.table}&send=1&"
+    if !query.after.is_empty() {
+        let first = explorer_parameters(query, "")
+        links.push(html"<a class=\"button\" href=\"$base$first\">First page</a>")
+    }
+    if !rows.is_empty() && rows.len().to_i64() == query.limit {
+        let last = rows[rows.len() - 1].id
+        let next = explorer_parameters(query, "$last")
+        if next.len() <= BACKEND_LIST_QUERY_BYTES {
+            links.push(html"<a class=\"button\" rel=\"next\" href=\"$base$next\">Next page</a>")
+        }
+    }
+    if links.is_empty() { return html.Html.empty() }
+    html"<nav class=\"vc-row\" aria-label=\"Response pages\">${html.Html.concat(links)}</nav>"
+}
+
+priv fn explorer_result(response: http.Response, project: i64, client: i64, page: Option<ExplorerQuery>) -> html.Html fails { sql.Error } {
     let body = std.bytes.to_str(response.body.as_bytes()) ?? fail sql.Error.Decode
+    let pages = if response.status == 200 && page is .Some(query) {
+        explorer_pages(project, client, query, body)?
+    } else { html.Html.empty() }
     html"""
       <section class="cms-stack">
         <div class="cms-head"><h2>Response</h2><strong>HTTP ${response.status}</strong></div>
         <textarea class="cms-request" rows="9" readonly spellcheck="false" aria-label="JSON response">$body</textarea>
+        $pages
       </section>
     """
 }
@@ -19,37 +42,83 @@ priv fn explorer_buttons() -> html.Html {
     """
 }
 
-priv fn explorer_field_filter(query: ExplorerQuery, specs: [FieldSpec]) -> html.Html {
+priv fn explorer_field_filter(field: str, comparisons: [(str, str)], specs: [FieldSpec], suffix: str = "") -> html.Html {
     if specs.is_empty() { return html.Html.empty() }
-    let choices: Vec<(str, str)> = [("", "Any value")]
+    let choices: Vec<(str, str)> = [("", "No field filter")]
+    let modes: Vec<(str, str)> = [("equals", "Equals"), ("unset", "Is unset"), ("present", "Has a value")]
+    let numbers = false
     for spec in specs {
         let label = if spec.kind == "number" { "integer" } else { spec.kind.clone() }
+        if spec.kind == "number" { numbers = true }
         choices.push((spec.name.clone(), "${spec.name} ($label)"))
     }
+    let input = ExplorerFilter {}
+    for pair in comparisons {
+        if pair.0 == "equals" { input.equals = pair.1.clone() }
+        else if pair.0 == "is_null" { input.mode = if pair.1 == "true" { "unset" } else { "present" } }
+        else {
+            input.mode = "range"
+            if pair.0 == "gt" || pair.0 == "gte" {
+                input.lower = pair.0.clone()
+                input.minimum = pair.1.clone()
+            } else {
+                input.upper = pair.0.clone()
+                input.maximum = pair.1.clone()
+            }
+        }
+    }
+    let bounds = if numbers {
+        modes.push(("range", "Integer range"))
+        let lower = vamp_web.select_input("lower$suffix", [("gte", "At least"), ("gt", "Greater than")], input.lower)
+        let upper = vamp_web.select_input("upper$suffix", [("lte", "At most"), ("lt", "Less than")], input.upper)
+        html"""
+          <fieldset class="cms-stack">
+            <legend>Integer range</legend>
+            <div class="vc-row">
+              <label>Lower bound $lower</label>
+              <label>Minimum<input name="minimum$suffix" value="${input.minimum}" maxlength="20" placeholder="No minimum"></label>
+            </div>
+            <div class="vc-row">
+              <label>Upper bound $upper</label>
+              <label>Maximum<input name="maximum$suffix" value="${input.maximum}" maxlength="20" placeholder="No maximum"></label>
+            </div>
+            <p>For an integer field, choose Integer range and fill in one or both bounds. Clear the exact value.</p>
+          </fieldset>
+        """
+    } else { html.Html.empty() }
     html"""
       <div class="vc-row">
-        <label>Field${vamp_web.select_input("field", choices, query.field)}</label>
-        <label>Equals<input name="equals" value="${query.equals}" maxlength="512"></label>
+        <label>Field${vamp_web.select_input("field$suffix", choices, field)}</label>
+        <label>Match${vamp_web.select_input("match$suffix", modes, input.mode)}</label>
       </div>
-      <p>Use exact text, a whole number or <code>true</code> / <code>false</code>.
-        For a text field, a blank value matches empty text and skips unset rows.</p>
+      <label>Exact value<input name="equals$suffix" value="${input.equals}" maxlength="512" placeholder="Only for Equals"></label>
+      <p>Use exact text, a whole number or <code>true</code> / <code>false</code>. Empty text counts as a value.
+        To find missing fields, choose Is unset and leave all values blank.</p>
+      $bounds
     """
 }
 
 priv fn explorer_controls(project: i64, client: i64, query: ExplorerQuery, specs: [FieldSpec]) -> html.Html {
     let order = vamp_web.select_input("order", [("asc", "Oldest first"), ("desc", "Newest first")], query.order)
+    let second = if specs.len() < 2 { html.Html.empty() } else {
+        let controls = explorer_field_filter(query.field2, query.comparisons2, specs, "2")
+        let opened = html.Attrs.new().flag("open", !query.field2.is_empty())
+        html"<details class=\"cms-stack\" $opened><summary>Match a second field</summary><p>Choose a different field. Both comparisons must match.</p>$controls</details>"
+    }
     html"""
       <form method="get" action="/backends/$project/explore/$client" class="cms-stack">
         <input type="hidden" name="table" value="${query.table}">
         <label>Exact title<input name="title" maxlength="160" value="${query.title}" placeholder="Any title"></label>
-        ${explorer_field_filter(query, specs)}
+        ${explorer_field_filter(query.field, query.comparisons, specs)}
+        $second
         <div class="vc-row">
           <label>Limit<input type="number" min="1" max="50" name="limit" value="${query.limit}" required></label>
           <label>Order $order</label>
         </div>
         <label>After row ID<input type="number" min="1" name="after" value="${query.after}" placeholder="First page"></label>
-        <p>For the next page, enter the last ID returned and keep the same filters and order.</p>
+        <p>Leave blank to start at the beginning. When a page is full, use Next page below the response.</p>
         ${explorer_buttons()}
+        <button name="count" value="1">Count matches across all pages</button>
       </form>
       <form method="get" action="/backends/$project/explore/$client" class="cms-stack">
         <input type="hidden" name="table" value="${query.table}">
@@ -81,7 +150,7 @@ priv fn explorer_empty(project: i64, client: BackendClient) -> html.Html {
 }
 
 priv fn explorer_view(project: i64, client: BackendClient, tables: [str], query: ExplorerQuery, specs: [FieldSpec],
-                       request: str, result: html.Html, endpoint: str) -> html.Html {
+                       request: str, result: html.Html, endpoint: str, command: str) -> html.Html {
     let resources: Vec<html.Html> = []
     for name in tables {
         resources.push(html"<a href=\"/backends/$project/explore/${client.id}?table=$name\">$name</a>")
@@ -99,8 +168,109 @@ priv fn explorer_view(project: i64, client: BackendClient, tables: [str], query:
           <label>Request URL<input readonly value="$endpoint"></label>
           <textarea class="cms-request" rows="6" readonly spellcheck="false" aria-label="HTTP request">$request</textarea>
           <p>Copy the request or send it inside Studio. The explorer reads public rows without a user session.</p>
+          <label>Run with the development Vamp CLI
+            <textarea class="cms-request" rows="5" readonly spellcheck="false" aria-label="Vamp query command">$command</textarea>
+          </label>
+          <p>Append <code>--json</code> for scripts. If the command uses <code>--from-env</code>, load the three app settings first.</p>
+          ${explorer_examples(project, client.id, query, specs)}
         </section>
       </div>
       $result
+    """
+}
+
+// Only quoted data, canonical integers and validated option names enter source
+// code. A hash in a Ruby double-quoted string can begin interpolation.
+priv fn explorer_literal(value: str) -> str {
+    std.json.encode(value).replace("#", r#"\u0023"#)
+}
+
+priv fn explorer_integer(value: str, ruby: bool) -> Option<str> {
+    let number = std.num.parse_i64(value) ?? return .None
+    if !ruby && (number < -9007199254740991i64 || number > 9007199254740991i64) { return .None }
+    .Some("$number")
+}
+
+// Both previews read the registration from the app environment. Neither
+// example carries the editor session or works as a signed-in app user.
+priv fn explorer_example_filter(field: str, comparisons: [(str, str)], specs: [FieldSpec], ruby: bool) -> Option<str> {
+    let kind = ""
+    for spec in specs {
+        if spec.exposed == 1 && spec.name == field { kind = spec.kind.clone() }
+    }
+    if kind.is_empty() { return .None }
+    let args: Vec<str> = ["field: ${explorer_literal(field)}"]
+    for (key, raw) in comparisons {
+        let option = if !ruby && key == "is_null" { "isNull" } else { key.clone() }
+        let literal = if key == "equals" && kind == "text" { explorer_literal(raw) }
+            else if key == "is_null" || (key == "equals" && kind == "boolean") {
+                if raw != "true" && raw != "false" { return .None }
+                raw.clone()
+            } else { explorer_integer(raw, ruby) ?? return .None }
+        args.push("$option: $literal")
+    }
+    .Some(std.text.join(args, ", "))
+}
+
+priv fn explorer_example(query: ExplorerQuery, specs: [FieldSpec], ruby: bool) -> Option<str> {
+    let name = explorer_literal(query.table)
+    let method = if query.count_only { "count" } else if query.row.is_empty() { "select" } else { "get" }
+    let args: Vec<str> = []
+    if ruby { args.push(name.clone()) }
+    if !query.row.is_empty() {
+        args.push(explorer_integer(query.row, ruby) ?? return .None)
+    } else {
+        if !query.count_only {
+            args.push("limit: ${query.limit}")
+            args.push("order: ${explorer_literal(query.order)}")
+            if !query.after.is_empty() {
+                let cursor = explorer_integer(query.after, ruby) ?? return .None
+                args.push("after: $cursor")
+            }
+        }
+        if !query.title.is_empty() { args.push("title: ${explorer_literal(query.title)}") }
+        if !query.field.is_empty() {
+            args.push(explorer_example_filter(query.field, query.comparisons, specs, ruby) ?? return .None)
+        }
+        if !query.field2.is_empty() {
+            let second = explorer_example_filter(query.field2, query.comparisons2, specs, ruby) ?? return .None
+            args.push("and: {$second}")
+        }
+    }
+    let params = std.text.join(args, ", ")
+    if ruby {
+        return .Some("require \"hemocortex\"\ndb = Hemocortex::Client.from_env\nresult = db.$method($params)")
+    }
+    if query.row.is_empty() && !args.is_empty() { params = "{$params}" }
+    .Some("import {createBackend} from \"@vampiric/hemocortex/server\"\nconst db = createBackend(process.env).guest\nconst result = await db.from($name).$method($params)")
+}
+
+priv fn explorer_examples(project: i64, client: i64, query: ExplorerQuery, specs: [FieldSpec]) -> html.Html {
+    let ruby = explorer_example(query, specs, true) ?? return html.Html.empty()
+    let javascript: Option<str> = if project > 9007199254740991i64 || client > 9007199254740991i64 {
+        .None
+    } else { explorer_example(query, specs, false) }
+    let node = if javascript is .Some(source) {
+        html"""
+          <label>JavaScript · Node.js or Next.js
+            <textarea class="cms-request" rows="5" readonly spellcheck="false" aria-label="JavaScript example">$source</textarea>
+          </label>
+        """
+    } else {
+        html"<p>This request exceeds JavaScript’s safe integer range. Use Ruby or the CLI for exact values.</p>"
+    }
+    html"""
+      <details>
+        <summary>Use in JavaScript or Rails</summary>
+        <div class="cms-stack">
+          <p>Install the development client and load this registration’s settings from <code>vamp db connect</code>.
+            Run the example on your server. Both clients read public data as a guest.</p>
+          $node
+          <label>Ruby · Rails or a script
+            <textarea class="cms-request" rows="5" readonly spellcheck="false" aria-label="Ruby example">$ruby</textarea>
+          </label>
+          <p>Inspect <code>result</code> for the rows, one record or a number.</p>
+        </div>
+      </details>
     """
 }

@@ -1,0 +1,45 @@
+namespace hemocortex
+
+priv fn edition_reader(store: Store, who: AppPrincipal, grant: TableGrant)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let session = store.key_reader(who,[grant.clone()])?
+    defer AppSession.close(move session)
+    let _ = store.query_as(session,"SELECT title FROM editions",[])?
+}
+
+test "P04 opt-in primary key reads enforce visibility, ownership, sharing and fresh membership on every query" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let journal = related_fixture(d.join("fixture")?,"$KEYED_EDITION;
+            INSERT INTO hc_role_members VALUES (7,12,3,5);
+            INSERT INTO hc_read_shares VALUES (7,7,12)")?
+        let db = Store.open(journal)?
+        defer Store.close(move db)
+        let role = AppPrincipal { project: 7,principal: 12,role: 3,epoch: 5 }
+        let grant = TableGrant { table: "editions",role: 3,visible: ["title","locale"],shared_read: true }
+        let other = TableGrant { table: "notes",role: 3,visible: ["id","lang"],shared_read: true }
+        let reader = db.key_reader(role,[grant.clone(),other])?
+        defer AppSession.close(move reader)
+        let result = db.query_as(reader,"SELECT title FROM editions ORDER BY locale",[])?
+        assert result.items.len() == 2 && result.items[0].vals == [.Text("Earlier")] && result.items[1].vals == [.Text("Other")]
+        assert db.query_as(reader,"SELECT n.id,e.title FROM notes n JOIN editions e ON n.lang=e.locale",[])?.items.len() == 2
+        assert (try db.query_as(reader,"SELECT title FROM editions WHERE slug='harbor'",[])) is .Err(_)
+        assert (try db.query_as(reader,"SELECT * FROM hc_read_shares",[])) is .Err(_)
+        let write = AppChange { operation: .Remove,table: "notes",id: 21,expected: 4 }
+        assert (try db.change_as(reader,write)) is .Err(.Usage)
+        let denied = grant.clone()
+        denied.create = true
+        assert (try edition_reader(db,role,denied)) is .Err(.Usage)
+        denied.create = false
+        denied.editable = ["title"]
+        assert (try edition_reader(db,role,denied)) is .Err(.Usage)
+        let legacy = db.app_session(role,[grant])?
+        defer AppSession.close(move legacy)
+        assert (try db.query_as(legacy,"SELECT title FROM editions",[])) is .Err(_)
+        db.exec_script("DELETE FROM hc_read_shares")?
+        assert db.query_as(reader,"SELECT title FROM editions",[])?.items.is_empty()
+        db.exec_script("UPDATE hc_role_members SET epoch=6 WHERE principal=12")?
+        assert (try db.query_as(reader,"SELECT title FROM editions",[])) is .Err(.NotFound)
+    }
+}

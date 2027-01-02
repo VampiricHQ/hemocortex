@@ -1,0 +1,94 @@
+namespace hc_maintain
+
+test "K02 restarting between numbered publications preserves the due slot and missed count" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        policy_fixture(base)?
+        follow_fixture(base, false)?
+        provide { PolicyEnv(base) } {
+            follow_approve(base,1,follow_review(base,1,100)?,100)?
+            let state = read_protection(root)?
+            state.last_attempt = 221
+            state.last_result = "interrupted"
+            let result = provide { WindowClock(221_000_000_000) } { capture_window(root,mut state,221)? }
+            let first = read_protection(root)?
+            assert first.next_run == 100 && first.last_result == "interrupted" && first.missed == 0
+            assert first.copies[0].id == result.id && first.current_window == .Some(1)
+            assert timed_sample(root,221_000_000_000)?.recorded_lag == "unmeasured"
+            // Simulate process loss after the next upload ID is synced but
+            // before its receipt can be claimed by the schedule.
+            assert follow_next(mut first)?
+            first.pending = std.text.repeat("d",32)
+            save_protection(root,first)?
+            let final = live_tick(base,222)?
+            let saved = read_protection(root)?
+            assert final.status == "verified" && saved.current_window == .Some(3)
+            assert saved.pending.is_empty() && saved.last_unclaimed == first.pending
+            assert saved.missed == 2 && saved.next_run == 280
+            assert live_tick(base,223)?.status == "not_due"
+        }
+    }
+}
+
+test "K02 following stops at the approved window even if the recorder continues" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        policy_fixture(base)?
+        follow_fixture(base,false)?
+        let policy = std.sys.Fs.read_text("$base/policy")?
+        std.sys.write_text("$base/policy",policy.replace("\"followWindows\":4","\"followWindows\":2"))?
+        provide { PolicyEnv(base) } {
+            follow_approve(base,1,follow_review(base,1,100)?,100)?
+            assert (try live_tick(base,100)) is .Err(.Constraint)
+            let stopped = read_protection(root)?
+            assert stopped.current_window == .Some(2) && stopped.copies.len() == 2 && stopped.next_run == 100
+            assert timed_sample(root,100_000_000_000)?.recorded_lag == "unmeasured"
+            std.sys.write_text("$base/policy",policy)?
+            follow_approve(base,2,follow_review(base,2,101)?,101)?
+            assert live_tick(base,101)?.status == "verified"
+            assert read_protection(root)?.current_window == .Some(3)
+        }
+    }
+}
+
+test "K02 a time floor cannot sacrifice a required window to admit a 65th receipt" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        policy_fixture(base)?
+        follow_fixture(base,false)?
+        provide { PolicyEnv(base) } {
+            follow_approve(base,1,follow_review(base,1,100)?,100)?
+            let state = read_protection(root)?
+            let _ = provide { WindowClock(100_000_000_000) } { capture_window(root,mut state,100)? }
+            let sample = state.copies[0].clone()
+            state.copies.clear()
+            // Synthetic metadata only. Each final publication is one second
+            // later and every successor needs its predecessor up to that time.
+            for i in 1i64..65i64 {
+                let item = sample.clone()
+                item.id = "$i"
+                item.status.lineage = "rotation-$i"
+                item.status.receipt.utc_ns = i * 1_000_000_000
+                state.copies.push(move item)
+            }
+            let tip = sample.status.clone()
+            tip.receipt.utc_ns = 80_999_999_999
+            assert (try retiring_ids(state,tip,true)) is .Err(.Constraint)
+            tip.receipt.utc_ns += 1
+            assert retiring_ids(state,tip,true)? == ["1"]
+            state.policy.retainCopies = 64
+            tip.receipt.utc_ns = 200_000_000_000
+            assert retiring_ids(state,tip,true)? == ["1"]
+            assert retiring_ids(state,tip,false)?.is_empty()
+        }
+    }
+}

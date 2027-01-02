@@ -1,0 +1,201 @@
+namespace hc_maintain
+
+priv fn daily_days(value: str) -> str { DAILY.replace("}", ",\"retainDays\":$value}") }
+
+test "K01 Daily age is optional, whole and explicit without changing count-only ledgers" {
+    assert std.json.encode(parse_policy(DAILY)?) == DAILY
+    assert parse_policy(daily_days("1"))?.retainDays == .Some(1)
+    assert parse_policy(daily_days("365"))?.retainDays == .Some(365)
+    for value in ["null","0","-1","366","true","\"7\"","1.5","7,\"retainDays\":2"] {
+        assert (try parse_policy(daily_days(value))) is .Err(.Usage)
+    }
+}
+
+test "K01 Daily windows protect recent copies until the exact age and old copies across an outage" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        let vault = "$base/vault"
+        policy_fixture(base)?
+        provide { PolicyEnv(base) } {
+            let at = 7200i64
+            apply_fixture(base, review_fixture(base, 1)?, 1)?
+            let one = action(["tick",root.clone()],at)?
+            let two = action(["tick",root.clone()],at+DAY)?
+            let prior = review_fixture(base, at+DAY+1)?
+            assert prior.expires == [one.id.clone()]
+            assert prior.retention.len() == 2 && prior.retention[0].id == one.id
+            assert prior.retention[0].age_floor_at.is_none() && prior.retention[0].newer_copies == 1
+            assert prior.retention[0].additional_copies == 1 && prior.retention[0].projected_expiry == .Some(at+2*DAY)
+            assert prior.retention[1].additional_copies == 2 && prior.retention[1].projected_expiry == .Some(at+3*DAY)
+            std.sys.write_text("$base/policy",daily_days("3"))?
+            assert (try apply_fixture(base,prior,at+DAY+1)) is .Err(.Constraint)
+            let guarded = review_fixture(base,at+DAY+1)?
+            assert guarded.expires.is_empty() && guarded.policy.retainDays == .Some(3)
+            assert guarded.retention[0].age_floor_at == .Some(at+3*DAY)
+            assert guarded.retention[0].projected_expiry == .Some(at+3*DAY)
+            assert guarded.retention[1].projected_expiry == .Some(at+4*DAY)
+            apply_fixture(base,guarded,at+DAY+1)?
+            let three = action(["run",root.clone()],at+3*DAY-1)?
+            assert three.checks == ["authenticated","restored"]
+            assert std.sys.Fs.list(vault)?.len() == 3
+            let status = std.json.decode<PolicyStatus>(policy_command(["status",root.clone()],at+3*DAY-1)?)?
+            assert status.expires == [one.id.clone()] && status.receipts.len() == 3
+            let exact = review_fixture(base,at+3*DAY)?
+            assert exact.expires == status.expires && exact.retention == status.retention
+            assert status.retention[0].additional_copies == 0 && status.retention[0].projected_expiry == .Some(at+3*DAY)
+            assert status.retention[2].age_floor_at == .Some(at+6*DAY-1)
+            assert status.retention[2].projected_expiry == .Some(at+6*DAY)
+            assert hc_schema.parse_daily_retention(std.json.encode(status.retention)) == .Some(status.retention.clone())
+            let ledger = std.sys.Fs.read(state_file(root))?
+            let late = std.json.decode<PolicyStatus>(policy_command(["status",root.clone()],at+3*DAY+1)?)?
+            for item in late.retention { assert item.projected_expiry.is_none() }
+            assert hc_schema.parse_daily_retention(std.json.encode(late.retention)) == .Some(late.retention.clone())
+            assert std.sys.Fs.read(state_file(root))? == ledger
+            // Failure at the boundary cannot authorize a deletion.
+            std.sys.Fs.rename("$base/key","$base/absent")?
+            assert (try action(["tick",root.clone()],at+3*DAY)) is .Err(.Connection)
+            assert read_state(root)?.receipts.len() == 3 && std.sys.Fs.list(vault)?.len() == 3
+            std.sys.Fs.rename("$base/absent","$base/key")?
+            let four = action(["run",root.clone()],at+3*DAY)?
+            assert four.checks.contains("reciprocal_matches")
+            assert !std.sys.Fs.exists(archive_path(vault,one.id))? && std.sys.Fs.list(vault)?.len() == 3
+            assert std.sys.Fs.exists(archive_path(vault,two.id))?
+            assert (try action(["tick",root.clone()],at+20*DAY+WINDOW)) is .Err(.Timeout)
+            assert read_state(root)?.receipts.len() == 3 && std.sys.Fs.list(vault)?.len() == 3
+            let plan = review_fixture(base,at+21*DAY)?
+            assert plan.expires == [two.id.clone(),three.id.clone()]
+            assert plan.retention[0].projected_expiry == .Some(at+21*DAY)
+            assert plan.retention[1].projected_expiry == .Some(at+21*DAY)
+            assert plan.retention[2].projected_expiry == .Some(at+22*DAY)
+            let five = action(["tick",root.clone()],at+21*DAY)?
+            let retained = read_state(root)?
+            assert retained.receipts.len() == 2 && retained.retiring.is_empty()
+            assert retained.receipts[0].id == four.id && retained.receipts[1].id == five.id
+            assert std.sys.Fs.list(vault)?.len() == 2
+            let stopped = std.json.decode<PolicyStatus>(policy_command(["cancel",root.clone()],at+22*DAY)?)?
+            assert stopped.expires.is_empty() && stopped.retention.len() == 2
+            for item in stopped.retention { assert item.projected_expiry.is_none() }
+            std.sys.Fs.remove("$base/live")?
+            let kept = action(["restore",root.clone(),four.id.clone(),"$base/restored"],at+90*DAY)?
+            assert kept.sequence == 4 && drill_checks("$base/restored",0)?.contains("reciprocal_matches")
+        }
+    }
+}
+
+test "K01 reapproval at capture time skips the completed slot and never moves the clock backwards" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        policy_fixture(base)?
+        provide { PolicyEnv(base) } {
+            let at = 7200i64
+            apply_fixture(base,review_fixture(base,1)?,1)?
+            let _ = action(["tick",root.clone()],at)?
+            std.sys.write_text("$base/policy",daily_days("2"))?
+            assert (try review_fixture(base,at-1)) is .Err(.Constraint)
+            let changed = review_fixture(base,at)?
+            assert changed.next_run == at+DAY
+            apply_fixture(base,changed,at)?
+            assert action(["tick",root.clone()],at)?.status == "not_due"
+            assert action(["tick",root.clone()],at+DAY)?.status == "verified"
+            assert read_state(root)?.missed == 0
+        }
+    }
+}
+
+test "K01 daily expiry verifies every survivor and the original age and count limits on cleanup" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        let vault = "$base/vault"
+        policy_fixture(base)?
+        std.sys.write_text("$base/policy",daily_days("2"))?
+        provide { PolicyEnv(base) } {
+            let at = 7200i64
+            apply_fixture(base,review_fixture(base,1)?,1)?
+            let one = action(["tick",root.clone()],at)?
+            let two = action(["tick",root.clone()],at+DAY)?
+            let old = archive_path(vault,one.id)
+            let kept = archive_path(vault,two.id)
+            std.sys.Fs.rename(kept,"$base/away")?
+            assert (try action(["tick",root.clone()],at+2*DAY)) is .Err(_)
+            let state = read_state(root)?
+            assert state.retiring.len() == 1 && state.retiring[0].id == one.id
+            assert state.receipts.len() == 2 && std.sys.Fs.exists(old)?
+            for item in daily_retention(state,at+2*DAY) { assert item.projected_expiry.is_none() }
+            let latest = state.receipts[1].id
+            let cleanup = ["cleanup",root.clone(),latest.clone()]
+            // A different, valid archive cannot serve as the middle copy.
+            std.sys.Fs.write(kept,std.sys.Fs.read(old)?)?
+            assert (try action(cleanup,at+3*DAY)) is .Err(.Decode)
+            assert std.sys.Fs.exists(old)?
+            std.sys.Fs.remove(kept)?
+            std.sys.Fs.rename("$base/away",kept)?
+            let original = std.sys.Fs.read(state_file(root))?
+            state.policy.retainDays = .Some(3)
+            save_state(root,state)?
+            assert (try action(cleanup,at+10*DAY)) is .Err(.Decode)
+            state.policy.retainDays = .Some(2)
+            state.policy.retainDaily = 3
+            save_state(root,state)?
+            assert (try action(["tick",root.clone()],at+10*DAY)) is .Err(.Decode)
+            state.policy.retainDaily = 2
+            state.retiring[0].id = two.id.clone()
+            save_state(root,state)?
+            assert (try action(cleanup,at+10*DAY)) is .Err(.Decode)
+            assert std.sys.Fs.exists(old)? && std.sys.Fs.exists(kept)?
+            std.sys.Fs.write(state_file(root),original)?
+            assert action(cleanup,at+10*DAY)?.status == "cleanup_complete"
+            assert !std.sys.Fs.exists(old)? && std.sys.Fs.exists(kept)?
+        }
+    }
+}
+
+test "K01 a full protected ledger refuses another capture without weakening either limit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        policy_fixture(base)?
+        provide { PolicyEnv(base) } {
+            std.sys.write_text("$base/policy",daily_days("365"))?
+            apply_fixture(base,review_fixture(base,1)?,1)?
+            let state = read_state(root)?
+            for i in 1i64..367i64 {
+                let digest = std.enc.hex_32(std.crypto.sha256("fixture-$i"))
+                state.receipts.push(Receipt { id: digest[0..32].clone(), time: i, sequence: 4,
+                    key_ref: "backup-key", digest, bytes: 512 })
+            }
+            state.last_attempt = 366
+            save_state(root,state)?
+            let forecast = daily_retention(state,7200)
+            assert forecast.len() == 366
+            for item in forecast { assert item.projected_expiry.is_none() }
+            // With a single count-only slot available for each new
+            // capture, even the last protected receipt has an exact slot.
+            let count_only = parse_policy(DAILY.replace(":2,",":366,"))?
+            let full = state.clone()
+            full.policy = count_only.clone()
+            let scheduled = daily_retention(full,7200)
+            assert scheduled[0].projected_expiry == .Some(7200)
+            assert scheduled[365].additional_copies == 366 && scheduled[365].projected_expiry == .Some(7200+365*DAY)
+            for start in [0u64,128,256] {
+                let end = if start == 256 { 366u64 } else { start + 128 }
+                let page = scheduled[start..end].to_vec()
+                assert hc_schema.parse_daily_retention(std.json.encode(page)) == .Some(page.clone())
+            }
+            assert (try action(["tick",root.clone()],7200)) is .Err(.Constraint)
+            let blocked = read_state(root)?
+            assert blocked.last_result == "HC_BACKUP_RETENTION_FULL" && blocked.receipts == state.receipts
+            assert blocked.retiring.is_empty() && std.sys.Fs.list("$base/vault")?.is_empty()
+        }
+    }
+}

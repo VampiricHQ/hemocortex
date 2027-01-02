@@ -1,0 +1,124 @@
+namespace hc_assets
+
+priv layer CoverStyles: ImageHost needs { sql.Db } {
+    fn styles(tx: u64, who: Subject, target: Target, key: str, asset: hc_schema.AssetRef)
+        -> hc_schema.ImageStyles fails { sql.Error } {
+        if target != field("cover") || key != "cover" || asset.project != who.project { fail .NotFound }
+        provide { sql.InTx(tx) } {
+            let credit = sql"SELECT title FROM stories WHERE project=${who.project} AND id=${target.row}
+                AND owner=${who.owner}".scalar<str>()?
+            hc_schema.ImageStyles { credit, translations: [
+                hc_schema.ImageLocale { locale: "fr", alt: .Some("La lanterne") }
+            ] }
+        }
+    }
+}
+
+// A private cache stub for the one-pixel fixture. The separate worker
+// tests exercise real crop, resampling, encoding and delivery together.
+priv fn warm(input: ImageInput, value: u8) -> hc_schema.ImageResult {
+    let png = pixel(value).bytes
+    hc_schema.ImageResult { cache_key: input.task.cache_key.clone(),
+        digest: std.enc.hex_32(std.crypto.sha256(png)), png,
+        placeholder: hc_schema.ImageSwatch { r: value, g: value, b: value, a: 255 } }
+}
+
+test "C03 reauthorize an ordinary warm entry by subject, project, placement and exact pinned revision" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("warm")?
+        provide { hemocortex.Open(file), DefaultImages } {
+            prepare_story()?
+            let request = ImageRequest { target: field("cover"), key: "cover", recipe: .Thumbnail }
+            let cache = provide { Stories(1, 11, false) } {
+                let input = image_input(request)?
+                assert input.bytes is .None && input.plan.asset.version == 1
+                let worker = image_input(request, true)?
+                assert worker.bytes == .Some(pixel(31).bytes) && worker.task == input.task
+                let hit = warm(worker, 31)
+                assert deliver_image(request, hit)?.plan.alt == "A lantern"
+                let gallery = ImageRequest { target: field("gallery"), key: "left", recipe: .Thumbnail }
+                let newer = image_input(gallery, true)?
+                assert newer.plan.asset.version == 2 && newer.bytes == .Some(pixel(99).bytes)
+                assert (try deliver_image(gallery, hit)) is .Err(.Transaction)
+                let missing = ImageRequest { target: field("cover"), key: "missing", recipe: .Thumbnail }
+                assert (try deliver_image(missing, hit)) is .Err(.NotFound)
+                let text = ImageRequest { target: field("download"), key: "notes", recipe: .Thumbnail }
+                assert (try image_input(text, true)) is .Err(.Usage)
+                move hit
+            }
+            provide { Stories(1, 22, true) } {
+                assert (try deliver_image(request, cache)) is .Err(.NotFound)
+                assert (try image_input(request, true)) is .Err(.NotFound)
+            }
+            provide { Stories(2, 11, false) } {
+                let other = save(pixel(31))?
+                assert other.metadata.asset.id == 1
+                let cover = image_use(other.metadata.asset, "cover")
+                assert edit(field("cover"), 1, [cover])? == 2
+                assert (try deliver_image(request, cache)) is .Err(.Transaction)
+            }
+            provide { Stories(1, 11, false) } {
+                let _ = sql"UPDATE stories SET owner=22 WHERE project=1 AND id=7".exec()?
+                assert (try deliver_image(request, cache)) is .Err(.NotFound)
+                assert (try image_input(request, true)) is .Err(.NotFound)
+            }
+        }
+    }
+}
+
+test "C03 recheck localized editorial data and reject stale or damaged private cache entries" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("locale")?
+        provide { hemocortex.Open(file), Stories(1, 11, false), CoverStyles } {
+            prepare_story()?
+            let request = ImageRequest { target: field("cover"), key: "cover", recipe: .Thumbnail, locale: "fr-CA" }
+            let input = image_input(request)?
+            assert input.plan.alt == "La lanterne" && input.plan.credit == "Lanterns" && input.plan.matched == "fr"
+            let cached = warm(input, 31)
+            assert deliver_image(request, cached)?.plan == input.plan
+            let other = request.clone()
+            other.locale = "fr-BE"
+            assert (try deliver_image(other, cached)) is .Err(.Transaction)
+            let bad = cached.clone()
+            bad.png[0] = 0
+            assert (try deliver_image(request, bad)) is .Err(.Decode)
+            bad.digest = std.enc.hex_32(std.crypto.sha256(bad.png))
+            assert (try deliver_image(request, bad)) is .Err(.Decode)
+            let _ = sql"UPDATE stories SET title='Night' WHERE project=1 AND id=7".exec()?
+            assert (try deliver_image(request, cached)) is .Err(.Transaction)
+            let updated = image_input(request)?
+            assert updated.plan.credit == "Night" && updated.task.cache_key != cached.cache_key
+            assert sql.exec("UPDATE hc_asset_versions SET content=? WHERE project=1 AND asset_id=1 AND revision=1",
+                [.Bytes([0])])? == 1
+            assert (try image_input(request, true)) is .Err(.Decode)
+        }
+    }
+}
+
+test "C03 a warm rich image inherits linked row access and never falls back to ordinary delivery" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("rich")?
+        provide { hemocortex.Open(file), Stories(1, 11, false), DefaultImages } {
+            let request = ImageRequest { target: field("body"), key: "photo", recipe: .Thumbnail }
+            let cache = provide { StoryBody(true) } {
+                let _ = seed_body(request.target)?
+                let input = rich_image_input(request, true)?
+                assert input.bytes == .Some(pixel(130).bytes)
+                let value = warm(input, 130)
+                assert deliver_rich_image(request, value)?.plan.alt == "Bay"
+                move value
+            }
+            provide { StoryBody(false) } {
+                assert (try rich_image_input(request, true)) is .Err(.NotFound)
+                assert (try deliver_rich_image(request, cache)) is .Err(.NotFound)
+            }
+            assert (try deliver_image(request, cache)) is .Err(.NotFound)
+        }
+    }
+}

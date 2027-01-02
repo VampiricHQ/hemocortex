@@ -1,0 +1,70 @@
+namespace hc_schema
+
+/// A private operator compares two verified backups. The owner can review
+/// this projection without learning field values, names or user identities.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct DeletedRow {
+    pub row: i64
+    pub source_version: i64
+    pub app_owned: bool
+    pub cells: u64
+    pub exposed_cells: u64
+    pub status: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct RowComparison {
+    pub version: i64
+    pub comparison_id: str
+    pub earlier_sequence: u64
+    pub sequence: u64
+    pub project: i64
+    pub table: i64
+    pub policy: str
+    pub schema_changed: bool
+    pub earlier_rows: u64
+    pub current_rows: u64
+    pub added: u64
+    pub changed: u64
+    pub deleted: u64
+    pub filtered: bool
+    pub entries: Vec<DeletedRow>
+}
+
+pub const ROW_COMPARISON_BYTES: u64 = 16_384
+
+// Match the precedence of the checks in the operator. A row that is a
+// candidate still needs the full rehearsal, host review and approval.
+priv fn valid_deleted_status(entry: DeletedRow, report: RowComparison) -> bool {
+    if report.schema_changed { return entry.status == "schema_changed" }
+    match entry.status {
+        "already_recovered" => true,
+        "owner_changed" => entry.app_owned,
+        "table_full" => report.current_rows == 100,
+        "candidate" => report.current_rows < 100,
+        _ => false,
+    }
+}
+
+/// Validate the full table accounting before rendering any individual
+/// selection. A filter on the operator host only narrows the entries.
+pub fn parse_row_comparison(raw: str) -> Option<RowComparison> {
+    if raw.len() > ROW_COMPARISON_BYTES { return .None }
+    let r = std.json.decode<RowComparison>(raw) ?? return .None
+    if r.version != 1 || r.comparison_id.len() != 64 || !std.enc.is_lower_hex(r.comparison_id) ||
+        r.earlier_sequence >= r.sequence || r.project < 2 || r.table < 1 ||
+        (r.policy != "closed" && r.policy != "owner" && r.policy != "public") ||
+        r.earlier_rows > 100 || r.current_rows > 100 || r.deleted > r.earlier_rows ||
+        r.added > r.current_rows || r.changed > r.earlier_rows - r.deleted ||
+        r.current_rows - r.added != r.earlier_rows - r.deleted || r.entries.len() > r.deleted ||
+        (!r.filtered && r.entries.len() != r.deleted) { return .None }
+    let previous = 0i64
+    for entry in r.entries {
+        if entry.row <= previous || entry.source_version < 1 || entry.cells > 12 ||
+            entry.exposed_cells > entry.cells || !valid_deleted_status(entry,r) { return .None }
+        previous = entry.row
+    }
+    .Some(move r)
+}

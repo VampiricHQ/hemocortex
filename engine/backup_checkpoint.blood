@@ -7,6 +7,7 @@ priv fn checkpoint_piece(file: std.os.Fd, mut offset: u64, piece: [u8], writing:
     needs { std.sys.Fs } fails { sql.Error } {
     if piece.is_empty() { return }
     if offset > limit || piece.len() > limit - offset { fail .Usage }
+    if piece.len() > limit - offset { fail .Usage }
     if writing { write_exact_at(file, offset, piece)? }
     else if read_block(file, offset, piece.len())?.view_of() != piece { fail .Decode }
     offset += piece.len()
@@ -52,12 +53,17 @@ priv fn checkpoint_cell(mut part: std.bytes.Bytes, col: HcColumn, val: sql.Val) 
     }
 }
 
-priv fn backup_replay(wal: std.os.Fd, tip: Position, mut ddl: Vec<str>) -> Catalog
+priv struct BackupSnapshot {
+    db: Catalog
+    ddl: Vec<str>
+    projects: Vec<i64>
+}
+
+priv fn replay_part(wal: std.os.Fd, mut pos: Position, end: u64, mut db: Catalog,
+    mut ddl: Vec<str>, mut ids: Map<i64, bool>, scoped: bool, originals: bool, mut retired: RetiredReplay)
     needs { std.sys.Fs } fails { sql.Error } {
-    let db = empty_catalog()
-    let pos = Position { version: tip.version }
-    while pos.offset < tip.offset {
-        let .Some(data) = next_commit(wal, mut pos, tip.offset)? else { fail .Decode }
+    while pos.offset < end {
+        let .Some(data) = next_commit(wal, mut pos, end)? else { fail .Decode }
         let reader = std.bytes.Reader.new(data.view_of())
         while !reader.is_empty() {
             let action = decode_mutation(mut reader)?
@@ -65,13 +71,30 @@ priv fn backup_replay(wal: std.os.Fd, tip: Position, mut ddl: Vec<str>) -> Catal
             if tree is .CreateTable { .. } || tree is .CreateIndex { .. } || tree is .AddColumn(_) {
                 ddl.push(action.statement.clone())
             }
-            let _ = hc_execute(mut db, move tree) ?? fail sql.Error.Decode
+            if scoped && may_replace_project(tree) { collect_projects(db, mut ids)? }
+            if originals { replay_originals(mut db, move tree, mut retired)? }
+            else { let _ = hc_execute(mut db, move tree) ?? fail sql.Error.Decode }
         }
+        // One publication may include several independently committed frames.
+        if originals && !retired.pending.is_empty() { fail .Constraint }
     }
+}
+
+priv fn backup_replay(wal: std.os.Fd, tip: Position, scoped: bool) -> BackupSnapshot
+    needs { std.sys.Fs } fails { sql.Error } {
+    let db = empty_catalog()
+    let ddl = Vec.new<str>()
+    let ids = Map.new<i64, bool>()
+    let pos = Position { version: tip.version }
+    let retired = RetiredReplay {}
+    replay_part(wal, mut pos, tip.offset, mut db, mut ddl, mut ids, scoped, false, mut retired)?
     if pos != tip { fail .Decode }
     check_backup_indexes(db)?
     for t in db.tables { hc_references(db, t.name)? }
-    move db
+    if scoped { collect_projects(db, mut ids)? }
+    let projects = ids.keys()
+    projects.sort()
+    BackupSnapshot { db, ddl, projects }
 }
 
 priv fn check_backup_indexes(db: Catalog) fails { sql.Error } {
@@ -86,8 +109,13 @@ priv fn check_backup_indexes(db: Catalog) fails { sql.Error } {
 
 priv fn journal_checkpoint(wal: std.os.Fd, tip: Position, file: std.os.Fd, writing: bool, limit: u64 = std.u64.MAX)
     -> BackupInfo needs { std.sys.Fs } fails { sql.Error } {
-    let ddl = Vec.new<str>()
-    let db = backup_replay(wal, tip, mut ddl)?
+    checkpoint_snapshot(wal, tip, file, writing, backup_replay(wal, tip, false)?)?
+}
+
+priv fn checkpoint_snapshot(wal: std.os.Fd, tip: Position, file: std.os.Fd, writing: bool,
+    move snapshot: BackupSnapshot, limit: u64 = std.u64.MAX) -> BackupInfo
+    needs { std.sys.Fs } fails { sql.Error } {
+    let BackupSnapshot { db, ddl, .. } = move snapshot
     let at = 0u64
     let part = encode_tip(tip)
     part.push_str("HCCKPT01")

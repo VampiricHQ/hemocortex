@@ -1,0 +1,80 @@
+namespace studio
+
+priv fn preflight_post(source: str, action: str = "review") -> http.Response needs { http.App } {
+    import_post("/local/preflight", [("source", source.clone()), ("intent", action.clone())])
+}
+
+test "P01 owner review shows positions, translations and blocked dependencies without executing or echoing SQL" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let path = "/local/preflight"
+        let home = listener_text(path, "Host: 127.0.0.1:4121")
+        assert home.contains("href=\"/local/preflight\"") && home.contains("PostgreSQL review")
+        assert home.contains("never executes or saves") && home.contains("16 KiB")
+        assert import_header(home, "token")? == "fixture"
+        let source = "-- unseen_comment\n  CREATE FUNCTION nightly() RETURNS text
+            LANGUAGE sql AS $$body$$ SELECT 'hidden_body'; $$body$$;
+            CREATE TABLE stories (id BIGINT, title TEXT DEFAULT nightly());
+            CREATE VIEW daily AS SELECT title FROM stories;
+            CREATE TABLE notes (id SERIAL PRIMARY KEY, title TEXT DEFAULT 'private_value');
+            CREATE EXTENSION \"<img>\" VERSION 'secret_version'"
+        let expected = hemocortex.pg_preflight(source)
+        assert expected.blocked >= 4 && expected.direct > 0 && expected.translations > 0
+        let answer = preflight_post(source)
+        assert answer.status == 200 && answer.header("Cache-Control") == .Some("private, no-store")
+        let body = edit_response(answer)
+        assert body.contains("Line 2, column 10") && body.contains("Byte offset")
+        assert body.contains("data-result=\"blocked\"") && body.contains("data-result=\"translation\"")
+        assert body.contains("data-result=\"direct\"") && body.contains("identity column")
+        assert body.contains("nightly") && body.contains("daily") && body.contains("Depends on")
+        assert body.contains("unsupported function") && body.contains("blocked source")
+        assert body.contains("&lt;img&gt;") && !body.contains("<img>")
+        assert body.contains(expected.source_sha256) && body.contains(expected.capabilities)
+        let download = preflight_post(source, "download")
+        assert download.status == 200 && download.content_type == "application/json"
+        assert download.header("Content-Disposition") == .Some("attachment; filename=hemocortex-pg-review.json")
+        assert download.header("Cache-Control") == .Some("private, no-store")
+        let raw = edit_response(download)
+        assert raw == std.json.encode(expected)
+        let report = std.json.decode<hemocortex.PgPreflight>(raw) ?? fail sql.Error.Decode
+        assert hemocortex.pg_review_matches(report, source)
+        assert !hemocortex.pg_review_matches(report, "$source ")
+        for private in ["unseen_comment", "hidden_body", "secret_version", "private_value", "CREATE FUNCTION", "fixture"] {
+            assert !body.contains(private) && !raw.contains(private)
+        }
+        let again = listener_text(path, "Host: 127.0.0.1:4121")
+        assert again == home && !again.contains("nightly")
+    }
+}
+
+test "P01 bounds decoded text, reports unsupported input and rejects non-owner and ambiguous requests" {
+    let host = "127.0.0.1:4121"
+    let path = "/local/preflight"
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase } {
+        provide { ListenerTest(LocalEditor { host: host.clone(), token: "" }) } {
+            assert http.call(.Get, path, "Host: $host").status == 303
+            assert preflight_post("SELECT 1", "download").status == 403
+        }
+        provide { ListenerTest(LocalEditor { host: host.clone(), token: "fixture" }) } {
+            let form = "Host: $host\r\nContent-Type: application/x-www-form-urlencoded"
+            let fields = "token=fixture&intent=review&source=SELECT+1"
+            assert http.call(.Post, path, "$form\r\nOrigin: https://other.test", fields).status == 403
+            assert http.call(.Post, path, "$form\r\nOrigin: http://$host", fields.replace("fixture", "wrong")).status == 403
+            assert http.call(.Get, "$path?source=private", "Host: $host").status == 422
+            assert preflight_post("SELECT 1", "execute").status == 422
+            assert import_post(path, [("intent", "review"), ("source", "SELECT 1"), ("source", "")]).status == 422
+            assert import_post(path, [("intent", "review"), ("source", "SELECT 1"), ("apply", "1")]).status == 422
+            let sql_text = "CREATE TABLE lakes (name TEXT); SELECT name FROM lakes"
+            let padding = std.text.repeat(" ", PREFLIGHT_BYTES - sql_text.len())
+            let checked = edit_response(preflight_post("$sql_text$padding"))
+            assert checked.contains("No blockers detected in the checked subset")
+            let oversized = preflight_post("$sql_text$padding ", "download")
+            assert oversized.status == 413 && oversized.header("Content-Disposition") == .None
+            assert !edit_response(oversized).contains("lakes")
+            let copy = edit_response(preflight_post("COPY names FROM stdin;\nCREATE TABLE never_read (id BIGINT)"))
+            assert copy.contains("COPY is unsupported") && !copy.contains("never_read")
+            let malformed = edit_response(preflight_post("SELECT 'never_echo"))
+            assert malformed.contains("Blocked items") && !malformed.contains("never_echo")
+        }
+    }
+}

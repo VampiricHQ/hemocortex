@@ -1,0 +1,43 @@
+namespace hc_object_http
+
+test "C02 a host can clear an abandoned HTTP upload after review while preserving the previous download" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let db = dir.join("db")?
+        let root = dir.join("media")?
+        std.sys.Fs.create_dir_mode(root, 448)?
+        let actor = Subject { project: 1, owner: 11 }
+        let second = "$CREATE_URL/2"
+        provide { hemocortex.Open(db), Fixture(root, actor), Adapter } {
+            initialize()?
+            let _ = sql"UPDATE members SET quota=10 WHERE project=1 AND actor=11".exec()?
+            let _ = expect(begin(b"file"), 201)
+            let _ = expect(send(0, b"file"), 204)
+            let _ = expect(local(.Post, "$FIRST_URL/finish"), 200)
+            let _ = expect(begin(b"second").header("HC-Previous-ID", "1").header("HC-Previous-Version", "1"), 201)
+            let _ = expect(send(0, b"se", second), 204)
+            let _ = expect(begin(b"x"), 409)
+        }
+        provide { hemocortex.Open(db), Fixture(root, actor), Expired, Adapter, Bound(actor) } {
+            let _ = expect(local(.Head, second), 410)
+            let page = hc_objects.expired_uploads(60, 8)?
+            assert page.items.len() == 1 && !page.more
+            assert page.reserved_bytes == 6 && page.staged_bytes == 2 && page.items[0].upload == 2
+            let _ = sql"DELETE FROM members WHERE project=1 AND actor=11".exec()?
+            assert (try hc_objects.expire_upload(page.items[0])) is .Err(.NotFound)
+            assert std.sys.Fs.read("$root/p1-u2.part")? == b"se"
+            let _ = sql"INSERT INTO members VALUES(1,11,10)".exec()?
+            let _ = expect(begin(b"x"), 409)
+            let fresh = hc_objects.expired_uploads(60, 8)?
+            assert hc_objects.expire_upload(fresh.items[0])?
+            assert !hc_objects.expire_upload(fresh.items[0])?
+            let _ = expect(local(.Head, second), 404)
+            let _ = expect(send(2, b"cond", second), 404)
+            let _ = expect(local(.Post, "$second/finish"), 404)
+            assert expect(get(0, 3), 206).body == b"file"
+            assert expect(begin(b"newest"), 201).header("Location") == .Some("/hc/objects/1/uploads/3")
+            assert hc_objects.verify_originals(root)? == 1
+        }
+    }
+}

@@ -1,0 +1,97 @@
+namespace hc_publish
+
+priv layer ConflictingRowPin: Host needs { Host } {
+    fn follow(tx: u64, key: Story, permission: Permission, row: hc_schema.RichRow, required: i64)
+        -> i64 fails { sql.Error } {
+        let pin = Host.follow(tx, key, permission, row, required)?
+        if permission == .Edit { pin + 1 } else { pin }
+    }
+    ..
+}
+
+priv layer NoHistoricalPreview: Host needs { Host } {
+    fn authorize(tx: u64, key: Story, permission: Permission) -> Authority fails { sql.Error } {
+        if permission == .Preview { fail .NotFound }
+        Host.authorize(tx, key, permission)?
+    }
+    ..
+}
+
+test "C05 historical restore checks current authority and every old reference without moving live or enqueueing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("undo.hcx")?
+        let key = story(1)
+        provide { hemocortex.Open(path) } {
+            create_catalog()?
+            first_release()?
+            provide { Session(11, 1) } {
+                let _ = save(key, 1, SIMPLE.replace("Map", "Current"))?
+                let _ = publish(review(SECOND, [choose(1, 2)])?)?
+                provide { NoHistoricalPreview } { assert (try undo(key, 2, 1)) is .Err(.NotFound) }
+                provide { ConflictingRowPin } { assert (try undo(key, 2, 1)) is .Err(.Transaction) }
+                sql.exec_script("UPDATE admissions SET allowed=0 WHERE story_id=2")?
+                assert (try undo(key, 2, 1)) is .Err(.NotFound)
+                sql.exec_script("UPDATE admissions SET allowed=1 WHERE story_id=2; UPDATE images SET ready=0")?
+                assert (try undo(key, 2, 1)) is .Err(.NotFound)
+                sql.exec_script("UPDATE images SET ready=1,stamp='b'")?
+                assert (try undo(key, 2, 1)) is .Err(.Decode)
+                sql.exec_script("UPDATE images SET stamp='a'")?
+                assert preview(key)?.revision == 2
+            }
+            provide { Session(0, 1) } { assert (try undo(key, 2, 1)) is .Err(.NotFound) }
+            provide { Session(10, 1) } {
+                let old = preview(key, .Some(1))?
+                let pending = sql.Db.begin(.Deferred)?
+                provide { sql.InTx(pending) } { assert heads(key)?.draft == 2 }
+                assert undo(key, 2, 1)? == 3
+                // Another editor still has the old snapshot. Its prepared
+                // revision 3 cannot supersede the committed restoration.
+                provide { sql.InTx(pending) } {
+                    let input = check_body(pending, key, .Edit, hc_schema.RichField {}, SIMPLE, [])?
+                    assert append_draft(key, 2, 10, input)? == 3
+                }
+                assert (try sql.Db.commit(pending)) is .Err(.Busy)
+                sql.Db.rollback(pending)?
+                assert (try save(key, 2, SIMPLE)) is .Err(.Transaction)
+                assert (try undo(key, 2, 1)) is .Err(.Transaction)
+                assert preview(key)?.review == old.review && preview(key)?.revision == 3
+                assert live(key)?.generation == 2 && live(key)?.content.text == "Current"
+                for kind in [Work.Invalidate, Work.Export] {
+                    assert hc_jobs.feed(job_scope(key, kind), .None, 8)?.items.len() == 3
+                }
+            }
+        }
+        provide { hemocortex.Open(path), Session(11, 1) } {
+            verify_catalog()?
+            assert preview(key)?.review.text == "Read next" && preview(key)?.revision == 3
+            assert preview(key, .Some(2))?.review.text == "Current" && live(key)?.content.text == "Current"
+        }
+    }
+}
+
+test "C05 a failure after inserting the historical copy rolls back the new revision" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("rollback.hcx")?
+        let key = story(1)
+        provide { hemocortex.Open(path), Session(11, 1) } {
+            create_catalog()?
+            let _ = save(key, 0, SIMPLE)?
+            let _ = save(key, 1, SIMPLE.replace("Map", "Road"))?
+            for expected in 0i64..3 { let _ = save(story(2), expected, SIMPLE)? }
+            // A fixture-only constraint fails the pointer change after the
+            // revision INSERT succeeded. The new revision must not survive.
+            sql.exec_script("CREATE UNIQUE INDEX reject_three ON hc_story_heads(draft)")?
+            assert (try undo(key, 2, 1)) is .Err(.UniqueViolation)
+            assert sql"SELECT COUNT(*) FROM hc_revisions WHERE story_id=1".scalar<i64>()? == 2
+            assert preview(key)?.review.text == "Road"
+        }
+        provide { hemocortex.Open(path), Session(11, 1) } {
+            verify_catalog()?
+            assert preview(key)?.revision == 2 && (try preview(key, .Some(3))) is .Err(.NotFound)
+        }
+    }
+}

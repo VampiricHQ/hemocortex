@@ -1,0 +1,174 @@
+namespace hc_objects
+
+@derive(Copy, Eq)
+pub struct Progress { pub received: i64, pub size: i64 }
+
+pub struct Segment { pub bytes: Vec<u8>, pub total: i64 }
+
+pub fn resume(upload: i64) -> i64 needs { sql.Db, Host, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    progress(upload)?.received
+}
+
+/// Report only offsets backed by at least the acknowledged prefix. This
+/// checks availability and length. Finish verifies the complete digest.
+pub fn progress(upload: i64) -> Progress needs { sql.Db, Host, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> Progress {
+        let who = actor(tx.id())?
+        provide { sql.InTx(tx.id()) } {
+            let item = stage(who.project, who.owner, upload)?
+            if item.phase == 1 { check_link(version(who, reference(item))?, item)? }
+            else { live(item)? }
+            check_root(who.root)?
+            if item.received > 0 {
+                // A previous finish may have synced the rename before SQL
+                // committed. Permit that retry, never a missing prefix.
+                let sealed = item.phase == 1 || (item.received == item.size &&
+                    (std.sys.Fs.exists(pathname(who.root, item, true)) ?? fail sql.Error.Connection))
+                let fd = existing(pathname(who.root, item, sealed))?
+                defer std.sys.Fs.close_quiet(move fd)
+                let length = std.sys.Fs.size(fd) ?? fail sql.Error.Connection
+                if length < item.received.to_u64() || length > item.size.to_u64() { fail sql.Error.Decode }
+            }
+            Progress { received: item.received, size: item.size }
+        }
+    })?
+}
+
+/// Supply exactly the next bytes, never more than CHUNK_BYTES. Only SQL
+/// metadata crosses the database boundary. A stale offset is Transaction.
+pub fn append(upload: i64, offset: i64, chunk: [u8])
+    -> i64 needs { sql.Db, Host, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if chunk.is_empty() || chunk.len() > CHUNK_BYTES || offset < 0 { fail .Usage }
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> i64 {
+        let who = actor(tx.id())?
+        provide { sql.InTx(tx.id()) } {
+            let item = stage(who.project, who.owner, upload)?
+            live(item)?
+            if offset != item.received { fail sql.Error.Transaction }
+            if chunk.len().to_i64() > item.size - offset { fail sql.Error.Usage }
+            capacity(who, 0)?
+            write_part(who.root, item, chunk)?
+            live(item)?
+            let next = offset + chunk.len().to_i64()
+            if sql"UPDATE hc_object_uploads SET received=$next WHERE project=${who.project}
+                AND owner=${who.owner} AND upload_id=$upload AND received=$offset AND phase=0".exec()? != 1 {
+                fail sql.Error.Transaction
+            }
+            next
+        }
+    })?
+}
+
+priv fn commit_upload(tx: u64, who: Access, item: Stage)
+    needs { sql.Db, Host, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if item.phase == 1 {
+        // A retry never creates a new version or charges the project again.
+        let row = version(who, reference(item))?
+        check_link(row, item)?
+        check_root(who.root)?
+        let fd = existing(pathname(who.root, item, true))?
+        defer std.sys.Fs.close_quiet(move fd)
+        if scan(fd, item)? != row.blocks { fail .Decode }
+        return
+    }
+    live(item)?
+    if item.received != item.size { fail .Transaction }
+    head(who, item.object_id, item.revision - 1)?
+    capacity(who, 0)?
+    let blocks = seal(who.root, item)?
+    // Recheck after streaming. A failed check leaves private, sealed bytes
+    // and a reservation, never a usable or partially charged reference.
+    let after = actor(tx)?
+    if after.project != who.project || after.owner != who.owner || after.root != who.root { fail .NotFound }
+    capacity(after, 0)?
+    live(item)?
+    if sql"UPDATE hc_object_uploads SET phase=1 WHERE project=${who.project} AND owner=${who.owner}
+        AND upload_id=${item.upload_id} AND phase=0 AND received=size".exec()? != 1 { fail .Transaction }
+    let _ = sql"INSERT INTO hc_object_versions VALUES
+        (${item.project},${item.object_id},${item.owner},${item.revision},${item.upload_id},
+         ${item.size},${item.digest},${item.media_type},$blocks)".exec()?
+}
+
+/// Finish only after the full declared length and SHA-256 match. A committed
+/// upload ID is the durable receipt, including after expiry or replacement.
+pub fn finish(upload: i64) -> Original needs { sql.Db, Host, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> Original {
+        let who = actor(tx.id())?
+        provide { sql.InTx(tx.id()) } {
+            let item = stage(who.project, who.owner, upload)?
+            commit_upload(tx.id(), who, item)?
+            details(item)
+        }
+    })?
+}
+
+/// Reauthorize the exact version on every request. Length must be positive
+/// and no more than CHUNK_BYTES, with the entire range inside the object.
+pub fn read_range(object: ObjectRef, offset: i64, size: i64) -> Vec<u8>
+    needs { sql.Db, Host, std.sys.Fs } fails { sql.Error } {
+    let part = segment(object, offset, size)?
+    move part.bytes
+}
+
+/// Return the total from the same authorized snapshot as the checked bytes.
+pub fn segment(object: ObjectRef, offset: i64, size: i64) -> Segment
+    needs { sql.Db, Host, std.sys.Fs } fails { sql.Error } {
+    read_segment(object,offset,size,"",[])?
+}
+
+priv fn read_segment(object: ObjectRef, offset: i64, size: i64, root: str, selected: [str]) -> Segment
+    needs { sql.Db, Host, std.sys.Fs } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> Segment {
+        let who = actor(tx.id())?
+        provide { sql.InTx(tx.id()) } {
+            let row = version(who, object)?
+            let item = stage(who.project, who.owner, row.upload_id)?
+            check_link(row, item)?
+            if !root.is_empty() {
+                if who.root != root || row.size <= 0 { fail sql.Error.NotFound }
+                let identity = branch_identity(item,row.blocks)
+                let present = for entry in selected { if entry == identity { break true } } else { false }
+                if !present { fail sql.Error.NotFound }
+            }
+            Segment { bytes: checked_range(who.root, item, row.blocks, offset, size)?, total: item.size }
+        }
+    })?
+}
+
+priv fn check_unpublished(who: Access, item: Stage) needs { sql.Db } fails { sql.Error } {
+    if item.phase != 0 || sql"SELECT COUNT(*) FROM hc_object_versions
+        WHERE project=${who.project} AND upload_id=${item.upload_id}".scalar<i64>()? != 0 { fail .Constraint }
+}
+
+// The writer lock excludes finalize. On a crash during cancellation retry
+// cancel to release the reservation. No committed original is reclaimable.
+priv fn discard(who: Access, item: Stage, reviewed: Option<ExpiredUpload> = .None)
+    needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if item.phase == 2 { return }
+    if reserved_recovery(item) { fail .NotFound }
+    check_unpublished(who, item)?
+    check_root(who.root)?
+    for sealed in [false, true] {
+        let path = pathname(who.root, item, sealed)
+        if reviewed is .Some(expected) {
+            let file = if sealed == expected.sealed { expected.file } else { Option<std.sys.Stat>.None }
+            if expiry_root(who.root)? != expected.directory || observed_stage(path)? != file { fail .Transaction }
+            if file.is_some() { std.sys.Fs.remove(path) ?? fail .Connection }
+        } else if std.sys.Fs.exists(path) ?? fail sql.Error.Connection {
+            let fd = existing(path)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.remove(path) ?? fail .Connection
+        }
+    }
+    sync_root(who.root)?
+    if sql"UPDATE hc_object_uploads SET phase=2 WHERE project=${who.project} AND owner=${who.owner}
+        AND upload_id=${item.upload_id} AND phase=0".exec()? != 1 { fail .Transaction }
+}
+
+/// Explicitly abandon an owned, unfinished upload, even after expiry.
+pub fn cancel(upload: i64) needs { sql.Db, Host, std.sys.Fs } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> () {
+        let who = actor(tx.id())?
+        provide { sql.InTx(tx.id()) } { discard(who, stage(who.project, who.owner, upload)?)? }
+    })?
+}

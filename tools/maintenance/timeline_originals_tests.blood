@@ -1,0 +1,230 @@
+namespace hc_maintain
+
+priv fn originals_timeline(root: str, at: str) -> ProtectionTimeline
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    let raw = protection_command(["timeline",root.clone(),at.clone()], 900)?
+    std.json.decode<ProtectionTimeline>(raw) ?? fail sql.Error.Decode
+}
+
+priv fn protected_size(root: str, id: str) -> u64 needs { std.sys.Fs } fails { sql.Error } {
+    let copy = history_anchor(root, id)?
+    copy.bytes + (copy.object_bytes ?? fail sql.Error.Decode)
+}
+
+priv fn assert_restored_bytes(base: str, selection: ProtectionTimeline, versions: u64, latest: [u8])
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.r#test.Asserts }
+    fails { sql.Error, std.sys.IoError } {
+    let time = selection.plan.target_ns
+    let out = "$base/recovered-$time"
+    let raw = sealed_history_command(["recover","$base/state",selection.id.clone(),"$time",out.clone()])?
+    let info = std.json.decode<hemocortex.BackupInfo>(raw) ?? fail sql.Error.Decode
+    assert info.sequence == selection.plan.sequence
+    assert std.sys.Fs.list("$out/objects")?.len() == versions
+    provide { hemocortex.Open("$out/database.hcx"), hc_objects.Local("$out/objects",7,23,1000) } {
+        let object = hc_objects.ObjectRef { project: 7, id: 1, version: versions.to_i64() }
+        assert hc_objects.read_range(object, 0, latest.len().to_i64())? == latest
+        let newer = hc_objects.ObjectRef { project: 7, id: 1, version: object.version+1 }
+        assert (try hc_objects.read_range(newer, 0, 1)) is .Err(_)
+    }
+}
+
+test "K02 K03 timeline validates both encrypted pairs with separate keys after losing the source" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        let vault = "$base/vault"
+        policy_fixture(base)?
+        provide { PolicyEnv(base) } {
+            rotation_with_originals(base)?
+            let config = FREQUENT.replace("}",",\"originals\":\"media\",\"retainSeconds\":60}")
+            std.sys.write_text("$base/policy", config)?
+            let first = protection_pair(base, root, false)?
+            std.sys.write_text("$base/policy", config.replace("backup-key","rotated"))?
+            let second = protection_pair(base, root, true)?
+            assert history_anchor(root, first.id)?.key_ref == "backup-key"
+            assert history_anchor(root, second.id)?.key_ref == "rotated"
+            for name in ["archive","next","media","db.head"] { std.sys.Fs.remove_tree("$base/$name")? }
+            for name in ["status.json","now.json","db","policy"] { std.sys.Fs.remove("$base/$name")? }
+            let saved = std.sys.Fs.read(protection_file(root))?
+            let latest = originals_timeline(root, "latest")?
+            assert latest.originals && latest.id == second.id && latest.windows == 2 && latest.copies == 2
+            assert latest.oldest_ns == 100 && latest.through_ns == 300 && latest.plan.selected_ns == 300
+            assert latest.retained_seconds == 60 && !latest.target_met
+            assert latest.bytes == protected_size(root, first.id)? + protected_size(root, second.id)?
+            let prior = originals_timeline(root, "199")?
+            assert prior.id == first.id && prior.plan.selected_ns == 100
+            let boundary = originals_timeline(root, "200")?
+            assert boundary.id == second.id && boundary.plan.sequence == first.sequence
+            assert_restored_bytes(base, boundary, 1, b"first")?
+            for outside in ["99","301"] { assert (try originals_timeline(root, outside)) is .Err(.Usage) }
+
+            // A request for the newest tip still authenticates the retained
+            // predecessor. A request for the oldest also checks the successor.
+            let key = std.sys.Fs.read("$base/key")?
+            std.sys.Fs.write("$base/key", std.sys.Fs.read("$base/new")?)?
+            assert (try originals_timeline(root, "latest")) is .Err(_)
+            std.sys.Fs.write("$base/key", key)?
+            for (path,at) in [(original_path(vault,first.id),"latest"),(history_copy_path(vault,second.id),"100")] {
+                let original = std.sys.Fs.read(path)?
+                let corrupt = original.clone()
+                corrupt[91] = corrupt[91] ^ 1
+                std.sys.Fs.write(path, corrupt)?
+                assert (try originals_timeline(root, at)) is .Err(.Decode)
+                std.sys.Fs.write(path, original)?
+            }
+            assert originals_timeline(root, "latest")?.id == second.id
+            assert std.sys.Fs.read(protection_file(root))? == saved
+            assert std.sys.Fs.list(vault)?.len() == 4
+        }
+    }
+}
+
+priv layer ThirdWindowKey(base: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if name == "HC_BACKUP_KEY_THIRD" { return .Some("$base/third-key") }
+        std.sys.Env.var(name)
+    }
+    ..
+}
+
+priv fn timeline_version(base: str, db: hemocortex.HistoryDb, second: i64, bytes: [u8],
+    previous: Option<hc_objects.ObjectRef> = .None) -> hc_objects.ObjectRef
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { WindowClock(second*1_000_000_000), hemocortex.Recording(db), hc_objects.Local("$base/media",7,23,1_000_000) } {
+        upload_version(bytes, previous)?
+    }
+}
+
+// The terminal instant of one archive is the full base of its successor.
+// Keep two independently selectable receipts in the third archive.
+priv fn timed_windows(base: str, db: hemocortex.HistoryDb)
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    provide { WindowClock(20_000_000_000), hemocortex.Recording(db) } {
+        sql.exec_script(hc_objects.SCHEMA)?
+    }
+    let first = timeline_version(base, db, 50, b"one")?
+    let a = provide { WindowClock(51_000_000_000) } { db.rotate("$base/next",16_777_216,10_000_000_000)? }
+    std.sys.write_text("$base/status.json", std.json.encode(a.previous))?
+    let second = timeline_version(base, db, 90, b"two", .Some(first))?
+    let b = provide { WindowClock(91_000_000_000) } { db.rotate("$base/third",16_777_216,10_000_000_000)? }
+    std.sys.write_text("$base/now.json", std.json.encode(b.previous))?
+    let third = timeline_version(base, db, 100, b"three", .Some(second))?
+    std.sys.write_text("$base/third.json", std.json.encode(db.status()))?
+    let _ = timeline_version(base, db, 130, b"four", .Some(third))?
+    std.sys.write_text("$base/final.json", std.json.encode(db.status()))?
+}
+
+priv fn third_originals_plan(base: str, now: i64) -> ProtectionPlan
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let raw = protection_command(["plan","$base/policy","$base/third","$base/third.json","$base/state"], now)?
+    std.json.decode<ProtectionPlan>(raw) ?? fail sql.Error.Decode
+}
+
+priv fn export_third(base: str, plan: ProtectionPlan, now: i64) -> PolicyResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let _ = protection_command(["apply","$base/policy","$base/third","$base/third.json",
+        "$base/state",plan.approval.clone()], now)?
+    live_tick(base, now)?
+}
+
+test "K02 K03 exact retention cutoff keeps a rotated terminal copy plus the newest copy floor" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        let vault = "$base/vault"
+        policy_fixture(base)?
+        std.sys.Fs.create_dir_mode("$base/media",448)?
+        std.sys.Fs.write("$base/third-key", std.bytes.of_str(std.text.repeat("t",32)))?
+        {
+            let owner = provide { WindowClock(10_000_000_000) } {
+                hemocortex.HistoryOwner.start(hemocortex.Store.open("$base/db")?, "$base/archive",16_777_216,10_000_000_000)?
+            }
+            let db = hemocortex.HistoryDb.attach(move owner)
+            defer hemocortex.HistoryDb.close(move db)
+            timed_windows(base, db)?
+        }
+        provide { PolicyEnv(base), ThirdWindowKey(base) } {
+            let config = FREQUENT.replace("}",",\"originals\":\"media\",\"retainSeconds\":80}")
+            std.sys.write_text("$base/policy", config)?
+            let first = protection_pair(base, root, false)?
+            assert !originals_timeline(root,"latest")?.target_met
+            // Matching database identity alone cannot bridge a missing window.
+            let before = std.sys.Fs.read(protection_file(root))?
+            assert (try third_originals_plan(base,100)) is .Err(.Constraint)
+            assert std.sys.Fs.read(protection_file(root))? == before
+            std.sys.write_text("$base/policy", config.replace("backup-key","rotated"))?
+            let second = protection_pair(base, root, true)?
+            assert originals_timeline(root,"latest")?.target_met
+            let third_config = config.replace("backup-key","third")
+            std.sys.write_text("$base/policy", third_config)?
+            let review = third_originals_plan(base,100)?
+            assert review.expires_after_export.is_empty() && review.expires_bytes == 0
+            let interim = export_third(base, review, 100)?
+            let full = originals_timeline(root,"latest")?
+            assert full.windows == 3 && full.copies == 3 && full.id == interim.id
+            assert full.oldest_ns == 10_000_000_000 && full.through_ns == 100_000_000_000 && full.target_met
+
+            // The exact cutoff is 50s. The second base covers it. The next
+            // two copies belong to the third lineage and protect the floor.
+            std.sys.Fs.write("$base/third.json", std.sys.Fs.read("$base/final.json")?)?
+            std.sys.write_text("$base/policy", third_config.replace("\"retainCopies\":1","\"retainCopies\":2"))?
+            let cutoff = third_originals_plan(base,160)?
+            assert cutoff.expires_after_export == [first.id.clone()]
+            assert cutoff.expires_bytes == protected_size(root, first.id)?
+            // A damaged retained original between review and approval must
+            // prevent any change to the ledger or expiry of the first pair.
+            let keeper = original_path(vault,second.id)
+            let keeper_bytes = std.sys.Fs.read(keeper)?
+            let reviewed = std.sys.Fs.read(protection_file(root))?
+            std.sys.Fs.write(keeper, b"interrupted")?
+            assert (try export_third(base, cutoff, 160)) is .Err(.Decode)
+            assert std.sys.Fs.read(protection_file(root))? == reviewed
+            assert std.sys.Fs.exists(history_copy_path(vault,first.id))?
+            assert std.sys.Fs.exists(original_path(vault,first.id))?
+            std.sys.Fs.write(keeper, keeper_bytes)?
+            let terminal = export_third(base, cutoff, 160)?
+            assert terminal.id != interim.id
+            let retained = originals_timeline(root,"100000000000")?
+            assert retained.windows == 2 && retained.copies == 3 && retained.id == terminal.id
+            assert retained.plan.selected_ns == 100_000_000_000 && retained.retained_seconds == 80
+            assert retained.oldest_ns == 50_000_000_000 && retained.through_ns == 130_000_000_000 && retained.target_met
+            assert retained.bytes == protected_size(root, second.id)? + protected_size(root, interim.id)? +
+                protected_size(root, terminal.id)?
+            assert !std.sys.Fs.exists(history_anchor_path(root,first.id))?
+            assert !std.sys.Fs.exists(history_copy_path(vault,first.id))?
+            assert !std.sys.Fs.exists(original_path(vault,first.id))?
+
+            // Lowering the floor requests only the superseded third copy.
+            // Rechecking an unchanged publication must not create another.
+            std.sys.write_text("$base/policy", third_config)?
+            let reduce = third_originals_plan(base,220)?
+            assert reduce.expires_after_export == [interim.id.clone()]
+            assert reduce.expires_bytes == protected_size(root, interim.id)?
+            let checked = export_third(base, reduce, 220)?
+            assert checked.id == terminal.id && checked.status == "rechecked"
+            assert !std.sys.Fs.exists(history_anchor_path(root,interim.id))?
+            assert !std.sys.Fs.exists(history_copy_path(vault,interim.id))?
+            assert !std.sys.Fs.exists(original_path(vault,interim.id))?
+            assert std.sys.Fs.list(vault)?.len() == 4
+            for name in ["archive","next","third","media","db.head"] { std.sys.Fs.remove_tree("$base/$name")? }
+            for name in ["db","status.json","now.json","third.json","final.json","policy","key"] {
+                std.sys.Fs.remove("$base/$name")?
+            }
+            assert (try originals_timeline(root,"49999999999")) is .Err(.Usage)
+            let edge = originals_timeline(root,"50000000000")?
+            assert edge.id == second.id && edge.plan.sequence == first.sequence
+            assert edge.copies == 2 && edge.windows == 2 && edge.target_met
+            assert_restored_bytes(base, edge, 1, b"one")?
+            let overlap = originals_timeline(root,"90000000000")?
+            assert overlap.id == terminal.id && overlap.plan.sequence == second.sequence
+            assert_restored_bytes(base, overlap, 2, b"two")?
+            let latest = originals_timeline(root,"latest")?
+            assert latest.id == terminal.id && latest.plan.sequence == terminal.sequence
+            assert_restored_bytes(base, latest, 4, b"four")?
+        }
+    }
+}

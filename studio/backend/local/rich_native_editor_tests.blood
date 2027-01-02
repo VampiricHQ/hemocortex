@@ -1,0 +1,181 @@
+namespace studio
+
+// Both clients use the same authenticated application policy. The reader
+// package is a test dependency only. A production host need not use Studio.
+priv layer PortableEditor: http.App needs { sql.Db, hc_assets.Host, hc_assets.RichHost, RichEditorHost } {
+    fn routes(mut router: http.RouterBuilder) fails { http.RouteConflict } {
+        let policy = http.RoutePolicy { max_body: .Some(vamp_web.MAX_FORM_BYTES) }
+        router.add(.Get,FIELD_URL,1,policy)?
+        router.add(.Post,FIELD_URL,2,policy)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        rich_editor(req,RichEditor { host: FIELD_HOST, secure: false, secret: FIELD_SESSION,
+            target: field_target(), portable_export: true })
+    }
+}
+
+priv layer NativeEditing: hc_story_reader.EditorHost
+    needs { sql.Db, hc_assets.Host, hc_assets.RichHost, RichEditorHost } {
+    fn allow(tx: u64, target: hc_assets.Target, opening: hc_assets.RichOpening) fails { sql.Error } {
+        let menu = rich_menu(tx,target,opening)?
+        let review = opening.review ?? return
+        let doc = hc_schema.parse_rich_text(review.canonical,opening.subject.project,opening.field) ?? fail sql.Error.Decode
+        rich_choices_check(tx,doc,menu,opening.subject)?
+    }
+    fn choices(tx: u64, target: hc_assets.Target, opening: hc_assets.RichOpening)
+        -> hc_story_reader.Choices fails { sql.Error } {
+        let allowed = RichEditorHost.choices(tx,opening.subject,target)?
+        let choices = hc_story_reader.Choices {}
+        for row in allowed.rows {
+            choices.rows.push(hc_story_reader.RowChoice { name: "harbor", label: row.label.clone(),
+                target: row.target.clone() })
+        }
+        for asset in allowed.images {
+            choices.images.push(hc_story_reader.ImageChoice { name: "moon", label: "Pinned moon image", asset })
+        }
+        move choices
+    }
+}
+
+priv fn shared_article() needs { sql.Db, hc_assets.Host, hc_assets.RichHost } fails { sql.Error } {
+    field_seed()?
+    let raw = r#"{"version":1,"blocks":[
+        {"key":"intro","kind":"paragraph","spans":[{"key":"label","text":"Visit Harbor","marks":["story","emphasis"]}]},
+        {"key":"detail","kind":"image","image":{"key":"detail","asset":{"project":8,"id":1,"version":1},
+            "alt":"Moon detail","crop":{"x":500,"y":400,"width":9000,"height":7000},"focal":{"x":500,"y":7400}}}],
+        "marks":[{"key":"emphasis","kind":"bold"},{"key":"story","kind":"row","target":{"project":8,"table":"stories","row":4}}]}"#
+    if hc_assets.edit_rich(field_target(),1,raw)? != 2 { fail .Decode }
+}
+
+priv fn export_controls(page: str) -> Vec<(str,str)> fails { sql.Error } {
+    let form = page.split_once("aria-label=\"Export saved body\"") ?? fail sql.Error.Decode
+    [("token",import_header(form.after,"token")?), ("revision",import_header(form.after,"revision")?),
+        ("intent","export_saved")]
+}
+
+priv fn submit_edition(page: str) -> http.Response needs { http.App } fails { sql.Error } {
+    let form = field_controls(page,"up:detail")?
+    let reordered = field_submit(form,[("text_label","Return to Harbor 🌕"),("style_intro","h2"),
+        ("alt_detail","Moon above the harbor"),("caption_detail","By moonlight")])
+    if reordered.status != 200 { fail .Decode }
+    field_submit(field_controls(edit_response(reordered),"save")?)
+}
+
+test "C04 Studio download and a second editor agree byte for byte after independent saves and recovery" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let journal = "$root/live"
+        provide { hemocortex.Open(journal), StorySession(12,true,true) } { shared_article()? }
+        let copy = hemocortex.backup(journal,"$root/base")?
+        assert hemocortex.restore("$root/base","$root/other")? == copy
+        let (portable,canonical,native) = provide { hemocortex.Open(journal), StorySession(12,true,true),
+            PortableEditor, NativeEditing } {
+            let page = listener_text(FIELD_URL,"Host: $FIELD_HOST")
+            let stale = export_controls(page)?
+            let draft = hc_story_reader.begin_edit(field_target(),2)?
+            hc_story_reader.change(mut draft,"text label Outdated")?
+            let saved = submit_edition(page)?
+            assert saved.status == 200 && edit_response(saved).contains("Saved revision 3.")
+            assert field_submit(stale).status == 409
+            assert (try hc_story_reader.save(draft)) is .Err(.Transaction)
+            let download = field_submit(export_controls(edit_response(saved))?)
+            assert download.status == 200 && download.content_type == "application/json"
+            assert download.header("Cache-Control") == .Some("private, no-store")
+            assert download.header("Content-Disposition") == .Some("attachment; filename=portable-text.json")
+            let portable = edit_response(download).clone()
+            let body = hc_assets.read_rich(field_target())?
+            assert body.revision == 3 && body.review.text == "Return to Harbor 🌕"
+            assert hc_schema.import_portable_text(portable,8,hc_schema.RichField {})? == body.review
+            let view = hc_assets.render_native_rich(field_target())?
+            assert view.pngs.len() == 1 && view.pngs[0].base64 == FIELD_MOON
+            (move portable,body.review.canonical,move view)
+        }
+        let second = "$root/other/database.hcx"
+        provide { hemocortex.Open(second), StorySession(12,true,true), PortableEditor, NativeEditing } {
+            let old = field_controls(listener_text(FIELD_URL,"Host: $FIELD_HOST"),"save")?
+            let draft = hc_story_reader.begin_edit(field_target(),2)?
+            for line in ["text label Return to Harbor 🌕","style intro h2","alt detail Moon above the harbor",
+                "caption detail By moonlight","up detail","text label Mistake","undo"] {
+                hc_story_reader.change(mut draft,line)?
+            }
+            assert hc_story_reader.save(draft)? == 3 && field_submit(old).status == 409
+            assert (try hc_story_reader.begin_edit(field_target(),2)) is .Err(.Transaction)
+            let saved = hc_assets.read_rich(field_target())?
+            assert saved.revision == 3 && saved.review.canonical == canonical
+            assert saved.review.images[0].asset.version == 1 && saved.review.images[0].caption == "By moonlight"
+            assert saved.review.images[0].crop.is_some() && saved.review.images[0].focal.is_some()
+            assert sql"SELECT latest FROM hc_assets WHERE asset_id=1".scalar<i64>()? == 2
+            assert hc_assets.follow_rich_row(field_target(),3,"story")?.row == 4
+            assert hc_story_reader.export_saved(field_target())? == portable
+            assert hc_assets.render_native_rich(field_target())? == native
+            let page = listener_text(FIELD_URL,"Host: $FIELD_HOST")
+            assert page.contains("Moon above the harbor") && page.contains("stories:4\" selected")
+            assert edit_response(field_submit(export_controls(page)?)) == portable
+        }
+        let after = hemocortex.backup(second,"$root/edited")?
+        assert hemocortex.restore("$root/edited","$root/check")? == after
+        provide { hemocortex.Open("$root/check/database.hcx"), StorySession(12,true,true), NativeEditing } {
+            assert hc_story_reader.export_saved(field_target())? == portable
+            assert hc_assets.render_native_rich(field_target())? == native
+        }
+    }
+}
+
+test "C04 private exports require signed opt-in, current edit access and the linked resources" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { hemocortex.Open(dir.join("private")?) } {
+            let (download,draft) = provide { StorySession(12,true,true), PortableEditor, NativeEditing } {
+                shared_article()?
+                let page = listener_text(FIELD_URL,"Host: $FIELD_HOST")
+                let form = export_controls(page)?
+                let draft = hc_story_reader.begin_edit(field_target(),2)?
+                hc_story_reader.change(mut draft,"text label Unapproved")?
+                assert field_submit(form,[("token",import_header(page,"token")?)]).status == 403
+                assert field_submit(form,[],FIELD_URL,"https://wrong.test").status == 403
+                let extra = form.clone()
+                extra.push(("row","6"))
+                assert field_submit(extra).status == 422
+                let dirty = field_submit(field_controls(page,"preview")?,[("text_label","Unapproved")])
+                assert dirty.status == 200
+                let body = edit_response(field_submit(export_controls(edit_response(dirty))?))
+                assert body.contains("Visit Harbor") && !body.contains("Unapproved")
+                (move form,move draft)
+            }
+            provide { StorySession(12,true,true), StoryEditor(FIELD_HOST) } {
+                assert !listener_text(FIELD_URL,"Host: $FIELD_HOST").contains("Download saved Portable Text")
+                assert field_submit(download).status == 404
+            }
+            for i in 0u64..3 {
+                let owner = if i == 0 { 19i64 } else { 12i64 }
+                provide { StorySession(owner,i!=1,i!=2), PortableEditor, NativeEditing } {
+                    let denied = field_submit(download)
+                    assert denied.status == 404 && !edit_response(denied).contains("Visit Harbor")
+                    assert (try hc_story_reader.save(draft)) is .Err(.NotFound)
+                    assert (try hc_story_reader.export_saved(field_target())) is .Err(.NotFound)
+                }
+            }
+            provide { StorySession(12,true,true), PortableEditor, NativeEditing } {
+                assert sql"UPDATE stories SET editable=0 WHERE id=3".exec()? == 1
+                assert field_submit(download).status == 404
+                assert (try hc_story_reader.save(draft)) is .Err(.NotFound)
+                assert sql"UPDATE stories SET editable=1 WHERE id=3".exec()? == 1
+                assert sql"UPDATE stories SET owner=19 WHERE id=4".exec()? == 1
+                assert field_submit(download).status == 404
+                assert (try hc_story_reader.save(draft)) is .Err(.NotFound)
+                assert (try hc_story_reader.export_saved(field_target())) is .Err(.NotFound)
+                assert sql"SELECT revision FROM stories WHERE id=3".scalar<i64>()? == 2
+                assert sql"SELECT plain_text FROM hc_rich_fields".scalar<str>()? == "Visit Harbor"
+                assert sql"UPDATE stories SET owner=12 WHERE id=4".exec()? == 1
+                assert sql.exec("UPDATE hc_asset_versions SET content=? WHERE revision=1",[.Bytes([1,2,3])])? == 1
+                let broken = field_submit(download)
+                assert broken.status == 500 && !edit_response(broken).contains("Visit Harbor")
+                assert (try hc_story_reader.save(draft)) is .Err(.Decode)
+                assert (try hc_story_reader.export_saved(field_target())) is .Err(.Decode)
+            }
+        }
+    }
+}

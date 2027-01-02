@@ -1,0 +1,274 @@
+namespace hc_assets
+
+priv const STORIES: str = "CREATE TABLE stories(project INTEGER,id INTEGER,owner INTEGER NOT NULL,
+    revision INTEGER NOT NULL,title TEXT NOT NULL,PRIMARY KEY(project,id));
+    INSERT INTO stories VALUES(1,7,11,1,'Lanterns'),(2,7,11,1,'Garden'),(1,8,22,1,'Water')"
+
+priv fn field(name: str) -> Target { Target { table: "stories", row: 7, field: name.clone() } }
+
+@derive(Copy, sql.Row)
+priv struct Story { owner: i64, revision: i64 }
+
+// A host owns authentication, the schema of its ordinary table, and the
+// compare-and-set on revision. The optional public read never grants a file.
+priv layer Stories(project_id: i64, actor: i64, public_read: bool): Host needs { sql.Db } {
+    fn subject() -> Subject { Subject { project: project_id, owner: actor } }
+    fn access(tx: u64, who: Subject, target: Target, expected: Option<i64>) -> Access fails { sql.Error } {
+        if target.table != "stories" || who.project != project_id || who.owner != actor { fail .NotFound }
+        let schema = match target.field {
+            "cover" => hc_schema.AssetField { name: "cover", kind: .Image, alt_required: true },
+            "gallery" => hc_schema.AssetField { name: "gallery", kind: .Image, many: true, max: 3, alt_required: true },
+            "wide" => hc_schema.AssetField { name: "wide", kind: .Image, many: true, max: 32 },
+            "download" => hc_schema.AssetField { name: "download", kind: .File, accept: ["text/plain"] },
+            _ => fail sql.Error.NotFound,
+        }
+        provide { sql.InTx(tx) } {
+            let row = sql"SELECT owner,revision FROM stories WHERE project=$project_id AND id=${target.row}".query_one<Story>()?
+            if row.owner != actor && (!public_read || expected is .Some) { fail .NotFound }
+            let version = row.revision
+            if expected is .Some(v) {
+                if sql"UPDATE stories SET revision=revision+1 WHERE project=$project_id AND id=${target.row}
+                    AND owner=$actor AND revision=$v".exec()? != 1 { fail .Transaction }
+                version += 1
+            }
+            Access { field: move schema, revision: version }
+        }
+    }
+}
+
+priv fn png_part(mut out: std.bytes.Bytes, kind: [u8], body: [u8]) {
+    out.push_u32_be(body.len().to_u32())
+    let start = out.len()
+    out.push_bytes(kind)
+    out.push_bytes(body)
+    let crc = std.hash.crc32(out.view_range(start, out.len()))
+    out.push_u32_be(crc)
+}
+
+priv fn pixel(sample: u8, filter: u8 = 0) -> Upload {
+    let png = std.bytes.Bytes.new()
+    png.push_u32_be(0x89504e47)
+    png.push_u32_be(0x0d0a1a0a)
+    png_part(mut png, b"IHDR", [0,0,0,1,0,0,0,1,8,0,0,0,0])
+    let plain: Vec<u8> = [filter, sample]
+    let stream = std.bytes.Bytes.new()
+    stream.push_u16_be(0x7801)
+    stream.push_bytes(std.compress.deflate.deflate(plain))
+    stream.push_u32_be(std.compress.deflate.adler32(plain))
+    png_part(mut png, b"IDAT", stream.view_of())
+    png_part(mut png, b"IEND", [])
+    Upload { name: "lantern-$sample.png", media_type: "image/png", bytes: std.bytes.Bytes.into_vec(move png) }
+}
+
+priv fn notes() -> Upload {
+    Upload { name: "notes.txt", media_type: "text/plain", bytes: std.bytes.of_str("Use warm light.") }
+}
+
+priv fn image_use(asset: hc_schema.AssetRef, key: str) -> hc_schema.AssetPlacement {
+    hc_schema.AssetPlacement { key: key.clone(), asset, alt: "A lantern", caption: "At dusk" }
+}
+
+priv fn prepare_story() needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    sql.exec_script(STORIES)?
+    sql.exec_script(SCHEMA)?
+    provide { Stories(1, 11, false) } {
+        let one = save(pixel(31))?
+        let id = one.metadata.asset
+        assert id == hc_schema.AssetRef { project: 1, id: 1, version: 1 }
+        assert one.metadata.width == 1 && one.metadata.height == 1 && one.metadata.media_type == "image/png"
+        assert one.digest == std.enc.hex_str(std.crypto.sha256(pixel(31).bytes))
+        let doc = save(notes())?
+        assert doc.metadata.width == 0 && doc.metadata.height == 0 && doc.metadata.size == 15
+        let attachment = hc_schema.AssetPlacement { asset: doc.metadata.asset, key: "notes" }
+        let cover = image_use(id, "cover")
+        let first = image_use(id, "left")
+        let second = image_use(id, "right")
+        second.alt = "A close view"
+        second.crop = .Some(hc_schema.ImageCrop { x: 10, y: 20, width: 4000, height: 5000 })
+        second.focal = .Some(hc_schema.ImageFocal { x: 100, y: 200 })
+        assert edit(field("cover"), 1, [cover])? == 2
+        assert edit(field("download"), 2, [attachment])? == 3
+        assert edit(field("gallery"), 3, [first.clone(), second.clone()])? == 4
+        assert edit(field("gallery"), 4, [second.clone(), first.clone()])? == 5
+        assert (try edit(field("gallery"), 4, [])) is .Err(.Transaction)
+        // The first item is valid. The second must undo the first insert,
+        // the preceding delete and the host's optimistic row update.
+        let wrong = image_use(doc.metadata.asset, "wrong")
+        assert (try edit(field("gallery"), 5, [first.clone(), wrong])) is .Err(.Usage)
+        let original = expand(field("gallery"))?
+        assert original.revision == 5 && original.items[0].placement == second && original.items[1].placement == first
+        let oversized: Vec<hc_schema.AssetPlacement> = []
+        for i in 0u64..32 {
+            oversized.push(hc_schema.AssetPlacement { asset: id, key: "item$i", caption: std.text.repeat("c", 1024),
+                alt: std.text.repeat("a", 512) })
+        }
+        assert (try edit(field("wide"), 5, oversized)) is .Err(.Usage)
+        assert (try replace_here(field("gallery"), 5, "left", notes())) is .Err(.Usage)
+        let two = replace_here(field("gallery"), 5, "left", pixel(99))?
+        assert two.metadata.asset == hc_schema.AssetRef { project: 1, id: 1, version: 2 }
+        assert (try save(pixel(101), .Some(id))) is .Err(.Transaction)
+        assert (try remove(two.metadata.asset)) is .Err(.ForeignKeyViolation)
+    }
+}
+
+priv fn verify_story() needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    provide { Stories(1, 11, false) } {
+        let uses = expand(field("gallery"))?
+        assert uses.items.len() == 2 && uses.revision == 6
+        let a = uses.items[0]
+        let b = uses.items[1]
+        assert a.placement.key == "right" && a.placement.alt == "A close view"
+        assert a.placement.crop is .Some(crop) && crop.width == 4000
+        assert a.placement.focal is .Some(focus) && focus.y == 200
+        assert b.placement.key == "left" && b.placement.alt == "A lantern" && b.placement.caption == "At dusk"
+        assert a.placement.asset.version == 1 && b.placement.asset.version == 2 && a.original.digest != b.original.digest
+        assert expand(field("cover"))?.items[0].original == a.original
+        assert download(a.placement.asset)? == pixel(31).bytes && download(b.placement.asset)? == pixel(99).bytes
+        let doc = expand(field("download"))?.items[0].original
+        assert doc.name == "notes.txt" && download(doc.metadata.asset)? == notes().bytes
+    }
+}
+
+test "C01 reorder, replace here and a mixed rollback preserve pinned story uses through reopen and recovery" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let journal = dir.join("stories.hcx")?
+        provide { hemocortex.Open(journal) } { prepare_story()? }
+        provide { hemocortex.Open(journal) } { verify_story()? }
+        let archive = dir.join("archive")?
+        let recovered = dir.join("recovered")?
+        let info = hemocortex.backup(journal, archive)?
+        assert hemocortex.restore(archive, recovered)? == info
+        provide { hemocortex.Open("$recovered/database.hcx") } { verify_originals()?; verify_story()? }
+        let pages = dir.join("pages")?
+        provide { hemocortex.Paged(pages, 74, true) } { prepare_story()? }
+        provide { hemocortex.Paged(pages, 74, false) } { verify_story()? }
+    }
+}
+
+test "C01 project and owner authorization protects originals even under public or transferred rows" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let journal = dir.join("authority.hcx")?
+        provide { hemocortex.Open(journal) } {
+            prepare_story()?
+            let old = hc_schema.AssetRef { project: 1, id: 1, version: 1 }
+            let head = hc_schema.AssetRef { project: 1, id: 1, version: 2 }
+            let other = hc_schema.AssetRef { project: 2, id: 1, version: 1 }
+            let hidden = hc_schema.AssetRef { project: 1, id: 3, version: 1 }
+            provide { Stories(2, 11, false) } {
+                assert save(pixel(181))?.metadata.asset == other
+                assert download(other)? == pixel(181).bytes
+                assert (try download(old)) is .Err(.NotFound)
+                assert (try edit(field("cover"), 1, [image_use(old, "hidden")])) is .Err(.NotFound)
+                assert expand(field("cover"))?.revision == 1
+                assert edit(field("cover"), 1, [image_use(other, "own")])? == 2
+            }
+            provide { Stories(1, 22, true) } {
+                assert save(pixel(181))?.metadata.asset == hidden
+                assert (try describe(old)) is .Err(.NotFound)
+                assert (try download(old)) is .Err(.NotFound)
+                assert (try remove(head)) is .Err(.NotFound)
+                assert (try save(pixel(88), .Some(head))) is .Err(.NotFound)
+                assert (try expand(field("cover"))) is .Err(.NotFound)
+                assert (try edit(field("cover"), 6, [])) is .Err(.NotFound)
+            }
+            provide { Stories(1, 0, true) } {
+                assert (try save(notes())) is .Err(.NotFound)
+                assert (try describe(head)) is .Err(.NotFound)
+            }
+            provide { Stories(1, 11, false) } {
+                assert (try edit(field("cover"), 6, [image_use(hidden, "other")])) is .Err(.NotFound)
+                assert (try edit(field("cover"), 6, [image_use(other, "cross")])) is .Err(.NotFound)
+                assert (try edit(Target { table: "stories", row: 8, field: "cover" }, 1, [])) is .Err(.NotFound)
+                assert (try sql"UPDATE hc_asset_placements SET owner=22 WHERE project=1".exec()) is .Err(.ForeignKeyViolation)
+                assert (try sql"DELETE FROM hc_asset_versions WHERE project=1 AND asset_id=1 AND revision=1".exec()) is .Err(.ForeignKeyViolation)
+                let _ = sql"UPDATE stories SET owner=22 WHERE project=1 AND id=7".exec()?
+                assert (try expand(field("cover"))) is .Err(.NotFound)
+                assert (try remove(head)) is .Err(.ForeignKeyViolation)
+                let _ = sql"UPDATE stories SET owner=11 WHERE project=1 AND id=7".exec()?
+                assert edit(field("gallery"), 6, [])? == 7
+                assert (try remove(head)) is .Err(.ForeignKeyViolation)
+                assert edit(field("cover"), 7, [])? == 8
+                remove(head)?
+                assert (try download(old)) is .Err(.NotFound)
+                assert (try describe(head)) is .Err(.NotFound)
+                let last = save(notes())?.metadata.asset
+                remove(last)?
+                assert save(notes())?.metadata.asset.id > last.id
+            }
+            provide { Stories(2, 11, false) } {
+                assert expand(field("cover"))?.items[0].placement.asset == other
+                assert download(other)? == pixel(181).bytes
+            }
+        }
+    }
+}
+
+test "C01 malformed originals are rejected and a corrupt download cannot pass as its recorded digest" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let journal = dir.join("integrity.hcx")?
+        provide { hemocortex.Open(journal), Stories(1, 11, false) } {
+            sql.exec_script(SCHEMA)?
+            let truncated = pixel(6)
+            truncated.bytes.truncate(20)
+            let forged = pixel(8)
+            forged.bytes[30] ^= 1
+            let trailing = pixel(7)
+            trailing.bytes.push(0)
+            let binary = Upload { name: "data.bin", media_type: "application/octet-stream", bytes: Vec.filled<u8>(MAX_INLINE, 255) }
+            let large = binary.clone()
+            large.bytes.push(1)
+            for bad in [truncated, forged, trailing, pixel(4, 5), large,
+                Upload { name: "invalid.txt", media_type: "text/plain", bytes: [255] },
+                Upload { name: "empty.bin", media_type: "application/octet-stream", bytes: [] },
+                Upload { name: "../file", media_type: "text/plain", bytes: [65] },
+                Upload { name: "fake.png", media_type: "image/png", bytes: notes().bytes },
+                Upload { name: "vector.svg", media_type: "image/svg+xml", bytes: notes().bytes }] {
+                assert (try save(bad)) is .Err(.Usage)
+            }
+            let data = save(binary)?
+            assert data.metadata.asset.id == 1 && data.metadata.size == 32768
+            assert download(data.metadata.asset)? == binary.bytes
+            let _ = sql"UPDATE hc_asset_versions SET size=1 WHERE project=1".exec()?
+            assert (try download(data.metadata.asset)) is .Err(.Decode)
+            let _ = sql"UPDATE hc_asset_versions SET size=32768,digest='incorrect' WHERE project=1".exec()?
+            assert (try download(data.metadata.asset)) is .Err(.Decode)
+            assert (try verify_originals()) is .Err(.Decode)
+        }
+    }
+}
+
+priv fn discard_worksheet() needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()), Stories(1, 11, false) } {
+            let _ = sql"UPDATE stories SET title='Draft' WHERE project=1 AND id=7".exec()?
+            let draft = save(pixel(90))?
+            let _ = edit(field("cover"), 1, [image_use(draft.metadata.asset, "draft")])?
+            if sql"SELECT COUNT(*) FROM hc_asset_placements".scalar<i64>()? != 1 { fail sql.Error.Internal }
+            fail sql.Error.Constraint
+        }
+    })?
+}
+
+test "C01 an enclosing story transaction can roll back its own row changes, upload and placement" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let journal = dir.join("worksheet.hcx")?
+        provide { hemocortex.Open(journal) } {
+            sql.exec_script(STORIES)?
+            sql.exec_script(SCHEMA)?
+            assert (try discard_worksheet()) is .Err(.Constraint)
+            assert sql"SELECT title FROM stories WHERE project=1 AND id=7".scalar<str>()? == "Lanterns"
+            assert sql"SELECT revision FROM stories WHERE project=1 AND id=7".scalar<i64>()? == 1
+            assert sql"SELECT COUNT(*) FROM hc_asset_placements".scalar<i64>()? == 0
+            assert sql"SELECT COUNT(*) FROM hc_asset_versions".scalar<i64>()? == 0
+            assert sql"SELECT COUNT(*) FROM hc_assets".scalar<i64>()? == 0
+        }
+    }
+}

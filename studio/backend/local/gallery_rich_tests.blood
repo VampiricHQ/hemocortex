@@ -1,0 +1,165 @@
+namespace studio
+
+// The document is a different source row. Its image order is independent
+// of paragraph order and none of its text, links or captions belong in the
+// gallery. Both versions of the same original appear in the document.
+priv const GALLERY_ARTICLE: str = r#"{"version":1,"blocks":[
+  {"key":"intro","kind":"paragraph","spans":[
+    {"key":"detail","text":"Confidential source","marks":["visit"]},
+    {"key":"link_label","text":"Private link","marks":["web"]}]},
+  {"key":"dusk","kind":"image","image":{"key":"dusk","asset":{"project":8,"id":1,"version":1},"alt":"Hidden alt"}},
+  {"key":"moonrise","kind":"image","image":{"key":"moonrise","asset":{"project":8,"id":1,"version":2},"alt":"Moon","caption":"Hidden caption"}},
+  {"key":"evening","kind":"image","image":{"key":"evening","asset":{"project":8,"id":1,"version":1},"alt":"Night"}}],
+  "marks":[{"key":"visit","kind":"row","target":{"project":8,"table":"stories","row":4}},
+    {"key":"web","kind":"link","href":"https://example.test/private-path"}]}"#
+
+priv layer GalleryArticleEditor(host: str): http.App
+    needs { sql.Db, hc_assets.Host, hc_assets.RichHost, GalleryHost } {
+    fn routes(mut router: http.RouterBuilder) fails { http.RouteConflict } {
+        let policy = http.RoutePolicy { max_body: .Some(GALLERY_UPLOAD_BODY) }
+        router.add(.Get,GALLERY_PATH,1,policy)?
+        router.add(.Post,GALLERY_PATH,2,policy)?
+        router.add(.Get,COVER_PATH,3,policy)?
+        router.add(.Post,COVER_PATH,4,policy)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let target = if req.route_id > 2 { gallery_target("cover") } else { gallery_target() }
+        gallery_editor_with_rich(req, GalleryEditor {
+            host: host.clone(), secure: false, secret: FIELD_SESSION, target
+        })
+    }
+}
+
+priv layer GalleryFailedLink: hc_assets.RichHost needs { hc_assets.RichHost } {
+    fn follow(_tx: u64, _who: hc_assets.Subject, _link: hc_schema.RichRow) fails { sql.Error } {
+        fail .Connection
+    }
+    ..
+}
+
+test "C01 inline image uses recheck the entire saved story, exact pins and links after restore and revocation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("stories.hcx")?
+        let host = "Host: $FIELD_HOST"
+        let grant = gallery_grant(8,false)
+        grant.usage_fields = [gallery_target("cover")]
+        grant.rich_usage_fields = [field_target(5),field_target(5),field_target(99)]
+        let initial = provide { hemocortex.Open(path), StorySession(12,true,true) } {
+            provide { PhotoSession(8,12,grant.clone()), GalleryArticleEditor(FIELD_HOST) } {
+                field_seed()?
+                assert hc_assets.edit_rich(field_target(5),1,GALLERY_ARTICLE)? == 2
+                assert hc_assets.edit(gallery_target("cover"),1,[
+                    hc_schema.AssetPlacement { key: "lead", asset: grant.images[0], alt: "Cover" }
+                ])? == 2
+                let home = listener_text(GALLERY_PATH,host)
+                assert !home.contains("stories #5") && !home.contains("dusk")
+                let first = gallery_post(home,"uses:1:1",[("new_image","1:1"),("new_alt","Unsaved")])?
+                let body = edit_response(first)
+                assert first.status == 200 && body.contains("Position 1 · lead") && body.contains("Unsaved")
+                assert body.contains("Inline image 1 · dusk") && body.contains("Inline image 3 · evening")
+                assert body.split("stories #5 · body").len() == 3
+                assert !body.contains("moonrise") && !body.contains("<img ") && !body.contains("stories #99")
+                let next = gallery_post(body,"uses:1:2")?
+                let html = edit_response(next)
+                assert next.status == 200 && html.contains("Inline image 2 · moonrise") && html.contains("Unsaved")
+                assert !html.contains("dusk") && !html.contains("evening") && !html.contains("Position 1 · lead")
+                for hidden in ["Confidential source","Private link","Hidden alt","Hidden caption","stories #4",
+                    "example.test","private-path",FIELD_MOON] {
+                    assert !body.contains(hidden) && !html.contains(hidden)
+                }
+                assert hc_assets.expand(gallery_target())?.items.is_empty()
+                assert hc_assets.expand(gallery_target())?.revision == 2
+                move home
+            }
+        }
+        let archive = dir.join("archive")?
+        let restored = dir.join("restored")?
+        let manifest = hemocortex.backup(path,archive)?
+        assert hemocortex.restore(archive,restored)? == manifest
+        provide { hemocortex.Open("$restored/database.hcx"), StorySession(12,true,true) } {
+            provide { PhotoSession(8,12,grant.clone()), GalleryArticleEditor(FIELD_HOST) } {
+                let home = listener_text(GALLERY_PATH,host)
+                assert home == initial
+                assert edit_response(gallery_post(home,"uses:1:2")?).contains("Inline image 2 · moonrise")
+                assert sql"UPDATE stories SET owner=19 WHERE id=4".exec()? == 1
+                let blocked = gallery_post(home,"uses:1:1")?
+                let body = edit_response(blocked)
+                assert blocked.status == 200 && body.contains("Position 1 · lead")
+                assert !body.contains("stories #5") && !body.contains("dusk") && !body.contains("Inline image")
+                let hidden = edit_response(gallery_post(home,"uses:1:2")?)
+                assert hidden.contains("No visible saved uses") && !hidden.contains("moonrise")
+                assert sql"UPDATE stories SET owner=12 WHERE id=4".exec()? == 1
+                assert sql"UPDATE stories SET owner=19 WHERE id=5".exec()? == 1
+                assert edit_response(gallery_post(home,"uses:1:2")?) == hidden
+                assert sql"UPDATE stories SET owner=12 WHERE id=5".exec()? == 1
+                provide { GalleryFailedLink, GalleryArticleEditor(FIELD_HOST) } {
+                    let failed = gallery_post(home,"uses:1:1")?
+                    assert failed.status == 503 && !edit_response(failed).contains("lead")
+                }
+                assert sql"UPDATE hc_rich_links SET target_row=3 WHERE row_id=5".exec()? == 1
+                assert edit_response(gallery_post(home,"uses:1:2")?) == hidden
+                assert sql"UPDATE hc_rich_links SET target_row=4 WHERE row_id=5".exec()? == 1
+                assert sql"UPDATE stories SET editable=0 WHERE id=3".exec()? == 1
+                assert gallery_post(home,"uses:1:1")?.status == 404
+            }
+        }
+    }
+}
+
+test "C01 rich usage is opt-in, bounds both menus and hides every position when an inline pin is outside the grant" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("pins.hcx")?
+        let host = "Host: $FIELD_HOST"
+        let grant = gallery_grant(8,false)
+        grant.rich_usage_fields = [field_target(5)]
+        provide { hemocortex.Open(path), StorySession(12,true,true) } {
+            field_seed()?
+            assert hc_assets.edit_rich(field_target(5),1,GALLERY_ARTICLE)? == 2
+            provide { PhotoSession(8,12,grant.clone()), PhotoEditor(FIELD_HOST) } {
+                assert http.call(.Get,GALLERY_PATH,host).status == 422
+            }
+            let page = provide { PhotoSession(8,12,grant.clone()), GalleryArticleEditor(FIELD_HOST) } {
+                let home = listener_text(GALLERY_PATH,host)
+                assert home.contains("Used by")
+                assert edit_response(gallery_post(home,"uses:1:1")?).contains("Inline image 3 · evening")
+                move home
+            }
+            let narrow = grant.clone()
+            narrow.images.truncate(1)
+            provide { PhotoSession(8,12,narrow), GalleryArticleEditor(FIELD_HOST) } {
+                assert gallery_post(page,"uses:1:1")?.status == 409
+                let home = listener_text(GALLERY_PATH,host)
+                let hit = gallery_post(home,"uses:1:1")?
+                assert hit.status == 200 && edit_response(hit).contains("No visible saved uses")
+                assert !edit_response(hit).contains("stories #5") && !edit_response(hit).contains("dusk")
+                assert gallery_post(home,"uses:1:2")?.status == 404
+            }
+            let omitted = grant.clone()
+            omitted.rich_usage_fields = [field_target(4)]
+            provide { PhotoSession(8,12,omitted), GalleryArticleEditor(FIELD_HOST) } {
+                let hit = gallery_post(page,"uses:1:1")?
+                assert hit.status == 200 && edit_response(hit).contains("No visible saved uses")
+                let forged = gallery_form(page,"uses:1:1")?
+                forged.push(("rich_usage_fields","stories/5/body"))
+                assert field_submit(forged,[],GALLERY_PATH).status == 422
+            }
+            grant.usage_fields = [field_target(5)]
+            provide { PhotoSession(8,12,grant.clone()), GalleryArticleEditor(FIELD_HOST) } {
+                assert http.call(.Get,GALLERY_PATH,host).status == 422
+            }
+            grant.usage_fields = Vec.filled<hc_assets.Target>(31,gallery_target())
+            provide { PhotoSession(8,12,grant.clone()), GalleryArticleEditor(FIELD_HOST) } {
+                assert http.call(.Get,GALLERY_PATH,host).status == 200
+            }
+            grant.usage_fields.push(gallery_target("cover"))
+            provide { PhotoSession(8,12,grant), GalleryArticleEditor(FIELD_HOST) } {
+                assert http.call(.Get,GALLERY_PATH,host).status == 422
+            }
+        }
+    }
+}

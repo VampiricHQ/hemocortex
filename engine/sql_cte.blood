@@ -1,0 +1,146 @@
+namespace hemocortex
+
+// Every definition sees the caller's catalog and the projections of
+// earlier definitions. Only the final consumer sees all CTE names.
+priv struct CteDefinition {
+    name: str
+    aliases: Vec<str>
+    body: HcSelect
+}
+
+priv struct HcCte {
+    definitions: Vec<CteDefinition>
+    outer: HcSelect
+}
+
+priv struct HcBoundCte {
+    stages: Vec<HcQuery>
+    scope: Vec<HcTable>
+    outer: HcQuery
+    types: Vec<CatalogType>
+}
+
+priv fn cte_select(mut p: HcParser, params: [sql.Val]) -> HcSelect fails { sql.Error } {
+    hc_need(mut p, "select")?
+    let .Select(body) = hc_parse_read(mut p, params, true)? else { fail sql.Error.Usage }
+    move body
+}
+
+priv fn hc_parse_cte(mut p: HcParser, params: [sql.Val]) -> HcCte fails { sql.Error } {
+    if hc_at(p, "recursive") { fail .Usage }
+    let definitions = Vec.new<CteDefinition>()
+    loop {
+        if definitions.len() >= 4 { fail .Usage }
+        let name = hc_name(mut p)?
+        if definitions.any(|d: CteDefinition| d.name == name) { fail .Usage }
+        let aliases = if hc_at(p, "(") { hc_names(mut p, 1024)? } else { Vec.new<str>() }
+        hc_need(mut p, "as")?
+        hc_need(mut p, "(")?
+        let body = cte_select(mut p, params)?
+        hc_need(mut p, ")")?
+        definitions.push(CteDefinition { name, aliases, body })
+        if !hc_take(mut p, ",") { break }
+    }
+    let outer = cte_select(mut p, params)?
+    if outer.sources.is_empty() { fail .Usage }
+    HcCte { definitions, outer }
+}
+
+// As in PostgreSQL, an otherwise untyped NULL becomes a nullable text
+// column at the boundary of the subquery. Typed nullable fields keep their
+// declared types, even when the definition will produce no rows.
+priv fn cte_kind(value: CatalogType) -> HcType {
+    match value {
+        .Integer => .Integer, .Bool => .Bool, .Bytes => .Bytes, .Real => .Real,
+        .Text | .Null => .Text,
+    }
+}
+
+priv fn bind_cte_stage(db: Catalog, scope: [HcTable], move raw: CteDefinition, mut labels: u64)
+    -> (HcQuery,HcTable) fails { sql.Error } {
+    let CteDefinition { name, aliases, body: definition } = move raw
+    let body = hc_bind_branch(db, move definition, mut labels, scope)?
+    let columns = catalog_query_types(db, body, scope)?
+    if aliases.len() > columns.len() { fail .Usage }
+    let table = HcTable { name }
+    for i in 0u64..columns.len() {
+        // ORDER BY in the body has already resolved the original labels.
+        if i < aliases.len() { body.items[i].label = aliases[i].clone() }
+        table.columns.push(HcColumn { name: body.items[i].label.clone(), kind: cte_kind(columns[i]) })
+    }
+    (move body,move table)
+}
+
+priv fn bind_cte(db: Catalog, move tree: HcCte) -> HcBoundCte fails { sql.Error } {
+    let HcCte { definitions, outer: consumer } = move tree
+    let labels = 0u64
+    let scope = Vec.new<HcTable>()
+    let used = Vec.filled(definitions.len(),false)
+    let stages = Vec.new<HcQuery>()
+    for definition in move definitions {
+        let (body,table) = bind_cte_stage(db, scope, move definition, mut labels)?
+        for source in body.sources { if source.named { used[source.table] = true } }
+        stages.push(move body)
+        scope.push(move table)
+    }
+    if stages.is_empty() { fail .Internal }
+    let outer = hc_bind_branch(db, move consumer, mut labels, scope)?
+    let types = catalog_query_types(db, outer, scope)?
+    for source in outer.sources { if source.named { used[source.table] = true } }
+    // All references point backwards, so every definition has a path
+    // to the consumer exactly when each is referenced at least once.
+    if used.contains(false) { fail .Usage }
+    HcBoundCte { stages, scope, outer, types }
+}
+
+priv fn cte_plan(mut plan: ReadPlan, move next: ReadPlan, visit_budget: u64) fails { sql.Error } {
+    plan.sources.append_move(move next.sources)
+    read_reserve(mut plan.rows_visited, next.rows_visited, visit_budget)?
+    plan.candidate_bytes = std.num.max(plan.candidate_bytes, next.candidate_bytes)
+    plan.joined_bytes = std.num.max(plan.joined_bytes, next.joined_bytes)
+    plan.group_bytes = std.num.max(plan.group_bytes, next.group_bytes)
+    plan.projection_bytes = std.num.max(plan.projection_bytes, next.projection_bytes)
+    plan.top_n = next.top_n
+}
+
+priv fn execute_cte(db: Catalog, move query: HcBoundCte, path: ReadPath, limits: ReadLimits,
+    visit_budget: u64 = std.u64.MAX)
+    -> InspectedRead fails { sql.Error } {
+    validate_read_limits(limits)?
+    let HcBoundCte { stages, scope, outer, .. } = move query
+    let legacy = stages.len() == 1 && outer.sources.len() == 1
+    let linear = outer.sources.len() == 1 && !stages.any(|s: HcQuery| s.sources.len() > 1)
+    let plan = ReadPlan {}
+    let work = HcReadWork {}
+    let materialized = 0u64
+    // Charge labels and rows from all temporary relations to one stage.
+    // Only the consumer spends the final response budget.
+    let stage = limits
+    stage.rows = std.num.min(stage.rows, 16_384u64)
+    let slot = 0u64
+    for body in move stages {
+        stage.result_bytes = limits.workspace_bytes - plan.materialized_bytes
+        let inner = execute_read_work(db, move body, path, stage, mut work, scope)?
+        cte_plan(mut plan, move inner.plan, visit_budget)?
+        read_reserve(mut materialized, inner.rows.items.len(), stage.rows)?
+        // In a linear ranking plan the next unindexed scan is known
+        // before it starts. Joined scans instead depend on the left input.
+        if linear {
+            let visits = plan.rows_visited
+            read_reserve(mut visits, inner.rows.items.len(), visit_budget)?
+        }
+        for name in inner.rows.columns { read_reserve(mut plan.materialized_bytes, 64 + name.len(), limits.workspace_bytes)? }
+        for row in inner.rows.items {
+            let bytes = read_row_bytes(row,stage)?
+            read_reserve(mut plan.materialized_bytes, bytes, limits.workspace_bytes)?
+            scope[slot].max_row_bytes = std.num.max(scope[slot].max_row_bytes,bytes)
+        }
+        scope[slot].rows = move inner.rows.items
+        slot += 1
+    }
+    // Preserve the original single-definition, single-scan read limits.
+    if legacy { work = HcReadWork {} }
+    let result = execute_read_work(db, move outer, path, limits, mut work, scope)?
+    cte_plan(mut plan, move result.plan, visit_budget)?
+    InspectedRead { rows: move result.rows, plan }
+}

@@ -1,0 +1,162 @@
+namespace hc_assets
+
+/// Maximum total compressed PNG bytes before base64 encoding. A host can
+/// lower the request budget, including to zero for a text-only response.
+pub const MAX_NATIVE_PNG_BYTES: u64 = MAX_INLINE * hc_schema.MAX_PLACEMENTS
+
+/// One definition per key. Only an HTTPS link has an href. A row action
+/// carries its mark key instead of a table name or a private destination.
+@derive(std.Json, Eq)
+pub struct NativeMark {
+    pub key: str
+    pub kind: str
+    @std.Json(omit_empty) pub href: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct NativeSpan {
+    pub key: str
+    pub start_utf16: u64
+    pub length_utf16: u64
+    pub marks: Vec<str>
+}
+
+@derive(std.Json, Eq)
+pub struct NativePng {
+    pub width: i64
+    pub height: i64
+    pub base64: str
+}
+
+/// The slot is a zero-based index in this response's pngs. Different
+/// placements of one immutable version may have different presentations.
+@derive(std.Json, Eq)
+pub struct NativeImage {
+    pub slot: u64
+    pub alt: str
+    pub caption: str
+    pub decorative: bool
+    pub crop: Option<hc_schema.ImageCrop>
+    pub focal: Option<hc_schema.ImageFocal>
+}
+
+@derive(std.Json, Eq)
+pub struct NativeBlock {
+    pub key: str
+    pub kind: str
+    pub level: u64
+    pub start_utf16: u64
+    pub length_utf16: u64
+    pub spans: Vec<NativeSpan> = []
+    @std.Json(omit_empty) pub image: Option<NativeImage> = .None
+}
+
+/// Private display data for one authorized response. All ranges address
+/// text, in UTF-16 code units from its start. Never persist this projection
+/// in place of the canonical document or trust it as an edit.
+@derive(std.Json, Eq)
+pub struct NativeRich {
+    pub version: i64 = 1
+    pub revision: i64
+    pub text: str = ""
+    pub blocks: Vec<NativeBlock> = []
+    pub marks: Vec<NativeMark> = []
+    pub pngs: Vec<NativePng> = []
+}
+
+// Each leading UTF-8 byte begins one scalar. Only a four-byte scalar
+// needs two UTF-16 code units. Keep combining sequences exactly as written.
+priv fn utf16_units(text: str) -> u64 {
+    let count = 0u64
+    for i in 0u64..text.len() {
+        let byte = text.byte(i)
+        if byte >= 240 { count += 2 }
+        else if byte < 128 || byte >= 192 { count += 1 }
+    }
+    count
+}
+
+priv fn native_image(a: Authorized, p: hc_schema.AssetPlacement, mut versions: Vec<Version>, mut remaining: u64)
+    -> NativeImage needs { sql.Db } fails { sql.Error } {
+    let slot = for i in 0u64..versions.len() {
+        if versions[i].metadata.asset == p.asset { break i }
+    } else { versions.len() }
+    if slot == versions.len() {
+        let version = permitted(a, p)?
+        if version.metadata.media_type != "image/png" { fail .Decode }
+        let size = version.metadata.size.to_u64()
+        if size > remaining { fail .Constraint }
+        remaining -= size
+        versions.push(move version)
+    } else if !hc_schema.matches_asset(a.field, a.who.project, p, versions[slot].metadata) { fail .Usage }
+    NativeImage { slot, alt: p.alt.clone(), caption: p.caption.clone(), decorative: p.decorative,
+        crop: p.crop, focal: p.focal }
+}
+
+priv fn native_document(a: Authorized, doc: hc_schema.RichText, budget: u64)
+    -> NativeRich needs { sql.Db } fails { sql.Error } {
+    let view = NativeRich { revision: a.revision }
+    let versions = Vec.new<Version>()
+    let remaining = budget
+    let offset = 0u64
+    for mark in doc.marks {
+        view.marks.push(NativeMark { key: mark.key.clone(), kind: mark.kind.clone(), href: mark.href.clone() })
+    }
+    for block in doc.blocks {
+        if !view.blocks.is_empty() { view.text.push("\n"); offset += 1 }
+        let part = NativeBlock { key: block.key.clone(), kind: block.kind.clone(), level: block.level,
+            start_utf16: offset, length_utf16: 0 }
+        if block.image is .Some(p) {
+            part.image = .Some(native_image(a, p, mut versions, mut remaining)?)
+            // U+FFFC OBJECT REPLACEMENT CHARACTER. Only image block ranges
+            // designate attachments, even if an author types this character.
+            view.text.push("￼")
+            offset += 1
+        } else {
+            for span in block.spans {
+                let length = utf16_units(span.text)
+                part.spans.push(NativeSpan { key: span.key.clone(), start_utf16: offset,
+                    length_utf16: length, marks: span.marks.clone() })
+                view.text.push(span.text)
+                offset += length
+            }
+        }
+        part.length_utf16 = offset - part.start_utf16
+        view.blocks.push(move part)
+    }
+    // Authorize and account for every placement before materializing any
+    // bytes. Verify the pinned original once per distinct version.
+    for version in versions {
+        let bytes = verified_content(a.who, version)?
+        view.pngs.push(NativePng { width: version.metadata.width, height: version.metadata.height,
+            base64: std.enc.base64_str(bytes, .Standard) })
+    }
+    move view
+}
+
+/// Load a native attributed-text view directly from the stored field.
+/// Row links, pinned versions, bytes and text share a single read snapshot.
+pub fn render_native_rich(target: Target, max_png_bytes: u64 = MAX_NATIVE_PNG_BYTES) -> NativeRich
+    needs { sql.Db, Host, RichHost } fails { sql.Error } {
+    if max_png_bytes > MAX_NATIVE_PNG_BYTES { fail .Usage }
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> NativeRich {
+        let (a, field) = rich_authorize(tx.id(), target, .None)?
+        let review = provide { sql.InTx(tx.id()) } { stored_rich(a, field)? ?? fail sql.Error.NotFound }
+        rich_follow(tx.id(), a.who, review)?
+        let doc = hc_schema.parse_rich_text(review.canonical, a.who.project, field) ?? fail sql.Error.Decode
+        provide { sql.InTx(tx.id()) } { native_document(a, doc, max_png_bytes)? }
+    })?
+}
+
+/// Resolve a tapped row mark on the host. Reauthorize the whole saved
+/// document before following the key at the revision the reader saw.
+pub fn follow_rich_row(target: Target, expected: i64, key: str) -> hc_schema.RichRow
+    needs { sql.Db, Host, RichHost } fails { sql.Error } {
+    if expected <= 0 || !hc_schema.identifier(key) { fail .Usage }
+    let value = read_rich(target)?
+    if expected != value.revision { fail .Transaction }
+    for row in value.review.rows {
+        if row.key == key { return row.clone() }
+    }
+    fail .NotFound
+}

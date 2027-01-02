@@ -1,0 +1,178 @@
+namespace hc_schema
+
+pub const PG_ARRAY_BYTES: u64 = 16_384
+pub const PG_ARRAY_ITEMS: u64 = 256
+pub const PG_ARRAY_ITEM_BYTES: u64 = 1024
+
+@derive(Copy, Eq)
+pub enum PgArrayType {
+    Text, Integer, Boolean, Uuid, Date, Timestamptz,
+    Numeric { precision: u64, scale: u64 },
+}
+
+@derive(Eq)
+pub enum PgElement {
+    Text(str), Integer(i64), Boolean(bool), Uuid(PgUuid), Date(PgDate),
+    Timestamptz(PgTimestamptz), Numeric(PgNumeric),
+}
+
+@derive(Copy, Eq)
+pub enum PgArrayError { Invalid, Bounds, Type, Element, Noncanonical }
+
+/// The array and each of its elements are independently nullable. Stored
+/// text is the normalized one-dimensional literal, never an SQL statement.
+pub struct PgArray {
+    kind: PgArrayType
+    stored: Option<str>
+    cells: Vec<Option<PgElement>>
+}
+
+priv fn pg_array_type(kind: PgArrayType) fails { PgArrayError } {
+    if kind is .Numeric { precision, scale } && !pg_decimal_type(precision, scale) { fail .Type }
+}
+
+priv fn pg_array_space(raw: str, mut at: u64) {
+    while at < raw.len() && std.text.is_ascii_space(raw.byte(at)) { at += 1 }
+}
+
+// Unquoted, unescaped NULL is the only null token. Whitespace outside
+// quotes is trimmed, except for whitespace protected by a backslash.
+priv fn pg_array_token(raw: str, mut at: u64) -> Option<str> fails { PgArrayError } {
+    pg_array_space(raw, mut at)
+    if at == raw.len() { fail .Invalid }
+    let quoted = raw.byte(at) == '"'
+    if quoted { at += 1 }
+    let closed = !quoted
+    let escaped = false
+    let bytes = std.bytes.Bytes.new()
+    let keep = 0u64
+    while at < raw.len() {
+        let c = raw.byte(at)
+        if c == '\\' {
+            at += 1
+            if at == raw.len() { fail .Invalid }
+            escaped = true
+            bytes.push_byte(raw.byte(at))
+            keep = bytes.len()
+        } else {
+            if c == '"' {
+                if !quoted { fail .Invalid }
+                closed = true
+                at += 1
+                break
+            }
+            if !quoted && (c == ',' || c == '}') { break }
+            if !quoted && c == '{' { fail .Invalid }
+            bytes.push_byte(c)
+            if quoted || !std.text.is_ascii_space(c) { keep = bytes.len() }
+        }
+        at += 1
+    }
+    if !closed || (!quoted && keep == 0) { fail .Invalid }
+    if keep > PG_ARRAY_ITEM_BYTES { fail .Bounds }
+    pg_array_space(raw, mut at)
+    let text = std.bytes.to_str(bytes.view_range(0, keep)) ?? fail PgArrayError.Invalid
+    if !quoted && !escaped && std.text.eq_ignore_ascii_case(text, "null") { return .None }
+    .Some(move text)
+}
+
+priv fn pg_array_int(raw: str) -> i64 fails { PgArrayError } {
+    if raw.is_empty() { fail .Element }
+    let start = if raw.byte(0) == '-' || raw.byte(0) == '+' { 1u64 } else { 0u64 }
+    if start == raw.len() { fail .Element }
+    for i in start..raw.len() { if !std.text.is_ascii_digit(raw.byte(i)) { fail .Element } }
+    let digits = raw.strip_prefix("+") ?? raw.clone()
+    std.num.parse_i64(digits) ?? fail PgArrayError.Element
+}
+
+priv fn pg_array_scalar(text: str, kind: PgArrayType) -> PgElement fails { PgArrayError } {
+    match kind {
+        .Text => .Text(text.clone()),
+        .Integer => .Integer(pg_array_int(text)?),
+        .Boolean => match std.text.ascii_lower_str(text) {
+            "true" | "t" => .Boolean(true),
+            "false" | "f" => .Boolean(false),
+            _ => fail PgArrayError.Element,
+        },
+        .Uuid => .Uuid(PgUuid.parse(text) ?? fail PgArrayError.Element),
+        .Date => .Date(PgDate.parse(text) ?? fail PgArrayError.Element),
+        .Timestamptz => .Timestamptz(PgTimestamptz.parse(text) ?? fail PgArrayError.Element),
+        .Numeric { precision, scale } => .Numeric(PgNumeric.parse(text, precision, scale) ?? fail PgArrayError.Element),
+    }
+}
+
+priv fn pg_array_quote(raw: str) -> str {
+    let quote = raw.is_empty() || std.text.eq_ignore_ascii_case(raw, "null")
+    for i in 0u64..raw.len() {
+        let c = raw.byte(i)
+        if c == '"' || c == '\\' || c == ',' || c == '{' || c == '}' || std.text.is_ascii_space(c) {
+            quote = true
+            break
+        }
+    }
+    if !quote { return raw.clone() }
+    let escaped = raw.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"$escaped\""
+}
+
+priv fn pg_array_text(value: PgElement) -> str {
+    match value {
+        .Text(s) => pg_array_quote(s),
+        .Integer(n) => "$n",
+        .Boolean(b) => if b { "t" } else { "f" },
+        .Uuid(id) => id.text(),
+        .Date(d) => d.text(),
+        .Timestamptz(t) => t.text(),
+        .Numeric(n) => n.text(),
+    }
+}
+
+priv fn pg_array_finish(move cells: Vec<Option<PgElement>>, kind: PgArrayType) -> PgArray fails { PgArrayError } {
+    let out = "{"
+    for i in 0u64..cells.len() {
+        if i != 0 { out.push(",") }
+        if cells[i] is .Some(value) { out.push(pg_array_text(value)) } else { out.push("NULL") }
+        if out.len() >= PG_ARRAY_BYTES { fail .Bounds }
+    }
+    out.push("}")
+    PgArray { kind, cells, stored: .Some(move out) }
+}
+
+/// Import the standard text format with a comma delimiter and implicit
+/// one-based indexing. Never flatten nested arrays or drop lower bounds.
+pub fn PgArray.parse(raw: str, kind: PgArrayType) -> PgArray fails { PgArrayError } {
+    pg_array_type(kind)?
+    if raw.len() > PG_ARRAY_BYTES { fail .Bounds }
+    if raw.contains("\0") { fail .Invalid }
+    let at = 0u64
+    pg_array_space(raw, mut at)
+    if at == raw.len() || raw.byte(at) != '{' { fail .Invalid }
+    at += 1
+    pg_array_space(raw, mut at)
+    let cells: Vec<Option<PgElement>> = []
+    if at < raw.len() && raw.byte(at) != '}' {
+        loop {
+            if cells.len() == PG_ARRAY_ITEMS { fail .Bounds }
+            let token = pg_array_token(raw, mut at)?
+            if token is .Some(value) { cells.push(.Some(pg_array_scalar(value, kind)?)) }
+            else { cells.push(.None) }
+            if at >= raw.len() || raw.byte(at) != ',' { break }
+            at += 1
+        }
+    }
+    if at >= raw.len() || raw.byte(at) != '}' { fail .Invalid }
+    at += 1
+    pg_array_space(raw, mut at)
+    if at != raw.len() { fail .Invalid }
+    pg_array_finish(move cells, kind)?
+}
+
+pub fn PgArray.from_sql(raw: Option<str>, kind: PgArrayType) -> PgArray fails { PgArrayError } {
+    pg_array_type(kind)?
+    let .Some(value) = raw else { return PgArray { kind, stored: .None, cells: [] } }
+    let doc = PgArray.parse(value, kind)?
+    if doc.stored != raw { fail .Noncanonical }
+    move doc
+}
+
+pub fn PgArray.sql_value(doc: PgArray) -> Option<str> { doc.stored.clone() }

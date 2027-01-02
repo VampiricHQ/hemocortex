@@ -1,0 +1,160 @@
+namespace hc_maintain
+
+// A separately held receipt identifies exactly one encrypted window. It
+// contains neither original paths nor keys, and is never read from a vault.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SealedHistory {
+    format: u64 = 1
+    id: str
+    destination: str
+    key_ref: str
+    digest: str
+    bytes: u64
+    @std.Json(omit_empty) object_digest: str = ""
+    @std.Json(omit_empty) object_bytes: Option<u64> = .None
+    @std.Json(omit_empty) object_count: Option<u64> = .None
+    status: hemocortex.HistoryStatus
+    checks: Vec<str> = []
+}
+
+priv fn history_vault(root: str, alias: str) -> str needs { std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    let vault = private_directory(resolve_alias("DEST", alias)?)?
+    if in_tree(vault, root) || in_tree(root, vault) { fail .Usage }
+    move vault
+}
+
+priv fn history_copy_path(vault: str, id: str) -> str { "$vault/hc-history-$id.hcb" }
+priv fn history_anchor_path(root: str, id: str) -> str { "$root/hc-history-$id.json" }
+
+priv fn history_anchor(root: str, id: str) -> SealedHistory needs { std.sys.Fs } fails { sql.Error } {
+    if !hex_id(id, 32) { fail .Usage }
+    if has_replica(root)? {
+        let replica = read_replica(root)?
+        for item in replica.copies { if item.id == id { return item.clone() } }
+        fail .NotFound
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(history_anchor_path(root, id), 8192) ?? fail sql.Error.Connection
+    let raw = bytes.to_str() ?? fail sql.Error.Decode
+    let item = std.json.decode<SealedHistory>(raw) ?? fail sql.Error.Decode
+    if raw != "${std.json.encode(item)}\n" || item.format != 1 || item.id != id ||
+        !hex_id(item.digest, 64) || !hc_schema.policy_alias(item.key_ref) ||
+        !hc_schema.policy_alias(item.destination) || !item.checks.contains("sql_reopen") ||
+        !valid_originals(item) { fail .Decode }
+    move item
+}
+
+priv fn history_fetch(vault: str, key: [u8], item: SealedHistory, work: str) -> HistoryList
+    needs { std.sys.Fs } fails { sql.Error } {
+    let file = history_copy_path(vault, item.id)
+    if (std.sys.Fs.lstat(file) ?? fail sql.Error.Connection).len != item.bytes { fail .Decode }
+    unseal_files(file, "$work/received", key, item.id, .History, item.digest)?
+    hemocortex.unpack_history("$work/received", item.status.receipt, "$work/history")?
+    std.sys.Fs.remove_tree("$work/received") ?? fail .Connection
+    history_list("$work/history", item.status)?
+}
+
+priv struct HistoryPaths { state: str, vault: str, archive: str, status: str }
+
+priv fn history_paths(move paths: HistoryPaths) fails { sql.Error } {
+    let HistoryPaths { state: root, vault, archive: source, status: trusted } = move paths
+    if in_tree(source, vault) || in_tree(vault, source) || in_tree(source, root) || in_tree(root, source) ||
+        in_tree(trusted, source) || in_tree(trusted, vault) { fail .Usage }
+}
+
+priv fn window_tip(item: SealedHistory, work: str) needs { std.sys.Fs } fails { sql.Error } {
+    let tip = item.status.receipt
+    let copy = hemocortex.restore_history("$work/history", tip, tip.utc_ns, "$work/drill")?
+    if copy.sequence != tip.sequence { fail .Decode }
+}
+
+priv fn rehearse_window(vault: str, key: [u8], mut item: SealedHistory, work: str, originals: str = "")
+    needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    let _ = history_fetch(vault, key, item, work)?
+    window_tip(item, work)?
+    if !originals.is_empty() { seal_originals(vault, key, mut item, work, originals)? }
+    if !item.object_digest.is_empty() { fetch_originals(vault, key, item, work)? }
+    item.checks = drill_checks("$work/drill", 0, !item.object_digest.is_empty())?
+}
+
+// The caller has checked the exact status and holds the state directory lock.
+priv fn seal_selected(root: str, source: str, status: hemocortex.HistoryStatus,
+    vault: str, destination: str, key_ref: str, key: [u8], id: str, originals: str = "") -> SealedHistory
+    needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    if replica_exists(owner_marker(vault))? { fail .Usage }
+    let work = scratch_directory(root)?
+    errdefer discard_scratch(work)
+    let file = history_copy_path(vault, id)
+    hemocortex.pack_history(source, status.receipt, "$work/sender")?
+    let digest = seal_files("$work/sender", file, key, id, .History)?
+    std.sys.Fs.remove_tree("$work/sender") ?? fail .Connection
+    let item = SealedHistory { id: id.clone(), destination: destination.clone(), key_ref: key_ref.clone(),
+        digest, bytes: (std.sys.Fs.lstat(file) ?? fail sql.Error.Connection).len, status: status.clone() }
+
+    // Prove recovery from the retrieved bytes before issuing a trusted
+    // receipt. No plaintext original or live owner participates in this drill.
+    rehearse_window(vault, key, mut item, work, originals)?
+    std.sys.Fs.remove_tree(work) ?? fail .Connection
+    let raw = std.json.encode(item)
+    if raw.len() >= 8192 { fail .Usage }
+    let fd = sealed_output(history_anchor_path(root, id))?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str("$raw\n").view_of()) ?? fail .Connection
+    sealed_sync(fd, raw.len()+1)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root)) ?? fail .Connection
+    move item
+}
+
+priv fn seal_window(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    let root = private_directory(args[3])?
+    let lock = policy_lock(root)?
+    defer std.sys.Fs.close_quiet(move lock)
+    if has_replica(root)? { fail .Usage }
+    let vault = history_vault(root, args[4])?
+    let source = private_directory(args[1])?
+    let status = history_status(args[2])?
+    history_paths(HistoryPaths { state: root.clone(), vault: vault.clone(), archive: source.clone(),
+        status: std.sys.Fs.resolve(args[2]) ?? fail sql.Error.Connection })?
+    let key = std.crypto.Secret.new(policy_key(args[5], root, vault)?)
+    defer std.crypto.Secret.wipe(move key)
+    let id = std.enc.hex_str(std.sys.Random.bytes(16) ?? fail sql.Error.Connection)
+    let _ = history_list(source, status)?
+    std.json.encode(seal_selected(root, source, status, vault, args[4], args[5], key.expose_bytes(), id)?)
+}
+
+priv fn sealed_history_command(args: [str]) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    if !args.is_empty() && (args[0] == "locate" || args[0] == "retention") { return locate_history(args)? }
+    if args.len() == 6 && args[0] == "seal" { return seal_window(args)? }
+    let inspect = args.len() == 3 && args[0] == "inspect"
+    if !inspect && (args.len() != 5 || args[0] != "recover") { fail .Usage }
+    let root = private_directory(args[1])?
+    let lock = policy_lock(root)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let item = history_anchor(root, args[2])?
+    let vault = history_vault(root, item.destination)?
+    let reader = policy_lock(vault,true)?
+    defer std.sys.Fs.close_quiet(move reader)
+    let at = if inspect { item.status.receipt.utc_ns } else { history_at(args[3], item.status)? }
+    if !inspect {
+        let parent = hemocortex.backup_parent(args[4])?
+        let resolved = std.sys.Fs.resolve(parent) ?? fail sql.Error.Connection
+        if in_tree(resolved, root) || in_tree(resolved, vault) { fail .Usage }
+    }
+    let key = std.crypto.Secret.new(policy_key(item.key_ref, root, vault)?)
+    defer std.crypto.Secret.wipe(move key)
+    let work = scratch_directory(root)?
+    errdefer discard_scratch(work)
+    let list = history_fetch(vault, key.expose_bytes(), item, work)?
+    if !item.object_digest.is_empty() {
+        window_tip(item, work)?
+        fetch_originals(vault, key.expose_bytes(), item, work)?
+    }
+    let result = if inspect { std.json.encode(list) } else if !item.object_digest.is_empty() {
+        std.json.encode(recover_originals(work, item, at, args[4])?)
+    } else {
+        std.json.encode(hemocortex.restore_history("$work/history", item.status.receipt, at, args[4])?)
+    }
+    std.sys.Fs.remove_tree(work) ?? fail .Connection
+    move result
+}

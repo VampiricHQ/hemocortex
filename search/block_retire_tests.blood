@@ -1,0 +1,66 @@
+namespace hc_search
+
+priv fn retained_vectors(db: hemocortex.HistoryDb)
+    -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { hemocortex.Recording(db) } { sql"SELECT COUNT(*) FROM story_vectors".scalar<i64>()? }
+}
+
+test "X03 withdrawal retires one owner and space before ID reuse and leaves earlier backups readable" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let archive = dir.join("history")?
+        let db = block_catalog(dir.join("db")?,archive)?
+        defer hemocortex.HistoryDb.close(move db)
+        let space = block_space()?
+        let worker = block_worker(db,reader(1),vector_grants(),space)?
+        defer BlockWorker.close(move worker)
+        let shared = block_worker(db,reader(2),vector_grants(),space)?
+        defer BlockWorker.close(move shared)
+        let calls = std.sync.Atomic.new<u64>(0)
+        let edit = hemocortex.AppChange { table: "stories", id: 1, expected: 1, operation: .Update,
+            fields: [("title",.Text("Storm"))] }
+        provide { At(150) } { let _ = db.change_as(worker.session,edit)? }
+        let jobs = block_jobs(db,worker)?
+        assert jobs[0].source.revision == 2
+        provide { At(200) } { assert test_refresh(db,worker,jobs[0],calls)? }
+        provide { At(210) } {
+            assert (try retire_blocks(db,worker,0)) is .Err(.Usage)
+            assert (try retire_blocks(db,worker,1)) is .Err(.Transaction)
+        }
+        block_change(db,250,"INSERT INTO story_vectors VALUES
+            (8,1,1,2,'local-v1',3,?),(8,3,1,1,'blocks-v1/fixture/local-v1',3,?),
+            (9,1,1,1,'blocks-v1/fixture/local-v1',3,?)",[.Bytes([1]),.Bytes([2]),.Bytes([3])])?
+        block_change(db,270,"DELETE FROM stories WHERE project=8 AND owner=2 AND id=1")?
+        provide { At(280) } { assert !retire_blocks(db,shared,1)? }
+        assert retained_vectors(db)? == 4
+        block_change(db,300,"UPDATE stories SET published=FALSE WHERE project=8 AND owner=1 AND id=1")?
+        provide { At(310) } {
+            assert retire_blocks(db,worker,1)?
+        }
+        provide { At(320) } { assert !retire_blocks(db,worker,1)? }
+        assert retained_vectors(db)? == 3
+        let restored = dir.join("restored")?
+        let _ = hemocortex.restore_history(archive,db.status().receipt,200,restored)?
+        let old = hemocortex.Store.open("$restored/database.hcx")?
+        defer hemocortex.Store.close(move old)
+        let allowed = old.app_session(reader(2),vector_grants())?
+        defer hemocortex.AppSession.close(move allowed)
+        assert nearest_blocks(old,allowed,space,vector_query())?.len() == 5
+        block_change(db,350,"DELETE FROM stories WHERE project=8 AND owner=1 AND id=1")?
+        block_change(db,400,"INSERT INTO stories VALUES (8,1,1,1,'Harbor','Storm',TRUE)")?
+        let fresh = block_jobs(db,worker)?
+        assert fresh.len() == 1 && fresh[0].source.revision == 1
+        assert fresh[0].changed == 2 && fresh[0].reused == 0
+        provide { At(450) } { assert test_refresh(db,worker,fresh[0],calls)? }
+        block_change(db,500,"DELETE FROM stories WHERE project=8 AND owner=1 AND id=1")?
+        block_change(db,550,"UPDATE hc_role_members SET epoch=2 WHERE project=8 AND principal=1")?
+        provide { At(600) } { assert (try retire_blocks(db,worker,1)) is .Err(.NotFound) }
+        let who = reader(1)
+        who.epoch = 2
+        let renewed = block_worker(db,who,vector_grants(),space)?
+        defer BlockWorker.close(move renewed)
+        provide { At(650) } { assert retire_blocks(db,renewed,1)? }
+        assert db.status().gap.is_empty()
+    }
+}

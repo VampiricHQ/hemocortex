@@ -1,11 +1,11 @@
 namespace studio
 
-priv fn transfer_upload(raw: str, field: str = "schema") -> http.Response needs { http.App } {
+priv fn transfer_upload(raw: str, field: str = "schema", path: str = "/backends/2/schema/import") -> http.Response needs { http.App } {
     let headers = "Host: 127.0.0.1:4121\r\nOrigin: http://127.0.0.1:4121\r\nContent-Type: multipart/form-data; boundary=transfer"
     let body = "--transfer\r\nContent-Disposition: form-data; name=\"token\"\r\n\r\nfixture\r\n"
     body.push("--transfer\r\nContent-Disposition: form-data; name=\"$field\"; filename=\"schema.json\"\r\n")
     body.push("Content-Type: application/json\r\n\r\n$raw\r\n--transfer--\r\n")
-    http.call(.Post, "/backends/2/schema/import", headers, body)
+    http.call(.Post, path, headers, body)
 }
 
 priv fn transfer_export() -> str needs { sql.Db, http.App, std.r#test.Asserts } fails { sql.Error } {
@@ -51,6 +51,8 @@ priv fn transfer_review(raw: str) -> str needs { sql.Db, http.App, std.r#test.As
     assert review.status == 200 && review.headers.contains("no-store")
     let page = edit_response(review)
     assert page.contains("lakes.swimming") && page.contains("parks.district")
+    assert page.contains("Differences that will remain · 1") && page.contains("lakes.local_note")
+    assert !page.contains("Destination record")
     assert schema_file_unpack(import_header(page, "batch")?)? == raw
     assert std.json.encode(project_schema(2, LOCAL_OWNER)?) == before
     assert (try transfer_interrupt(raw)) is .Err(.Connection)
@@ -75,12 +77,17 @@ priv fn transfer_apply(page: str) needs { sql.Db, http.App, std.r#test.Asserts }
     let rows = backend_rows(2, lakes.id)?
     assert rows.len() == 1 && rows[0].title == "Destination record" && rows[0].body == "8"
     assert backend_rows(2, parks.id)?.is_empty()
+    let raw = schema_file_unpack(import_header(page, "batch")?)?
+    let reviewed = edit_response(transfer_upload(raw))
+    assert reviewed.contains("No additions needed") && reviewed.contains("lakes.local_note")
+    assert !reviewed.contains("name=\"approval\"")
 }
 
-priv fn transfer_session(port: u16, round: i64, prior: str) -> str
+priv fn transfer_session(port: u16, round: i64, prior: str, access: bool) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.r#test.Asserts } fails { sql.Error } {
     provide { hc_client.Open(port), ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
         prepare()?
+        if access { return access_transfer_round(round, prior)? }
         if round == 0 { return transfer_export()? }
         let page = if round == 1 { transfer_review(prior)? } else { prior.clone() }
         transfer_apply(page)?
@@ -91,27 +98,40 @@ priv fn transfer_session(port: u16, round: i64, prior: str) -> str
 test "schema HTTP transfer between independent journals rolls back interruptions and replays after restart" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks,
               std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
-        let temp = std.r#test.TempDir.new()?
-        defer temp.close_quiet()
-        let prior = ""
-        for round in [0i64, 1, 2] {
-            let path = if round == 0 { temp.join("source.hcx")? } else { temp.join("destination.hcx")? }
-            let ready = std.sync.Channel.new<u16>(1)
-            defer ready.release()
-            let stop = std.sync.Atomic.new<bool>(false)
-            scope {
-                let owner = fork {
-                    let served: Option<()> = try hc_server.serve_managed(path, ready, stop)
-                    served is .Some(_)
-                }
-                let result: Result<str, sql.Error> = match ready.recv_timeout(5_000_000_000) {
-                    .Ok(port) => try transfer_session(port, round, prior),
-                    .Err(_) => .Err(sql.Error.Timeout),
-                }
-                stop.store(true, .SeqCst)
-                assert std.tasks.Task.join_ok(move owner)
-                prior = result?
+        transfer_journals(false)?
+    }
+}
+
+test "portable API access requires a fresh owner review and replays only the committed state across restarts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        transfer_journals(true)?
+    }
+}
+
+priv fn transfer_journals(access: bool)
+    needs { std.r#test.Asserts, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+            std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { sql.Error, std.sys.IoError } {
+    let temp = std.r#test.TempDir.new()?
+    defer temp.close_quiet()
+    let prior = ""
+    for round in [0i64, 1, 2] {
+        let path = if round == 0 { temp.join("source.hcx")? } else { temp.join("destination.hcx")? }
+        let ready = std.sync.Channel.new<u16>(1)
+        defer ready.release()
+        let stop = std.sync.Atomic.new<bool>(false)
+        scope {
+            let owner = fork {
+                let served: Option<()> = try hc_server.serve_managed(path, ready, stop)
+                served is .Some(_)
             }
+            let result: Result<str, sql.Error> = match ready.recv_timeout(5_000_000_000) {
+                .Ok(port) => try transfer_session(port, round, prior, access),
+                .Err(_) => .Err(sql.Error.Timeout),
+            }
+            stop.store(true, .SeqCst)
+            assert std.tasks.Task.join_ok(move owner)
+            prior = result?
         }
     }
 }

@@ -1,0 +1,172 @@
+namespace hc_maintain
+
+test "K03 schedule coverage preserves earlier and later windows and refuses shared encrypted IDs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let a = "$base/state"
+        let b = "$base/second"
+        provide { PolicyEnv(base) } {
+            group_collection_fixture(base)?
+            let _ = protection_command(["cancel",a.clone()],101)?
+            let old = read_protection(a)?
+            let successor = read_protection(b)?
+            assert !old.active && successor.active
+            assert verified_timeline(a,old,"latest")?.windows == 2
+            assert verified_timeline(b,successor,"latest")?.windows == 2
+            verify_schedule_coverage(a,old,b,successor)?
+
+            // Independent schedules can retain different suffixes. Losing
+            // the retirement window or its replacement is never sufficient.
+            for index in 0u64..2 {
+                let shorter = successor.clone()
+                shorter.copies = [successor.copies[index].clone()]
+                assert verified_timeline(b,shorter,"latest")?.windows == 1
+                assert (try verify_schedule_coverage(a,old,b,shorter)) is .Err(.Constraint)
+                let partial = old.clone()
+                partial.copies = [old.copies[index].clone()]
+                verify_schedule_coverage(a,partial,b,successor)?
+            }
+            let empty = old.clone()
+            empty.copies.clear()
+            verify_schedule_coverage(a,empty,b,successor)?
+
+            // A real second encryption under a different key and vault
+            // still cannot reuse the ID, even for a superseded export.
+            let key = std.crypto.Secret.new(policy_key("rotated",b,"$base/other")?)
+            defer std.crypto.Secret.wipe(move key)
+            let extra = seal_selected(b,"$base/archive",old.copies[0].status,"$base/other",
+                "alternate","rotated",key.expose_bytes(),old.copies[0].id,"$base/media")?
+            let collision = successor.clone()
+            collision.copies = [move extra,successor.copies[0].clone(),successor.copies[1].clone()]
+            assert verified_timeline(b,collision,"latest")?.copies == 3
+            assert (try verify_schedule_coverage(a,old,b,collision)) is .Err(.Constraint)
+        }
+    }
+}
+
+test "K03 schedule coverage rehearses both encrypted pairs without the source and cleans every failed drill" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let a = "$base/state"
+        let b = "$base/second"
+        provide { PolicyEnv(base) } {
+            group_collection_fixture(base)?
+            let old = read_protection(a)?
+            let successor = read_protection(b)?
+            for name in ["archive","next","media","db.head"] { std.sys.Fs.remove_tree("$base/$name")? }
+            for name in ["db","now.json","status.json"] { std.sys.Fs.remove("$base/$name")? }
+            let count_a = std.sys.Fs.list(a)?.len()
+            let count_b = std.sys.Fs.list(b)?.len()
+            for file in [history_copy_path("$base/vault",old.copies[0].id),
+                original_path("$base/vault",old.copies[1].id),
+                original_path("$base/other",successor.copies[0].id),
+                history_copy_path("$base/other",successor.copies[1].id)] {
+                let bytes = std.sys.Fs.read(file)?
+                let altered = bytes.clone()
+                altered[91] = altered[91] ^ 1
+                std.sys.Fs.write(file,altered)?
+                assert (try verify_schedule_coverage(a,old,b,successor)) is .Err(.Decode)
+                assert std.sys.Fs.list(a)?.len() == count_a && std.sys.Fs.list(b)?.len() == count_b
+                std.sys.Fs.write(file,bytes)?
+            }
+            verify_schedule_coverage(a,old,b,successor)?
+            assert std.sys.Fs.list(a)?.len() == count_a && std.sys.Fs.list(b)?.len() == count_b
+            assert std.json.encode(read_protection(a)?) == std.json.encode(old)
+            assert std.json.encode(read_protection(b)?) == std.json.encode(successor)
+        }
+    }
+}
+
+priv fn coverage_suffix(db: hemocortex.HistoryDb)
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { WindowClock(50_000_000_000), hemocortex.Recording(db) } {
+        let _ = sql"INSERT INTO article_downloads VALUES (7,4,23,1,2)".exec()?
+    }
+}
+
+test "K03 schedule coverage accepts a suffix but rejects the shorter receipt at the same UTC instant" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let a = "$base/state"
+        let b = "$base/second"
+        policy_fixture(base)?
+        std.sys.Fs.create_dir_mode("$base/media",448)?
+        {
+            let owner = provide { WindowClock(10_000_000_000) } {
+                hemocortex.HistoryOwner.start(hemocortex.Store.open("$base/db")?,"$base/archive",16_777_216,10_000_000_000)?
+            }
+            let db = hemocortex.HistoryDb.attach(move owner)
+            defer hemocortex.HistoryDb.close(move db)
+            collection_story(base,db,60,40_000_000_000)?
+            coverage_suffix(db)?
+            std.sys.write_text("$base/later.json",std.json.encode(db.status()))?
+        }
+        provide { PolicyEnv(base) } {
+            collection_exports(base,false)?
+            std.sys.Fs.write("$base/now.json",std.sys.Fs.read("$base/later.json")?)?
+            second_collection_schedule(base,false)?
+            let old = read_protection(a)?
+            let successor = read_protection(b)?
+            let first = verified_timeline(a,old,"latest")?
+            let later = verified_timeline(b,successor,"latest")?
+            assert first.through_ns == later.through_ns && first.plan.sequence + 1 == later.plan.sequence
+            verify_schedule_coverage(a,old,b,successor)?
+            assert (try verify_schedule_coverage(b,successor,a,old)) is .Err(.Constraint)
+
+            // Keep the shorter copy too. Only the terminal in this
+            // lineage covers the newer receipt in the other schedule.
+            let key = std.crypto.Secret.new(policy_key("backup-key",a,"$base/vault")?)
+            defer std.crypto.Secret.wipe(move key)
+            let extra = seal_selected(a,"$base/next",successor.copies[1].status,"$base/vault",
+                "offsite","backup-key",key.expose_bytes(),std.text.repeat("a",32),"$base/media")?
+            let extended = old.clone()
+            extended.copies.push(move extra)
+            assert verified_timeline(a,extended,"latest")?.copies == 3
+            verify_schedule_coverage(b,successor,a,extended)?
+            verify_schedule_coverage(a,extended,b,successor)?
+        }
+    }
+}
+
+test "K03 schedule coverage rejects independently started lineages with identical sequences and time bounds" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let a = "$base/state"
+        let b = "$base/second"
+        policy_fixture(base)?
+        std.sys.Fs.create_dir_mode(b,448)?
+        std.sys.Fs.create_dir_mode("$base/media",448)?
+        provide { hemocortex.Open("$base/db") } { sql.exec_script(hc_objects.SCHEMA)? }
+        provide { WindowClock(50_000_000_000) } {
+            for (archive,status) in [("archive","status.json"),("next","now.json")] {
+                let owner = hemocortex.HistoryOwner.start(hemocortex.Store.open("$base/db")?,
+                    "$base/$archive",16_777_216,10_000_000_000)?
+                defer hemocortex.HistoryOwner.close(move owner)
+                std.sys.write_text("$base/$status",std.json.encode(owner.status()))?
+            }
+        }
+        provide { PolicyEnv(base) } {
+            let config = FREQUENT.replace("}",r#","originals":"media","retainSeconds":300}"#)
+            std.sys.write_text("$base/policy",config)?
+            let _ = protection_pair(base,a,false)?
+            std.sys.write_text("$base/policy",config.replace("offsite","alternate").replace("backup-key","rotated"))?
+            let _ = protection_pair(base,b,true)?
+            let old = read_protection(a)?
+            let successor = read_protection(b)?
+            let left = verified_timeline(a,old,"latest")?
+            let right = verified_timeline(b,successor,"latest")?
+            assert left.oldest_ns == right.oldest_ns && left.through_ns == right.through_ns
+            assert left.plan.sequence == right.plan.sequence && left.plan.database == right.plan.database
+            assert left.plan.lineage != right.plan.lineage
+            assert (try verify_schedule_coverage(a,old,b,successor)) is .Err(.Constraint)
+        }
+    }
+}

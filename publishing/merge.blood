@@ -1,0 +1,173 @@
+namespace hc_publish
+
+/// Zero-based positions. A missing position denotes insertion or removal.
+/// A moved block can also have changed content or annotation definitions.
+@derive(Eq)
+pub struct BlockDiff {
+    pub key: str
+    pub before: Option<u64>
+    pub after: Option<u64>
+    pub changed: bool
+}
+
+@derive(Eq)
+pub enum Conflict {
+    Structure,
+    Block { key: str },
+    Annotation { key: str },
+    InvalidCombination,
+}
+
+/// A merge is a read-only proposal. Save its complete candidate with
+/// expected=current after review. Never persist a conflicted prefix.
+pub struct Merge {
+    pub current: i64
+    pub candidate: Option<hc_schema.RichReview> = .None
+    pub conflicts: Vec<Conflict> = []
+}
+
+priv struct Indexed {
+    doc: hc_schema.RichText
+    blocks: Map<str, u64>
+    marks: Map<str, u64>
+}
+
+priv fn indexed(key: Story, field: hc_schema.RichField, data: Checked) -> Indexed fails { sql.Error } {
+    let doc = hc_schema.parse_rich_text(data.review.canonical, key.project, field) ?? fail sql.Error.Decode
+    let blocks = Map.new<str, u64>()
+    let marks = Map.new<str, u64>()
+    for i in 0u64..doc.blocks.len() { blocks.insert(doc.blocks[i].key.clone(), i) }
+    for i in 0u64..doc.marks.len() { marks.insert(doc.marks[i].key.clone(), i) }
+    Indexed { doc: move doc, blocks: move blocks, marks: move marks }
+}
+
+priv fn inspect_revision(tx: u64, key: Story, field: hc_schema.RichField, revision: i64)
+    -> Indexed needs { sql.Db, Host } fails { sql.Error } {
+    let value = load_revision(tx, key, .Preview, field, revision, [])?
+    indexed(key, field, value)?
+}
+
+// A span can retain the same mark key while the destination changes.
+priv fn identical(a: Indexed, i: u64, b: Indexed, j: u64) -> bool {
+    let block = a.doc.blocks[i]
+    if block != b.doc.blocks[j] { return false }
+    for span in block.spans {
+        for key in span.marks {
+            let left = a.marks.get_cloned(key) ?? return false
+            let right = b.marks.get_cloned(key) ?? return false
+            if a.doc.marks[left] != b.doc.marks[right] { return false }
+        }
+    }
+    true
+}
+
+priv fn differences(prior: Indexed, later: Indexed) -> Vec<BlockDiff> {
+    let result: Vec<BlockDiff> = []
+    for j in 0u64..later.doc.blocks.len() {
+        let key = later.doc.blocks[j].key
+        let before = prior.blocks.get_cloned(key)
+        let changed = if before is .Some(i) { !identical(prior, i, later, j) } else { true }
+        if changed || before != .Some(j) {
+            result.push(BlockDiff { key: key.clone(), before, after: .Some(j), changed })
+        }
+    }
+    for i in 0u64..prior.doc.blocks.len() {
+        let key = prior.doc.blocks[i].key
+        if later.blocks.get_cloned(key) is .None {
+            result.push(BlockDiff { key: key.clone(), before: .Some(i), after: .None, changed: true })
+        }
+    }
+    move result
+}
+
+pub fn diff(key: Story, from_revision: i64, to_revision: i64) -> Vec<BlockDiff>
+    needs { sql.Db, Host } fails { sql.Error } {
+    if from_revision <= 0 || to_revision <= 0 { fail .Usage }
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> Vec<BlockDiff> {
+        let who = authorize(tx.id(), key, .Preview)?
+        provide { sql.InTx(tx.id()) } {
+            let prior = inspect_revision(tx.id(), key, who.field, from_revision)?
+            let later = inspect_revision(tx.id(), key, who.field, to_revision)?
+            differences(prior, later)
+        }
+    })?
+}
+
+priv fn same_order(base: Indexed, other: Indexed) -> bool {
+    if base.doc.blocks.len() != other.doc.blocks.len() { return false }
+    for i in 0u64..base.doc.blocks.len() {
+        if base.doc.blocks[i].key != other.doc.blocks[i].key { return false }
+    }
+    true
+}
+
+priv fn take_block(mut doc: hc_schema.RichText, mut used: Map<str, u64>, source: Indexed, i: u64)
+    -> Option<Conflict> {
+    let block = source.doc.blocks[i]
+    for span in block.spans {
+        for key in span.marks {
+            let index = source.marks.get_cloned(key) ?? return .Some(Conflict.InvalidCombination)
+            let entry = source.doc.marks[index]
+            if used.get_cloned(key) is .Some(existing) {
+                if doc.marks[existing] != entry { return .Some(Conflict.Annotation { key: key.clone() }) }
+            } else {
+                used.insert(key.clone(), doc.marks.len())
+                doc.marks.push(entry.clone())
+            }
+        }
+    }
+    doc.blocks.push(block.clone())
+    .None
+}
+
+priv fn combine(base: Indexed, latest: Indexed, edit: Indexed, mut conflicts: Vec<Conflict>) -> hc_schema.RichText {
+    if base.doc == latest.doc || latest.doc == edit.doc { return edit.doc.clone() }
+    if base.doc == edit.doc { return latest.doc.clone() }
+    let result = hc_schema.RichText { blocks: [] }
+    if !same_order(base, latest) || !same_order(base, edit) {
+        conflicts.push(.Structure)
+        return move result
+    }
+    let used = Map.new<str, u64>()
+    for i in 0u64..base.doc.blocks.len() {
+        let changed = !identical(base, i, latest, i)
+        let edited = !identical(base, i, edit, i)
+        if changed && edited && !identical(latest, i, edit, i) {
+            conflicts.push(.Block { key: base.doc.blocks[i].key.clone() })
+            continue
+        }
+        let problem = if edited { take_block(mut result, mut used, edit, i) }
+            else { take_block(mut result, mut used, latest, i) }
+        if problem is .Some(error) { conflicts.push(error.clone()); break }
+    }
+    move result
+}
+
+/// Compare the edited copy of an authorized base with the current draft in
+/// one snapshot. Concurrent structural edits require a deliberate resolution.
+pub fn merge(key: Story, base: i64, incoming: str) -> Merge needs { sql.Db, Host } fails { sql.Error } {
+    if base <= 0 { fail .Usage }
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> Merge {
+        let reader = authorize(tx.id(), key, .Preview)?
+        let writer = authorize(tx.id(), key, .Edit)?
+        if reader.actor != writer.actor || reader.epoch != writer.epoch { fail sql.Error.NotFound }
+        provide { sql.InTx(tx.id()) } {
+            let current = heads(key)?.draft
+            if current < base { fail sql.Error.Transaction }
+            let start = inspect_revision(tx.id(), key, reader.field, base)?
+            let latest = inspect_revision(tx.id(), key, reader.field, current)?
+            let incoming_data = check_body(tx.id(), key, .Edit, writer.field, incoming, [])?
+            let edit = indexed(key, writer.field, incoming_data)?
+            let result = Merge { current }
+            let combined = combine(start, latest, edit, mut result.conflicts)
+            if result.conflicts.is_empty() {
+                if hc_schema.encode_rich_text(key.project, writer.field, combined) is .Some(raw) {
+                    let _ = check_body(tx.id(), key, .Edit, writer.field, raw, [])?
+                    let ready = check_body(tx.id(), key, .Preview, reader.field, raw, [])?
+                    result.candidate = .Some(move ready.review)
+                } else { result.conflicts.push(.InvalidCombination) }
+            }
+            move result
+        }
+    })?
+}

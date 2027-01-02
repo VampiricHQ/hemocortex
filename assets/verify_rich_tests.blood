@@ -1,0 +1,114 @@
+namespace hc_assets
+
+test "K03 recovered rich fields verify pinned images and projections without invoking host policies" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let source = dir.join("journal")?
+        let archive = dir.join("backup")?
+        let target = field("body")
+        let canonical = provide { hemocortex.Open(source), Stories(1,11,false), StoryBody(true) } {
+            let raw = seed_body(target)?
+            let first = hc_schema.AssetRef { project: 1, id: 1, version: 1 }
+            let newer = save(pixel(33), .Some(first))?
+            assert newer.metadata.asset.version == 2
+            // A separate image field may coexist with inline placements.
+            assert edit(field("cover"), 3, [image_use(newer.metadata.asset, "cover")])? == 4
+            move raw
+        }
+        let info = hemocortex.backup(source, archive)?
+        let valid = dir.join("restored")?
+        assert hemocortex.restore(archive, valid)? == info
+        provide { hemocortex.Open("$valid/database.hcx") } {
+            verify_rich_fields()?
+            provide { Stories(1,11,false), StoryBody(false) } {
+                assert (try read_rich(target)) is .Err(.NotFound)
+            }
+            // A syntactically valid but noncanonical document fails.
+            let padded = " $canonical"
+            assert sql"UPDATE hc_rich_fields SET document=$padded".exec()? == 1
+            assert (try verify_rich_fields()) is .Err(.Decode)
+        }
+
+        // Use a fresh copy for each independent failure. All of these changes
+        // satisfy the SQL catalog constraints but break document consistency.
+        for (name, change) in [
+            ("visible", "UPDATE hc_rich_fields SET plain_text='another projection'"),
+            ("owner", "UPDATE hc_rich_fields SET owner=22"),
+            ("target", "UPDATE hc_rich_links SET target_row=9"),
+            ("mark", "UPDATE hc_rich_links SET mark_key='absent'"),
+            ("ordinal", "UPDATE hc_rich_links SET ordinal=3"),
+            ("missing", "DELETE FROM hc_rich_links"),
+            ("placement", "DELETE FROM hc_asset_placements WHERE field_name='body'"),
+            ("revision", "UPDATE hc_asset_placements SET row_revision=2 WHERE field_name='body'"),
+            ("substitute", "UPDATE hc_asset_placements SET revision=2 WHERE field_name='body'"),
+            ("retired", "UPDATE hc_assets SET latest=0"),
+            ("dimensions", "UPDATE hc_asset_versions SET width=2 WHERE revision=1"),
+            ("digest", "UPDATE hc_asset_versions SET digest='damaged' WHERE revision=1"),
+        ] {
+            let path = dir.join(name)?
+            assert hemocortex.restore(archive, path)? == info
+            provide { hemocortex.Open("$path/database.hcx") } {
+                std.r#test.assert_eq(name, sql.exec(change, [])?, 1i64)
+                std.r#test.assert_eq(name, try verify_rich_fields(), .Err(.Decode))
+            }
+        }
+    }
+}
+
+test "K03 rich verification accepts host-optional alt text and repeated decorative images" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("decorative")?
+        provide { hemocortex.Open(file) } {
+            sql.exec_script(SCHEMA)?
+            sql.exec_script(RICH_SCHEMA)?
+            verify_rich_fields()?
+            let item = provide { Stories(1,11,false) } { save(pixel(21))? }
+            let field = hc_schema.RichField { image_alt_required: false }
+            let a = Authorized { who: Subject { project: 1, owner: 11 }, target: Target {
+                table: "articles", row: 3, field: "body" }, field: hc_schema.rich_image_field(field), revision: 2 }
+            let body = hc_schema.RichText { blocks: [] }
+            for key in ["top", "bottom"] {
+                let image = hc_schema.AssetPlacement { key: key.clone(), asset: item.metadata.asset, decorative: true }
+                body.blocks.push(hc_schema.RichBlock { key: key.clone(), kind: "image", image: .Some(image) })
+            }
+            let review = hc_schema.project_rich_text(1, field, body) ?? fail sql.Error.Decode
+            persist_rich(a, review)?
+            verify_rich_fields()?
+            // A perfectly intact text original is still the wrong kind of
+            // target for a structurally valid image placement.
+            let text = notes()
+            let digest = std.enc.hex_str(std.crypto.sha256(text.bytes))
+            assert sql.exec("UPDATE hc_asset_versions SET name='notes.txt',media_type='text/plain',
+                width=0,height=0,size=?,digest=?,content=?",
+                [.Int(text.bytes.len().to_i64()), .Text(digest), .Bytes(text.bytes.clone())])? == 1
+            verify_originals()?
+            assert (try verify_rich_fields()) is .Err(.Decode)
+        }
+    }
+}
+
+test "K03 an imported orphan rich link cannot hide behind an empty source catalog" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("orphan")?
+        provide { hemocortex.Open(file) } {
+            // Simulate an incomplete import with no foreign key enforcement.
+            sql.exec_script("CREATE TABLE hc_rich_fields (project INTEGER,table_name TEXT,row_id INTEGER,
+                    field_name TEXT,owner INTEGER,revision INTEGER,document TEXT,plain_text TEXT);
+                CREATE TABLE hc_rich_links (project INTEGER,table_name TEXT,row_id INTEGER,field_name TEXT,
+                    ordinal INTEGER,mark_key TEXT,target_table TEXT,target_row INTEGER);
+                INSERT INTO hc_rich_links VALUES (1,'stories',7,'body',0,'next','stories',8)")?
+            assert (try verify_rich_fields()) is .Err(.Decode)
+            sql.exec_script(SCHEMA)?
+            let empty = r#"{"version":1,"blocks":[]}"#
+            let _ = sql"DELETE FROM hc_rich_links".exec()?
+            assert sql"INSERT INTO hc_rich_fields VALUES (1,'stories',7,'body',11,2,$empty,''),
+                (1,'stories',7,'body',11,2,$empty,'')".exec()? == 2
+            assert (try verify_rich_fields()) is .Err(.Decode)
+        }
+    }
+}

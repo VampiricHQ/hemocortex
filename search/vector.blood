@@ -1,0 +1,130 @@
+namespace hc_search
+
+/// An optional application-owned table. Only the trusted producer writes it.
+/// id and revision refer to the source story. A missing or stale row leaves
+/// the story eligible for lexical search.
+pub const VECTOR_SCHEMA: str = "CREATE TABLE story_vectors (
+    project INTEGER NOT NULL, owner INTEGER NOT NULL, id INTEGER NOT NULL, revision INTEGER NOT NULL,
+    model TEXT NOT NULL, dimensions INTEGER NOT NULL, embedding BYTEA NOT NULL,
+    PRIMARY KEY(project,owner,id,model,dimensions),
+    CHECK(project>0 AND owner>0 AND id>0 AND revision>0 AND dimensions BETWEEN 1 AND 256))"
+
+@derive(Copy, Eq)
+pub enum Metric { L2, Cosine }
+
+/// The host pins one explicitly versioned model and one vector width.
+pub struct Space { model: str, dimensions: u64 }
+
+pub fn Space.approve(model: str, dimensions: u64) -> Space fails { sql.Error } {
+    if dimensions == 0 || dimensions > 256 || model.is_empty() || model.len() > 64 ||
+        !std.text.is_ascii_lower(model.byte(0)) { fail .Usage }
+    for i in 0u64..model.len() {
+        let c = model.byte(i)
+        if !std.text.is_ascii_lower(c) && !std.text.is_ascii_digit(c) && c != '-' && c != '_' && c != '.' { fail .Usage }
+    }
+    Space { model: model.clone(), dimensions }
+}
+
+@derive(Copy, Eq)
+pub struct Source {
+    pub project: i64
+    pub owner: i64
+    pub id: i64
+    pub revision: i64
+}
+
+/// Request a complete vector ranking, optionally fused with lexical ranks.
+pub struct VectorQuery {
+    pub model: str
+    pub values: Vec<f32>
+    pub metric: Metric = .Cosine
+    pub k: u64 = 10
+    pub text: str = ""
+    pub mode: Mode = .Terms
+    pub fold_accents: bool = false
+}
+
+pub struct Neighbor {
+    pub source: Source
+    pub vector_rank: u64 = 0
+    pub lexical_rank: u64 = 0
+    pub distance: Option<f64> = .None
+    pub block: Option<Field> = .None
+    pub highlight: Option<Hit> = .None
+}
+
+priv fn finite(values: [f32]) -> bool fails { sql.Error } {
+    if values.is_empty() || values.len() > 256 { fail .Usage }
+    let nonzero = false
+    for value in values {
+        if !value.is_finite() { fail .Constraint }
+        if value != 0.0 { nonzero = true }
+    }
+    nonzero
+}
+
+// A binary32 product and the squared norms of 256 finite components
+// fit in binary64, even at the endpoints of the input range.
+pub fn distance(left: [f32], right: [f32], metric: Metric) -> f64 fails { sql.Error } {
+    if left.len() != right.len() { fail .Usage }
+    let a = finite(left)?
+    let b = finite(right)?
+    if metric == .Cosine && (!a || !b) { fail .Constraint }
+    let sum = 0.0
+    let aa = 0.0
+    let bb = 0.0
+    for i in 0u64..left.len() {
+        let x = left[i].to_f64()
+        let y = right[i].to_f64()
+        if metric == .L2 {
+            let diff = x - y
+            sum += diff * diff
+        } else {
+            sum += x * y
+            aa += x * x
+            bb += y * y
+        }
+    }
+    if metric == .L2 { return std.f64.sqrt(sum) }
+    let cosine = sum / std.f64.sqrt(aa * bb)
+    if cosine >= 1.0 { return 0.0 }
+    if cosine <= -1.0 { return 2.0 }
+    1.0 - cosine
+}
+
+priv fn source_stamp(space: Space, row: Source, block: u8, title: str, body: str) -> [u8; 32] {
+    // Length framing keeps separators in the source text unambiguous.
+    std.crypto.sha256("HSV1/${space.model}/${space.dimensions}/${row.project}/${row.owner}/${row.id}/${row.revision}/$block/${title.len()}/$title/$body")
+}
+
+/// Encode a producer's local result against the exact source it observed.
+/// The envelope contains the source fingerprint, never the original text.
+pub fn encode_embedding(space: Space, row: Source, block: Field, title: str, body: str, values: [f32])
+    -> Vec<u8> fails { sql.Error } {
+    if row.project <= 0 || row.owner <= 0 || row.id <= 0 || row.revision <= 0 ||
+        title.len() > 2048 || body.len() > 32_768 || values.len() != space.dimensions { fail .Usage }
+    let _ = finite(values)?
+    let tag = if block == .Title { 1u8 } else { 2u8 }
+    let data = std.bytes.Bytes.new()
+    data.push_str("HSV1")
+    data.push_byte(tag)
+    data.push_bytes(source_stamp(space, row, tag, title, body))
+    for value in values { data.push_u32_le(value.to_bits()) }
+    data.into_vec()
+}
+
+priv fn decode_embedding(space: Space, row: Source, title: str, body: str, data: [u8])
+    -> Option<(Field,Vec<f32>)> fails { sql.Error } {
+    if data.len() != 37 + 4 * space.dimensions || data[0..4] != b"HSV1" { fail .Decode }
+    let block: Field = match data[4] {
+        1 => .Title, 2 => .Body, _ => fail sql.Error.Decode,
+    }
+    if data[5..37] != source_stamp(space, row, data[4], title, body) { return .None }
+    let values = Vec.new<f32>()
+    for i in 0u64..space.dimensions {
+        let value = std.f32.from_bits(std.bytes.load_u32_le(data, 37 + i * 4))
+        if !value.is_finite() { fail .Decode }
+        values.push(value)
+    }
+    .Some((block, move values))
+}

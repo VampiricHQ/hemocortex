@@ -1,0 +1,135 @@
+namespace hc_studio
+
+test "the local owner reveals a single launch key per same-origin form" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let key = std.text.repeat("a", 64)
+        let schema_key = std.text.repeat("b", 64)
+        let (reader, publisher) = backend_access_keys(key, schema_key) ?? fail std.NotFound {}
+        let rotated = backend_access_keys(key, schema_key) ?? fail std.NotFound {}
+        let secrets: Vec<str> = [key.clone(), schema_key.clone(), reader.clone(), publisher.clone()]
+        assert reader != publisher && !secrets.contains(rotated.0) && !secrets.contains(rotated.1)
+        for value in secrets { assert value.len() == 64 && std.enc.is_lower_hex(value) }
+        let session = BackendLaunch { host: "127.0.0.1:43182", key, schema_key,
+            access_read_key: reader.clone(), access_key: publisher.clone(),
+            project: "Garden", cookie: "hc_studio_43182", port: 54321, pid: 77 }
+        let page = "/local/schema"
+        let host = "Host: ${session.host}"
+        let form = "$host\r\nOrigin: http://${session.host}\r\nContent-Type: application/x-www-form-urlencoded"
+        provide { BackendTokens, BackendClock, vamp_web.Sessions.Memory(backend_policy()), BackendBrowser(session) } {
+            let login = http.call(.Post, "/auth", form, "key=${session.key}")
+            let cookie = (login.header("Set-Cookie") ?? fail std.NotFound {}).split(";")[0].clone()
+            let owner = "$form\r\nCookie: $cookie"
+            let visit = backend_visit(session.cookie, cookie) ?? fail std.NotFound {}
+            let proof = "token=${visit.form_token}"
+            let screen = product_text(http.call(.Get, page, owner))
+            assert screen.contains("vamp db access pull --origin http://${session.host} --project 2 --output hemocortex-access.json")
+            assert screen.contains("vamp db access push --origin http://${session.host} --project 2")
+            assert screen.contains("VAMP_ACCESS_KEY") && screen.contains("VAMP_SCHEMA_KEY")
+            assert screen.contains("value=\"access_read\"") && screen.contains("value=\"access\"")
+            assert screen.count("name=\"token\" value=\"${visit.form_token}\"") == 3
+            let notice = backend_notice(Options {}, session.host, session.port, session.key)
+            for secret in secrets {
+                assert !screen.contains(secret) && !cookie.contains(secret)
+                if secret != session.key { assert !notice.contains(secret) }
+            }
+            for (input, expected) in [(proof.clone(), session.schema_key.clone()),
+                ("$proof&purpose=access_read", reader.clone()), ("purpose=access&$proof", publisher.clone())] {
+                let reveal = http.call(.Post, page, owner, input)
+                assert reveal.status == 200 && reveal.headers.contains("no-store") && reveal.header("Set-Cookie") is .None
+                let text = product_text(reveal)
+                assert text.count("readonly") == 1
+                for secret in secrets { assert text.contains(secret) == (secret == expected) }
+            }
+            assert http.call(.Get, "$page?purpose=access", owner).status == 403
+            product_post(page, form, "$proof&purpose=access", 403)
+            product_post(page, "$host\r\nCookie: $cookie", "$proof&purpose=access", 403)
+            product_post(page, "$owner\r\nOrigin: http://elsewhere.test", "$proof&purpose=access", 403)
+            for bad in ["purpose=access", "token=bad&purpose=access_read", "$proof&purpose=other",
+                "$proof&purpose=access&purpose=access_read", "$proof&$proof&purpose=access", "$proof&extra=access"] {
+                product_post(page, owner, bad, 403)
+            }
+        }
+    }
+}
+
+priv fn local_access_deployment(session: BackendLaunch)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.r#test.Asserts }
+    fails { sql.Error } {
+    let _ = sandbox_setup(Options { app_origin: "http://localhost:3000" }, session.port, session.pid)?
+    let path = "/deploy/access/2"
+    let host = "Host: ${session.host}"
+    let reader = "$host\r\nAuthorization: Bearer ${session.access_read_key}"
+    let publisher = "$host\r\nAuthorization: Bearer ${session.access_key}\r\nContent-Type: application/json"
+    provide { BackendTokens, BackendClock, vamp_web.Sessions.Memory(backend_policy()), BackendBrowser(session) } {
+        let download = http.call(.Get, path, reader)
+        assert download.status == 200 && download.headers.contains("no-store")
+        assert download.header("X-Access-Project") == .Some("2")
+        let raw = product_text(download)
+        assert raw.contains("hemocortex-access") && raw.contains("notes") && raw.contains("done")
+        let widening = raw.replace("\"policy\":\"owner\"", "\"policy\":\"public\"")
+        assert widening != raw
+        assert http.call(.Get, path, host).status == 403
+        assert http.call(.Get, path, publisher).status == 403
+        product_post(path, reader, widening, 403)
+        for wrong in [session.key.clone(), session.schema_key.clone()] {
+            let header = "$host\r\nAuthorization: Bearer $wrong"
+            assert http.call(.Get, path, header).status == 403
+            product_post(path, header, widening, 403)
+        }
+        for header in [reader.clone(), publisher.clone()] {
+            assert http.call(.Get, "/deploy/schema/2", header).status == 403
+        }
+        for other in ["/deploy/access/3", "$path?project=3"] {
+            assert http.call(.Get, other, reader).status == 403
+            product_post(other, publisher, widening, 403)
+        }
+        for extra in ["Origin: http://${session.host}", "Cookie: id=test", "X-HTTP-Method-Override: GET",
+                      "authorization: Bearer unrelated"] {
+            assert http.call(.Get, path, "$reader\r\n$extra").status == 403
+            product_post(path, "$publisher\r\n$extra", widening, 403)
+        }
+        product_post(path, publisher, std.text.repeat(" ", 57_345), 413)
+        let review = http.call(.Post, path, publisher, widening)
+        assert review.status == 200 && product_value(review, "state")? == "review"
+        assert review.header("X-Access-Project") == .Some("2") && review.headers.contains("no-store")
+        assert product_value(review, "name")? == session.project
+        let code = product_value(review, "approval")?
+        let confirm = product_value(review, "confirmation")?
+        assert code.len() == 64 && std.enc.is_lower_hex(code) && confirm == "WIDEN 1 TABLE"
+        for secret in [session.access_read_key.clone(), session.access_key.clone()] {
+            assert !raw.contains(secret) && !product_text(review).contains(secret)
+        }
+        let apply = "$publisher\r\nX-Access-Approval: $code\r\nX-Access-Confirm: $confirm"
+        assert http.call(.Post, path, "$apply\r\nX-Access-Confirm: $confirm", widening).status == 422
+        assert product_text(http.call(.Get, path, reader)) == raw
+        assert product_value(http.call(.Post, path, apply, widening), "state")? == "applied"
+        assert product_value(http.call(.Post, path, apply, widening), "state")? == "replayed"
+        assert product_text(http.call(.Get, path, reader)) == widening
+        assert product_value(http.call(.Post, path, publisher, widening), "state")? == "current"
+    }
+}
+
+test "local access pull and push use independent grants on the verified primary database" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("access.hcx")?
+        let ports = std.sync.Channel.new<u16>(1)
+        defer ports.release()
+        let stop = std.sync.Atomic.new<bool>(false)
+        scope {
+            let owner = fork { run_owner(path, ports, stop) }
+            let result: Result<(), sql.Error> = match ports.recv_timeout(5_000_000_000) {
+                .Ok(port) => try local_access_deployment(.{ host: "127.0.0.1:43183", key: std.text.repeat("a", 64),
+                    schema_key: std.text.repeat("b", 64), access_read_key: std.text.repeat("c", 64),
+                    access_key: std.text.repeat("d", 64), project: "Garden", cookie: "hc_studio_43183",
+                    port, pid: std.sys.Process.pid() }),
+                .Err(_) => .Err(sql.Error.Timeout),
+            }
+            stop.store(true, .SeqCst)
+            assert std.tasks.Task.join_ok(move owner).is_empty()
+            result?
+        }
+    }
+}

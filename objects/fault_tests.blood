@@ -1,0 +1,72 @@
+namespace hc_objects
+
+priv layer ShortBlock: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if bytes.len() > 1 { return std.sys.Fs.write_at(fd, at, bytes[0..1])? }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+priv layer FailDirectorySync: std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Other { code: 91 }, path: "object" }
+    }
+    ..
+}
+
+// Alter only the 8-byte bundle marker plus 4-byte test payload during
+// stable publication. A pre-sync checksum alone would miss this fault.
+priv layer DamagedBundleSync: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if std.sys.Fs.size(fd)? == 12 {
+            let _ = std.sys.Fs.write_at(fd, 11, [0u8])?
+        }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "C02 short writes and failed directory syncs cannot acknowledge a chunk or expose an object" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let db = dir.join("data")?
+        let root = dir.join("objects")?
+        let marker = dir.join("data.head")?
+        let alias = dir.join("link")?
+        std.sys.Fs.create_dir_mode(root, 448)?
+        std.sys.Fs.symlink(root, alias)?
+        let digest = hash(b"star")
+        provide { hemocortex.Open(db) } {
+            sql.exec_script(SCHEMA)?
+            for invalid in [marker.clone(), alias.clone()] {
+                provide { Local(invalid, 1, 4, 4) } {
+                    assert (try start(4, digest, BINARY, 60)) is .Err(.Usage)
+                }
+            }
+            provide { Local(root, 1, 4, 4) } {
+                let part = "$root/p1-u1.part"
+                std.sys.Fs.write(part, [77u8])?
+                assert (try start(4, digest, BINARY, 60)) is .Err(.Constraint)
+                assert std.sys.Fs.read(part)? == [77u8]
+                std.sys.Fs.remove(part)?
+                let id = start(4, digest, BINARY, 60)?
+                provide { ShortBlock } { assert (try append(id, 0, b"star")) is .Err(.Connection) }
+                assert resume(id)? == 0 && std.sys.Fs.lstat(part)?.len == 1
+                provide { FailDirectorySync } { assert (try append(id, 0, b"star")) is .Err(.Connection) }
+                assert resume(id)? == 0 && append(id, 0, b"star")? == 4
+                provide { FailDirectorySync } { assert (try finish(id)) is .Err(.Connection) }
+                assert verify_originals(root)? == 0 && std.sys.Fs.exists("$root/p1-u1.blob")?
+                let item = finish(id)?
+                assert read_range(item.object, 0, 4)? == b"star" && verify_originals(root)? == 1
+                let copy = dir.join("short-copy")?
+                provide { ShortBlock } { assert (try copy_originals(root, copy)) is .Err(.Connection) }
+                assert (try verify_originals(copy)) is .Err(.Decode)
+                let damaged = dir.join("sync-corruption")?
+                provide { DamagedBundleSync } { assert (try pack_originals(root, damaged)) is .Err(.Decode) }
+                assert !std.sys.Fs.exists("$damaged/manifest.json")?
+            }
+        }
+    }
+}

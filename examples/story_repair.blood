@@ -1,0 +1,259 @@
+namespace hc_example
+
+// This is one application's repair contract, scoped to its fictional owner,
+// schema and two stories. It never copies SQL, identities or jobs from a backup.
+@derive(std.Json)
+priv struct StoryPlan {
+    project: i64 = 8
+    story: i64 = 3
+    owner: i64 = 12
+    linked_story: i64 = 4
+    linked_revision: i64
+    deleted_revision: i64
+    selected_revision: i64
+    original_asset: i64
+    new_asset: i64
+    cover_version: i64
+    @std.Json(omit_empty) gallery: Vec<hc_schema.RepairPlacement> = []
+    @std.Json(omit_empty) attachment: Option<Download> = .None
+    @std.Json(omit_empty) new_download_id: Option<i64> = .None
+    @std.Json(omit_empty) queued_handler: str = ""
+    source_digest: str
+    @std.Json(omit_empty) review_id: str = ""
+    approval: str = ""
+}
+
+priv fn repair_summary(plan: StoryPlan, edition: Edition, identity: str) -> hc_schema.RepairPreview fails { sql.Error } {
+    let review = hc_schema.review_rich_text(edition.body, plan.project, hc_schema.RichField {}) ?? fail sql.Error.Decode
+    let file: Option<hc_schema.RepairFile> = if plan.attachment is .Some(link) {
+        .Some(hc_schema.RepairFile { id: link.object_id, revision: link.revision, size: link.size,
+            new_id: plan.new_download_id })
+    } else { .None }
+    let summary = hc_schema.RepairPreview {
+        version: if !plan.gallery.is_empty() { 3i64 } else if plan.new_download_id.is_some() { 2i64 } else { 1i64 },
+        project: plan.project, story: plan.story, gallery: plan.gallery.clone(),
+        selected_revision: plan.selected_revision, deleted_revision: plan.deleted_revision,
+        title: edition.title.clone(), text: review.text.clone(), cover_alt: edition.cover.alt.clone(),
+        linked_story: plan.linked_story, linked_revision: plan.linked_revision,
+        original_asset: plan.original_asset, new_asset: plan.new_asset, cover_version: plan.cover_version,
+        inline_version: 1, attachment: file, source_digest: plan.source_digest.clone(),
+        target_digest: std.enc.hex_32(std.crypto.sha256("repair-target-1/$identity"))
+    }
+    hc_schema.parse_repair_preview(std.json.encode(summary)) ?? fail sql.Error.Usage
+}
+
+@derive(sql.Row)
+priv struct DeletedStory { deleted_revision: i64, approval: str, selected: str }
+
+priv fn deleted_story() -> DeletedStory needs { sql.Db } fails { sql.Error } {
+    sql"SELECT deleted_revision,approval,selected FROM story_recovery
+        WHERE project=8 AND story=3 AND owner=12".query_one<DeletedStory>()?
+}
+
+priv fn selection_receipt(digest: str, copied: Option<i64>) -> str {
+    if copied is .Some(id) { return std.enc.hex_32(std.crypto.sha256("story-remap-v1/$digest/$id")) }
+    digest.clone()
+}
+
+priv fn selected_digest(edition: Edition) -> str fails { sql.Error } {
+    let field = hc_schema.AssetField { name: "cover", kind: .Image, alt_required: true }
+    let cover = hc_schema.encode_placements(8, field, [edition.cover.clone()]) ?? fail sql.Error.Decode
+    let parts: Vec<str> = ["story-selection-v1", edition.title.clone(), "${edition.revision}", cover, edition.body.clone()]
+    if edition.gallery.is_empty() {
+        // Keep existing approvals and receipts comparable for the two older formats.
+        for item in edition.images.versions {
+            parts.push(item.name.clone())
+            parts.push(item.digest.clone())
+        }
+    } else {
+        parts[0] = "story-selection-gallery-v1"
+        parts.push(hc_schema.encode_placements(8,gallery_field(),edition.gallery) ?? fail sql.Error.Decode)
+        parts.push(std.json.encode(edition.images.versions))
+    }
+    std.enc.hex_32(std.crypto.sha256(std.json.encode(parts)))
+}
+
+// Use the exact same mapping for the operator preview and every field.
+priv fn remapped(images: hc_assets.RecoveryAssets, planned: [hc_schema.AssetRef], source: hc_schema.AssetRef)
+    -> hc_schema.AssetRef fails { sql.Error } {
+    if planned.len() != images.versions.len() { fail .Transaction }
+    for i in 0..planned.len() {
+        if images.versions[i].metadata.asset == source { return planned[i] }
+    }
+    fail .Decode
+}
+
+priv fn save_edition(edition: Edition, plan: StoryPlan, planned: [hc_schema.AssetRef], existing: [hc_schema.AssetRef])
+    needs { sql.Db, hc_assets.Host, hc_assets.RichHost } fails { sql.Error } {
+    let initial = plan.deleted_revision + 1
+    let title = edition.title
+    let _ = sql"INSERT INTO stories VALUES(8,3,12,$title,$initial)".exec()?
+    hc_assets.restore_assets(edition.images,planned,existing)?
+    let cover = edition.cover.clone()
+    cover.asset = remapped(edition.images,planned,cover.asset)?
+    let revision = hc_assets.edit(story_field("cover"), initial, [cover])?
+    let field = hc_schema.RichField {}
+    let body = hc_schema.parse_rich_text(edition.body, 8, field) ?? fail sql.Error.Decode
+    for block in mut body.blocks {
+        if block.image is .Some(image) {
+            let placement = image.clone()
+            placement.asset = remapped(edition.images,planned,placement.asset)?
+            block.image = .Some(move placement)
+        }
+    }
+    let raw = hc_schema.encode_rich_text(8, field, body) ?? fail sql.Error.Decode
+    let next = hc_assets.edit_rich(story_field("body"), revision, raw)?
+    if !edition.gallery.is_empty() {
+        let gallery = edition.gallery.clone()
+        for item in mut gallery { item.asset = remapped(edition.images,planned,item.asset)? }
+        let _ = hc_assets.edit(story_field("gallery"),next,gallery)?
+    }
+    if plan.attachment is .Some(file) {
+        let id = plan.new_download_id ?? file.object_id
+        let version = if plan.new_download_id.is_some() { 1i64 } else { file.revision }
+        let _ = sql"INSERT INTO downloads VALUES (8,3,12,$id,$version)".exec()?
+    }
+    let receipt = selection_receipt(plan.source_digest, plan.new_download_id)
+    if sql"UPDATE story_recovery SET approval=${plan.approval},selected=$receipt
+        WHERE project=8 AND story=3 AND owner=12 AND deleted_revision=${plan.deleted_revision} AND approval=''".exec()? != 1 {
+        fail .Transaction
+    }
+}
+
+priv fn validate_deleted(edition: Edition, slot: DeletedStory, downloads: bool)
+    needs { sql.Db } fails { sql.Error } {
+    if downloads && sql"SELECT COUNT(*) FROM downloads WHERE project=8 AND story=3".scalar<i64>()? != 0 {
+        fail .Transaction
+    }
+    if slot.deleted_revision != deleted_revision(!edition.gallery.is_empty()) ||
+        sql"SELECT COUNT(*) FROM stories WHERE project=8 AND id=3".scalar<i64>()? != 0 ||
+        sql"SELECT COUNT(*) FROM hc_asset_placements WHERE project=8 AND table_name='stories' AND row_id=3".scalar<i64>()? != 0 ||
+        sql"SELECT COUNT(*) FROM hc_rich_fields WHERE project=8 AND table_name='stories' AND row_id=3".scalar<i64>()? != 0 {
+        fail .Transaction
+    }
+}
+
+priv enum RepairStep { Reserved, Complete(str) }
+
+priv fn review_edition(edition: Edition, approval: Option<str>, target: WorkingJournal,
+    source: Option<hc_objects.RecoverySource>, copy_file: bool, preview: bool) -> RepairStep
+    needs { sql.Db, hc_objects.Host, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let gallery = !edition.gallery.is_empty()
+    if edition.revision != selected_revision(edition.cover.asset.version,gallery) || (gallery && !copy_file) { fail .Usage }
+    let digest = selected_digest(edition)?
+    let attachment: Option<Download> = .None
+    if source is .Some(original) {
+        let file = summary_download(original.metadata())
+        digest = std.enc.hex_32(std.crypto.sha256("story-download-v1/$digest/${std.json.encode(file)}"))
+        attachment = .Some(move file)
+    }
+    // A deferred review allows nested read-only catalog savepoints.
+    let mode = if approval is .Some(_) { sql.TxMode.Immediate } else { sql.TxMode.Deferred }
+    sql.tx_with(mode, |mut tx: sql.Tx| -> RepairStep {
+        provide { sql.InTx(tx.id()), Editor } {
+            if source.is_some() { recovery_role()? }
+            let slot = deleted_story()?
+            let linked = sql"SELECT revision FROM stories WHERE project=8 AND id=4 AND owner=12".scalar<i64>()?
+            if !slot.approval.is_empty() {
+                let copied: Option<i64> = if copy_file { .Some(linked_download()?.object_id) } else { .None }
+                if approval != .Some(slot.approval.clone()) || slot.selected != selection_receipt(digest,copied) {
+                    fail sql.Error.Transaction
+                }
+                if copy_file { check_recovery_event(slot.deleted_revision,digest,gallery)? }
+                return .Complete(r#"{"status":"replayed","story":3}"#)
+            }
+            validate_deleted(edition,slot,source.is_some())?
+            let existing = shared_heads(edition)?
+            let planned = hc_assets.plan_assets(edition.images,existing)?
+            let next_asset = remapped(edition.images,planned,edition.cover.asset)?.id
+            let bytes = target.bytes
+            let next_file: Option<i64> = .None
+            if copy_file {
+                let .Some(original) = source else { fail sql.Error.Constraint }
+                if slot.selected.is_empty() {
+                    next_file = .Some(hc_objects.recovery_id(tx,original)?)
+                } else {
+                    let intent = pending_story(slot.selected,target,approval)?
+                    bytes = intent.bytes
+                    next_file = .Some(intent.new_id)
+                }
+            } else if !slot.selected.is_empty() { fail sql.Error.Transaction }
+            let identity = review_identity(target,bytes)?
+            let plan = StoryPlan { linked_revision: linked, deleted_revision: slot.deleted_revision,
+                selected_revision: edition.revision, original_asset: edition.cover.asset.id,
+                cover_version: edition.cover.asset.version, new_asset: next_asset, source_digest: digest.clone(),
+                attachment: attachment.clone(), new_download_id: next_file }
+            for item in edition.gallery {
+                let replacement = remapped(edition.images,planned,item.asset)?
+                let live: Option<i64> = .None
+                for head in existing { if head.id == item.asset.id { live = .Some(head.version) } }
+                plan.gallery.push(hc_schema.repair_placement(item,replacement.id,live))
+            }
+            if copy_file {
+                plan.queued_handler = recovery_events().handler
+                check_event_slot(plan)?
+            }
+            let summary = repair_summary(plan, edition, identity)?
+            if preview { return .Complete(std.json.encode(summary)) }
+            plan.review_id = summary.review_id()
+            plan.approval = std.enc.hex_32(std.crypto.sha256("story-repair-v1/$identity/${std.json.encode(plan)}"))
+            if approval is .None { return .Complete(std.json.encode(plan)) }
+            if approval != .Some(plan.approval.clone()) { fail sql.Error.Transaction }
+            if copy_file {
+                let .Some(original) = source else { fail sql.Error.Constraint }
+                if slot.selected.is_empty() {
+                    reserve_story(tx,target,original,plan)?
+                    return .Reserved
+                }
+                publish_story_file(tx,original,plan)?
+                if review_identity(target,bytes)? != identity { fail sql.Error.Transaction }
+            }
+            save_edition(edition, plan, planned, existing)?
+            if copy_file { record_repair(tx,plan)? }
+            .Complete(r#"{"status":"recovered","story":3}"#)
+        }
+    })?
+}
+
+priv fn story_recovery(target: str, source: str, approval: Option<str>, preview: bool = false) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if preview && approval is .Some(_) { fail .Usage }
+    let a = std.sys.Fs.lstat(target) ?? fail sql.Error.Connection
+    let b = std.sys.Fs.lstat(source) ?? fail sql.Error.Connection
+    if a.kind != .File || b.kind != .File || a.file_id() == b.file_id() || a.nlink != 1 || b.nlink != 1 { fail .Usage }
+    let earlier = hemocortex.backup_scope(source, 0)?
+    let working = hemocortex.backup_scope(target, 0)?
+    // Planning must never clean a tail. During an apply retry the journal
+    // owner can recover the private target to its last published boundary.
+    // The selection is always read from a complete recovery point.
+    if (a.len != working.bytes && approval.is_none()) || b.len != earlier.bytes { fail .Transaction }
+    let (selected, attachment) = provide { hemocortex.Open(source) } {
+        let current = std.sys.Fs.lstat(source) ?? fail sql.Error.Connection
+        if current.file_id() != b.file_id() || current.len != b.len { fail sql.Error.Transaction }
+        let story = read_edition()?
+        let download = download_at(source)?
+        // Older archives can contain a point between the cover change and
+        // attachment update. Reject it before touching the working store.
+        if download is .Some(file) { check_story_download(story,summary_download(file.metadata()))? }
+        (move story,move download)
+    }
+    let root = if attachment.is_some() { download_root_for(target)? } else { "" }
+    let db = WorkingJournal { path: target.clone(), identity: a.file_id() ?? fail sql.Error.Usage,
+        bytes: working.bytes, sequence: working.sequence, directory: root.clone() }
+    provide { hemocortex.Open(target), hc_objects.Local(root,8,12,4_194_304) } {
+        let _ = review_identity(db,db.bytes)?
+        if has_downloads()? != attachment.is_some() { fail sql.Error.Constraint }
+        let copy_file = if attachment is .Some(file) { working_download(summary_download(file.metadata()),approval)? }
+            else { false }
+        let step = review_edition(selected,approval,db,attachment,copy_file,preview)?
+        if step is .Complete(result) { return result.clone() }
+        // Keep the same exclusive journal owner. This one committed reservation
+        // is the only change an interrupted application may resume across.
+        db.sequence += 1
+        db.bytes = (std.sys.Fs.lstat(target) ?? fail sql.Error.Connection).len
+        let .Complete(report) = review_edition(selected,approval,db,attachment,copy_file,false)? else {
+            fail sql.Error.Transaction
+        }
+        move report
+    }
+}

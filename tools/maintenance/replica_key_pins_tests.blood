@@ -1,0 +1,139 @@
+namespace hc_maintain
+
+test "K02 managed replica aliases survive primary expiry and release only after the last referencing generation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        provide { PolicyEnv(base), MirrorEnv(base) } {
+            let (plan, first, second) = managed_pair(base)?
+            let mirror = history_copy_path("$base/mirror", first)
+            assert !std.sys.Fs.exists(history_copy_path("$base/vault", first))?
+            assert !std.sys.Fs.exists(history_anchor_path(root, first))?
+            assert std.sys.Fs.exists(mirror)? && read_protection(root)?.copies[0].id == second
+            let saved = std.sys.Fs.read(protection_file(root))?
+            let before = manage(base, "replica-list")?
+            let original = std.sys.Fs.read("$base/key")?
+            let replacement = std.bytes.of_str(std.text.repeat("c", 32))
+            std.sys.write_text("$base/policy", mirrored_policy())?
+            let approved = review_live(base, 220)?
+            std.sys.Fs.write("$base/key", replacement)?
+            assert (try review_live(base, 220)) is .Err(.Decode)
+            assert (try apply_live(base, approved, 220)) is .Err(_)
+            std.sys.Fs.write("$base/key", original)?
+            let bytes = std.sys.Fs.read(mirror)?
+            let damaged = bytes.clone()
+            damaged[91] = damaged[91] ^ 1
+            std.sys.Fs.write(mirror, damaged)?
+            assert (try review_live(base, 220)) is .Err(.Decode)
+            std.sys.Fs.write(mirror, bytes)?
+            assert review_live(base, 220)?.approval == approved.approval
+            assert std.sys.Fs.read(protection_file(root))? == saved && manage(base, "replica-list")? == before
+
+            assert expire_generation(base, plan)?.status == "retired"
+            std.sys.Fs.write("$base/key", replacement)?
+            let rebound = review_live(base, 220)?
+            assert rebound.approval != approved.approval
+            apply_live(base, rebound, 220)?
+            let latest = live_tick(base, 220)?
+            let generation = read_protection(root)?.last_replica
+            assert latest.status == "verified" && inventory(base)?.generations.len() == 2
+            assert timed_sample("$base/safe/$generation", 221_000_000_000)?.id == latest.id
+            assert expire_generation(base, expiry_review(base, plan.replacement)?)?.status == "retired"
+        }
+    }
+}
+
+test "K02 a returning alias can use its original key and checks its newest encrypted journal once" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        provide { PolicyEnv(base), MirrorEnv(base) } {
+            let (_, first, second) = managed_pair(base)?
+            std.sys.write_text("$base/policy", mirrored_policy())?
+            apply_live(base, review_live(base, 220)?, 220)?
+            let latest = live_tick(base, 220)?
+            let state = read_protection(root)?
+            let paths = scheduled_replica_paths(root, state)?
+            let index = read_registry(paths, replica_binding(root, state, paths, "mirror")?)?
+            assert index.generations.len() == 3 && latest.id != first && latest.id != second
+            let oldest = history_copy_path(paths.mirror, first)
+            let newest = history_copy_path(paths.mirror, latest.id)
+            let middle = history_copy_path(paths.mirror, second)
+            // The original A is unavailable. The most recent A is sufficient
+            // for admission. Full retirement still checks every generation.
+            std.sys.Fs.rename(oldest, "$base/held")?
+            verify_replica_aliases(root, paths, index, ["backup-key", "backup-key", "rotated", "unused"])?
+            std.sys.Fs.rename("$base/held", oldest)?
+            for file in [middle, newest] {
+                let encrypted = std.sys.Fs.read(file)?
+                let damaged = encrypted.clone()
+                damaged[91] = damaged[91] ^ 1
+                std.sys.Fs.write(file, damaged)?
+                assert (try verify_replica_aliases(root, paths, index, ["backup-key", "rotated"])) is .Err(.Decode)
+                std.sys.Fs.write(file, encrypted)?
+            }
+        }
+    }
+}
+
+test "K02 a manual transfer cannot register a rebound replica key even without a scheduled mirror" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        provide { PolicyEnv(base), MirrorEnv(base) } {
+            let (plan, _, _) = managed_pair(base)?
+            let original = std.sys.Fs.read("$base/key")?
+            let replacement = std.bytes.of_str(std.text.repeat("c", 32))
+            std.sys.Fs.write("$base/key", replacement)?
+            std.sys.write_text("$base/policy", FREQUENT)?
+            apply_live(base, review_live(base, 220)?, 220)?
+            let latest = live_tick(base, 220)?
+            let before = manage(base, "replica-list")?
+            assert (try manage(base, "replicate")) is .Err(.Decode)
+            assert !std.sys.Fs.exists(history_copy_path("$base/mirror", latest.id))?
+            assert manage(base, "replica-list")? == before
+            std.sys.Fs.write("$base/key", original)?
+            assert expire_generation(base, plan)?.status == "retired"
+            std.sys.Fs.write("$base/key", replacement)?
+            let result = std.json.decode<ReplicaResult>(manage(base, "replicate")?)?
+            assert result.timeline.id == latest.id && result.uploaded == 1
+        }
+    }
+}
+
+test "K02 a published generation still pins its alias after an interrupted manual registration" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        provide { PolicyEnv(base), MirrorEnv(base) } {
+            mirror_fixture(base)?
+            std.sys.write_text("$base/policy", FREQUENT)?
+            apply_live(base, review_live(base, 100)?, 100)?
+            let _ = manage(base, "replica-init")?
+            let first = live_tick(base, 100)?
+            provide { RegistryCut(base, "register") } {
+                assert (try manage(base, "replicate")) is .Err(.Connection)
+            }
+            assert (try inventory(base)) is .Err(.Busy)
+            std.sys.write_text("$base/policy", FREQUENT.replace("backup-key", "rotated"))?
+            apply_live(base, review_live(base, 160)?, 160)?
+            let _ = live_tick(base, 160)?
+            assert !std.sys.Fs.exists(history_copy_path("$base/vault", first.id))?
+            std.sys.write_text("$base/policy", mirrored_policy())?
+            let original = std.sys.Fs.read("$base/key")?
+            std.sys.Fs.write("$base/key", std.bytes.of_str(std.text.repeat("c", 32)))?
+            assert (try review_live(base, 220)) is .Err(.Decode)
+            std.sys.Fs.write("$base/key", original)?
+            let _ = review_live(base, 220)?
+            assert (try inventory(base)) is .Err(.Busy)
+            let _ = manage(base, "replicate")?
+            assert inventory(base)?.generations.len() == 2
+        }
+    }
+}

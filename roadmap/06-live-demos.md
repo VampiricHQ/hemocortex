@@ -6,6 +6,8 @@ Run an example locally, join from a second browser profile on the same machine a
 
 ## D01 Give each visitor a private sandbox
 
+**Verified work.** [Private sandbox verification](../spec/integration.md#private-sandbox-verification).
+
 **Requires** A02 A03 A04
 
 **Files** In each app, `app/models/sandbox.blood`, `app/controllers/sandboxes.blood`, `app/views/sandboxes.blood`, `db/migrate/` and `test/sandbox_tests.blood`.
@@ -19,6 +21,8 @@ Run an example locally, join from a second browser profile on the same machine a
 **Stop** Keep shared entry disabled until D02. A private action visible to another visitor blocks further rollout.
 
 ## D02 Add an opt-in shared playground
+
+**Verified work.** [Moderated local playgrounds](../spec/integration.md#moderated-local-playgrounds).
 
 **Requires** D01
 
@@ -34,6 +38,8 @@ Run an example locally, join from a second browser profile on the same machine a
 
 ## D03 Expire and reset demo data safely
 
+**Verified work.** [Reset and expiry checks](../spec/integration.md#demo-expiry-and-restart).
+
 **Requires** D02 A07
 
 **Files** In each app, `app/models/sandbox.blood`, `app/jobs/expire_demos.blood`, `db/seeds.blood` and `test/demo_lifecycle_tests.blood`.
@@ -47,6 +53,8 @@ Run an example locally, join from a second browser profile on the same machine a
 **Stop** Block release if a visitor can reset another session or old requests can alter replacement data.
 
 ## D04 Deliver live updates only to the right audience
+
+**Verified work.** [Two-reader live views](../spec/integration.md#two-reader-live-views).
 
 **Requires** D03 A07
 
@@ -62,6 +70,8 @@ Run an example locally, join from a second browser profile on the same machine a
 
 ## D05 Reproduce each live workflow from a clean checkout
 
+**Verified work.** [Independent restart tutorials](../spec/integration.md#independent-restart-tutorials).
+
 **Requires** D04 V05
 
 **Files** In `vampiric.dev`, `site/pages/examples.html`, `site/ecosystem/app/views/{site,guides}.blood` and `site/ecosystem/catalog.json`. In each app, `README.md` and `test/tutorial_tests.blood`.
@@ -75,6 +85,8 @@ Run an example locally, join from a second browser profile on the same machine a
 **Stop** Keep unverified commands out of the walkthroughs. Building the static site does not launch a service.
 
 ## D06 Rehearse recovery and publish self-run guides
+
+**Verified work.** [Self-run examples](../spec/integration.md#self-run-examples).
 
 **Requires** D05 R01 R02
 

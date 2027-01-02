@@ -1,0 +1,122 @@
+namespace hc_jobs
+
+/// A receiver deduplicates on (scope, change.event_id), across all retries
+/// and operator replays. Attempts and generations do not change that key.
+@derive(Eq)
+pub struct Delivery {
+    pub scope: Scope
+    pub change: Change
+    pub generation: i64
+    pub attempt: i64
+    pub expires_at: i64
+}
+
+@derive(Copy, Eq)
+pub enum Reply { Accepted, Retry, Reject }
+
+/// Bind one trusted handler in the host. Values from SQL never choose URLs,
+/// credentials, executable code or a runtime to load.
+pub service Receiver {
+    fn deliver(item: Delivery) -> Reply
+}
+
+@derive(Copy, Eq)
+pub enum Step { Disabled, Idle, Delivered, Retrying, Dead, Expired }
+
+priv fn clock_seconds() -> i64 needs { std.sys.Clock } fails { sql.Error } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { fail .Usage }
+    ns / 1_000_000_000
+}
+
+priv fn delay(attempt: i64) -> i64 {
+    match attempt { 1 => 5, 2 => 10, 3 => 20, _ => 0 }
+}
+
+// The immediate transaction includes both the concurrency check and claim.
+// A crashed owner leaves a fenced lease. Its retry deadline already includes
+// the backoff, so a vanished receiver cannot cause a tight delivery loop.
+priv fn reserve(scope: Scope, now: i64, approved: Option<Deployment>) -> Option<Delivery>
+    needs { sql.Db } fails { sql.Error } {
+    require_release(scope, approved)?
+    let attempts = MAX_ATTEMPTS
+    let replays = MAX_REPLAYS
+    let capacity = MAX_IN_FLIGHT
+    if approved is .Some(current) {
+        attempts = current.build.max_attempts
+        replays = current.build.max_replays
+        capacity = current.build.max_in_flight
+    }
+    let project = scope.project
+    let handler = scope.handler
+    let version = scope.version
+    let exhausted = sql"SELECT seq FROM hc_outbox
+        WHERE project=$project AND handler=$handler AND handler_version=$version
+        AND (phase='leased' OR phase='pending') AND attempts>=$attempts AND expires_at<=$now LIMIT 1".scalar_opt<i64>()?
+    if exhausted is .Some {
+        let _ = sql"UPDATE hc_outbox SET phase='dead',expires_at=0,next_at=0
+            WHERE project=$project AND handler=$handler AND handler_version=$version
+            AND (phase='leased' OR phase='pending') AND attempts>=$attempts AND expires_at<=$now".exec()?
+    }
+    let active = sql"SELECT COUNT(*) FROM hc_outbox WHERE project=$project AND handler=$handler
+        AND handler_version=$version AND phase='leased' AND expires_at>$now".scalar<i64>()?
+    if active >= capacity { return .None }
+    let row = sql"SELECT event_id FROM hc_outbox WHERE project=$project AND handler=$handler
+        AND handler_version=$version AND (phase='pending' OR phase='leased') AND next_at<=$now
+        AND attempts<$attempts AND replays<=$replays ORDER BY next_at,seq LIMIT 1".scalar_opt<str>()? ?? return .None
+    let item = lookup(scope, row)?
+    let status = activity(scope, row)?
+    if !valid_event(Event { event_id: item.event_id.clone(), row_id: item.row_id, revision: item.revision,
+            created_at: item.created_at, scheduled_at: item.scheduled_at }) ||
+        item.scheduled_at > now || status.expires_at > now { fail .Decode }
+    let attempt = status.attempts + 1
+    let expiry = now + LEASE_SECONDS
+    let retry = expiry + delay(attempt)
+    if sql"UPDATE hc_outbox SET phase='leased',attempts=$attempt,expires_at=$expiry,next_at=$retry
+        WHERE project=$project AND handler=$handler AND handler_version=$version AND event_id=$row
+        AND attempts=${status.attempts} AND replays=${status.replays} AND next_at<=$now".exec()? != 1 {
+        fail .Transaction
+    }
+    .Some(Delivery { scope: scope.clone(), change: move item, generation: status.replays, attempt, expires_at: expiry })
+}
+
+priv fn claim(worker: Worker, now: i64, approved: Option<Deployment> = .None)
+    -> Option<Delivery> needs { std.sys.Fs } fails { sql.Error } {
+    if !worker.active()? || now < 0 || now > LAST_TIME { fail .Usage }
+    provide { Local(worker) } {
+        sql.tx_with(.Immediate, |mut tx: sql.Tx| -> Option<Delivery> {
+            provide { sql.InTx(tx.id()) } { reserve(worker.approval.scope, now, approved)? }
+        })?
+    }
+}
+
+// A conditional update fences delayed acknowledgements, including an old
+// attempt with the same ordinal after an operator has replayed the event.
+priv fn complete(worker: Worker, item: Delivery, reply: Reply, now: i64) -> Step
+    needs { std.sys.Fs } fails { sql.Error } {
+    if !worker.active()? || item.scope != worker.approval.scope { fail .Usage }
+    if now < item.expires_at-LEASE_SECONDS || now >= item.expires_at { return .Expired }
+    let retry = reply == .Retry && item.attempt < MAX_ATTEMPTS
+    let phase = if retry { "pending" } else if reply == .Accepted { "done" } else { "dead" }
+    let next = if retry { now + delay(item.attempt) } else { 0i64 }
+    let updated = provide { Local(worker) } {
+        sql"UPDATE hc_outbox SET phase=$phase,next_at=$next,expires_at=0 WHERE project=${item.scope.project}
+            AND handler=${item.scope.handler} AND handler_version=${item.scope.version}
+            AND event_id=${item.change.event_id} AND phase='leased' AND replays=${item.generation}
+            AND attempts=${item.attempt} AND expires_at=${item.expires_at}".exec()?
+    }
+    if updated != 1 { return .Expired }
+    if retry { .Retrying } else if reply == .Accepted { .Delivered } else { .Dead }
+}
+
+/// One bounded poll. The host schedules subsequent calls and imposes the
+/// handler's execution deadline. No transaction spans Receiver.deliver.
+pub fn Worker.run_one(worker: Worker) -> Step needs { std.sys.Fs, std.sys.Clock, Receiver } fails { sql.Error } {
+    if !worker.active()? { return .Disabled }
+    let item = claim(worker, clock_seconds()?)? ?? return .Idle
+    let now = clock_seconds()?
+    if now < item.expires_at-LEASE_SECONDS || now >= item.expires_at { return .Expired }
+    if !worker.active()? { return .Disabled }
+    let reply = Receiver.deliver(item)
+    complete(worker, item, reply, clock_seconds()?)?
+}

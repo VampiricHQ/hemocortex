@@ -1,0 +1,121 @@
+namespace hc_search
+
+test "X04 every page checks current columns, shares and role memberships before ranking" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let db = venue_store(dir.join("private.hcx")?)?
+        defer hemocortex.Store.close(move db)
+        db.exec_script("INSERT INTO venues VALUES (8,2,1,2,180000000,0,4326,TRUE)")?
+        let shared = db.app_session(reader(2), [venue_grant()])?
+        defer hemocortex.AppSession.close(move shared)
+        let limited = hemocortex.TableGrant { role: 3, table: "venues",
+            visible: ["owner","id","revision","published","latitude_e6","srid"], shared_read: true }
+        let no_longitude = db.app_session(reader(2), [limited])?
+        defer hemocortex.AppSession.close(move no_longitude)
+        let query = GeoQuery { center: GeoPoint.wgs84(-180.0,0.0)?, radius_m: 0.0, limit: 2 }
+        assert (try nearby(db, no_longitude, query)) is .Err(.NotFound)
+        let page = nearby(db, shared, query)?
+        assert page.total == 3 && page.hits.len() == 2
+        assert page.hits[0].owner == 1 && page.hits[0].id == 3 && page.hits[1].id == 4
+        query.offset = 2
+        let last = nearby(db, shared, query)?
+        assert last.total == 3 && last.hits.len() == 1 && last.hits[0].owner == 2 && last.hits[0].revision == 2
+        db.exec_script("DELETE FROM hc_read_shares WHERE project=8 AND owner=1 AND reader=2")?
+        assert nearby(db, shared, query)? == (GeoPage { total: 1, hits: [] })
+        query.mode = .Scan
+        query.offset = 0
+        assert nearby(db, shared, query)?.hits == last.hits
+        db.exec_script("UPDATE hc_role_members SET epoch=2 WHERE project=8 AND principal=2")?
+        assert (try nearby(db, shared, query)) is .Err(.NotFound)
+    }
+}
+
+priv fn geo_rollback(db: hemocortex.HistoryDb, shared: hemocortex.AppSession, query: GeoQuery)
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { sql.Error } {
+    provide { hemocortex.Recording(db), At(150) } {
+        let tx = sql.Db.begin(.Immediate)?
+        let _ = sql.Db.run(.In(tx), .Exec, "UPDATE venues SET longitude_e6=180000000 WHERE project=8 AND owner=1 AND id=1", [], 0)?
+        assert nearby_history(db, shared, query)?.total == 2
+        sql.Db.rollback(tx)?
+    }
+}
+
+test "X04 restored point-in-time journal requires a fresh session and returns the earlier venue revision" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("history")?
+        let owner = provide { At(100) } {
+            hemocortex.HistoryOwner.start(venue_store(dir.join("venues.hcx")?)?, root, 1_048_576, 10_000_000_000)?
+        }
+        let db = hemocortex.HistoryDb.attach(move owner)
+        defer hemocortex.HistoryDb.close(move db)
+        let author = db.app_session(reader(1), [venue_grant()])?
+        defer hemocortex.AppSession.close(move author)
+        let shared = db.app_session(reader(2), [venue_grant()])?
+        defer hemocortex.AppSession.close(move shared)
+        let query = GeoQuery { center: GeoPoint.wgs84(180.0,0.0)?, radius_m: 0.0 }
+        let start = db.status()
+        geo_rollback(db, shared, query)?
+        assert db.status().receipt == start.receipt
+        let move_point = hemocortex.AppChange { operation: .Update, table: "venues", id: 1, expected: 1,
+            fields: [("longitude_e6",.Int(180_000_000))] }
+        provide { At(200) } { let _ = db.change_as(author, move_point)? }
+        let moved = nearby_history(db, shared, query)?
+        assert moved.total == 3 && moved.hits[0].revision == 2 && moved.hits[0].id == 1
+        let remove = hemocortex.AppChange { operation: .Remove, table: "venues", id: 1, expected: 2 }
+        provide { At(300) } { let _ = db.change_as(author, remove)? }
+        assert nearby_history(db, shared, query)?.total == 2
+        let restored = dir.join("recovered")?
+        let _ = hemocortex.restore_history(root, db.status().receipt, 200, restored)?
+        let copy = hemocortex.Store.open("$restored/database.hcx")?
+        defer hemocortex.Store.close(move copy)
+        assert (try nearby(copy, shared, query)) is .Err(.Constraint)
+        let fresh = copy.app_session(reader(2), [venue_grant()])?
+        defer hemocortex.AppSession.close(move fresh)
+        assert nearby(copy, fresh, query)? == moved
+        copy.exec_script("DELETE FROM hc_read_shares WHERE project=8 AND owner=1 AND reader=2")?
+        assert nearby(copy, fresh, query)?.total == 0
+        assert nearby_history(db, shared, query)?.total == 2
+    }
+}
+
+test "X04 finite bounded coordinates, reference system and complete results are mandatory" {
+    let center = GeoPoint.wgs84(0.0,0.0)?
+    let infinity = std.f64.from_bits(0x7ff0000000000000)
+    let nan = std.f64.from_bits(0x7ff8000000000001)
+    assert GeoPoint.wgs84(-0.0000005,0.0000005)? == (GeoPoint { longitude_e6: -1, latitude_e6: 1 })
+    for x in [infinity,nan,180.00000001,-180.00000001] { assert (try GeoPoint.wgs84(x,0.0)) is .Err(.Usage) }
+    for y in [infinity,nan,90.00000001,-90.00000001] { assert (try GeoPoint.wgs84(0.0,y)) is .Err(.Usage) }
+    for radius_m in [infinity,nan,-0.001,GEO_RADIUS_LIMIT_M+1.0] {
+        assert (try within_metres(center,center,radius_m)) is .Err(.Usage)
+        assert (try geo_bounds(GeoQuery { center, radius_m })) is .Err(.Usage)
+    }
+    let mixed = GeoPoint { longitude_e6: 0, latitude_e6: 0, srid: 3857 }
+    assert (try distance_metres(center,mixed)) is .Err(.Usage)
+    for q in [GeoQuery { center, radius_m: 0.0, limit: 0 },GeoQuery { center, radius_m: 0.0, limit: 51 },
+        GeoQuery { center, radius_m: 0.0, offset: 1025 },GeoQuery { center: mixed, radius_m: 0.0 }] {
+        assert (try geo_bounds(q)) is .Err(.Usage)
+    }
+    let query = GeoQuery { center, radius_m: 0.0, limit: 1 }
+    let bounds = geo_bounds(query)?
+    let rows = sql.Rows { columns: ["owner","id","revision","longitude_e6","latitude_e6","srid"], items: [] }
+    for i in 1i64..1025 {
+        rows.items.push(sql.Record { vals: [.Int(1),.Int(i),.Int(1),.Int(0),.Int(0),.Int(4326)] })
+    }
+    assert geo_page(query, bounds, rows)?.total == 1024
+    rows.items.push(sql.Record { vals: [.Int(1),.Int(1025),.Int(1),.Int(0),.Int(0),.Int(4326)] })
+    assert (try geo_page(query, bounds, rows)) is .Err(.Usage)
+    rows.items.truncate(2)
+    rows.items[1].vals[1] = .Int(1)
+    assert (try geo_page(query, bounds, rows)) is .Err(.Decode)
+    rows.items[1].vals[1] = .Int(2)
+    rows.items[1].vals[3] = .Int(180_000_001)
+    assert (try geo_page(query, bounds, rows)) is .Err(.Decode)
+    rows.items[1].vals[3] = .Int(170_000_000)
+    rows.items[1].vals[5] = .Int(3857)
+    assert (try geo_page(query, bounds, rows)) is .Err(.Decode)
+    rows.items[1].vals[5] = .Null
+    assert (try geo_page(query, bounds, rows)) is .Err(.Decode)
+}

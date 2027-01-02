@@ -1,0 +1,313 @@
+namespace hc_schema
+
+pub const MAX_PORTABLE_BYTES: u64 = 65_536
+
+/// One diagnostic per failed conversion. Positions are one-based and zero
+/// when unavailable. No source values, URLs, identifiers or text are echoed.
+@derive(std.Json, Eq)
+pub struct PortableProblem {
+    pub code: str
+    pub block: u64 = 0
+    pub child: u64 = 0
+    pub mark: u64 = 0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PortableBlock<A: std.Json, B: std.Json> {
+    _type: str
+    _key: str
+    style: str = "normal"
+    @std.Json(omit_empty) listItem: std.FieldPatch<str> = .Unchanged
+    @std.Json(omit_empty) level: std.FieldPatch<u64> = .Unchanged
+    children: Vec<A>
+    markDefs: Vec<B> = []
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PortableSpan {
+    _type: str
+    _key: str
+    text: str
+    marks: Vec<str> = []
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PortableMark {
+    _type: str
+    _key: str
+    @std.Json(omit_empty) href: std.FieldPatch<str> = .Unchanged
+    @std.Json(omit_empty) target: std.FieldPatch<RichTarget> = .Unchanged
+    @std.Json(omit_empty) decorator: std.FieldPatch<str> = .Unchanged
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PortableImage {
+    _type: str
+    _key: str
+    placement: PlacementInput
+}
+
+priv fn pt_issue(code: str, block: u64 = 0, child: u64 = 0, mark: u64 = 0) -> PortableProblem {
+    PortableProblem { code: code.clone(), block, child, mark }
+}
+
+// Keep ordinary native keys unchanged. Short opaque keys (including numeric
+// prefixes and hyphens) have a reversible representation within 48 bytes.
+priv fn pt_key(raw: str) -> Option<str> {
+    if identifier(raw) && !raw.starts_with("ptkey_") { return .Some(raw.clone()) }
+    if raw.is_empty() || raw.len() > 21 { return .None }
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if !std.text.is_ascii_lower(c) && !std.text.is_ascii_upper(c) &&
+            !std.text.is_ascii_digit(c) && c != '-' && c != '_' { return .None }
+    }
+    .Some("ptkey_${std.enc.hex_str(std.bytes.of_str(raw).view_of())}")
+}
+
+priv fn pt_external(key: str, block: u64, child: u64 = 0) -> str fails { PortableProblem } {
+    let encoded = key.strip_prefix("ptkey_") ?? return key.clone()
+    let bytes = std.enc.hex_decode_vec(encoded) ?? fail pt_issue("lossy_key", block, child)
+    let original = std.bytes.to_str(bytes) ?? fail pt_issue("lossy_key", block, child)
+    if pt_key(original) != .Some(key.clone()) { fail pt_issue("lossy_key", block, child) }
+    move original
+}
+
+priv fn pt_style(name: str) -> str {
+    match name { "strong" => "bold", "em" => "italic", "code" => "code", _ => "" }
+}
+
+priv fn pt_annotation(entry: std.json.Value, project: i64, n: u64, i: u64) -> RichMark fails { PortableProblem } {
+    let problem = pt_issue("invalid_annotation", n, 0, i)
+    let raw = std.json.decode<PortableMark>(std.json.encode(entry)) ?? fail problem
+    let key = pt_key(raw._key) ?? fail pt_issue("invalid_key", n, 0, i)
+    if !pt_style(key).is_empty() { fail pt_issue("ambiguous_mark", n, 0, i) }
+    if raw.href.is_clear() || raw.target.is_clear() || raw.decorator.is_clear() ||
+        raw.href.is_set() != (raw._type == "link") || raw.target.is_set() != (raw._type == "hcRow") ||
+        raw.decorator.is_set() != (raw._type == "hcDecorator") { fail problem }
+    if raw.href is .Set { value } {
+        if !rich_link(value) { fail pt_issue("invalid_link", n, 0, i) }
+        return RichMark { key, kind: "link", href: value.clone() }
+    }
+    if raw.target is .Set { value } {
+        if value.project != project || value.row <= 0 || !identifier(value.table) { fail pt_issue("invalid_row", n, 0, i) }
+        return RichMark { key, kind: "row", target: .Some(value.clone()) }
+    }
+    if raw.decorator is .Set { value } {
+        let kind = pt_style(value)
+        if !kind.is_empty() { return RichMark { key, kind } }
+    }
+    fail pt_issue("unsupported_annotation", n, 0, i)
+}
+
+priv struct PortableImport {
+    doc: RichText = RichText { blocks: [] }
+    keys: std.Set<str> = std.Set.new<str>()
+    index: Map<str, u64> = Map.new<str, u64>()
+    spans: u64 = 0
+    depth: u64 = 0
+}
+
+// Portable definitions are local to one block. Identical definitions across
+// blocks share one native key, but a collision never rewrites a prior target.
+priv fn pt_define(mut state: PortableImport, field: RichField, move mark: RichMark, n: u64, i: u64, c: u64 = 0)
+    fails { PortableProblem } {
+    if !field.marks.contains(mark.kind) { fail pt_issue("mark_policy", n, c, i) }
+    if state.index.get_cloned(mark.key) is .Some(previous) {
+        if state.doc.marks[previous] != mark { fail pt_issue("conflicting_annotation", n, c, i) }
+        return
+    }
+    if !state.keys.insert(mark.key.clone()) { fail pt_issue("duplicate_key", n, c, i) }
+    if state.doc.marks.len() >= MAX_RICH_MARKS { fail pt_issue("mark_limit", n, c, i) }
+    state.index.insert(mark.key.clone(), state.doc.marks.len())
+    state.doc.marks.push(move mark)
+}
+
+priv fn pt_block_kind(style: str, list: std.FieldPatch<str>, level: std.FieldPatch<u64>, n: u64)
+    -> (str, u64) fails { PortableProblem } {
+    if list.is_clear() || level.is_clear() { fail pt_issue("invalid_list", n) }
+    if list is .Set { value } {
+        if value != "bullet" || style != "normal" { fail pt_issue("unsupported_list", n) }
+        if level is .Set { value: depth } { return ("list_item", depth) }
+        return ("list_item", 1u64)
+    }
+    if level.is_set() { fail pt_issue("invalid_list", n) }
+    if style == "normal" { return ("paragraph", 0u64) }
+    if style == "blockquote" { return ("quote", 0u64) }
+    for i in 1u64..7 { if style == "h$i" { return ("heading", i) } }
+    fail pt_issue("unsupported_style", n)
+}
+
+priv fn pt_import_block(mut state: PortableImport, raw: std.json.Value, project: i64, field: RichField, n: u64)
+    -> RichBlock fails { PortableProblem } {
+    let type_name = (raw.get("_type") ?? fail pt_issue("invalid_block", n)).as_str() ?? fail pt_issue("invalid_block", n)
+    let key = (raw.get("_key") ?? fail pt_issue("invalid_key", n)).as_str() ?? fail pt_issue("invalid_key", n)
+    let block_key = pt_key(key) ?? fail pt_issue("invalid_key", n)
+    if !state.keys.insert(block_key.clone()) { fail pt_issue("duplicate_key", n) }
+    if type_name == "hcImage" {
+        state.depth = 0
+        if !field.blocks.contains("image") { fail pt_issue("block_policy", n) }
+        let image = std.json.decode<PortableImage>(std.json.encode(raw)) ?? fail pt_issue("invalid_image", n)
+        let p = read_placement(image.placement, .Image) ?? fail pt_issue("invalid_image", n)
+        if p.key != key { fail pt_issue("image_key", n) }
+        p.key = block_key.clone()
+        if !valid_placement(project, rich_image_field(field), p) { fail pt_issue("invalid_image", n) }
+        return RichBlock { key: block_key, kind: "image", image: .Some(move p) }
+    }
+    if type_name != "block" { fail pt_issue("unsupported_block", n) }
+    let block = std.json.decode<PortableBlock<std.json.Value, std.json.Value>>(std.json.encode(raw)) ??
+        fail pt_issue("invalid_block", n)
+    let (kind, level) = pt_block_kind(block.style, block.listItem, block.level, n)?
+    if !field.blocks.contains(kind) { fail pt_issue("block_policy", n) }
+    if kind == "list_item" && (level == 0 || level > state.depth+1 || level > field.max_depth) {
+        fail pt_issue("invalid_list", n)
+    }
+    state.depth = if kind == "list_item" { level } else { 0u64 }
+    if block.children.is_empty() || block.children.len() > MAX_RICH_SPANS - state.spans {
+        fail pt_issue("span_limit", n)
+    }
+    if block.markDefs.len() > MAX_RICH_MARKS { fail pt_issue("mark_limit", n) }
+    let defined: Vec<str> = []
+    for i in 0u64..block.markDefs.len() {
+        let mark = pt_annotation(block.markDefs[i], project, n, i+1)?
+        if defined.contains(mark.key) { fail pt_issue("duplicate_key", n, 0, i+1) }
+        defined.push(mark.key.clone())
+        pt_define(mut state, field, move mark, n, i+1)?
+    }
+    let used = std.Set.new<str>()
+    let result = RichBlock { key: block_key, kind, level }
+    for i in 0u64..block.children.len() {
+        let c = i+1
+        let span = std.json.decode<PortableSpan>(std.json.encode(block.children[i])) ??
+            fail pt_issue("invalid_child", n, c)
+        if span._type != "span" { fail pt_issue("unsupported_child", n, c) }
+        let id = pt_key(span._key) ?? fail pt_issue("invalid_key", n, c)
+        if !state.keys.insert(id.clone()) { fail pt_issue("duplicate_key", n, c) }
+        if span.text.is_empty() || span.text.len() > 4096 { fail pt_issue("invalid_text", n, c) }
+        for at in 0..span.text.len() {
+            if span.text.byte(at) < 32 || span.text.byte(at) == 127 { fail pt_issue("invalid_text", n, c) }
+        }
+        if span.marks.len() > 5 { fail pt_issue("mark_limit", n, c) }
+        let item = RichSpan { key: id, text: span.text.clone() }
+        let kinds: Vec<str> = []
+        for j in 0u64..span.marks.len() {
+            let name = pt_key(span.marks[j]) ?? fail pt_issue("invalid_key", n, c, j+1)
+            let style = pt_style(name)
+            if !style.is_empty() {
+                pt_define(mut state, field, RichMark { key: name.clone(), kind: style }, n, j+1, c)?
+            } else {
+                if !defined.contains(name) { fail pt_issue("unresolved_mark", n, c, j+1) }
+                let _ = used.insert(name.clone())
+            }
+            let at = state.index.get_cloned(name) ?? fail pt_issue("unresolved_mark", n, c, j+1)
+            let role = state.doc.marks[at].kind
+            let group = if role == "row" { "link" } else { role.clone() }
+            if kinds.contains(group) { fail pt_issue("overlapping_marks", n, c, j+1) }
+            kinds.push(move group)
+            item.marks.push(move name)
+        }
+        result.spans.push(move item)
+    }
+    for i in 0u64..defined.len() {
+        if !used.contains(defined[i]) { fail pt_issue("unused_annotation", n, 0, i+1) }
+    }
+    state.spans += result.spans.len()
+    move result
+}
+
+/// Import the supported Portable Text array. The result still requires
+/// ordinary authorization and reference checks in the host transaction.
+pub fn import_portable_text(raw: str, project: i64, field: RichField) -> RichReview fails { PortableProblem } {
+    if raw.len() > MAX_PORTABLE_BYTES { fail pt_issue("input_limit") }
+    if project <= 0 || !valid_rich_field(field) { fail pt_issue("invalid_context") }
+    let items = std.json.decode<Vec<std.json.Value>>(raw) ?? fail pt_issue("invalid_array")
+    if items.len() > MAX_RICH_BLOCKS { fail pt_issue("block_limit") }
+    let state = PortableImport {}
+    for i in 0u64..items.len() {
+        let block = pt_import_block(mut state, items[i], project, field, i+1)?
+        state.doc.blocks.push(move block)
+    }
+    project_rich_text(project, field, state.doc) ?? fail pt_issue("native_constraints")
+}
+
+// Standard decorators carry no independent key. Preserve a named native
+// style as an explicit annotation instead of replacing its key on export.
+priv fn pt_definition(mark: RichMark, n: u64) -> Option<PortableMark> fails { PortableProblem } {
+    let key = pt_external(mark.key, n)?
+    let plain = pt_style(key)
+    if !plain.is_empty() {
+        if plain != mark.kind { fail pt_issue("ambiguous_mark", n) }
+        return .None
+    }
+    let entry = PortableMark { _type: "hcDecorator", _key: key }
+    if mark.kind == "link" {
+        entry._type = "link"
+        entry.href = .Set { value: mark.href.clone() }
+    } else if mark.target is .Some(target) {
+        entry._type = "hcRow"
+        entry.target = .Set { value: target.clone() }
+    } else {
+        let style = match mark.kind {
+            "bold" => "strong",
+            "italic" => "em",
+            "code" => "code",
+            _ => fail pt_issue("unsupported_annotation", n),
+        }
+        entry.decorator = .Set { value: style }
+    }
+    .Some(move entry)
+}
+
+priv fn pt_export_block(block: RichBlock, marks: [RichMark], n: u64) -> str fails { PortableProblem } {
+    let key = pt_external(block.key, n)?
+    if block.image is .Some(image) {
+        let placement = placement_input(image)
+        placement.key = key.clone()
+        return std.json.encode(PortableImage { _type: "hcImage", _key: key, placement })
+    }
+    let result = PortableBlock<PortableSpan, PortableMark> { _type: "block", _key: key, children: [] }
+    match block.kind {
+        "paragraph" => {},
+        "heading" => result.style = "h${block.level}",
+        "quote" => result.style = "blockquote",
+        "list_item" => {
+            result.listItem = .Set { value: "bullet" }
+            result.level = .Set { value: block.level }
+        },
+        _ => fail pt_issue("unsupported_block", n),
+    }
+    let used = std.Set.new<str>()
+    for i in 0u64..block.spans.len() {
+        let span = block.spans[i]
+        let child = PortableSpan { _key: pt_external(span.key, n, i+1)?, _type: "span", text: span.text.clone() }
+        for name in span.marks {
+            let _ = used.insert(name.clone())
+            child.marks.push(pt_external(name, n, i+1)?)
+        }
+        result.children.push(move child)
+    }
+    for mark in marks {
+        if used.contains(mark.key) && pt_definition(mark, n)? is .Some(entry) {
+            result.markDefs.push(entry.clone())
+        }
+    }
+    std.json.encode(result)
+}
+
+/// Validate typed edits before exporting. Never return a prefix if the
+/// transfer exceeds its limit or a key cannot round-trip.
+pub fn export_portable_text(project: i64, field: RichField, doc: RichText) -> str fails { PortableProblem } {
+    let _ = project_rich_text(project, field, doc) ?? fail pt_issue("invalid_document")
+    let output = "["
+    for i in 0u64..doc.blocks.len() {
+        let part = pt_export_block(doc.blocks[i], doc.marks, i+1)?
+        if i != 0 { output.push(",") }
+        if output.len() + part.len() + 1 > MAX_PORTABLE_BYTES { fail pt_issue("output_limit", i+1) }
+        output.push(part)
+    }
+    output.push("]")
+    move output
+}

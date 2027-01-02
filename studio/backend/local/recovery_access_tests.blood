@@ -1,0 +1,212 @@
+namespace studio
+
+// Keep all credentials live throughout the drill. A timeout must not look
+// like deliberate revocation, even on a slow build host.
+priv layer AccessDrillTime: std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 100_000_000_000 } }
+    ..
+}
+
+priv const DRILL_FILE: str = r#"{"name":"harbor.bin","content":"AAEC/w=="}"#
+
+priv struct StudioGrants {
+    client: i64
+    session: BackendSession
+    pending: i64
+    approved: BackendTicket
+    link: FileLink
+    tag: str
+    window: RequestWindow
+}
+
+priv fn drill_headers(client: i64, token: str = "") -> str {
+    let base = "Host: 127.0.0.1:4121\r\nOrigin: http://localhost:4711\r\nX-Client-Id: $client\r\nContent-Type: application/json"
+    if !token.is_empty() { base.push("\r\nAuthorization: Bearer $token") }
+    move base
+}
+
+priv fn drill_login(client: i64) -> BackendTicket needs { http.App, std.r#test.Asserts } fails { sql.Error } {
+    let reply = http.call(.Post, "/api/v1/2/auth/start", drill_headers(client), r#"{"email":"reader@garden.test"}"#)
+    assert reply.status == 202
+    std.json.decode<BackendTicket>(edit_response(reply)) ?? fail sql.Error.Decode
+}
+
+priv fn drill_sign_in(client: i64) -> BackendSession needs { sql.Db, http.App, std.r#test.Asserts } fails { sql.Error } {
+    let request = drill_login(client)?
+    backend_approve(2, request.id, 100)?
+    let payload = "{\"ticket\":\"${request.ticket}\"}"
+    let reply = http.call(.Post, "/api/v1/2/auth/exchange", drill_headers(client), payload)
+    assert reply.status == 200
+    std.json.decode<BackendSession>(edit_response(reply)) ?? fail sql.Error.Decode
+}
+
+priv fn seed_studio_grants() -> StudioGrants needs { sql.Db, http.App, std.r#test.Asserts } fails { sql.Error } {
+    prepare()?
+    let project = owned_project(2, "backend")?
+    let client = backend_register(2, "Atlas", "http://localhost:4711")?
+    let session = drill_sign_in(client)?
+    let auth = drill_headers(client, session.token)
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            cleanup_change(project, 0, "300", 100)?
+            function_set(project, 0, 2)?
+            let _ = backend_create_table(2, "notes", "text", "owner")?
+        }
+    })?
+    let row = r#"{"title":"Harbor","body":"Private note"}"#
+    assert http.call(.Post, "/api/v1/2/tables/notes", "$auth\r\nIdempotency-Key: note", row).status == 201
+    let upload = http.call(.Post, "/api/v1/2/files", "$auth\r\nIdempotency-Key: chart", DRILL_FILE)
+    assert upload.status == 201
+    let tag = upload.header("ETag") ?? fail sql.Error.Decode
+    let link = issue_link("$auth\r\nIf-Match: $tag")?
+    assert file_attachment(2, link.ticket, 100)?.status == 200
+    let pending = drill_login(client)?.id
+    let approved = drill_login(client)?
+    backend_approve(2, approved.id, 100)?
+    manage_request_log(project, 0, "start", 100)?
+    assert http.call(.Get, "/api/v1/2/auth/user", auth).status == 200
+    let window = request_window(2, project.actor)?
+    assert request_recording(window, 100) && window.recorded == 1
+    StudioGrants { client, session, pending, approved, link, tag: tag.clone(), window }
+}
+
+priv fn check_studio_grants(old: StudioGrants)
+    needs { sql.Db, http.App, std.sys.Random, std.r#test.Asserts } fails { sql.Error } {
+    prepare()?
+    let project = owned_project(2, "backend")?
+    assert backend_clients(2)?.is_empty() && backend_requests(2, 100)?.is_empty()
+    assert (try backend_approve(2, old.pending, 100)) is .Err(.NotFound)
+    assert (try backend_exchange(2, old.client, old.approved.ticket, 100)) is .Err(.NotFound)
+    assert (try backend_owner(2, old.client, old.session.token, 100)) is .Err(.NotFound)
+    let path = "/api/v1/2/downloads/${old.link.ticket}"
+    assert http.call(.Get, path, "Host: 127.0.0.1:4121").status == 404
+    let cleanup = cleanup_schedule(project)?
+    assert cleanup.generation == 2 && cleanup.interval_secs == 0 && cleanup.next_at == 0 && !process_cleanup(500)?
+    let config = function_config(2)?
+    assert config.generation == 2 && config.previous == 2 && config.revision == 0
+    assert function_runs(2)?.len() == 1 && (try function_invoke(2, old.session.user, 1)) is .Err(.NotFound)
+    let window = request_window(2, project.actor)?
+    assert window.id == old.window.id && window.expires == 0 && window.recorded == old.window.recorded
+    assert sql"SELECT COUNT(*) FROM request_events WHERE project=2 AND client=${old.client} AND status=200".scalar<i64>()? == 1
+
+    // Re-register the same origin. Neither a stale ID nor an old credential
+    // should become useful when the new client signs in as the same user.
+    let client = backend_register(2, "Atlas", "http://localhost:4711")?
+    assert client > old.client
+    assert http.call(.Get, "/api/v1/2/connect", drill_headers(old.client)).status == 404
+    assert http.call(.Get, "/api/v1/2/connect", drill_headers(client)).status == 200
+    assert http.call(.Get, "/api/v1/2/auth/user", drill_headers(client, old.session.token)).status == 404
+    let fresh = drill_sign_in(client)?
+    assert fresh.user == old.session.user && fresh.token != old.session.token
+    let auth = drill_headers(client, fresh.token)
+    assert listener_text("/api/v1/2/tables/notes", auth).contains("Private note")
+    let file = http.call(.Get, "/api/v1/2/files/1", auth)
+    assert file.status == 200 && file.header("ETag") == .Some(old.tag.clone())
+    assert edit_response(file).contains("AAEC/w==")
+    assert http.call(.Post, "/api/v1/2/files", "$auth\r\nIdempotency-Key: chart", DRILL_FILE).status == 200
+    assert backend_files(2)?.len() == 1 && sql"SELECT COUNT(*) FROM api_receipts".scalar<i64>()? == 2
+    assert request_window(2, project.actor)?.recorded == old.window.recorded
+    assert http.call(.Get, path, "Host: 127.0.0.1:4121").status == 404
+}
+
+@timeout(ms: 480_000)
+test "K04 Studio recovery clears live grants and pauses automation while preserving private rows and files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = std.sys.Fs.resolve(dir.path())?
+        let source = "$base/source.hcx"
+        let archive = "$base/backup"
+        let target = "$base/working copy"
+        let exe = "$base/hc_maintain"
+        let build = std.sys.command("blood")
+        build.args = ["build", "--frozen", "--dev", "--opt", "0", "--slot", "hc-studio-recovered", "hc_maintain.main", "-o", exe.clone()]
+        build.timeout_ns = 420_000_000_000
+        let built = std.sys.Process.run_status(build)?
+        std.r#test.assert_eq(built.stderr, built.status, .Code(0))
+
+        let editor = LocalEditor { host: "127.0.0.1:4121", token: "fixture" }
+        let old = provide { hemocortex.Open(source), AccessDrillTime, ListenerTest(editor) } { seed_studio_grants()? }
+        let bytes = std.sys.Fs.read(source)?
+        let saved = hemocortex.backup(source, archive)?
+        let cmd = std.sys.command(exe)
+        cmd.env = .Some([])
+        cmd.timeout_ns = 30_000_000_000
+        cmd.args = ["recovery", "plan", archive.clone(), target.clone(), "studio"]
+        let plan = std.sys.Process.run_status(cmd)?
+        std.r#test.assert_eq(plan.stderr, plan.status, .Code(0))
+        assert !std.sys.Fs.exists(target)?
+        let review = std.json.Value.parse(plan.stdout)?
+        assert review.get("status")? == .Str("review") && plan.stderr.is_empty()
+        let approval = review.get("approval")?.as_str() ?? fail sql.Error.Decode
+        assert approval.len() == 64 && std.enc.is_lower_hex(approval)
+        let counts = review.get("studio")?
+        for field in ["projects", "users", "rows", "files", "clients", "sessions", "file_links",
+            "cleanup_schedules", "enabled_functions", "recording_windows"] {
+            assert counts.get(field)?.as_i64() == .Some(1)
+        }
+        assert counts.get("requests")?.as_i64() == .Some(2) && counts.get("receipts")?.as_i64() == .Some(2)
+        let path = "$base/private.json"
+        {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 384)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd,std.bytes.of_str(plan.stdout).view_of())?
+        }
+        cmd.args = ["recovery", "preview", path]
+        let summary = std.sys.Process.run_status(cmd)?
+        std.r#test.assert_eq(summary.stderr, summary.status, .Code(0))
+        let preview = hc_schema.parse_access_preview(summary.stdout) ?? fail sql.Error.Decode
+        assert preview.sequence == saved.sequence && preview.studio is .Some(s) && s.requests == 2
+        assert !summary.stdout.contains(approval) && !summary.stdout.contains(base)
+        assert !summary.stdout.contains(saved.journal_sha256) && !summary.stdout.contains("binding")
+        let page = provide { PolicyNoDatabase, ListenerTest(editor) } {
+            import_post("/local/backup/access", [("intent","review"),("preview",summary.stdout.clone())])
+        }
+        assert page.status == 200 && page.header("Cache-Control") == .Some("private, no-store")
+        let html = edit_response(page)
+        assert html.contains(preview.review_id) && html.contains("Studio access changes") && !html.contains(approval)
+        assert !std.sys.Fs.exists(target)?
+        cmd.args = ["recovery", "apply", archive.clone(), target.clone(), "studio", approval.clone()]
+        let applied = std.sys.Process.run_status(cmd)?
+        std.r#test.assert_eq(applied.stderr, applied.status, .Code(0))
+        let receipt = std.json.Value.parse(applied.stdout)?
+        assert receipt.get("status")? == .Str("prepared") && receipt.get("studio")? == counts
+        assert !applied.stdout.contains(approval) && applied.stderr.is_empty()
+        for report in [plan.stdout, applied.stdout] {
+            assert !report.contains(base) && !report.contains(old.session.token) && !report.contains(old.approved.ticket)
+            assert !report.contains(old.link.ticket) && !report.contains("reader@garden.test") && !report.contains("AAEC/w==")
+        }
+        provide { hemocortex.Open("$target/database.hcx"), AccessDrillTime, ListenerTest(editor) } {
+            check_studio_grants(old)?
+        }
+
+        // Inspect the source without generating any new request records.
+        provide { hemocortex.Open(source) } {
+            assert backend_owner(2, old.client, old.session.token, 100)? == old.session.user
+            assert file_attachment(2, old.link.ticket, 100)?.status == 200
+            assert backend_requests(2, 100)?.len() == 2 && backend_clients(2)?.len() == 1
+            assert cleanup_schedule(owned_project(2, "backend")?)?.interval_secs == 300
+            assert function_config(2)?.revision == 2 && request_recording(request_window(2, LOCAL_OWNER)?, 100)
+        }
+        assert std.sys.Fs.read(source)? == bytes && hemocortex.verify_backup(archive)? == saved
+
+        // A different, intact backup can have the exact Studio columns yet
+        // claim the wrong migration. Keep both successful databases untouched.
+        let altered = "$base/drift.hcx"
+        let other = "$base/drift-backup"
+        let refused = "$base/refused"
+        provide { hemocortex.Open(altered) } {
+            prepare()?
+            let columns = local_catalog()?
+            let wrong = sql"SELECT checksum FROM schema_migrations WHERE version=1".scalar<str>()?
+            assert sql"UPDATE schema_migrations SET checksum=$wrong WHERE version=3 AND checksum<>$wrong".exec()? == 1
+            assert local_catalog()? == columns
+        }
+        let intact = hemocortex.backup(altered, other)?
+        assert hemocortex.verify_backup(other)? == intact
+        cmd.args = ["recovery", "plan", other, refused.clone(), "studio"]
+        let denied = std.sys.Process.run_status(cmd)?
+        assert denied.status == .Code(1) && denied.stderr.starts_with("HC_RECOVERY_FAILED ")
+        assert denied.stdout.is_empty() && !std.sys.Fs.exists(refused)?
+    }
+}

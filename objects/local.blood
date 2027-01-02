@@ -1,0 +1,140 @@
+namespace hc_objects
+
+// A dedicated, private, stable directory. A single embedded database
+// serializes every writer in this namespace with an Immediate transaction.
+priv fn check_root(root: str) needs { std.sys.Fs } fails { sql.Error } {
+    if !root.starts_with("/") || root.ends_with("/") { fail .Usage }
+    let _ = hemocortex.backup_parent("$root/object")?
+    let info = std.sys.Fs.lstat(root) ?? fail sql.Error.Connection
+    if info.kind != .Dir || info.mode & 511 != 448 { fail .Usage }
+}
+
+priv fn file_name(root: str, project: i64, upload: i64, sealed: bool) -> str {
+    let suffix = if sealed { "blob" } else { "part" }
+    "$root/p$project-u$upload.$suffix"
+}
+
+priv fn pathname(root: str, item: Stage, sealed: bool) -> str {
+    file_name(root, item.project, item.upload_id, sealed)
+}
+
+// Never adopt a leftover from a different catalog or a rolled back outer
+// transaction. A restored application must get a fresh private directory.
+priv fn reserve_name(who: Access, upload: i64) needs { std.sys.Fs } fails { sql.Error } {
+    for sealed in [false, true] {
+        let path = file_name(who.root, who.project, upload, sealed)
+        if std.sys.Fs.exists(path) ?? fail sql.Error.Connection { fail .Constraint }
+    }
+    sync_root(hemocortex.backup_parent(who.root)?)?
+}
+
+priv fn sync_root(root: str) needs { std.sys.Fs } fails { sql.Error } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root)) ?? fail .Connection
+}
+
+priv fn fresh(path: str) -> std.os.Fd needs { std.sys.Fs } fails { sql.Error } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 384) ?? fail .Connection
+}
+
+priv fn existing(path: str, writable: bool = false) -> std.os.Fd needs { std.sys.Fs } fails { sql.Error } {
+    let entry = std.sys.Fs.lstat(path) ?? fail sql.Error.Connection
+    if entry.kind != .File || entry.nlink != 1 || entry.mode & 511 != 384 { fail .Usage }
+    let mode: std.sys.OpenHow = if writable { .ReadWriteNoFollow } else { .ReadNonBlockNoFollow }
+    let fd = std.sys.Fs.open(path, mode) ?? fail sql.Error.Connection
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let pinned = std.sys.Fs.stat_fd(fd) ?? fail sql.Error.Connection
+    if pinned.file_id() != entry.file_id() || pinned.kind != .File || pinned.nlink != 1 ||
+        pinned.mode & 511 != 384 { fail .Connection }
+    move fd
+}
+
+priv fn fetch(fd: std.os.Fd, at: u64, size: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { sql.Error } {
+    let bytes = std.bytes.Bytes.with_capacity(size)
+    if (std.sys.Fs.read_at(fd, at, size, mut bytes) ?? fail sql.Error.Connection) != size ||
+        bytes.len() != size { fail .Decode }
+    move bytes
+}
+
+priv fn write_exact(fd: std.os.Fd, at: u64, chunk: [u8]) needs { std.sys.Fs } fails { sql.Error } {
+    if (std.sys.Fs.write_at(fd, at, chunk) ?? fail sql.Error.Connection) != chunk.len() { fail .Connection }
+}
+
+// The SQL offset is the durable acknowledgement. A file can be ahead
+// of it after a crash or SQL rollback. Never trust or return that tail.
+priv fn write_part(root: str, item: Stage, chunk: [u8]) needs { std.sys.Fs } fails { sql.Error } {
+    check_root(root)?
+    if std.sys.Fs.exists(pathname(root, item, true)) ?? fail sql.Error.Connection { fail .Transaction }
+    let path = pathname(root, item, false)
+    let at = item.received.to_u64()
+    let fd = if std.sys.Fs.exists(path) ?? fail sql.Error.Connection { existing(path, true)? }
+        else if at == 0 { fresh(path)? } else { fail sql.Error.Connection }
+    defer std.sys.Fs.close_quiet(move fd)
+    let length = std.sys.Fs.size(fd) ?? fail sql.Error.Connection
+    if length < at || length > item.size.to_u64() { fail .Decode }
+    if length > at { std.sys.Fs.truncate(fd, at) ?? fail .Connection }
+    write_exact(fd, at, chunk)?
+    std.sys.Fs.sync(fd, .Stable) ?? fail .Connection
+    if at == 0 { sync_root(root)? }
+}
+
+// Fixed block digests fit in one bounded SQL metadata row. Range reads
+// validate both touched blocks without reading the entire object.
+priv fn scan(fd: std.os.Fd, item: Stage) -> str needs { std.sys.Fs } fails { sql.Error } {
+    if (std.sys.Fs.size(fd) ?? fail sql.Error.Connection) != item.size.to_u64() { fail .Decode }
+    scan_region(fd, item, 0)?
+}
+
+priv fn scan_region(fd: std.os.Fd, item: Stage, start: u64) -> str needs { std.sys.Fs } fails { sql.Error } {
+    let size = item.size.to_u64()
+    let whole = std.crypto.Sha256.new()
+    let blocks = std.bytes.Bytes.new()
+    let at = 0u64
+    while at < size {
+        let bytes = fetch(fd, start + at, std.num.min(CHUNK_BYTES, size - at))?
+        whole.update(bytes.view_of())
+        blocks.push_bytes(std.crypto.sha256(bytes.view_of()))
+        at += bytes.len()
+    }
+    if std.enc.hex_32(whole.finish()) != item.digest { fail .Decode }
+    std.enc.base64_str(blocks.view_of(), .Standard)
+}
+
+// Never overwrite a published version. If the prior call completed the
+// rename but lost its SQL commit, validate that same file and sync again.
+priv fn seal(root: str, item: Stage) -> str needs { std.sys.Fs } fails { sql.Error } {
+    check_root(root)?
+    let part = pathname(root, item, false)
+    let final = pathname(root, item, true)
+    let ready = std.sys.Fs.exists(final) ?? fail sql.Error.Connection
+    if ready && (std.sys.Fs.exists(part) ?? fail sql.Error.Connection) { fail .Decode }
+    let fd = existing(if ready { final } else { part })?
+    defer std.sys.Fs.close_quiet(move fd)
+    let blocks = scan(fd, item)?
+    if !ready { std.sys.Fs.rename(part, final) ?? fail .Connection }
+    sync_root(root)?
+    move blocks
+}
+
+priv fn checked_range(root: str, item: Stage, blocks: str, offset: i64, amount: i64)
+    -> Vec<u8> needs { std.sys.Fs } fails { sql.Error } {
+    if offset < 0 || amount <= 0 || amount > CHUNK_BYTES.to_i64() || offset > item.size - amount { fail .Usage }
+    check_root(root)?
+    let fd = existing(pathname(root, item, true))?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = item.size.to_u64()
+    if (std.sys.Fs.size(fd) ?? fail sql.Error.Connection) != size { fail .Decode }
+    let hashes = std.enc.base64_decode_vec(blocks, .Standard) ?? fail sql.Error.Decode
+    if hashes.len() != 32 * ((size + CHUNK_BYTES - 1) / CHUNK_BYTES) { fail .Decode }
+    let first = offset.to_u64()
+    let last = first + amount.to_u64()
+    let at = (first / CHUNK_BYTES) * CHUNK_BYTES
+    let out = std.bytes.Bytes.with_capacity(amount.to_u64())
+    while at < last {
+        let bytes = fetch(fd, at, std.num.min(CHUNK_BYTES, size - at))?
+        let h = (at / CHUNK_BYTES) * 32
+        if hashes[h..h+32] != std.crypto.sha256(bytes.view_of()) { fail .Decode }
+        out.push_bytes(bytes.view_range(std.num.max(at, first) - at, std.num.min(bytes.len(), last - at)))
+        at += bytes.len()
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

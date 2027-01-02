@@ -1,0 +1,146 @@
+namespace studio
+
+// Use the real owner routes with a deliberately unavailable database. Neither
+// a preview nor a download may need a transaction, schema or live data.
+priv layer PolicyNoDatabase: sql.Db {
+    fn dialect() -> sql.Dialect { .Postgres }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { fail .Connection }
+    fn exec_script(_s: str) fails { sql.Error } { fail .Connection }
+    fn run(_tx: sql.TxScope, _kind: sql.BatchKind, _s: str, _params: [sql.Val], _stmt_id: u64)
+        -> sql.BatchOut fails { sql.Error } { fail .Connection }
+    fn run_savepoint(_id: u64, _op: sql.SavepointOp, _seq: u64) fails { sql.Error } { fail .Connection }
+    fn commit(_id: u64) fails { sql.Error } { fail .Connection }
+    fn rollback(_id: u64) fails { sql.Error } { fail .Connection }
+}
+
+priv fn policy_fields(action: str) -> Vec<(str, str)> {
+    [("intent", action.clone()), ("destination", "archive-1"), ("keyRef", "winter-key"),
+     ("dailyUTC", "23:57"), ("retainDaily", "21"), ("drill", "daily")]
+}
+
+test "local backup policy previews, edits and downloads a maintenance-compatible file without SQL" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let path = "/local/backup"
+        let form = listener_text(path, "Host: 127.0.0.1:4121")
+        assert form.contains("href=\"/local/backup\"") && form.contains("including staging")
+        assert form.contains("outside the database need separate backups")
+        assert import_header(form, "token")? == "fixture"
+        assert import_header(form, "dailyUTC")? == "02:00" && import_header(form, "retainDaily")? == "14"
+        let response = import_post(path, policy_fields("preview"))
+        assert response.status == 200 && response.header("Cache-Control") == .Some("private, no-store")
+        let preview = edit_response(response)
+        assert preview.contains("23:57 UTC") && preview.contains("21 verified copies") && preview.contains("every day")
+        assert preview.contains("hc_maintain policy plan") && preview.contains("hc_maintain policy apply")
+        assert preview.contains("hc_maintain policy tick") && preview.contains("Download policy JSON")
+        assert preview.contains("within one hour") && preview.contains("Keep the database closed")
+        let fields: Vec<(str, str)> = []
+        for key in ["destination", "keyRef", "dailyUTC", "retainDaily", "drill"] {
+            fields.push((key.clone(), import_header(preview, key)?))
+        }
+        fields.push(("intent", "edit"))
+        let edit = edit_response(import_post(path, fields))
+        assert import_header(edit, "keyRef")? == "winter-key" && import_header(edit, "dailyUTC")? == "23:57"
+        fields[5] = ("intent", "download")
+        let download = import_post(path, fields)
+        assert download.status == 200 && download.content_type == "application/json"
+        assert download.header("Content-Disposition") == .Some("attachment; filename=hemocortex-backup-policy.json")
+        assert download.header("Cache-Control") == .Some("private, no-store")
+        let raw = edit_response(download)
+        assert !raw.contains("fixture")
+        let expected = hc_schema.DailyPolicy { version: 1, destination: "archive-1", keyRef: "winter-key",
+            dailyUTC: "23:57", retainDaily: 21, drill: "daily" }
+        assert hc_schema.parse_daily(raw) == .Some(expected)
+        let weekly = policy_fields("preview")
+        weekly[4] = ("retainDaily", "1")
+        weekly[5] = ("drill", "weekly")
+        let summary = edit_response(import_post(path, weekly))
+        assert summary.contains("the latest verified copy") && summary.contains("every week")
+    }
+}
+
+test "daily backup age is optional, round trips through edit and never replaces the copy minimum" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let path = "/local/backup"
+        let form = listener_text(path,"Host: 127.0.0.1:4121")
+        assert import_header(form,"retainDays")? == "" && form.contains("keep copies by count alone")
+        assert form.contains("min=\"1\" max=\"365\"") && form.contains("Each day is 24 hours")
+        let legacy = edit_response(import_post(path,policy_fields("download")))
+        let blank = policy_fields("download")
+        blank.push(("retainDays",""))
+        assert edit_response(import_post(path,blank)) == legacy && !legacy.contains("retainDays")
+        for days in [1i64,30,365] {
+            let fields = policy_fields("preview")
+            fields.push(("retainDays","$days"))
+            let response = import_post(path,fields)
+            assert response.status == 200 && response.header("Cache-Control") == .Some("private, no-store")
+            let preview = edit_response(response)
+            let age = if days == 1 { "1 day" } else { "$days days" }
+            assert preview.contains("the latest 21 verified copies and every copy younger than")
+            assert preview.contains("<strong>$age</strong>") && preview.contains("a fresh replacement passes verification")
+            assert import_header(preview,"retainDays")? == "$days" && import_header(preview,"retainDaily")? == "21"
+            fields[0] = ("intent","edit")
+            let edit = edit_response(import_post(path,fields))
+            assert import_header(edit,"retainDays")? == "$days" && import_header(edit,"retainDaily")? == "21"
+            fields[0] = ("intent","download")
+            let raw = edit_response(import_post(path,fields))
+            let plan = hc_schema.parse_daily(raw) ?? fail sql.Error.Decode
+            assert plan.retainDays == .Some(days) && plan.retainDaily == 21 && raw == std.json.encode(plan)
+            fields[6] = ("retainDays","")
+            assert edit_response(import_post(path,fields)) == legacy
+        }
+        for value in ["0","-1","366","1.5","1e2","null","18446744073709551615","/private-key"] {
+            for action in ["preview","edit","download"] {
+                let fields = policy_fields(action)
+                fields.push(("retainDays",value.clone()))
+                let response = import_post(path,fields)
+                assert response.status == 422 && response.header("Content-Disposition") == .None
+                let error = edit_response(response)
+                assert error.contains("1 to 365 whole days") && !error.contains("/private-key")
+            }
+        }
+        blank.push(("retainDays","7"))
+        assert import_post(path,blank).status == 422
+    }
+}
+
+test "local backup policy refuses paths, raw key fields, invalid schedules and non-owner requests" {
+    let path = "/local/backup"
+    let host = "127.0.0.1:4121"
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase } {
+        provide { ListenerTest(LocalEditor { host: host.clone(), token: "" }) } {
+            assert http.call(.Get, path, "Host: $host").status == 303
+            assert import_post(path, policy_fields("download")).status == 403
+        }
+        provide { ListenerTest(LocalEditor { host: host.clone(), token: "fixture" }) } {
+            assert http.call(.Get, path, "Host: example.test").status == 403
+            assert http.call(.Get, "$path?path=private", "Host: $host").status == 422
+            let form = "Host: $host\r\nContent-Type: application/x-www-form-urlencoded"
+            assert http.call(.Post, path, "$form\r\nOrigin: https://other.test", "token=fixture").status == 403
+            assert http.call(.Post, path, "$form\r\nOrigin: http://$host", "token=wrong").status == 403
+            for action in ["preview", "download"] {
+                for bad in [("destination", "/private/copy"), ("destination", "https://bucket.test"),
+                            ("keyRef", "../winter"), ("dailyUTC", "24:00"), ("retainDaily", "0"),
+                            ("retainDaily", "367"), ("drill", "monthly")] {
+                    let fields = policy_fields(action)
+                    for i in 0..fields.len() {
+                        if fields[i].0 == bad.0 { fields[i] = bad.clone() }
+                    }
+                    let response = import_post(path, fields)
+                    assert response.status == 422 && response.header("Content-Disposition") == .None
+                    let error = edit_response(response)
+                    assert error.contains("role=\"alert\"") && !error.contains("/private/") && !error.contains("../winter")
+                }
+                let duplicate = policy_fields(action)
+                duplicate.push(("destination", "other"))
+                assert import_post(path, duplicate).status == 422
+                let secret = policy_fields(action)
+                secret.push(("key", "never-show-this"))
+                let rejected = import_post(path, secret)
+                assert rejected.status == 422 && !edit_response(rejected).contains("never-show-this")
+            }
+            assert import_post(path, policy_fields("apply")).status == 422
+        }
+    }
+}

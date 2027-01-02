@@ -1,0 +1,72 @@
+namespace hc_maintain
+
+priv fn outgoing_search() -> hemocortex.OutgoingRequest {
+    let picks = graph_picks()
+    // Supply grants in the opposite order to the two declared links.
+    hemocortex.OutgoingRequest { version: 1, project: 8, owner: 12, role: 1, row: 42,
+        child: picks.rows[2].grant.clone(), parents: [picks.rows[0].grant.clone(),picks.rows[1].grant.clone()] }
+}
+
+test "K04 inspect missing and retained parents without changing either archive or approving a selection" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let plan = graph_archives(base)?
+        let earlier = hemocortex.verify_backup(plan[1])?
+        let current = hemocortex.verify_backup(plan[2])?
+        let search = "$base/outgoing"
+        let selection = outgoing_search()
+        replica_fixture_file(search,std.json.encode(selection))?
+        let args = ["graph-outgoing",plan[1].clone(),plan[2].clone(),plan[4].clone(),search.clone()]
+        let n = std.sys.Fs.list(base)?.len()
+        let raw = recovery_command(args)?
+        let report = std.json.decode<hemocortex.OutgoingReport>(raw)?
+        assert report == hemocortex.OutgoingReport { version: 1, project: 8, row: 42, revision: 4,
+            current_revision: 0, parent_tables: 2, links: [
+                hemocortex.OutgoingLink { parent: 2, row: 7, revision: 3, current_revision: 0 },
+                hemocortex.OutgoingLink { parent: 1, row: 22, revision: 3, current_revision: 0 }
+            ] }
+        for hidden in [base.clone(),"Private moon","captions","stories","replies","owner","role","grant","approval","binding"] {
+            assert !raw.contains(hidden)
+        }
+        assert recovery_command(args)? == raw && std.sys.Fs.list(base)?.len() == n
+        assert graph_review(plan)?.change.rows[2].parents == [2,1]
+        provide { hemocortex.Open("$base/source") } {
+            sql.exec_script("INSERT INTO stories VALUES (8,12,7,10,'Keep this row')")?
+        }
+        let _ = hemocortex.backup("$base/source","$base/changed")?
+        let later = recovery_command(["graph-outgoing",plan[1].clone(),"$base/changed",plan[4].clone(),search])?
+        let changed = std.json.decode<hemocortex.OutgoingReport>(later)?
+        assert changed.links[0].current_revision == 10 && changed.links[1].current_revision == 0
+        assert !later.contains("Keep this row") && !std.sys.Fs.exists(plan[3])?
+        assert hemocortex.verify_backup(plan[1])? == earlier && hemocortex.verify_backup(plan[2])? == current
+    }
+}
+
+test "K04 parent search rejects stale authority, wrong direction, partial grants and reversed backups" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let plan = graph_archives(base)?
+        let search = "$base/search"
+        let input = outgoing_search()
+        let raw = std.json.encode(input)
+        replica_fixture_file(search,raw)?
+        let args = ["graph-outgoing",plan[1].clone(),plan[2].clone(),plan[4].clone(),search.clone()]
+        let n = std.sys.Fs.list(base)?.len()
+        std.sys.write_text(plan[4],DECISIONS.replace("12","19"))?
+        assert (try recovery_command(args)) is .Err(.NotFound)
+        std.sys.write_text(plan[4],DECISIONS)?
+        assert (try recovery_command(["graph-outgoing",plan[2].clone(),plan[1].clone(),plan[4].clone(),search.clone()])) is .Err(_)
+        input.parents.truncate(1)
+        for bad in [std.json.encode(input),std.json.encode(incoming_search()),std.json.encode(graph_picks()),
+            raw.replace("\"row\":42","\"row\":42,\"extra\":false"),std.text.repeat(" ",65_537)] {
+            std.sys.write_text(search,bad)?
+            assert (try recovery_command(args)) is .Err(.Usage)
+        }
+        assert (try recovery_command(["graph-outgoing"])) is .Err(.Usage)
+        assert std.sys.Fs.list(base)?.len() == n && !std.sys.Fs.exists(plan[3])?
+    }
+}

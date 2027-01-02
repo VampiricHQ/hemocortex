@@ -1,5 +1,7 @@
 # Hemocortex loopback server
 
+The development build supports an [opt-in local journal history](../docs/operations.md#recover-a-live-journal-at-a-recorded-time). Start with `hc_server --history FILE ARCHIVE STATUS_DIRECTORY MAX_BYTES PORT` using separate fresh directories. Protect the plaintext history and keep the trusted status separately. A restart needs two new directories. Use `hc_server --capabilities --json` for the [PostgreSQL preflight descriptor](../docs/postgresql-preflight.md) without opening a listener.
+
 [Hemocortex Studio](../studio/README.md) runs separately. Start this server and pass its printed port to `vamp db studio --database hc://127.0.0.1:PORT` to inspect its tables. Studio requires [`SHOW COLUMNS`](../spec/sql.md#inspecting-the-live-schema). Stopping Studio leaves an attached server running.
 
 For [backend mode](../studio/backend/README.md), attach with `vamp db studio --backend --database hc://127.0.0.1:PORT` only when this server owns a dedicated empty journal or a compatible Studio backend. Studio initializes its database schema on an empty target. Keep both ports on a trusted machine.
@@ -8,7 +10,7 @@ Run from the workspace root with Blood 0.0.30.
 
 The development executable accepts `hc_server --version --json` without opening a file or listener. Report version 1 includes the component, engine release, wire version and `show_columns` capability. This describes the executable on disk. An attached server is a separate process. Studio checks the expected process ID on the connection used by the backend, including after a reconnect. This guards against accidental port reuse on a trusted machine.
 
-The journal listener can [share a durable publication](../spec/format.md#group-commit) across eligible autocommit writes that are ready in the same poll turn. It checks session permissions before grouping, queues at most eight writes and 256 KiB of wire data, and flushes before a read or transaction command. A single ready event goes directly to dispatch. No wire change or intentional delay is required. Custom `serve` providers and the page server continue to dispatch serially. See the [loopback comparison](../bench/commits/sync/).
+The journal listener can [share a durable publication](../spec/format.md#group-commit) across eligible autocommit writes that are ready in the same poll turn. It checks session permissions before grouping, queues at most eight writes and 256 KiB of wire data, and flushes before a read or transaction command. The ordinary journal listener sends a single ready event directly to dispatch. A history listener with pending writes can check once more for ready clients using a zero-time poll. It reads at most one frame per additional peer, keeps the original deadline for fragments and stops when the original group flushes. A shutdown request before this check drains accepted writes. The [loopback tests](ready_tests.blood) recover all eight writes at one point, check read ordering and exercise the byte limit. The wire protocol and durability settings are unchanged. Custom `serve` providers and the page server continue to dispatch serially. See the [loopback comparison](../bench/commits/sync/).
 
 ```sh
 blood build hc_server_cli.main --release -o ./hc_server
@@ -38,6 +40,23 @@ psql "host=127.0.0.1 port=<printed-port> user=alice dbname=appdb sslmode=disable
 ```
 
 It binds IPv4 loopback with no TLS and no password authentication, serves either a journal path or `--pages`/`--create-pages <dir> <identity> <port>`, and implements only the documented [pgwire subset and limits](../docs/pgwire.md). Never open the same store in `hc_server` and `hc_pgwire` at the same time; stop one cleanly before starting the other.
+### Roll a local journal history
+
+Use `hc_server --rolling-history FILE ARCHIVES STATUS_DIRECTORY MAX_BYTES POINTS_PER_WINDOW MAX_WINDOWS PORT` to start a bounded series of journal archives. For a disposable run with up to four 16 MiB windows and a loopback port chosen by the OS, run
+
+```sh
+./hc_server --rolling-history ./rolling.hcx ./rolling-archives ./rolling-receipts 16777216 128 4 0
+```
+
+Supply separate, **new** archive and receipt directories under trusted, stable parents. The server creates both with owner-only access. Keep the trusted receipts separate from the plaintext archives. The receipt filesystem must support hard links and directory sync. The server starts at `ARCHIVES/1` and publishes `STATUS_DIRECTORY/1.json` before reporting readiness. Each new window uses the next number in both locations. New slots never replace an existing file. A failed start or switch can leave partial data. Use two new roots after a restart.
+
+- Set `POINTS_PER_WINDOW` from 2 to 4,096. Each window begins with a complete base that counts as one point. Each durable publication adds one point, even if it groups several commits. Reads and rollbacks add none.
+- Set `MAX_WINDOWS` from 2 to 64. At the threshold the server saves the current terminal receipt, then starts the next base from that exact publication under the same writer lock. Both sides share the sequence and UTC time. The newer base covers the boundary. The server preserves the earlier receipt and archive.
+- Budget `MAX_BYTES` **per window**, including the complete base and metadata. The base can grow as the journal grows. Reaching the byte limit early freezes coverage. Rotation does not trim the journal or remove older windows.
+
+The last window stops at the configured point count. The next publication reports `archive_limit` and leaves the receipt at the last protected commit. Monitor stderr for `HC_HISTORY_GAP` and `HC_HISTORY_STATUS`. A failed rotation, unavailable archive or failed receipt write freezes coverage while live SQL continues. In particular, a failed receipt write can leave an earlier healthy-looking file. Check the live database before retrying any write.
+
+Use the matching numbered archive and trusted receipt for [point-in-time recovery](../docs/operations.md#recover-a-live-journal-at-a-recorded-time). This mode records local history only. Plan encrypted exports, retention and off-host recovery separately.
 
 ### Experimental page-backed SQL
 

@@ -1,0 +1,90 @@
+namespace hc_maintain
+
+test "K04 row plan identifies both private sources and rejects ambiguous selection or existing destinations" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let earlier = "$base/first"
+        let current = "$base/second"
+        let target = "$base/output"
+        recovery_fixture("$base/db")?
+        let first = hemocortex.backup("$base/db",earlier)?
+        provide { hemocortex.Open("$base/db") } {
+            let _ = sql"DELETE FROM stories WHERE project=8 AND id=7".exec()?
+        }
+        let second = hemocortex.backup("$base/db",current)?
+        let args = ["row-plan",earlier.clone(),current.clone(),target.clone(),"8","1","7"]
+        let inputs = row_recovery_inputs(args,false)?
+        assert inputs.binding.len() == 64 && inputs.binding != inputs.current.binding
+        for bad in ["0","02","-1"," 1","2 ","+1","9223372036854775808"] {
+            assert (try recovery_row_id(bad)) is .Err(.Usage)
+        }
+        assert recovery_row_id("9223372036854775807")? == std.i64.MAX
+        assert (try recovery_command(["row-plan"])) is .Err(.Usage)
+        assert (try recovery_command(["row-apply",earlier.clone(),current.clone(),target.clone(),"8","1","7","x"])) is .Err(.Usage)
+        let count = std.sys.Fs.list(base)?.len()
+        // A valid application journal, even with two verified snapshots
+        // and a deleted row, cannot stand in for the standalone catalog.
+        assert (try recovery_command(args)) is .Err(.Usage)
+        assert !std.sys.Fs.exists(target)? && std.sys.Fs.list(base)?.len() == count
+        assert (try row_recovery_inputs(["row-plan",earlier.clone(),earlier.clone(),target.clone()],false)) is .Err(.Usage)
+        assert (try row_recovery_inputs(["row-plan",earlier.clone(),current.clone(),"$earlier/nested"],false)) is .Err(.Usage)
+        std.sys.Fs.rename(earlier,"$base/saved")?
+        assert hemocortex.backup("$base/db",earlier)? == second
+        assert row_recovery_inputs(args,false)?.binding != inputs.binding
+        std.sys.Fs.create_dir_mode(target,448)?
+        assert (try row_recovery_inputs(args,false)) is .Err(.Usage)
+        assert row_recovery_inputs(args,true)?.binding != inputs.binding
+        assert hemocortex.verify_backup("$base/saved")? == first && hemocortex.verify_backup(current)? == second
+    }
+}
+
+test "K04 row publication recognizes a lost final reply but refuses partial, edited and in-use targets" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let source = "$base/backup"
+        let live = "$base/live"
+        recovery_fixture(live)?
+        let expected = hemocortex.backup(live,source)?
+        for cut in ["database.hcx","database.hcx.head"] {
+            let dest = if cut == "database.hcx" { "$base/partial" } else { "$base/complete" }
+            let inputs = recovery_inputs(RecoveryRequest { source: source.clone(), target: dest.clone(),
+                mode: "studio", media: "" })?
+            let work = scratch_directory(inputs.parent)?
+            defer discard_scratch(work)
+            let ready = "$work/ready"
+            assert hemocortex.restore(source,ready)? == expected
+            assert !published_row_matches(inputs,expected,work)?
+            provide { PublicationCut("$dest/$cut") } { assert (try publish_recovery(inputs,ready)) is .Err(.Connection) }
+            let path = "$dest/database.hcx"
+            let raw = std.sys.Fs.read(path)?
+            if cut == "database.hcx" {
+                assert (try published_row_matches(inputs,expected,work)) is .Err(.Constraint)
+                assert !std.sys.Fs.exists("$path.head")? && std.sys.Fs.read(path)? == raw
+                continue
+            }
+            let opened = hemocortex.Store.open(path)?
+            let locked = try published_row_matches(inputs,expected,work)
+            hemocortex.Store.close(move opened)
+            assert locked is .Err(.Busy)
+            assert published_row_matches(inputs,expected,work)?
+            assert std.sys.Fs.read(path)? == raw
+            let next = scratch_directory(inputs.parent)?
+            defer discard_scratch(next)
+            let other = expected.clone()
+            other.tables += 1
+            assert (try published_row_matches(inputs,other,next)) is .Err(.Constraint)
+            assert std.sys.Fs.read(path)? == raw
+            provide { hemocortex.Open(path) } {
+                let _ = sql"UPDATE stories SET title='Later edit' WHERE project=8".exec()?
+            }
+            let newer = std.sys.Fs.read(path)?
+            assert newer != raw && (try published_row_matches(inputs,expected,work)) is .Err(.Constraint)
+            assert std.sys.Fs.read(path)? == newer
+        }
+        assert hemocortex.verify_backup(source)? == expected
+    }
+}

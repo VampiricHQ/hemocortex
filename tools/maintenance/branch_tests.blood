@@ -1,0 +1,115 @@
+namespace hc_maintain
+
+priv fn branch_for(root: str, name: str, at: i64, approval: str = "") -> BranchResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let args: Vec<str> = ["branch-plan",root.clone(),name.clone(),"$at"]
+    if !approval.is_empty() {
+        args[0] = "branch-hold"
+        args.push(approval.clone())
+    }
+    std.json.decode<BranchResult>(protection_command(args,100)?) ?? fail .Decode
+}
+
+priv fn release_for(root: str, name: str, approval: str = "") -> BranchResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let args: Vec<str> = ["branch-release-plan",root.clone(),name.clone()]
+    if !approval.is_empty() {
+        args[0] = "branch-release"
+        args.push(approval.clone())
+    }
+    std.json.decode<BranchResult>(protection_command(args,100)?) ?? fail .Decode
+}
+
+priv fn held_branches(root: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    protection_command(["branch-list",root.clone()],100)?
+}
+
+test "K03 exact branch snapshots protect visible originals without pinning a later retirement forever" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        let root = "$base/state"
+        let at = 20_000_000_000i64
+        provide { PolicyEnv(base) } {
+            collection_fixture(base)?
+            let empty = held_branches(root)?
+            assert empty == r#"{"branches":[]}"#
+            let old = collection_plan(base,100)?
+            let before = std.sys.Fs.read(protection_file(root))?
+            let plan = branch_for(root,"reader",at)?
+            assert plan.status == "review" && plan.objects == 1 && plan.bytes == 7 && plan.at_ns == at
+            assert plan.copy_id == old.protected_copy && hex_id(plan.approval,64)
+            assert std.sys.Fs.read(protection_file(root))? == before
+            let held = branch_for(root,"reader",at,plan.approval)?
+            assert held.status == "held" && held.approval == plan.approval
+            assert std.json.encode(branch_for(root,"reader",at,plan.approval)?) == std.json.encode(held)
+            assert (try branch_for(root,"reader",at+1,plan.approval)) is .Err(.Constraint)
+            assert (try branch_for(root,"reader",at)) is .Err(.Constraint)
+            let list = held_branches(root)?
+            for text in [base.clone(),"backup-key","morning","approval","originals","digest",plan.approval.clone()] {
+                assert !list.contains(text)
+            }
+            assert list.contains("reader") && list.contains(plan.copy_id)
+            assert (try collection_plan(base,100)) is .Err(.Constraint)
+            assert (try collection_apply(base,old,100)) is .Err(.Constraint)
+            assert (try protection_command(["original-preview",root.clone(),"$base/db","7","1"],100)) is .Err(.Constraint)
+            let earlier = release_for(root,"reader")?
+            assert earlier.status == "release_review"
+            let later = branch_for(root,"evening",50_000_000_000)?
+            assert later.objects == 2 && later.bytes == 16 && later.copy_id == old.replacement
+            let _ = branch_for(root,"evening",later.at_ns,later.approval)?
+            assert (try release_for(root,"reader",earlier.approval)) is .Err(.Constraint)
+            let release = release_for(root,"reader")?
+            let done = release_for(root,"reader",release.approval)?
+            assert done.status == "released" && done.objects == 1 && done.bytes == 7
+            assert std.json.encode(release_for(root,"reader",release.approval)?) == std.json.encode(done)
+            assert (try collection_apply(base,old,100)) is .Err(.Constraint)
+            assert std.sys.Fs.read("$base/media/p7-u1.blob")? == b"morning"
+            let fresh = collection_plan(base,100)?
+            assert fresh.approval != old.approval && collection_apply(base,fresh,100)?.status == "collected"
+            assert held_branches(root)?.contains("evening")
+            assert (try branch_for(root,"reader",at)) is .Err(_)
+            assert std.sys.Fs.read("$base/media/p7-u2.blob")? == b"afternoon"
+            assert std.sys.Fs.read("$base/media/p7-u3.blob")? == b"evening"
+        }
+    }
+}
+
+test "K03 two schedules hold the same bytes independently across a handoff and cancellation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        let root = "$base/state"
+        let other = "$base/second"
+        let at = 30_000_000_000i64
+        provide { PolicyEnv(base) } {
+            collection_windows(base)?
+            std.sys.write_text("$base/policy",FREQUENT.replace("}",r#","originals":"media","retainSeconds":300}"#))?
+            let _ = protection_pair(base,root,false)?
+            let before = branch_for(root,"print",at)?
+            assert before.objects == 2 && before.bytes == 16
+            let _ = branch_for(root,"print",at,before.approval)?
+            let names = held_branches(root)?
+            let _ = protection_command(["cancel",root.clone()],100)?
+            assert names == held_branches(root)?
+            assert (try branch_for(root,"second",at)) is .Err(.Constraint)
+            let _ = protection_pair(base,root,true)?
+            assert names == held_branches(root)?
+            second_collection_schedule(base,false)?
+            assert (try branch_for(other,"print",at,before.approval)) is .Err(.Constraint)
+            let next = branch_for(other,"print",at)?
+            let _ = branch_for(other,"print",at,next.approval)?
+            let first = release_for(root,"print")?
+            let _ = release_for(root,"print",first.approval)?
+            assert (try group_collection_plan(base,100)) is .Err(.Constraint)
+            assert (try release_for(other,"print",first.approval)) is .Err(.Constraint)
+            let second = release_for(other,"print")?
+            let _ = release_for(other,"print",second.approval)?
+            let safe = group_collection_plan(base,100)?
+            assert group_collection_apply(base,safe,100)?.status == "collected"
+        }
+    }
+}

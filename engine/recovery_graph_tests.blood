@@ -1,0 +1,253 @@
+namespace hemocortex
+
+priv fn reply_graph() -> GraphRequest {
+    let pair = related_pick()
+    GraphRequest { version: 1, project: pair.project, owner: pair.owner, role: pair.role, rows: [
+        GraphPick { grant: pair.child.clone(), row: pair.row, replacement: pair.replacement },
+        GraphPick { grant: pair.parent.clone(), row: 11, replacement: 0 }
+    ] }
+}
+
+// Column order and FK order deliberately differ. A caption mentions the
+// same reply twice and has its own direct reference to the post.
+priv const CAPTION_GRAPH: str = "
+    CREATE TABLE captions(project INT, owner INT, id INT, revision INT NOT NULL,
+        reply INT NOT NULL, credit INT NOT NULL, post INT NOT NULL, label TEXT,
+        PRIMARY KEY(project,owner,id),
+        FOREIGN KEY(project,owner,post) REFERENCES posts,
+        FOREIGN KEY(project,owner,reply) REFERENCES replies,
+        FOREIGN KEY(project,owner,credit) REFERENCES replies);
+    INSERT INTO captions VALUES (7,7,25,5,12,12,11,'');
+    INSERT INTO posts VALUES (7,7,22,1,'Neighbor'),(7,8,11,1,'Another owner'),(8,7,11,1,'Another project');
+    INSERT INTO replies VALUES (7,15,8,1,'Owner',11),(8,15,7,1,'Project',11)"
+
+priv fn caption_pick() -> GraphPick {
+    GraphPick { row: 25, replacement: 30,
+        grant: TableGrant { role: 9, table: "captions", visible: ["id","revision","reply","credit","post","label"],
+            editable: ["reply","credit","post","label"], create: true } }
+}
+
+priv fn rejected_graph_write(path: str, selection: GraphSelection, epoch: i64 = 4)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    let before = std.sys.Fs.read(path)?
+    assert (try recover_graph(path,selection,epoch)) is .Err(_)
+    assert std.sys.Fs.read(path)? == before
+}
+
+test "K04 recovery graph remaps both incoming links while keeping a newer post and other owners intact" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = related_fixture(dir.join("captions")?,"$RELATED_PAIR; $CAPTION_GRAPH")?
+        let r = reply_graph()
+        let post = r.rows[1].clone()
+        r.rows[1] = caption_pick()
+        r.rows.push(move post)
+        let selection = select_recovery_graph(path,r)?
+        provide { Open(path) } {
+            sql.exec_script("DELETE FROM captions; DELETE FROM replies WHERE id=12;
+                UPDATE posts SET title='Current title',revision=4 WHERE project=7 AND owner=7 AND id=11")?
+        }
+        let change = recover_graph(path,selection,4)?
+        assert change == GraphChange { project: 7, receipt_table_created: true, rows: [
+            GraphRowChange { table: "replies", row: 12, source_revision: 2, replacement: 15,
+                revision: 1, fields: 2, parents: [3] },
+            GraphRowChange { table: "captions", row: 25, source_revision: 5, replacement: 30,
+                revision: 1, fields: 4, parents: [3,1,1] },
+            GraphRowChange { table: "posts", row: 11, source_revision: 3, replacement: 0,
+                revision: 4, fields: 0, parents: [] }
+        ] }
+        verify_recovery_graph(path,selection,4,change)?
+        let wrong = change.clone()
+        wrong.rows[1].parents = [1,1,3]
+        assert (try verify_recovery_graph(path,selection,4,wrong)) is .Err(_)
+        provide { Open(path) } {
+            assert sql"SELECT COUNT(*) FROM replies WHERE project=7 AND owner=7 AND id=15
+                AND revision=1 AND body IS NULL AND post=11".scalar<i64>()? == 1
+            assert sql"SELECT COUNT(*) FROM replies WHERE id=15".scalar<i64>()? == 3
+            assert sql"SELECT body FROM replies WHERE id=13".scalar<str>()? == "Keep"
+            assert sql"SELECT COUNT(*) FROM captions WHERE id=30 AND reply=15 AND credit=15
+                AND post=11 AND label='' AND revision=1".scalar<i64>()? == 1
+            assert sql"SELECT title FROM posts WHERE project=7 AND owner=7 AND id=11 AND revision=4".scalar<str>()? == "Current title"
+            assert sql"SELECT COUNT(*) FROM hc_recovered_rows".scalar<i64>()? == 2
+            assert sql"SELECT COUNT(*) FROM hc_recovered_rows WHERE project=7 AND owner=7
+                AND parent_id=0 AND parent_revision=1".scalar<i64>()? == 2
+            let digest = sql"SELECT parent FROM hc_recovered_rows WHERE child='captions' AND source_id=25
+                AND source_revision=5 AND replacement=30".scalar<str>()?
+            assert digest.len() == 64 && std.enc.is_lower_hex(digest)
+            // The altered reference is still a valid foreign key.
+            sql.exec_script("UPDATE captions SET credit=13 WHERE id=30")?
+        }
+        assert (try verify_recovery_graph(path,selection,4,change)) is .Err(_)
+    }
+}
+
+test "K04 recovery graph restores a missing parent and fifteen children at the selection limit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let schema = RELATED_PAIR.clone()
+        for id in 14i64..28 { schema.push("; INSERT INTO replies VALUES (7,$id,7,1,'Entry $id',11)") }
+        let path = related_fixture(dir.join("fanout")?,schema)?
+        let pair = related_pick()
+        let parent = TableGrant { role: 9, table: "posts", visible: ["id","revision","title"], editable: ["title"], create: true }
+        let r = GraphRequest { version: 1, project: 7, owner: 7, role: 9,
+            rows: [GraphPick { grant: parent, row: 11, replacement: 111 }] }
+        assert (try select_recovery_graph(path,r)) is .Err(_)
+        for id in 12i64..28 {
+            r.rows.push(GraphPick { grant: pair.child.clone(), row: id, replacement: id+100 })
+        }
+        assert (try select_recovery_graph(path,r)) is .Err(_)
+        r.rows.truncate(16)
+        let selection = select_recovery_graph(path,r)?
+        provide { Open(path) } { sql.exec_script("DELETE FROM replies; DELETE FROM posts")? }
+        let change = recover_graph(path,selection,4)?
+        verify_recovery_graph(path,selection,4,change)?
+        assert change.receipt_table_created && change.rows.len() == 16 && change.rows[0].parents.is_empty()
+        for i in 1u64..16 {
+            let row = change.rows[i]
+            assert row.parents == [1u64] && row.row == i.to_i64()+11 && row.replacement == row.row+100
+        }
+        provide { Open(path) } {
+            assert sql"SELECT title FROM posts WHERE id=111 AND revision=1".scalar<str>()? == "Earlier title"
+            assert sql"SELECT COUNT(*) FROM replies".scalar<i64>()? == 15
+            assert sql"SELECT COUNT(*) FROM replies WHERE post=111 AND revision=1".scalar<i64>()? == 15
+            assert sql"SELECT body FROM replies WHERE id=126".scalar<str>()? == "Entry 26"
+            assert sql"SELECT COUNT(*) FROM hc_recovered_rows".scalar<i64>()? == 16
+        }
+    }
+}
+
+test "K04 recovery graph requires complete connected acyclic picks and consistent write grants" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = related_fixture(dir.join("selection")?,"$RELATED_PAIR; INSERT INTO posts VALUES (7,7,22,1,'Other')")?
+        let extra = GraphPick { grant: related_pick().child.clone(), row: 13, replacement: 16 }
+        for fault in 0u64..16 {
+            let r = reply_graph()
+            match fault {
+                0 => r.version = 2,
+                1 => r.project = 8,
+                2 => r.owner = 8,
+                3 => r.rows[0].grant.role = 8,
+                4 => r.rows[0].grant.create = false,
+                5 => r.rows[0].grant.editable = ["post"],
+                6 => r.rows[0].grant.visible = ["id","revision","body"],
+                7 => r.rows[0].replacement = 0,
+                8 => r.rows[0].replacement = 12,
+                9 => r.rows[0].replacement = 13,
+                10 => r.rows[1] = extra.clone(),
+                11 => r.rows[1].row = 22,
+                12 => r.rows.push(GraphPick { grant: related_pick().parent.clone(), row: 22, replacement: 0 }),
+                13 => { r.rows.push(extra.clone()); r.rows[2].grant.remove = true },
+                14 => { r.rows.push(extra.clone()); r.rows[2].replacement = 15 },
+                _ => { r.rows.push(extra.clone()); r.rows[2].row = 12 },
+            }
+            std.r#test.assert_eq("graph selection $fault",(try select_recovery_graph(path,r)) is .Err(_),true)
+        }
+
+        let cycle = related_fixture(dir.join("cycle")?,"
+            CREATE TABLE replies(project INT, id INT, owner INT, revision INT NOT NULL,
+                body TEXT, post INT NOT NULL, PRIMARY KEY(project,owner,id),
+                FOREIGN KEY(project,owner,post) REFERENCES replies);
+            INSERT INTO replies VALUES (7,12,7,1,'A',13),(7,13,7,1,'B',12)")?
+        let r = reply_graph()
+        r.rows[1] = extra.clone()
+        assert (try select_recovery_graph(cycle,r)) is .Err(_)
+    }
+}
+
+test "K04 recovery graph rejects weak or unscoped foreign keys and an invisible retained link" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let pair = RELATED_PAIR
+        let cases = [
+            pair.replace("post INT NOT NULL","post INT"),
+            pair.replace("REFERENCES posts","REFERENCES posts ON DELETE CASCADE"),
+            pair.replace("KEY(project,owner,post)","KEY(owner,project,post)")
+        ]
+        for i in 0u64..cases.len() {
+            let path = related_fixture(dir.join("fk-$i")?,cases[i])?
+            assert (try select_recovery_graph(path,reply_graph())) is .Err(_)
+        }
+        let path = related_fixture(dir.join("retained")?,"$pair; $CAPTION_GRAPH")?
+        let r = reply_graph()
+        let post = r.rows[1].clone()
+        r.rows[0] = caption_pick()
+        r.rows[1] = GraphPick { grant: TableGrant { role: 9, table: "replies", visible: ["id","revision"] },
+            row: 12, replacement: 0 }
+        r.rows.push(move post)
+        assert (try select_recovery_graph(path,r)) is .Err(_)
+        r.rows[1].grant.visible.push("post")
+        let selection = select_recovery_graph(path,r)?
+        provide { Open(path) } {
+            sql.exec_script("DELETE FROM captions; UPDATE replies SET post=22,revision=3 WHERE id=12")?
+        }
+        // A newer retained reply cannot silently point outside the selection.
+        rejected_graph_write(path,selection)?
+    }
+}
+
+test "K04 recovery graph rechecks reserved IDs, current authority, retained revisions and schema on apply" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = related_fixture(dir.join("drift")?)?
+        let selection = select_recovery_graph(path,reply_graph())?
+        rejected_graph_write(path,selection)?
+        provide { Open(path) } {
+            sql.exec_script("DELETE FROM replies WHERE id=12; INSERT INTO replies VALUES (7,15,7,1,'Taken',11)")?
+        }
+        rejected_graph_write(path,selection)?
+        provide { Open(path) } { sql.exec_script("DELETE FROM replies WHERE id=15")? }
+        rejected_graph_write(path,selection,3)?
+        for edit in [
+            "UPDATE posts SET title='Unversioned'",
+            "UPDATE posts SET revision=2",
+            "UPDATE posts SET revision=4; DELETE FROM hc_role_members",
+            "INSERT INTO hc_role_members VALUES (7,7,8,4)",
+            "UPDATE hc_role_members SET role_id=9; ALTER TABLE posts ADD COLUMN hidden TEXT"
+        ] {
+            provide { Open(path) } { sql.exec_script(edit)? }
+            rejected_graph_write(path,selection)?
+        }
+    }
+}
+
+test "K04 recovery graph rolls back an entire batch on a late receipt conflict and reuses the table" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = related_fixture(dir.join("receipts")?)?
+        let r = reply_graph()
+        let first = select_recovery_graph(path,r)?
+        r.rows[0].row = 13
+        r.rows[0].replacement = 16
+        let second = select_recovery_graph(path,r)?
+        r.rows.push(GraphPick { grant: related_pick().child.clone(), row: 12, replacement: 17 })
+        let batch = select_recovery_graph(path,r)?
+        provide { Open(path) } { sql.exec_script("DELETE FROM replies")? }
+        let saved = recover_graph(path,first,4)?
+        assert saved.receipt_table_created
+        verify_recovery_graph(path,first,4,saved)?
+        // Even after the first replacement is gone, the receipt prevents
+        // a second repair of its original ID under a different fresh ID.
+        provide { Open(path) } { sql.exec_script("DELETE FROM replies WHERE id=15")? }
+        rejected_graph_write(path,batch)?
+        provide { Open(path) } {
+            assert sql"SELECT COUNT(*) FROM replies".scalar<i64>()? == 0
+            assert sql"SELECT COUNT(*) FROM hc_recovered_rows".scalar<i64>()? == 1
+        }
+        let next = recover_graph(path,second,4)?
+        assert !next.receipt_table_created
+        verify_recovery_graph(path,second,4,next)?
+        provide { Open(path) } {
+            assert sql"SELECT body FROM replies WHERE id=16 AND revision=1".scalar<str>()? == "Keep"
+            assert sql"SELECT COUNT(*) FROM hc_recovered_rows".scalar<i64>()? == 2
+            sql.exec_script("UPDATE hc_recovered_rows SET parent='' WHERE source_id=13")?
+        }
+        assert (try verify_recovery_graph(path,second,4,next)) is .Err(_)
+    }
+}

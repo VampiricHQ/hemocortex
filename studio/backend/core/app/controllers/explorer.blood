@@ -3,7 +3,7 @@ namespace studio
 // Compile the public route table and make an in-process HTTP request. The owner
 // check and this public read share one snapshot. Never forward the dashboard
 // request (especially its cookie) or open a client connection to an input URL.
-priv layer ExplorerRead(routes_table: RouteTable, project: i64, now: i64, expected: str): http.App
+priv layer ExplorerRead(routes_table: RouteTable, project: i64, now: i64, expected: str, secure: bool): http.App
     needs { sql.Db, std.sys.Random } {
     fn routes(mut router: http.RouterBuilder) fails { http.RouteConflict } {
         register_routes(mut router, routes_table)?
@@ -15,7 +15,7 @@ priv layer ExplorerRead(routes_table: RouteTable, project: i64, now: i64, expect
            (req.param(0) ?? "") != "$project" { return backend_failure(.NotFound) }
         let action = routes_table.routes[index - 1].info.name
         if action != expected { return backend_failure(.NotFound) }
-        match try backend_response(req, action, project, now, false) {
+        match try backend_response(req, action, project, now, false, secure) {
             .Ok(response) => response,
             .Err(reason) => backend_failure(reason),
         }
@@ -29,17 +29,54 @@ priv struct ExplorerQuery {
     after: str = ""
     title: str = ""
     field: str = ""
-    equals: str = ""
+    comparisons: Vec<(str, str)> = []
+    field2: str = ""
+    comparisons2: Vec<(str, str)> = []
     order: str = "asc"
     send: bool = false
+    count_only: bool = false
+}
+
+// The browser submits empty inputs too. Keep its controls separate from
+// direct explorer links so an explicit empty equals still means empty text.
+priv struct ExplorerFilter {
+    mode: str = "equals"
+    equals: str = ""
+    lower: str = "gte"
+    minimum: str = ""
+    upper: str = "lte"
+    maximum: str = ""
+}
+
+priv fn explorer_comparisons(input: ExplorerFilter) -> Vec<(str, str)> fails { sql.Error } {
+    if input.lower != "gt" && input.lower != "gte" { fail .Usage }
+    if input.upper != "lt" && input.upper != "lte" { fail .Usage }
+    if input.mode == "range" {
+        if !input.equals.is_empty() { fail .Usage }
+        let bounds: Vec<(str, str)> = []
+        if !input.minimum.is_empty() { bounds.push((input.lower.clone(), input.minimum.clone())) }
+        if !input.maximum.is_empty() { bounds.push((input.upper.clone(), input.maximum.clone())) }
+        if bounds.is_empty() { fail .Usage }
+        return bounds
+    }
+    if !input.minimum.is_empty() || !input.maximum.is_empty() { fail .Usage }
+    if input.mode == "equals" { return [("equals", input.equals.clone())] }
+    if !input.equals.is_empty() { fail .Usage }
+    if input.mode == "unset" { return [("is_null", "true")] }
+    if input.mode == "present" { return [("is_null", "false")] }
+    fail .Usage
 }
 
 priv fn explorer_query(req: http.Request) -> ExplorerQuery fails { sql.Error } {
-    if req.query().len() > BACKEND_LIST_QUERY_BYTES { fail .Usage }
+    // The explorer also carries the table name, buttons and form controls.
+    if req.query().len() > BACKEND_LIST_QUERY_BYTES + 256 { fail .Usage }
     let raw = std.bytes.to_str(req.query()) ?? fail sql.Error.Usage
+    if raw.contains("&&") { fail .Usage }
     let pairs = http.parse_query_pairs(raw) ?? fail sql.Error.Usage
     let seen: Vec<str> = []
     let query = ExplorerQuery {}
+    let first: Vec<(str, str)> = []
+    let second: Vec<(str, str)> = []
     let paging = false
     for field in pairs {
         if seen.contains(field.0) { fail .Usage }
@@ -47,6 +84,7 @@ priv fn explorer_query(req: http.Request) -> ExplorerQuery fails { sql.Error } {
         let value = field.1
         match field.0 {
             "send" => { if value != "1" { fail .Usage }; query.send = true },
+            "count" => { if value != "1" { fail .Usage }; query.count_only = true },
             "table" => {
                 if !backend_name(value) { fail .NotFound }
                 query.table = value.clone()
@@ -75,33 +113,106 @@ priv fn explorer_query(req: http.Request) -> ExplorerQuery fails { sql.Error } {
                 if value.len() > 160 { fail .Usage }
                 query.title = value.clone()
             },
-            "field" => { paging = true; query.field = value.clone() },
-            "equals" => { paging = true; query.equals = value.clone() },
+            "field" | "equals" | "match" | "lower" | "minimum" | "upper" | "maximum" | "gt" | "gte" | "lt" | "lte" | "is_null" => {
+                paging = true
+                first.push(field.clone())
+            },
+            "field2" | "equals2" | "match2" | "lower2" | "minimum2" | "upper2" | "maximum2" | "gt2" | "gte2" | "lt2" | "lte2" | "is_null2" => {
+                paging = true
+                let key = field.0.strip_suffix("2") ?? fail sql.Error.Usage
+                second.push((key.clone(), value.clone()))
+            },
             _ => fail .Usage,
         }
     }
-    // Both empty controls are submitted by the unfiltered browser form.
-    if seen.contains("field") != seen.contains("equals") { fail .Usage }
-    if query.field.is_empty() && !query.equals.is_empty() { fail .Usage }
+    let (field, comparisons) = explorer_filter_input(first)?
+    let (field2, comparisons2) = explorer_filter_input(second)?
+    if !field2.is_empty() && (field.is_empty() || field2 == field) { fail .Usage }
+    query.field = field
+    query.comparisons = comparisons
+    query.field2 = field2
+    query.comparisons2 = comparisons2
     if query.table.is_empty() && (paging || !query.row.is_empty()) { fail .Usage }
+    if query.count_only {
+        if query.table.is_empty() || query.send || !query.row.is_empty() { fail .Usage }
+        query.send = true
+    }
     if paging && !query.row.is_empty() { fail .Usage }
     query
+}
+
+priv fn explorer_filter_input(pairs: [(str, str)]) -> (str, Vec<(str, str)>) fails { sql.Error } {
+    let form = ExplorerFilter {}
+    let field = ""
+    let comparisons: Vec<(str, str)> = []
+    let seen: Vec<str> = []
+    for (key, value) in pairs {
+        seen.push(key.clone())
+        match key {
+            "field" => { field = value.clone() },
+            "equals" => { form.equals = value.clone() },
+            "match" => { form.mode = value.clone() },
+            "lower" => { form.lower = value.clone() },
+            "minimum" => { form.minimum = value.clone() },
+            "upper" => { form.upper = value.clone() },
+            "maximum" => { form.maximum = value.clone() },
+            _ => { comparisons.push((key.clone(), value.clone())) },
+        }
+    }
+    if !seen.contains("match") && (seen.contains("lower") || seen.contains("upper") ||
+        seen.contains("minimum") || seen.contains("maximum")) { fail .Usage }
+    if seen.contains("match") || seen.contains("equals") {
+        if !comparisons.is_empty() || !seen.contains("field") { fail .Usage }
+        if form.mode == "equals" && !seen.contains("equals") { fail .Usage }
+        comparisons = explorer_comparisons(form)?
+        if field.is_empty() {
+            if form.mode != "equals" || !form.equals.is_empty() { fail .Usage }
+            comparisons = []
+        }
+    } else if seen.contains("field") || !comparisons.is_empty() {
+        if field.is_empty() || comparisons.is_empty() { fail .Usage }
+    }
+    (field, comparisons)
 }
 
 priv fn explorer_target(project: i64, query: ExplorerQuery) -> str {
     let path = "/api/v1/$project/tables/${query.table}"
     if !query.row.is_empty() { return "$path/${query.row}" }
-    path.push("?limit=${query.limit}&order=${query.order}")
-    if !query.after.is_empty() { path.push("&after=${query.after}") }
+    if query.count_only { path = "/api/v1/$project/counts/${query.table}" }
+    let parameters = explorer_parameters(query, query.after)
+    if parameters.is_empty() { path } else { "$path?$parameters" }
+}
+
+// Use the same public filters for the API request and Studio's page links.
+priv fn explorer_parameters(query: ExplorerQuery, after: str) -> str {
+    let path = ""
+    let separator = "&"
+    if query.count_only {
+        separator = ""
+    } else {
+        path.push("limit=${query.limit}&order=${query.order}")
+        if !after.is_empty() { path.push("&after=$after") }
+    }
     if !query.title.is_empty() {
-        path.push("&title=")
+        path.push("${separator}title=")
         std.url.encode_component(mut path, query.title)
+        separator = "&"
     }
     if !query.field.is_empty() {
-        path.push("&field=")
+        path.push("${separator}field=")
         std.url.encode_component(mut path, query.field)
-        path.push("&equals=")
-        std.url.encode_component(mut path, query.equals)
+        for pair in query.comparisons {
+            path.push("&${pair.0}=")
+            std.url.encode_component(mut path, pair.1)
+        }
+    }
+    if !query.field2.is_empty() {
+        path.push("&field2=")
+        std.url.encode_component(mut path, query.field2)
+        for pair in query.comparisons2 {
+            path.push("&${pair.0}2=")
+            std.url.encode_component(mut path, pair.1)
+        }
     }
     path
 }
@@ -109,7 +220,7 @@ priv fn explorer_target(project: i64, query: ExplorerQuery) -> str {
 priv fn explorer_page(req: http.Request, project: i64, client: i64, tables: [BackendTable], secure: bool = false)
     -> html.Html needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let registration = sql"SELECT id,name,origin FROM api_clients WHERE project=$project AND id=$client".query_one<BackendClient>()?
-    if !backend_origin(registration.origin) { fail .NotFound }
+    if !backend_origin(registration.origin, secure) { fail .NotFound }
     let query = explorer_query(req)?
     let choices: Vec<str> = []
     for table in tables {
@@ -121,27 +232,51 @@ priv fn explorer_page(req: http.Request, project: i64, client: i64, tables: [Bac
     } else if !choices.contains(query.table) { fail .NotFound }
     let table = backend_named_table(project, query.table)?
     let specs = field_specs(project, table.id, true)?
-    if !query.field.is_empty() { let _ = backend_match_field(specs, query.field, query.equals)? }
+    if !query.field.is_empty() { let _ = backend_field_filter(specs, query.field, query.comparisons)? }
+    if !query.field2.is_empty() { let _ = backend_field_filter(specs, query.field2, query.comparisons2)? }
+    if explorer_parameters(query, query.after).len() > BACKEND_LIST_QUERY_BYTES { fail .Usage }
     let target = explorer_target(project, query)
-    let action = if query.row.is_empty() { "backend_list" } else { "backend_show" }
-    let (request, result) = explorer_fetch(req, project, registration, target, action, query.send)?
+    let action = if query.count_only { "backend_count" } else if query.row.is_empty() { "backend_list" } else { "backend_show" }
+    let page: Option<ExplorerQuery> = if action == "backend_list" { .Some(query.clone()) } else { .None }
+    let (request, result) = explorer_fetch(req, project, registration, target, action, query.send, secure, page)?
     let origin = database_origin(req.header("Host") ?? fail sql.Error.NotFound, secure)
-    explorer_view(project, registration, choices, query, specs, request, result, "$origin$target")
+    let command = explorer_command(project, registration, origin, secure, query, target)
+    explorer_view(project, registration, choices, query, specs, request, result, "$origin$target", command)
+}
+
+// Copy only the registered public request. Never include the editor's cookie
+// or an unchecked Host header in shell input. Reuse the encoded HTTP query so
+// the page cursor, exact empty values and the count action stay in sync.
+priv fn explorer_command(project: i64, client: BackendClient, origin: str, secure: bool,
+                        query: ExplorerQuery, target: str) -> str {
+    let registration = if backend_origin(origin, secure) {
+        "--origin $origin --project $project --client ${client.id} --app-origin ${client.origin}"
+    } else { "--from-env" }
+    let ca = studio_cli_ca(origin.strip_prefix("https://") ?? "", secure)
+    let command = "vamp db query $registration$ca --table ${query.table}"
+    if !query.row.is_empty() { command.push(" --row ${query.row}") }
+    if query.count_only { command.push(" --count") }
+    let parts = target.split_once("?") ?? return command
+    let encoded = parts.after.replace("'", "%27")
+    "$command --query '$encoded'"
 }
 
 // Each caller selects a fixed GET action and constructs the path from validated
 // fields. The router must resolve that exact operation on the same project.
-priv fn explorer_fetch(req: http.Request, project: i64, registration: BackendClient, target: str, action: str, send: bool)
+// The host's content explorer uses this transport too. Only a backend list
+// has a row cursor and a response in the BackendVisibleRow format.
+priv fn explorer_fetch(req: http.Request, project: i64, registration: BackendClient, target: str, action: str,
+                       send: bool, secure: bool, page: Option<ExplorerQuery> = .None)
     -> (str, html.Html) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let client = registration.id
     let host = req.header("Host") ?? fail sql.Error.NotFound
     let headers = "Host: $host\r\nOrigin: ${registration.origin}\r\nX-Client-Id: $client\r\nAccept: application/json"
     let result = html.Html.empty()
     if send {
-        let response = provide { ExplorerRead(app_routes(false), project, std.sys.Clock.wall().ns / 1_000_000_000, action) } {
+        let response = provide { ExplorerRead(app_routes(false), project, std.sys.Clock.wall().ns / 1_000_000_000, action, secure) } {
             http.call(.Get, target, headers)
         }
-        result = explorer_result(response)?
+        result = explorer_result(response, project, client, page)?
     }
     let request = "GET $target HTTP/1.1\r\n$headers\r\n\r\n"
     (request, result)

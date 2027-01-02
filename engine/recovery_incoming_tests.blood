@@ -1,0 +1,139 @@
+namespace hemocortex
+
+priv fn incoming_fixture(root: str, schema: str, edits: str) -> (str,str)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let earlier = related_fixture(root,schema)?
+    provide { Open("$root-live") } { sql.exec_script(edits)? }
+    let latest = backup("$root-live","$root-current")?
+    let (_,verified) = verify_backup_ancestor("$root-backup","$root-current")?
+    if latest != verified || restore("$root-current","$root-prepared")? != latest { fail .Decode }
+    let prepared = "$root-prepared/database.hcx"
+    let authority = RecoveryAuthority { version: 1, epoch: 5,
+        members: [RecoveryMember { project: 7, principal: 7, role: 9 },
+            RecoveryMember { project: 7, principal: 8, role: 9 }],
+        shares: [RecoveryShare { project: 7, owner: 8, reader: 7 }] }
+    provide { Open(prepared) } {
+        let _ = recover_access(authority,review_access(authority)?)?
+        verify_recovered_access(authority)?
+    }
+    (move earlier,move prepared)
+}
+
+priv fn incoming_request() -> IncomingRequest {
+    IncomingRequest { version: 1, project: 7, owner: 7, role: 9,
+        parent: related_pick().parent.clone(), row: 11, children: [
+            TableGrant { table: "replies", role: 9, visible: ["id","revision","post"], shared_read: true }
+        ] }
+}
+
+priv fn incoming_captions() -> TableGrant {
+    TableGrant { table: "captions", role: 9, visible: ["id","revision","credit","reply","post"] }
+}
+
+test "K04 incoming links are grouped in grant, row and FK order with only current ID presence" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let (earlier,current) = incoming_fixture(dir.join("linked")?,
+            "$RELATED_PAIR; $CAPTION_GRAPH;
+            INSERT INTO replies VALUES (7,4,7,3,'Secret',11),(7,12,8,12,'Shared',11),
+                (8,12,7,12,'Other',11),(7,9,7,1,'Another post',22);
+            INSERT INTO captions VALUES (7,7,10,4,12,13,11,'Private'),(7,7,11,2,13,13,22,'Neighbor')",
+            "UPDATE captions SET reply=13,revision=6 WHERE id=10;
+            DELETE FROM captions WHERE id=25;
+            DELETE FROM replies WHERE project=7 AND owner=7 AND id=12;
+            UPDATE replies SET post=22,revision=7 WHERE id=13;
+            UPDATE posts SET revision=4 WHERE project=7 AND owner=7 AND id=11")?
+        let before = std.sys.Fs.read(earlier)?
+        let after = std.sys.Fs.read(current)?
+        let request = incoming_request()
+        let replies = request.children[0].clone()
+        request.children = [incoming_captions(),replies.clone()]
+        let found = incoming_recovery_graph(earlier,current,request,5)?
+        assert found == IncomingReport { version: 1, project: 7, row: 11, revision: 3,
+            current_revision: 4, child_tables: 2, matches: [
+            IncomingMatch { child: 1, row: 10, revision: 4, links: [1], current_revision: 6 },
+            IncomingMatch { child: 1, row: 25, revision: 5, links: [1], current_revision: 0 },
+            IncomingMatch { child: 2, row: 4, revision: 3, links: [1], current_revision: 3 },
+            IncomingMatch { child: 2, row: 12, revision: 2, links: [1], current_revision: 0 },
+            IncomingMatch { child: 2, row: 13, revision: 1, links: [1], current_revision: 7 }
+        ] }
+        let raw = std.json.encode(found)
+        for private in ["owner","role","post","reply","captions","Secret","Private","Shared","Other"] {
+            assert !raw.contains(private)
+        }
+        request.parent = move replies
+        request.row = 12
+        request.children = [incoming_captions()]
+        assert incoming_recovery_graph(earlier,current,request,5)? == IncomingReport {
+            version: 1, project: 7, row: 12, revision: 2, current_revision: 0, child_tables: 1, matches: [
+                IncomingMatch { child: 1, row: 10, revision: 4, links: [2], current_revision: 6 },
+                IncomingMatch { child: 1, row: 25, revision: 5, links: [2,3], current_revision: 0 }
+            ] }
+        assert std.sys.Fs.read(earlier)? == before && std.sys.Fs.read(current)? == after
+    }
+}
+
+test "K04 incoming discovery refuses hidden keys, unsupported grants, stale access and schema drift" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let (earlier,current) = incoming_fixture(dir.join("private")?,"$RELATED_PAIR; $CAPTION_GRAPH",
+            "UPDATE posts SET revision=4 WHERE project=7 AND owner=7 AND id=11")?
+        let request = incoming_request()
+        assert incoming_recovery_graph(earlier,current,request,5)?.matches.len() == 2
+        assert (try incoming_recovery_graph(earlier,current,request,4)) is .Err(.NotFound)
+        assert (try incoming_recovery_graph(earlier,current,request,0)) is .Err(.Usage)
+        for fault in 0u64..15 {
+            let r = incoming_request()
+            match fault {
+                0 => r.version = 2,
+                1 => r.project = 8,
+                2 => r.owner = 0,
+                3 => r.role = 1,
+                4 => r.parent.visible = ["id"],
+                5 => r.children[0].visible = ["id","revision"],
+                6 => r.children[0].role = 1,
+                7 => r.children = [],
+                8 => r.children.push(incoming_request().children[0].clone()),
+                9 => r.children.push(r.parent.clone()),
+                10 => r.children = [TableGrant { role: 9, table: "captions", visible: ["id","revision","post"] }],
+                11 => r.row = 404,
+                12 => r.parent.role = 1,
+                13 => {
+                    r.parent = incoming_captions()
+                    r.row = 25
+                },
+                _ => r.children[0].table = "hc_read_shares",
+            }
+            assert (try incoming_recovery_graph(earlier,current,r,5)) is .Err(_)
+        }
+        provide { Open(current) } {
+            sql.exec_script("ALTER TABLE captions ADD COLUMN hidden TEXT")?
+        }
+        // No implicit discovery or schema check on a table outside the request.
+        assert incoming_recovery_graph(earlier,current,request,5)?.matches.len() == 2
+        request.children.push(incoming_captions())
+        assert (try incoming_recovery_graph(earlier,current,request,5)) is .Err(.Constraint)
+        provide { Open(current) } { sql.exec_script("DELETE FROM hc_role_members WHERE principal=7")? }
+        assert (try incoming_recovery_graph(earlier,current,incoming_request(),5)) is .Err(.NotFound)
+        assert (try incoming_recovery_graph("absent",current,incoming_request(),5)) is .Err(.NotFound)
+    }
+}
+
+test "K04 incoming discovery applies the 64 row bound only to authorized earlier matches" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let schema = "$RELATED_PAIR; $CAPTION_GRAPH"
+        for id in 14i64..76 { schema.push("; INSERT INTO replies VALUES (7,$id,7,1,NULL,11)") }
+        let (earlier,current) = incoming_fixture(dir.join("limit")?,schema,"DELETE FROM captions")?
+        let request = incoming_request()
+        let report = incoming_recovery_graph(earlier,current,request,5)?
+        assert report.matches.len() == 64 && report.matches[0].row == 12 && report.matches[63].row == 75
+        request.children.push(incoming_captions())
+        assert (try incoming_recovery_graph(earlier,current,request,5)) is .Err(.Usage)
+        request.row = 22
+        assert incoming_recovery_graph(earlier,current,request,5)?.matches.is_empty()
+    }
+}

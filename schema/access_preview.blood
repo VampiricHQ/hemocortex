@@ -1,0 +1,205 @@
+namespace hc_schema
+
+/// Counts only. Keep every individual grant and credential on the operator host.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct StudioAccess {
+    pub projects: i64
+    pub users: i64
+    pub rows: i64
+    pub files: i64
+    pub receipts: i64
+    pub clients: i64
+    pub sessions: i64
+    pub requests: i64
+    pub file_links: i64
+    pub cleanup_schedules: i64
+    pub enabled_functions: i64
+    pub recording_windows: i64
+}
+
+@derive(Eq, std.Json, Copy)
+@std.Json(deny_unknown_fields)
+pub struct AccessCounts {
+    pub current_members: u64
+    pub current_shares: u64
+    pub current_epoch: i64
+    pub members: u64
+    pub shares: u64
+    pub epoch: i64
+}
+
+@derive(Eq, std.Json, Copy)
+@std.Json(deny_unknown_fields)
+pub struct StudioPick { pub project: i64, pub table: i64, pub row: i64 }
+
+/// IDs and counts to review, with no private field values or owner identity.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct StudioRowChange {
+    pub pick: StudioPick
+    pub source_version: i64
+    pub new_id: i64
+    pub policy: str
+    pub app_owned: bool
+    pub columns: u64
+    pub cells: u64
+    pub exposed_cells: u64
+    pub notified: bool
+}
+
+/// A child selected by ID and its retained parent in an embedded journal.
+/// Keep table names, owner identities, grant lists and values off the form.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RelatedRowPreview {
+    pub project: i64
+    pub row: i64
+    pub source_revision: i64
+    pub replacement: i64
+    pub fields: u64
+    pub parent_id: i64
+    pub earlier_parent_revision: i64
+    pub parent_revision: i64
+    pub receipt_table_created: bool
+}
+
+/// A rehearsal on an isolated copy, before publication. The review ID lets
+/// the owner locate the private plan. A preview grants no authority to apply.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AccessPreview {
+    pub version: i64
+    pub review_id: str
+    pub sequence: u64
+    pub prepared_sequence: u64
+    pub records: u64
+    @std.Json(omit_empty) pub studio: Option<StudioAccess> = .None
+    @std.Json(omit_empty) pub access: Option<AccessCounts> = .None
+    @std.Json(omit_empty) pub originals: Option<u64> = .None
+    pub cancelled_uploads: u64
+    pub checks: Vec<str>
+    @std.Json(omit_empty) pub earlier_sequence: Option<u64> = .None
+    @std.Json(omit_empty) pub change: Option<StudioRowChange> = .None
+    @std.Json(omit_empty) pub related: Option<RelatedRowPreview> = .None
+    @std.Json(omit_empty) pub graph: Option<GraphPreview> = .None
+}
+
+pub const ACCESS_PREVIEW_BYTES: u64 = 4096
+
+// Use the operator's order. In particular, a database-only drill is
+// insufficient evidence for recovery of external files.
+priv fn access_preview_checks(p: AccessPreview) -> bool {
+    let expected: Vec<str> = ["sql_reopen", "show_columns"]
+    if p.studio.is_some() {
+        for check in ["studio_catalog", "sessions_invalidated", "requests_invalidated", "file_links_invalidated",
+            "studio_files", "clients_invalidated", "automations_paused"] { expected.push(check.clone()) }
+        if p.change.is_some() {
+            for check in ["journal_ancestor","studio_row","output_backup"] { expected.push(check.clone()) }
+        }
+    } else {
+        if p.originals.is_some() { expected.push("external_originals") }
+        for check in ["outbox_dispatch_disabled", "publishing_catalog", "schedules_disabled", "deployments_disabled",
+            "asset_versions", "rich_fields", "image_digests", "reciprocal_matches"] {
+            if p.checks.contains(check) { expected.push(check.clone()) }
+        }
+        if p.checks.contains("rich_fields") && !p.checks.contains("asset_versions") { return false }
+        expected.push("access_reconciled")
+        if p.related.is_some() {
+            for check in ["journal_ancestor","related_row","output_backup"] { expected.push(check.clone()) }
+        } else if p.graph.is_some() {
+            for check in ["journal_ancestor","related_graph","output_backup"] { expected.push(check.clone()) }
+        }
+    }
+    p.checks == expected
+}
+
+priv fn access_preview_counts(p: AccessPreview) -> bool {
+    if p.studio.is_some() == p.access.is_some() || (p.originals.is_none() && p.cancelled_uploads != 0) {
+        return false
+    }
+    let remaining = p.records
+    if p.studio is .Some(s) {
+        if s.projects <= 0 || p.originals.is_some() { return false }
+        for count in [s.projects,s.users,s.rows,s.files,s.receipts,s.clients,s.sessions,s.requests,s.file_links,
+            s.cleanup_schedules,s.enabled_functions,s.recording_windows] {
+            if count < 0 || count.to_u64() > remaining { return false }
+            remaining -= count.to_u64()
+        }
+        return true
+    }
+    let a = p.access ?? return false
+    if a.current_members > 1024 || a.current_shares > 1024 || a.members > 1024 || a.shares > 1024 ||
+        a.current_epoch < 0 || a.epoch <= a.current_epoch || (a.current_members == 0) != (a.current_epoch == 0) ||
+        (a.shares > 0 && (a.members < 2 || a.shares > a.members * (a.members - 1))) { return false }
+    // Withdrawn memberships can leave old shares behind. New shares must
+    // always have two distinct endpoints. New counts can exceed old records.
+    for count in [a.current_members, a.current_shares, p.originals ?? 0, p.cancelled_uploads] {
+        if count > remaining { return false }
+        remaining -= count
+    }
+    if p.graph is .Some(graph) {
+        let retained = 0u64
+        for row in graph.rows {
+            if !row.restoring() { retained += 1 }
+        }
+        return a.members > 0 && retained <= remaining
+    }
+    p.related.is_none() || (remaining > 0 && a.members > 0)
+}
+
+priv fn access_preview_row(p: AccessPreview) -> bool {
+    if p.graph is .Some(graph) {
+        let earlier = p.earlier_sequence ?? return false
+        let version = if graph.key_receipt_table_created.is_some() { 5i64 } else { 4i64 }
+        return p.version == version && p.change.is_none() && p.related.is_none() && p.access.is_some() &&
+            p.originals.is_none() && earlier < p.sequence && p.prepared_sequence > p.sequence &&
+            p.prepared_sequence - p.sequence == 2 && valid_graph_preview(graph)
+    }
+    if p.related is .Some(row) {
+        let earlier = p.earlier_sequence ?? return false
+        return p.version == 3 && p.change.is_none() && p.access.is_some() && p.originals.is_none() &&
+            earlier < p.sequence && p.prepared_sequence > p.sequence && p.prepared_sequence - p.sequence == 2 &&
+            row.project > 0 && row.row > 0 && row.replacement > 0 && row.replacement != row.row &&
+            row.source_revision > 0 && row.fields > 0 && row.fields <= 62 && row.parent_id > 0 &&
+            row.earlier_parent_revision > 0 && row.parent_revision >= row.earlier_parent_revision
+    }
+    if p.version == 1 { return p.earlier_sequence.is_none() && p.change.is_none() }
+    let before = p.earlier_sequence ?? return false
+    let s = p.studio ?? return false
+    let row = p.change ?? return false
+    if p.version != 2 || before >= p.sequence || p.prepared_sequence <= p.sequence ||
+        row.pick.project < 2 || row.pick.table < 1 || row.pick.row < 1 || row.new_id <= row.pick.row ||
+        row.source_version < 1 || row.columns > 12 || row.cells > row.columns || row.exposed_cells > row.cells ||
+        (row.app_owned && s.users == 0) { return false }
+    match row.policy {
+        "owner" => row.notified == row.app_owned,
+        "public" => row.notified,
+        "closed" => !row.notified,
+        _ => false,
+    }
+}
+
+/// Checks internal consistency only. Confirm the ID and counts against the
+/// operator's trusted plan before authorizing a separate recovery command.
+pub fn parse_access_preview(raw: str) -> Option<AccessPreview> {
+    if raw.len() > GRAPH_PREVIEW_BYTES { return .None }
+    let p = std.json.decode<AccessPreview>(raw) ?? return .None
+    if raw.len() > ACCESS_PREVIEW_BYTES && p.version != 4 && p.version != 5 { return .None }
+    let fields = std.json.Value.parse(raw) ?? return .None
+    for key in ["studio","access","originals","earlier_sequence","change","related","graph"] {
+        if (try fields.get(key)) is .Ok(.Null) { return .None }
+    }
+    if p.graph.is_some() {
+        let graph = fields.get("graph") ?? return .None
+        if (try graph.get("key_receipt_table_created")) is .Ok(.Null) { return .None }
+        let .List { items } = graph.get("rows") ?? return .None else { return .None }
+        for i in 0u64..items.len() {
+            if (try items.get(i).get("key")) is .Ok(.Null) { return .None }
+        }
+    }
+    if !access_preview_row(p) || p.review_id.len() != 64 || !std.enc.is_lower_hex(p.review_id) ||
+        p.prepared_sequence < p.sequence || p.prepared_sequence - p.sequence > 2 ||
+        !access_preview_counts(p) || !access_preview_checks(p) { return .None }
+    .Some(move p)
+}

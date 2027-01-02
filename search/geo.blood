@@ -1,0 +1,109 @@
+namespace hc_search
+
+/// Optional application table. The point is stored in millionths of a
+/// degree, east longitude first, with no height or alternate projection.
+pub const GEO_SCHEMA: str = "CREATE TABLE venues (
+    project INTEGER NOT NULL, owner INTEGER NOT NULL, id INTEGER NOT NULL, revision INTEGER NOT NULL,
+    longitude_e6 INTEGER NOT NULL, latitude_e6 INTEGER NOT NULL, srid INTEGER NOT NULL,
+    published BOOLEAN NOT NULL, PRIMARY KEY(project,owner,id),
+    CHECK(project>0 AND owner>0 AND id>0 AND revision>0 AND srid=4326),
+    CHECK(longitude_e6 BETWEEN -180000000 AND 180000000 AND latitude_e6 BETWEEN -90000000 AND 90000000))"
+
+pub const GEO_RADIUS_LIMIT_M: f64 = 20_016_000.0
+priv const EARTH_M: f64 = 6_371_008.7714150598
+priv const E6_RAD: f64 = std.f64.PI / 180_000_000.0
+
+@derive(Copy, Eq)
+pub struct GeoPoint {
+    pub longitude_e6: i64
+    pub latitude_e6: i64
+    pub srid: i64 = 4326
+}
+
+/// Validate before quantizing, including inputs just outside the range.
+pub fn GeoPoint.wgs84(longitude: f64, latitude: f64) -> GeoPoint fails { sql.Error } {
+    if !longitude.is_finite() || !latitude.is_finite() || longitude < -180.0 || longitude > 180.0 ||
+        latitude < -90.0 || latitude > 90.0 { fail .Usage }
+    GeoPoint { longitude_e6: std.f64.round(longitude * 1_000_000.0).to_i64(),
+        latitude_e6: std.f64.round(latitude * 1_000_000.0).to_i64() }
+}
+
+priv fn valid_point(p: GeoPoint) -> bool {
+    p.srid == 4326 && p.longitude_e6 >= -180_000_000 && p.longitude_e6 <= 180_000_000 &&
+        p.latitude_e6 >= -90_000_000 && p.latitude_e6 <= 90_000_000
+}
+
+priv fn longitude_gap(a: GeoPoint, b: GeoPoint) -> i64 {
+    let diff = std.i64.abs(a.longitude_e6-b.longitude_e6)
+    if diff > 180_000_000 { 360_000_000-diff } else { diff }
+}
+
+// atan2 of the spherical cross product magnitude and dot product remains
+// well-conditioned near antipodes. Fix argument order for symmetric rounding.
+priv fn angular_gap(a: GeoPoint, b: GeoPoint) -> f64 {
+    let low = std.num.min(a.latitude_e6, b.latitude_e6)
+    let high = std.num.max(a.latitude_e6, b.latitude_e6)
+    let gap = longitude_gap(a,b)
+    if gap == 0 || low == -90_000_000 || high == 90_000_000 { return (high-low).to_f64() * E6_RAD }
+    let delta = gap.to_f64() * E6_RAD
+    let phi = low.to_f64() * E6_RAD
+    let psi = high.to_f64() * E6_RAD
+    let c = std.f64.cos(phi)
+    let s = std.f64.sin(phi)
+    let d = std.f64.cos(psi)
+    let t = std.f64.sin(psi)
+    let q = std.f64.cos(delta)
+    let x = d * std.f64.sin(delta)
+    let y = c*t - s*d*q
+    std.f64.atan2(std.f64.sqrt(x*x + y*y), s*t + c*d*q)
+}
+
+priv fn point_um(a: GeoPoint, b: GeoPoint) -> u64 {
+    std.f64.round(angular_gap(a,b) * EARTH_M * 1_000_000.0).to_u64()
+}
+
+/// Great-circle distance on the documented mean-radius sphere. The
+/// micrometre scale makes comparisons deterministic. The model is approximate.
+pub fn distance_metres(a: GeoPoint, b: GeoPoint) -> f64 fails { sql.Error } {
+    if !valid_point(a) || !valid_point(b) { fail .Usage }
+    point_um(a,b).to_f64() / 1_000_000.0
+}
+
+priv fn radius_um(radius_m: f64) -> u64 fails { sql.Error } {
+    if !radius_m.is_finite() || radius_m < 0.0 || radius_m > GEO_RADIUS_LIMIT_M { fail .Usage }
+    std.f64.round(radius_m * 1_000_000.0).to_u64()
+}
+
+/// Inclusion and ties use the same nearest-micrometre comparison.
+pub fn within_metres(a: GeoPoint, b: GeoPoint, radius_m: f64) -> bool fails { sql.Error } {
+    if !valid_point(a) || !valid_point(b) { fail .Usage }
+    point_um(a,b) <= radius_um(radius_m)?
+}
+
+@derive(Copy, Eq)
+pub enum GeoMode { Box, Scan }
+
+@derive(Copy)
+pub struct GeoQuery {
+    pub center: GeoPoint
+    pub radius_m: f64
+    pub mode: GeoMode = .Box
+    pub limit: u64 = 20
+    pub offset: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub struct GeoHit {
+    pub owner: i64
+    pub id: i64
+    pub revision: i64
+    pub distance_um: u64
+}
+
+pub fn GeoHit.metres(hit: GeoHit) -> f64 { hit.distance_um.to_f64() / 1_000_000.0 }
+
+@derive(Eq)
+pub struct GeoPage {
+    pub total: u64
+    pub hits: Vec<GeoHit>
+}

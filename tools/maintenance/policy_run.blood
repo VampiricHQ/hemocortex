@@ -1,0 +1,203 @@
+namespace hc_maintain
+
+@derive(std.Json)
+priv struct PolicyStatus {
+    status: str
+    policy: hc_schema.DailyPolicy
+    projects: Vec<i64>
+    source_id: str
+    destination_id: str
+    identity: u64
+    next_run: i64
+    missed: i64
+    overdue: bool
+    last_result: str
+    last_attempt: i64
+    last_drill: Drill
+    receipts: Vec<Receipt>
+    expires: Vec<str>
+    retention: Vec<hc_schema.DailyRetention>
+    pending_cleanup: u64
+    retiring: Vec<Receipt>
+}
+
+@derive(std.Json)
+priv struct PolicyResult {
+    status: str
+    id: str = ""
+    sequence: u64 = 0
+    @std.Json(omit_empty) checks: Vec<str> = []
+}
+
+priv fn report_state(state: PolicyState, now: i64) -> str {
+    std.json.encode(PolicyStatus {
+        status: if state.active { "active" } else { "cancelled" },
+        policy: state.policy.clone(), projects: state.projects.clone(), source_id: state.source_id.clone(),
+        destination_id: state.destination_id.clone(), identity: state.identity, next_run: state.next_run,
+        missed: state.missed, overdue: state.active && now >= state.next_run + WINDOW,
+        last_result: state.last_result.clone(), last_attempt: state.last_attempt,
+        last_drill: state.last_drill.clone(), receipts: state.receipts.clone(),
+        expires: expires(state), retention: daily_retention(state,now), pending_cleanup: state.retiring.len(),
+        retiring: state.retiring.clone()
+    })
+}
+
+priv fn backup_failure(reason: sql.Error) -> str {
+    match reason {
+        .Busy => "HC_BACKUP_BUSY",
+        .Usage => "HC_BACKUP_USAGE",
+        .Decode => "HC_BACKUP_INVALID",
+        .Timeout => "HC_BACKUP_MISSED",
+        .Constraint => "HC_BACKUP_STALE",
+        _ => "HC_BACKUP_IO",
+    }
+}
+
+// Retry only the durable list. A cancelled schedule can finish an interrupted
+// expiry without reopening the live database or enabling future captures.
+priv fn finish_daily_expiry(root: str, mut state: PolicyState, now: i64)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    if state.retiring.is_empty() { return }
+    if state.receipts.is_empty() { fail .Decode }
+    let latest = state.receipts[state.receipts.len() - 1]
+    let _ = destination_for(state)?
+    let _ = rehearsal(root, state, latest, now, true)?
+    retire(root, mut state)?
+}
+
+priv fn cleanup_daily(root: str, mut state: PolicyState, id: str, now: i64) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    if !hex_id(id, 32) { fail .Usage }
+    if state.receipts.is_empty() || now < state.last_attempt { fail .Constraint }
+    let latest = state.receipts[state.receipts.len() - 1]
+    if latest.id != id { fail .Constraint }
+    let sequence = latest.sequence
+    finish_daily_expiry(root, mut state, now)?
+    std.json.encode(PolicyResult { status: "cleanup_complete", id: id.clone(), sequence })
+}
+
+priv fn run_policy(root: str, mut state: PolicyState, now: i64, tick: bool) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    if !state.active {
+        if tick { return std.json.encode(PolicyResult { status: "cancelled" }) }
+        fail .Usage
+    }
+    if now < state.last_attempt { fail .Constraint }
+    finish_daily_expiry(root, mut state, now)?
+    if tick && now < state.next_run { return std.json.encode(PolicyResult { status: "not_due" }) }
+    // One successful capture per scheduled interval, including explicit runs.
+    let slot = next_slot(state.policy, now + 1)? - DAY
+    if !state.receipts.is_empty() {
+        let last = state.receipts[state.receipts.len() - 1]
+        if last.time >= slot {
+            return std.json.encode(PolicyResult { status: "replayed", id: last.id.clone(), sequence: last.sequence })
+        }
+    }
+    let due = now >= state.next_run
+    if due {
+        state.missed += (slot - state.next_run) / DAY
+        state.next_run = slot + DAY
+        if tick && now >= slot + WINDOW {
+            state.missed += 1
+            state.last_result = "HC_BACKUP_MISSED"
+            state.last_attempt = now
+            save_state(root, state)?
+            fail .Timeout
+        }
+    }
+    // An interrupted attempt remains visible. A later tick cannot double-run
+    // the same slot. An operator can retry a failed attempt with run.
+    state.last_result = "interrupted"
+    state.last_attempt = now
+    if due { state.missed += 1 }
+    save_state(root, state)?
+    let cut = expiry_count(state,now)
+    // A series of schedule changes can fit more than one capture into
+    // a day. Refuse to exceed the ledger bound or shorten a promised window.
+    if state.receipts.len() - cut >= 366 {
+        state.last_result = "HC_BACKUP_RETENTION_FULL"
+        save_state(root, state)?
+        fail .Constraint
+    }
+    let result = try capture(root, state, now)
+    let .Ok((item, drill, app)) = result else {
+        let .Err(reason) = result else { fail sql.Error.Internal }
+        state.last_result = backup_failure(reason)
+        save_state(root, state)?
+        fail reason
+    }
+    if due { state.missed -= 1 }
+    state.last_result = "verified"
+    if app { state.last_drill = drill.clone() }
+    state.receipts.push(item.clone())
+    if cut > 0 {
+        state.retiring = state.receipts.slice(0, cut)
+        state.receipts = state.receipts.slice(cut, state.receipts.len())
+    }
+    save_state(root, state)?
+    retire(root, mut state)?
+    std.json.encode(PolicyResult { status: "verified", id: item.id.clone(), sequence: item.sequence, checks: drill.checks.clone() })
+}
+
+priv fn lookup_receipt(state: PolicyState, id: str) -> Receipt fails { sql.Error } {
+    for item in state.receipts { if item.id == id { return item.clone() } }
+    // Expiration may be interrupted after publication. As long as the old
+    // bytes still authenticate, leave them available for disaster recovery.
+    for item in state.retiring { if item.id == id { return item.clone() } }
+    fail .Usage
+}
+
+priv fn recover_policy(root: str, mut state: PolicyState, args: [str], now: i64) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    let item = lookup_receipt(state, args[2])?
+    if args[0] == "restore" {
+        let work = scratch_directory(root)?
+        errdefer discard_scratch(work)
+        retrieve(root, state, item, work, args[3])?
+        std.sys.Fs.remove_tree(work) ?? fail .Connection
+        return std.json.encode(PolicyResult { status: "restored", id: item.id.clone(), sequence: item.sequence })
+    }
+    match try rehearsal(root, state, item, now, true) {
+        .Err(reason) => {
+            state.last_result = "drill_failed"
+            save_state(root, state)?
+            fail reason
+        },
+        .Ok(drill) => {
+            state.last_drill = drill.clone()
+            state.last_result = "drilled"
+            save_state(root, state)?
+            std.json.encode(PolicyResult { status: "drilled", id: item.id.clone(),
+                sequence: item.sequence, checks: drill.checks.clone() })
+        },
+    }
+}
+
+priv fn policy_command(args: [str], now: i64) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    if args.len() < 2 || now < 0 || now > 10_000_000_000 { fail .Usage }
+    let command = args[0]
+    if command == "plan" || command == "apply" { return review_policy(args, now)? }
+    let count = match command {
+        "status" | "cancel" | "run" | "tick" => 2u64,
+        "drill" | "cleanup" => 3u64,
+        "restore" => 4u64,
+        _ => fail sql.Error.Usage,
+    }
+    if args.len() != count { fail .Usage }
+    let root = private_directory(args[1])?
+    let lock = policy_lock(root)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let state = read_state(root)?
+    match command {
+        "status" => report_state(state, now),
+        "cancel" => {
+            state.active = false
+            save_state(root, state)?
+            report_state(state, now)
+        },
+        "cleanup" => cleanup_daily(root, mut state, args[2], now)?,
+        "run" | "tick" => run_policy(root, mut state, now, command == "tick")?,
+        _ => recover_policy(root, mut state, args, now)?,
+    }
+}

@@ -1,0 +1,152 @@
+namespace studio
+
+// Leave room for form encoding, the owner proof and the submit button.
+priv const CONTENT_FORM_BYTES: u64 = 16_384
+priv const CONTENT_EXAMPLE: str = r#"{
+  "format": "hemocortex-schema",
+  "version": 2,
+  "tables": [{
+    "name": "stories",
+    "kind": "rich_text",
+    "blocks": ["paragraph", "image"],
+    "marks": ["bold", "row"],
+    "columns": [
+      { "name": "cover", "kind": "image",
+        "alt": "required", "accept": ["image/png", "image/jpeg"] },
+      { "name": "attachments", "kind": "file",
+        "many": true, "max": 3, "accept": ["text/plain"] }
+    ]
+  }]
+}"#
+
+priv fn content_alt(required: bool) -> html.Html {
+    if required { return html"<div>Alt text required</div>" }
+    html"<div>Alt text optional</div>"
+}
+
+priv fn content_body_rules(field: hc_schema.RichField) -> html.Html {
+    let marks = if field.marks.is_empty() { "None" } else { std.text.join(field.marks, ", ") }
+    let alt = if field.blocks.contains("image") { content_alt(field.image_alt_required) } else { html.Html.empty() }
+    let depth = if field.blocks.contains("list_item") { html"<div>Up to ${field.max_depth} list levels</div>" }
+        else { html.Html.empty() }
+    html"""
+      <div>Blocks · ${std.text.join(field.blocks, ", ")}</div>
+      <div>Marks · $marks</div>
+      $alt$depth
+      <div>Up to ${field.max_bytes} bytes</div>
+    """
+}
+
+priv fn content_asset_rules(field: hc_schema.AssetField) -> html.Html {
+    let count = if field.many { "Up to ${field.max} items" } else { "Single item" }
+    let accept = if field.accept.is_empty() { "Host defaults" } else { std.text.join(field.accept, ", ") }
+    let alt = if field.kind == .Image { content_alt(field.alt_required) } else { html.Html.empty() }
+    html"""
+      <div>$count</div>
+      $alt
+      <div>Accept · $accept</div>
+    """
+}
+
+priv fn content_table_preview(table: hc_schema.ContentTable) -> html.Html {
+    let rules = if table.rich is .Some(field) { content_body_rules(field) } else { html.Html.empty() }
+    let columns: Vec<html.Html> = []
+    for column in table.columns {
+        let limits = if column.asset is .Some(field) { content_asset_rules(field) } else { html.Html.empty() }
+        columns.push(html"""
+          <dt>${column.name}</dt><dd><code>${column.kind}</code>$limits</dd>
+        """)
+    }
+    html"""
+      <section class="vc-run">
+        <h3>${table.name}</h3>
+        <dl>
+          <dt>body</dt><dd><code>${table.kind}</code>$rules</dd>
+          ${html.Html.concat(columns)}
+        </dl>
+      </section>
+    """
+}
+
+priv fn content_preview(document: hc_schema.ContentSchema) -> html.Html {
+    let tables: Vec<html.Html> = []
+    for table in document.tables { tables.push(content_table_preview(table)) }
+    let count = if tables.len() == 1 { "1 table" } else { "${tables.len()} tables" }
+    let required = hc_schema.content_requirements(document)
+    let capabilities = if required.is_empty() { "Scalar fields only" } else { std.text.join(required, ", ") }
+    html"""
+      <section id="content-preview" class="vc-panel vc-rich-preview" aria-label="Schema preview">
+        <div class="vc-heading"><h2>Schema preview</h2><small>$count</small></div>
+        ${html.Html.concat(tables)}
+        <div class="vc-run"><strong>Required host capabilities</strong><div>$capabilities</div></div>
+      </section>
+    """
+}
+
+priv fn content_page(project: Project, token: str, source: str, preview: html.Html,
+    warning: str = "", status: u16 = 200) -> http.Response {
+    let notice = if warning.is_empty() { html.Html.empty() } else { html"<p role=\"alert\">$warning</p>" }
+    let body = html"""
+      <main class="vc-wrap vc-rich vc-content">
+        <a href="/local/rich-text">Back to rich text</a>
+        <h1>Content schema</h1>
+        <p>Review a version 2 declaration locally. Studio never applies these definitions or saves them to the database.</p>
+        $notice
+        <div class="vc-rich-columns">
+          <form class="vc-panel" method="post" action="/local/content" autocomplete="off">
+            ${cms_token(token)}
+            <div class="vc-heading">
+              <h2><label for="content-source">Content schema JSON</label></h2>
+              <a href="/local/content">Reset example</a>
+            </div>
+            <p id="content-help">Paste up to 16 KiB. Review changes to refresh the preview.
+              Both actions check the current JSON.</p>
+            <textarea id="content-source" name="source" rows="16" maxlength="$CONTENT_FORM_BYTES"
+              aria-describedby="content-help" spellcheck="false" required>$source</textarea>
+            <div class="vc-tools">
+              <button class="primary" name="intent" value="review">Review schema</button>
+              <button name="intent" value="download">Download canonical JSON</button>
+            </div>
+          </form>
+          $preview
+        </div>
+      </main>
+    """
+    let response = studio_page(project, "database", body)
+    response.status = status
+    response.with_header("Cache-Control", "private, no-store")
+}
+
+// No catalog calls, project permissions or hidden copy of the declaration.
+// Validate the submitted text again on every action, including download.
+priv fn local_content(req: http.Request, name: str, token: str) -> http.Response {
+    let title = if name.is_empty() { "Local database" } else { name.clone() }
+    let project = Project { id: 2, name: move title, kind: "backend" }
+    let invalid = "Submit one JSON declaration and choose review or download."
+    if !req.query().is_empty() || (req.head.method == .Get && !req.body_bytes().is_empty()) {
+        return content_page(project, token, "", html.Html.empty(), invalid, 422)
+    }
+    let source = CONTENT_EXAMPLE.clone()
+    let download = false
+    if req.head.method == .Post {
+        let fields = form_fields(req, ["source", "intent"]) ??
+            return content_page(project, token, "", html.Html.empty(), invalid, 422)
+        if fields[1] != "review" && fields[1] != "download" {
+            return content_page(project, token, "", html.Html.empty(), invalid, 422)
+        }
+        if fields[0].len() > CONTENT_FORM_BYTES {
+            return content_page(project, token, "", html.Html.empty(), "Limit the declaration to 16 KiB.", 413)
+        }
+        source = fields[0].clone()
+        download = fields[1] == "download"
+    }
+    let warning = "Check the version 2 JSON, unique names and field options. Rich text needs both blocks and marks."
+    let document = hc_schema.parse_content(source) ??
+        return content_page(project, token, source, html.Html.empty(), warning, 422)
+    if !download { return content_page(project, token, source, content_preview(document)) }
+    let raw = hc_schema.encode_content(document) ??
+        return content_page(project, token, source, html.Html.empty(), warning, 422)
+    http.Response { status: 200, content_type: "application/json", headers: "", body: .Text(move raw) }
+        .with_header("Content-Disposition", "attachment; filename=hemocortex-content.json")
+        .with_header("Cache-Control", "private, no-store")
+}

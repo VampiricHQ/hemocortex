@@ -1,0 +1,245 @@
+namespace hc_maintain
+
+priv fn group_file_text(states: Vec<str>) -> str {
+    "{\"version\":1,\"states\":${std.json.encode(states)}}"
+}
+
+priv fn group_collection_plan(base: str, now: i64) -> OriginalCollection
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    let raw = protection_command(["original-group-plan","$base/group.json","$base/db","7","1"],now)?
+    std.json.decode<OriginalCollection>(raw) ?? fail .Decode
+}
+
+priv fn group_collection_apply(base: str, plan: OriginalCollection, now: i64) -> OriginalCollection
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    let raw = protection_command(["original-group-collect","$base/group.json","$base/db","7","1",plan.approval.clone()],now)?
+    std.json.decode<OriginalCollection>(raw) ?? fail .Decode
+}
+
+priv fn export_group_windows(base: str, root: str, policy: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.r#test.Asserts } fails { sql.Error, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(root,448)?
+    std.sys.write_text("$base/policy",policy.replace("}",r#","originals":"media","retainSeconds":300}"#))?
+    let old = protection_pair(base,root,false)?
+    let next = protection_pair(base,root,true)?
+    assert old.id != next.id && old.sequence < next.sequence
+    assert history_anchor(root,old.id)?.object_count == .Some(2) && history_anchor(root,next.id)?.object_count == .Some(2)
+}
+
+priv fn second_collection_schedule(base: str, replicated: bool)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.r#test.Asserts } fails { sql.Error, std.sys.IoError } {
+    if replicated {
+        for name in ["mirror","safe"] { std.sys.Fs.create_dir_mode("$base/$name",448)? }
+    }
+    let policy = if replicated { mirrored_policy() } else { FREQUENT }
+    export_group_windows(base,"$base/second",policy.replace("offsite","alternate").replace("backup-key","rotated"))?
+    replica_fixture_file("$base/group.json",group_file_text(["$base/state","$base/second"]))?
+}
+
+priv fn group_collection_fixture(base: str, replicated: bool = false)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.r#test.Asserts } fails { sql.Error, std.sys.IoError } {
+    collection_windows(base)?
+    collection_exports(base,false)?
+    second_collection_schedule(base,replicated)?
+}
+
+priv fn recover_group_window(root: str, expected: str, dest: str, before: bool)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.r#test.Asserts } fails { sql.Error } {
+    let instant = if before { "20000000000" } else { "50000000000" }
+    let chosen = originals_timeline(root,instant)?
+    assert chosen.id == expected
+    let _ = sealed_history_command(["recover",root.clone(),chosen.id,instant,dest.clone()])?
+    provide { hemocortex.Open("$dest/database.hcx"), hc_objects.Local("$dest/objects",7,23,1000) } {
+        let revision = sql"SELECT revision FROM article_downloads WHERE project=7 AND article=3".scalar<i64>()?
+        let versions = hc_objects.verify_originals("$dest/objects")?
+        let old = hc_objects.ObjectRef { project: 7, id: 1, version: 1 }
+        if before {
+            assert revision == 1 && versions == 1 && hc_objects.read_range(old,0,7)? == b"morning"
+        } else {
+            assert revision == 2 && versions == 2 && (try hc_objects.read_range(old,0,7)) is .Err(.NotFound)
+            assert hc_objects.read_range(hc_objects.ObjectRef { project: 7,id: 1,version: 2 },0,9)? == b"afternoon"
+            assert hc_objects.read_range(hc_objects.ObjectRef { project: 7,id: 3,version: 1 },0,7)? == b"evening"
+        }
+    }
+}
+
+test "K03 both registered schedules recover the retired original and its successor after losing the source" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        provide { PolicyEnv(base) } {
+            group_collection_fixture(base)?
+            let first = std.sys.Fs.read(protection_file("$base/state"))?
+            let second = std.sys.Fs.read(protection_file("$base/second"))?
+            let plan = group_collection_plan(base,100)?
+            assert plan.status == "review" && hex_id(plan.approval,64) && plan.schedules.len() == 2
+            assert plan.retired_at == 40 && plan.eligible_at == 100 && plan.project == 7 && plan.upload == 1
+            assert plan.object == 1 && plan.revision == 1 && plan.bytes == 7
+            let text = std.json.encode(plan)
+            assert !text.contains(base) && !text.contains("morning") && !text.contains("backup-key") && !text.contains("rotated")
+            let ids: Vec<str> = []
+            for (i,name,destination) in [(0u64,"state","offsite"),(1u64,"second","alternate")] {
+                let schedule = plan.schedules[i]
+                let copies = read_protection("$base/$name")?.copies
+                assert schedule.destination == destination && !schedule.replicated && copies.len() == 2
+                assert schedule.protected_copy == copies[0].id && schedule.replacement == copies[1].id
+                for item in copies {
+                    assert !ids.contains(item.id)
+                    ids.push(item.id.clone())
+                }
+            }
+            let receipt = "$base/state/hc-original-group-7-1.json"
+            assert !std.sys.Fs.exists(receipt)? && std.sys.Fs.read("$base/media/p7-u1.blob")? == b"morning"
+            let done = group_collection_apply(base,plan,100)?
+            assert done.status == "collected" && done.approval == plan.approval
+            assert std.json.encode(group_collection_apply(base,plan,101)?) == std.json.encode(done)
+            assert std.sys.Fs.exists(receipt)? && !std.sys.Fs.exists("$base/second/hc-original-group-7-1.json")?
+            assert !std.sys.Fs.exists("$base/media/p7-u1.blob")?
+            assert std.sys.Fs.read(protection_file("$base/state"))? == first
+            assert std.sys.Fs.read(protection_file("$base/second"))? == second
+            for name in ["archive","next","db.head","media"] { std.sys.Fs.remove_tree("$base/$name")? }
+            std.sys.Fs.remove("$base/db")?
+            for (i,name) in [(0u64,"state"),(1u64,"second")] {
+                let item = plan.schedules[i]
+                recover_group_window("$base/$name",item.protected_copy,"$base/before-$name",true)?
+                recover_group_window("$base/$name",item.replacement,"$base/after-$name",false)?
+            }
+        }
+    }
+}
+
+test "K03 a second schedule closes the solo path and group approvals bind the journal and first receipt home" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        provide { PolicyEnv(base) } {
+            collection_fixture(base)?
+            let solo = collection_plan(base,200)?
+            second_collection_schedule(base,false)?
+            assert (try collection_plan(base,200)) is .Err(.Constraint)
+            assert (try collection_apply(base,solo,200)) is .Err(.Constraint)
+            assert (try group_collection_plan(base,99)) is .Err(.Constraint)
+            let plan = group_collection_plan(base,200)?
+            let file = "$base/group.json"
+            let journal = "$base/db"
+            let current = hemocortex.backup(journal,"$base/snapshot")?
+            assert hemocortex.restore("$base/snapshot","$base/copy")? == current
+            let other = "$base/copy/database.hcx"
+            assert std.sys.Fs.read(other)? == std.sys.Fs.read(journal)?
+            assert (try protection_command(["original-group-plan",file.clone(),other.clone(),"7","1"],200)) is .Err(.Constraint)
+            assert (try protection_command(["original-group-collect",file.clone(),other,"7","1",plan.approval.clone()],200))
+                is .Err(.Constraint)
+            assert (try protection_command(["original-group-plan",file.clone(),journal.clone(),"7","01"],200)) is .Err(.Usage)
+            assert (try protection_command(["original-group-collect",file.clone(),journal.clone(),"7","1"],200)) is .Err(.Usage)
+            assert (try protection_command(["original-group-collect",file.clone(),journal.clone(),"7","1","bad"],200)) is .Err(.Usage)
+            let current_file = std.sys.Fs.read_text(file)?
+            std.sys.write_text(file,"$current_file\n")?
+            let padded = group_collection_plan(base,200)?
+            assert std.json.encode(padded.schedules) == std.json.encode(plan.schedules) && padded.approval != plan.approval
+            assert (try group_collection_apply(base,plan,200)) is .Err(.Constraint)
+            let reverse = group_file_text(["$base/second","$base/state"])
+            std.sys.write_text(file,reverse)?
+            let reordered = group_collection_plan(base,200)?
+            assert reordered.approval != plan.approval && reordered.schedules[0].destination == "alternate"
+            assert (try group_collection_apply(base,plan,200)) is .Err(.Constraint)
+            for name in ["state","second"] {
+                assert !std.sys.Fs.exists("$base/$name/hc-original-group-7-1.json")?
+                assert !std.sys.Fs.exists("$base/$name/hc-original-7-1.json")?
+            }
+            assert std.sys.Fs.read("$base/media/p7-u1.blob")? == b"morning"
+            assert group_collection_apply(base,reordered,201)?.status == "collected"
+            assert std.sys.Fs.exists("$base/second/hc-original-group-7-1.json")?
+            assert !std.sys.Fs.exists("$base/state/hc-original-group-7-1.json")?
+        }
+    }
+}
+
+priv layer SwappedGroupVault(base: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if name == "HC_BACKUP_DEST_ALTERNATE" { return .Some("$base/vault") }
+        std.sys.Env.var(name)
+    }
+    ..
+}
+
+priv layer ThirdVault(base: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        match name {
+            "HC_BACKUP_DEST_THIRD" => .Some("$base/third-vault"),
+            "HC_BACKUP_KEY_THIRD_KEY" => .Some("$base/third-key"),
+            _ => std.sys.Env.var(name),
+        }
+    }
+    ..
+}
+
+test "K03 enrolling a third schedule invalidates a complete pair and a failed capture pins every copy" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        provide { PolicyEnv(base), ThirdVault(base) } {
+            group_collection_fixture(base)?
+            let pair = group_collection_plan(base,200)?
+            let third = "$base/third"
+            std.sys.Fs.create_dir_mode("$base/third-vault",448)?
+            std.sys.Fs.write("$base/third-key",std.bytes.of_str(std.text.repeat("g",32)))?
+            export_group_windows(base,third,FREQUENT.replace("offsite","third").replace("backup-key","third-key"))?
+            // Two valid schedules still cannot authorize a subset of three.
+            assert (try group_collection_plan(base,200)) is .Err(.Constraint)
+            assert (try group_collection_apply(base,pair,200)) is .Err(.Constraint)
+            let complete = group_file_text(["$base/state","$base/second",third.clone()])
+            std.sys.write_text("$base/group.json","$complete\n")?
+            let plan = group_collection_plan(base,200)?
+            assert plan.schedules.len() == 3 && plan.schedules[2].destination == "third" && plan.approval != pair.approval
+            assert (try group_collection_apply(base,pair,200)) is .Err(.Constraint)
+            // A real due tick fails. Restoring the key alone cannot clear
+            // the failed schedule or permit the stale reviewed collection.
+            std.sys.Fs.rename("$base/third-key","$base/key-held")?
+            assert (try test_tick(third,201)) is .Err(_)
+            std.sys.Fs.rename("$base/key-held","$base/third-key")?
+            assert read_protection(third)?.last_attempt == 201
+            assert (try group_collection_plan(base,201)) is .Err(.Constraint)
+            assert (try group_collection_apply(base,plan,201)) is .Err(.Constraint)
+            assert !std.sys.Fs.exists("$base/state/hc-original-group-7-1.json")?
+            assert std.sys.Fs.read("$base/media/p7-u1.blob")? == b"morning"
+            let _ = test_tick(third,202)?
+            let fresh = group_collection_plan(base,202)?
+            assert fresh.approval != plan.approval && (try group_collection_apply(base,plan,202)) is .Err(.Constraint)
+            assert group_collection_apply(base,fresh,202)?.status == "collected"
+        }
+    }
+}
+
+test "K03 corruption in the second vault or its configured replica blocks collection across both schedules" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        provide { PolicyEnv(base), MirrorEnv(base) } {
+            group_collection_fixture(base,true)?
+            let plan = group_collection_plan(base,200)?
+            assert !plan.schedules[0].replicated && plan.schedules[1].replicated
+            provide { SwappedGroupVault(base) } {
+                assert (try group_collection_plan(base,200)) is .Err(.Constraint)
+                assert (try group_collection_apply(base,plan,200)) is .Err(.Constraint)
+            }
+            let id = plan.schedules[1].protected_copy
+            let intact = std.sys.Fs.read(original_path("$base/other",id))?
+            for vault in ["other","mirror"] {
+                let file = original_path("$base/$vault",id)
+                assert std.sys.Fs.read(file)? == intact
+                std.sys.Fs.write(file,b"truncated")?
+                assert (try group_collection_plan(base,201)) is .Err(_)
+                assert (try group_collection_apply(base,plan,201)) is .Err(_)
+                assert std.sys.Fs.read("$base/media/p7-u1.blob")? == b"morning"
+                assert !std.sys.Fs.exists("$base/state/hc-original-group-7-1.json")?
+                std.sys.Fs.write(file,intact)?
+            }
+            assert group_collection_apply(base,plan,202)?.status == "collected"
+            assert !std.sys.Fs.exists("$base/media/p7-u1.blob")?
+        }
+    }
+}

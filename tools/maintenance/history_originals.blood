@@ -1,0 +1,90 @@
+namespace hc_maintain
+
+priv fn originals_root(root: str, vault: str, state: Protection) -> str
+    needs { std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    if state.policy.originals.is_empty() { return "" }
+    let path = private_directory(resolve_alias("ORIGINALS", state.policy.originals)?)?
+    for other in [root.clone(), vault.clone(), state.archive.clone()] {
+        if in_tree(path, other) || in_tree(other, path) { fail .Usage }
+    }
+    if in_tree(state.status_file, path) { fail .Usage }
+    move path
+}
+
+priv fn original_path(vault: str, id: str) -> str { "$vault/hc-originals-$id.hcb" }
+
+priv fn valid_originals(item: SealedHistory) -> bool {
+    if item.object_digest.is_empty() {
+        return item.object_bytes is .None && item.object_count is .None && !item.checks.contains("external_originals")
+    }
+    (item.object_bytes ?? 0) > SEALED_HEADER && (item.object_count ?? 4097) <= 4096 && hex_id(item.object_digest, 64) &&
+        item.checks.contains("external_originals") && !item.checks.contains("database_only_external_objects_excluded")
+}
+
+// The encrypted object set belongs to exactly one retrieved SQL history.
+// Bind both the random ID and the authenticated journal digest.
+priv fn objects_context(item: SealedHistory) -> str { "${item.id}/${item.digest}" }
+
+priv fn seal_originals(vault: str, key: [u8], mut item: SealedHistory, work: str, originals: str)
+    needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    let source = "$work/object-sender"
+    let file = original_path(vault, item.id)
+    let count = provide { hemocortex.Open("$work/drill/database.hcx") } {
+        hc_objects.pack_history_originals(originals,source,"$work/history",item.status.receipt)?
+    }
+    item.object_count = .Some(count)
+    item.object_digest = seal_files(source, file, key, objects_context(item), .Originals)?
+    item.object_bytes = .Some((std.sys.Fs.lstat(file) ?? fail sql.Error.Connection).len)
+    std.sys.Fs.remove_tree(source) ?? fail .Connection
+}
+
+priv fn fetch_originals(vault: str, key: [u8], item: SealedHistory, work: str)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let file = original_path(vault, item.id)
+    if (std.sys.Fs.lstat(file) ?? fail sql.Error.Connection).len != (item.object_bytes ?? fail sql.Error.Decode) { fail .Decode }
+    let received = "$work/object-transfer"
+    unseal_files(file, received, key, objects_context(item), .Originals, item.object_digest)?
+    provide { hemocortex.Open("$work/drill/database.hcx") } {
+        if hc_objects.unpack_history_originals(received,"$work/originals","$work/history",item.status.receipt)? != (item.object_count ?? fail sql.Error.Decode) { fail sql.Error.Decode }
+    }
+    std.sys.Fs.remove_tree(received) ?? fail .Connection
+}
+
+// Select only versions visible at the chosen publication. Never hand a
+// morning restore a private file created in the afternoon. Keep the journal
+// at the requested sequence. An application can explicitly cancel incomplete
+// reservations when preparing its own writable copy.
+priv fn recover_originals(work: str, item: SealedHistory, at: i64, target: str)
+    -> hemocortex.BackupInfo needs { std.sys.Fs } fails { sql.Error } {
+    let parent = hemocortex.backup_parent(target)?
+    let tip = item.status.receipt
+    let _ = hemocortex.plan_history("$work/history", tip, at)?
+    if (try std.sys.Fs.create_dir_mode(target, 448)) is .Err(e) {
+        if e.kind == .Exists { fail .Usage }
+        fail .Connection
+    }
+    // Only this invocation owns the new directory. Publish the marker last.
+    let destination = std.sys.Fs.resolve(target) ?? fail sql.Error.Connection
+    let pending = "$destination/assembling"
+    let result = hemocortex.restore_history("$work/history", tip, at, pending)?
+    provide { hemocortex.Open("$pending/database.hcx") } {
+        let columns = sql"SHOW COLUMNS".query_as<DrillColumn>()?
+        let versions = drill_column(columns, "hc_object_versions", "digest", "text")
+        let uploads = drill_column(columns, "hc_object_uploads", "phase", "integer")
+        if versions != uploads { fail sql.Error.Decode }
+        if versions {
+            let count = hc_objects.copy_originals("$work/originals", "$destination/objects")?
+            if count > (item.object_count ?? fail sql.Error.Decode) { fail sql.Error.Decode }
+        } else {
+            // The chosen point predates installation of the catalog.
+            std.sys.Fs.create_dir_mode("$destination/objects", 448) ?? fail sql.Error.Connection
+        }
+    }
+    std.sys.Fs.rename("$pending/database.hcx", "$destination/database.hcx") ?? fail .Connection
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(destination)) ?? fail .Connection
+    std.sys.Fs.rename("$pending/database.hcx.head", "$destination/database.hcx.head") ?? fail .Connection
+    std.sys.Fs.remove_tree(pending) ?? fail .Connection
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(destination)) ?? fail .Connection
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent)) ?? fail .Connection
+    move result
+}

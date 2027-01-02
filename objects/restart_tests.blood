@@ -1,0 +1,66 @@
+namespace hc_objects
+
+priv const LARGE: i64 = 1_179_665
+
+priv fn large_digest() -> str {
+    let sha = std.crypto.Sha256.new()
+    for i in 1u64..19 { sha.update(Vec.filled<u8>(CHUNK_BYTES, i.to_u8())) }
+    sha.update(Vec.filled<u8>(17, 19))
+    std.enc.hex_32(sha.finish())
+}
+
+// Re-enter just this native test in a fresh process. Preserve Blood's
+// selection arguments, never the environment. The child must create a NEW
+// private directory before opening anything, even with a stray env setting.
+@timeout(ms: 120_000)
+test "C02 resume beyond the native frame after process exit and validate a cross-block range" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        if std.sys.Env.var("HC_OBJECTS_CHILD_DIR") is .Some(work) {
+            std.sys.Fs.create_dir_mode(work, 448)?
+            let root = "$work/originals"
+            std.sys.Fs.create_dir_mode(root, 448)?
+            provide { hemocortex.Open("$work/db"), Local(root, 1, 4, LARGE) } {
+                sql.exec_script(SCHEMA)?
+                let id = start(LARGE, large_digest(), BINARY, 120)?
+                let at = 0i64
+                for i in 1u64..10 { at = append(id, at, Vec.filled<u8>(CHUNK_BYTES, i.to_u8()))? }
+                // Leave the store open. No normal connection teardown.
+                if at == 589_824 { std.sys.Process.exit(72) }
+                std.sys.Process.exit(73)
+            }
+        }
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let work = dir.join("restart")?
+        let child = std.sys.command(std.sys.Process.self_path()?)
+        let n = 0u64
+        while std.sys.Env.arg(n) is .Some(arg) {
+            child.args.push(arg.clone())
+            n += 1
+        }
+        child.env = .Some(["HC_OBJECTS_CHILD_DIR=$work"])
+        child.timeout_ns = 60_000_000_000
+        let result = std.sys.Process.run_status(child)?
+        std.r#test.assert_eq(result.stderr, result.status, .Code(72))
+        let root = "$work/originals"
+        provide { hemocortex.Open("$work/db"), Local(root, 1, 4, LARGE) } {
+            let at = resume(1)?
+            assert at == 589_824
+            assert (try append(1, at, Vec.filled<u8>(CHUNK_BYTES + 1, 10))) is .Err(.Usage)
+            for i in 10u64..19 { at = append(1, at, Vec.filled<u8>(CHUNK_BYTES, i.to_u8()))? }
+            assert append(1, at, Vec.filled<u8>(17, 19))? == LARGE
+            let receipt = finish(1)?
+            assert receipt.digest == large_digest() && receipt.size == LARGE
+            assert read_range(receipt.object, 589_822, 4)? == [9u8, 9, 10, 10]
+            assert read_range(receipt.object, LARGE-18, 2)? == [18u8, 19]
+            assert (try read_range(receipt.object, 0, 65_537)) is .Err(.Usage)
+            assert verify_originals(root)? == 1
+            assert std.sys.Fs.lstat("$work/db")?.len < LARGE.to_u64()
+            let fd = std.sys.Fs.open("$root/p1-u1.blob", .ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert std.sys.Fs.write_at(fd, 589_850, [255u8])? == 1
+            assert (try read_range(receipt.object, 589_822, 4)) is .Err(.Decode)
+            assert (try verify_originals(root)) is .Err(.Decode)
+        }
+    }
+}

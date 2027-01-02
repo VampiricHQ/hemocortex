@@ -90,23 +90,35 @@ priv fn check_archive(directory: str, wal: std.os.Fd, image: std.os.Fd)
 /// Checkpoint without truncating or rewriting any part of the original.
 /// The complete published history remains necessary for journal recovery.
 pub fn backup(source: str, directory: str) -> BackupInfo needs { std.sys.Fs } fails { sql.Error } {
+    capture_journal(source, directory, .None)?
+}
+
+/// Require an exact match with the sorted project IDs in the approved plan.
+/// Recheck while holding the same file lock that protects the capture.
+pub fn backup_scoped(source: str, directory: str, projects: [i64]) -> BackupInfo
+    needs { std.sys.Fs } fails { sql.Error } {
+    capture_journal(source, directory, .Some(projects.to_vec()))?
+}
+
+priv fn capture_journal(source: str, directory: str, approved: Option<Vec<i64>>) -> BackupInfo
+    needs { std.sys.Fs } fails { sql.Error } {
     let source_parent = copy_parent(source)?
     let input = backup_input(source)?
     defer close_file(move input)
     lock_owner(input)?
-    let version = backup_header(input)?
-    let size = std.sys.Fs.size(input) ?? fail sql.Error.Connection
-    let tip = committed_tip(source, size)?
-    if tip.version != version { fail .Decode }
+    let tip = backup_tip(input, source)?
+    let version = tip.version
     // A killed owner can leave a visible rename awaiting directory sync.
     // Stabilize that decision just as on open, without trimming the source.
     if version == .Marker { copy_sync_dir("$source.head")? }
     copy_sync_dir(source_parent)?
+    let snapshot = backup_replay(input, tip, approved is .Some(_))?
+    if approved is .Some(ids) && snapshot.projects != ids { fail .Usage }
     let parent = backup_reserve(directory, "$source.head")?
     let image = backup_output("$directory/checkpoint.bin")?
     defer close_file(move image)
     lock_owner(image)?
-    let expected = journal_checkpoint(input, tip, image, true)?
+    let expected = checkpoint_snapshot(input, tip, image, true, move snapshot)?
     let wal = backup_output("$directory/committed.wal")?
     defer close_file(move wal)
     backup_copy(input, wal, tip.offset)?

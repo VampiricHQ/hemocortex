@@ -1,0 +1,147 @@
+namespace hc_search
+
+// Commit a competing change during the local call, with no write lock
+// granted to the worker while the provider computes.
+priv layer ConcurrentEdit(statement: str, last: str): LocalEmbedder needs { sql.Db } {
+    let edited: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn provider() -> str { "fixture" }
+    fn embed(_model: str, _dimensions: u64, text: str) -> Vec<f32> fails { sql.Error } {
+        if edited.load(.SeqCst) { fail .Internal }
+        if text == last {
+            let _ = sql.Db.run(.Auto,.Exec,statement,[],0)?
+            edited.store(true,.SeqCst)
+        }
+        [0.0,1.0,0.0]
+    }
+}
+
+priv fn concurrent_job(db: hemocortex.HistoryDb, worker: BlockWorker, job: BlockJob, statement: str, last: str)
+    -> bool needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { hemocortex.Recording(db) } {
+        provide { ConcurrentEdit(statement,last) } { refresh_blocks(db,worker,job)? }
+    }
+}
+
+priv fn block_change(db: hemocortex.HistoryDb, ns: i64, statement: str, params: [sql.Val] = [])
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { At(ns) } {
+        provide { hemocortex.Recording(db) } {
+            let _ = sql.Db.run(.Auto,.Exec,statement,params,0)?
+        }
+    }
+}
+
+priv fn block_race(statement: str, last: str, expected: sql.Error)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { sql.Error, std.sys.IoError } {
+    let dir = std.r#test.TempDir.new()?
+    defer dir.close_quiet()
+    let db = block_catalog(dir.join("db")?,dir.join("history")?)?
+    defer hemocortex.HistoryDb.close(move db)
+    let space = block_space()?
+    let worker = block_worker(db,reader(1),vector_grants(),space)?
+    defer BlockWorker.close(move worker)
+    let jobs = block_jobs(db,worker)?
+    let session = db.app_session(reader(2),vector_grants())?
+    defer hemocortex.AppSession.close(move session)
+    provide { At(200) } {
+        assert (try concurrent_job(db,worker,jobs[0],statement,last)) == .Err(expected)
+    }
+    assert db.status().points == 2
+    assert nearest_blocks_history(db,session,space,vector_query())?.is_empty()
+    let visible = db.query_as(session,"SELECT id FROM story_vectors",[])?
+    assert visible.items.is_empty()
+}
+
+test "X03 rechecks authorization before each passage and after the last provider result" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        block_race("UPDATE hc_role_members SET epoch=2 WHERE project=8 AND principal=1","Moonrise",.NotFound)?
+        block_race("UPDATE stories SET published=FALSE WHERE project=8 AND owner=1 AND id=1","Harbor",.NotFound)?
+        block_race("DELETE FROM stories WHERE project=8 AND owner=1 AND id=1","天空",.NotFound)?
+        block_race("UPDATE stories SET body='Changed' WHERE project=8 AND owner=1 AND id=1","天空",.Transaction)?
+    }
+}
+
+// The first lookup selects the job's encoder. Revoke access during the
+// per-passage lookup, before the encoder has received any text.
+priv layer RevokeOnLookup(lookups: std.sync.Atomic<u64>): LocalEmbedder needs { sql.Db } {
+    fn provider() -> str {
+        let n = lookups.load(.SeqCst) + 1
+        lookups.store(n,.SeqCst)
+        if n == 2 {
+            let result = try sql.Db.run(.Auto,.Exec,
+                "UPDATE hc_role_members SET epoch=2 WHERE project=8 AND principal=1",[],0)
+            if result != .Ok(.Exec { changes: 1 }) { return "failed" }
+        }
+        "fixture"
+    }
+    fn embed(_model: str, _dimensions: u64, _text: str) -> Vec<f32> fails { sql.Error } {
+        fail .Internal
+    }
+}
+
+priv fn revoke_during_lookup(db: hemocortex.HistoryDb, worker: BlockWorker, job: BlockJob,
+    lookups: std.sync.Atomic<u64>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { hemocortex.Recording(db) } {
+        provide { RevokeOnLookup(lookups) } { refresh_blocks(db,worker,job)? }
+    }
+}
+
+test "X03 revocation during the second provider lookup prevents the first passage call" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let db = block_catalog(dir.join("db")?,dir.join("history")?)?
+        defer hemocortex.HistoryDb.close(move db)
+        let worker = block_worker(db,reader(1),vector_grants(),block_space()?)?
+        defer BlockWorker.close(move worker)
+        let jobs = block_jobs(db,worker)?
+        let lookups = std.sync.Atomic.new<u64>(0)
+        provide { At(200) } {
+            assert (try revoke_during_lookup(db,worker,jobs[0],lookups)) is .Err(.NotFound)
+        }
+        assert lookups.load(.SeqCst) == 2 && db.status().points == 2
+    }
+}
+
+test "X03 no shared writer access and no stale block ranking after publication changes or withdrawal" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let db = block_catalog(dir.join("db")?,dir.join("history")?)?
+        defer hemocortex.HistoryDb.close(move db)
+        let space = block_space()?
+        let worker = block_worker(db,reader(1),vector_grants(),space)?
+        defer BlockWorker.close(move worker)
+        let other = block_worker(db,reader(2),vector_grants(),space)?
+        defer BlockWorker.close(move other)
+        let jobs = block_jobs(db,worker)?
+        let theirs = block_jobs(db,other)?
+        assert theirs.len() == 1 && theirs[0].source == key(2,1)
+        let calls = std.sync.Atomic.new<u64>(0)
+        provide { At(200) } {
+            assert (try test_refresh(db,other,jobs[0],calls)) is .Err(.Constraint)
+            assert test_refresh(db,worker,jobs[0],calls)?
+        }
+        assert calls.load(.SeqCst) == 3
+        let q = vector_query()
+        assert nearest_blocks_history(db,other.session,space,q)?.len() == 5
+        let unshared = db.app_session(reader(2),vector_grants(false))?
+        defer hemocortex.AppSession.close(move unshared)
+        assert nearest_blocks_history(db,unshared,space,q)?.is_empty()
+        let no_vectors = db.app_session(reader(1),[grant()])?
+        defer hemocortex.AppSession.close(move no_vectors)
+        assert (try nearest_blocks_history(db,no_vectors,space,q)) is .Err(.NotFound)
+        block_change(db,300,"DELETE FROM hc_read_shares WHERE project=8 AND owner=1 AND reader=2")?
+        assert nearest_blocks_history(db,other.session,space,q)?.is_empty()
+        assert nearest_blocks_history(db,worker.session,space,q)?.len() == 5
+        block_change(db,400,"UPDATE stories SET body='Changed' WHERE project=8 AND owner=1 AND id=1")?
+        assert nearest_blocks_history(db,worker.session,space,q)?.is_empty()
+        let changed = block_jobs(db,worker)?
+        assert changed.len() == 1 && changed[0].changed == 1 && changed[0].reused == 1
+        block_change(db,500,"UPDATE stories SET published=FALSE WHERE project=8 AND owner=1 AND id=1")?
+        q.text = "changed"
+        assert nearest_blocks_history(db,worker.session,space,q)?.is_empty()
+        assert block_jobs(db,worker)?.is_empty()
+        assert (try test_refresh(db,worker,changed[0],calls)) is .Err(.NotFound)
+    }
+}

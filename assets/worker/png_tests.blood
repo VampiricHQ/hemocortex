@@ -1,0 +1,110 @@
+namespace hc_image_worker
+
+priv fn portrait() -> Vec<u8> fails { image.Error } {
+    let pixels = Vec.with_capacity_u8(256 * 512 * 4)
+    for i in 0u64..256*256 { pixels.push_bytes([192,96,32,255]) }
+    for i in 0u64..256*256 { pixels.push_bytes([2,45,122,255]) }
+    image.png_encode(image.Image { w: 256, h: 512, pixels })?
+}
+
+// The same private portrait appears twice in a gallery. The host owns
+// the ordinary row's revision and uses its enclosing transaction.
+priv layer Portrait: hc_assets.Host needs { sql.Db } {
+    fn subject() -> hc_assets.Subject { hc_assets.Subject { project: 1, owner: 14 } }
+    fn access(tx: u64, who: hc_assets.Subject, target: hc_assets.Target, expected: Option<i64>)
+        -> hc_assets.Access fails { sql.Error } {
+        if target.table != "stories" || target.field != "gallery" { fail .NotFound }
+        provide { sql.InTx(tx) } {
+            if expected is .Some(prior) {
+                if sql"UPDATE stories SET revision=revision+1 WHERE project=${who.project} AND id=${target.row}
+                    AND owner=${who.owner} AND revision=$prior".exec()? != 1 { fail .Transaction }
+            }
+            let current = sql"SELECT revision FROM stories WHERE project=${who.project} AND id=${target.row}
+                AND owner=${who.owner}".scalar<i64>()?
+            hc_assets.Access { revision: current, field: hc_schema.AssetField { name: "gallery", kind: .Image,
+                many: true, max: 2, alt_required: true } }
+        }
+    }
+}
+
+priv fn all_pixels(png: [u8], width: u32, height: u32, rgba: [u8]) -> bool fails { image.Error } {
+    let frame = image.png_decode(png, image.Caps { max_pixels: 262_144 }, .Libpng)?
+    if frame.w != width || frame.h != height { return false }
+    for i in 0u64..width.to_u64()*height.to_u64() {
+        if frame.pixels[i*4..i*4+4] != rgba { return false }
+    }
+    true
+}
+
+test "C03 crop before filtering, render two portrait uses and discard a late result after editing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("gallery")?
+        provide { hemocortex.Open(file), Portrait, hc_assets.DefaultImages } {
+            sql.exec_script(hc_assets.SCHEMA)?
+            sql.exec_script("CREATE TABLE stories(project INTEGER,id INTEGER,owner INTEGER,revision INTEGER);
+                INSERT INTO stories VALUES(1,4,14,1)")?
+            let bytes = portrait()?
+            let original = hc_assets.save(hc_assets.Upload { name: "light.png", media_type: "image/png",
+                bytes: bytes.clone() })?
+            let asset = original.metadata.asset
+            let target = hc_assets.Target { table: "stories", row: 4, field: "gallery" }
+            let top = hc_schema.AssetPlacement { key: "mobile", asset, alt: "Amber sky",
+                crop: .Some(hc_schema.ImageCrop { x: 0, y: 0, width: 10_000, height: 5000 }) }
+            let bottom = hc_schema.AssetPlacement { key: "desktop", asset, alt: "Blue bay",
+                focal: .Some(hc_schema.ImageFocal { x: 5000, y: 10_000 }) }
+            assert hc_assets.edit(target, 1, [top.clone(), bottom.clone()])? == 2
+            let mobile = hc_assets.ImageRequest { target: target.clone(), key: "mobile", recipe: .Thumbnail }
+            let desktop = hc_assets.ImageRequest { target: target.clone(), key: "desktop", recipe: .Hero }
+            let input = hc_assets.image_input(mobile, true)?
+            let job = std.json.decode<hc_schema.ImageTask>(std.json.encode(input.task)) ?? fail std.NotFound {}
+            assert input.bytes == .Some(bytes.clone()) && job == input.task
+            assert job.transform.width == 128 && job.transform.window.height == 256
+            assert (try render(job, b"truncated")) is .Err(.Integrity)
+            let cached = render(job, bytes)?
+            let response = hc_assets.deliver_image(mobile, cached)?
+            assert response.plan.alt == "Amber sky" && response.plan.asset == asset
+            assert response.placeholder == hc_schema.ImageSwatch { r: 192, g: 96, b: 32, a: 255 }
+            assert all_pixels(response.png, 128, 128, [192,96,32,255])?
+            assert render(job, bytes)?.png == response.png
+            assert (try hc_assets.deliver_image(desktop, cached)) is .Err(.Transaction)
+            let hero = hc_assets.image_input(desktop, true)?
+            assert hero.task.transform.window.y == 368
+            let banner = hc_assets.deliver_image(desktop, render(hero.task, bytes)?)?
+            assert banner.plan.alt == "Blue bay" && all_pixels(banner.png, 256, 144, [2,45,122,255])?
+            // The late worker finishes successfully under an obsolete key.
+            top.crop = .Some(hc_schema.ImageCrop { x: 0, y: 5000, width: 10_000, height: 5000 })
+            top.alt = "Water"
+            assert hc_assets.edit(target, 2, [top.clone(), bottom.clone()])? == 3
+            let late = render(job, bytes)?
+            assert (try hc_assets.deliver_image(mobile, late)) is .Err(.Transaction)
+            let revised = hc_assets.image_input(mobile, true)?
+            let current = hc_assets.deliver_image(mobile, render(revised.task, bytes)?)?
+            assert current.plan.alt == "Water" && all_pixels(current.png, 128, 128, [2,45,122,255])?
+            assert hc_assets.download(asset)? == bytes
+        }
+    }
+}
+
+test "C03 clear hidden color in transparent pixels and reject unsupported, oversized or forged jobs" {
+    let png = image.png_encode(image.Image { w: 1, h: 1, pixels: [91,17,98,0] })?
+    let transform = hc_schema.image_transform(1, 1, .None, .None, .Thumbnail)?
+    let job = hc_schema.ImageTask { transform, cache_key: digest(b"example"), source_digest: digest(png) }
+    let result = render(job, png)?
+    assert all_pixels(result.png, 1, 1, [0,0,0,0])?
+    assert result.placeholder == hc_schema.ImageSwatch { r: 0, g: 0, b: 0, a: 0 }
+    assert (try render(job, Vec.filled(32_769, 0u8))) is .Err(.Bounds)
+    job.transform.source_width = 2
+    job.transform.window.x = 0
+    assert (try render(job, png)) is .Err(.Integrity)
+    job.transform.width = 4096
+    assert (try render(job, png)) is .Err(.Integrity)
+    job.transform.format = "image/jpeg"
+    assert (try render(job, png)) is .Err(.Unsupported)
+    job.transform = hc_schema.image_transform(1, 1, .None, .None, .Thumbnail)?
+    job.source_digest = digest(b"GIF89a")
+    assert (try render(job, b"GIF89a")) is .Err(.Unsupported)
+    job.source_digest = digest(png[0..32])
+    assert (try render(job, png[0..32])) is .Err(.Codec)
+}

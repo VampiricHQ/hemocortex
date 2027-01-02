@@ -1,0 +1,155 @@
+namespace hc_maintain
+
+priv struct ReplicaPaths {
+    // A recovery host may have only the mirror and trusted receipts.
+    vault: Option<str> = .None
+    mirror: str
+    receipts: str
+}
+
+priv fn overlapping(a: str, b: str) -> bool {
+    in_tree(a,b) || in_tree(b,a)
+}
+
+// Physical operators supply separate, stable mount points. Nothing here
+// can infer whether two paths actually live on independent machines.
+priv fn replica_paths(root: str, state: Protection, destination: str, receipts: str) -> ReplicaPaths
+    needs { std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    if destination == state.policy.destination || !hc_schema.policy_alias(destination) { fail .Usage }
+    let vault = history_vault(root,state.policy.destination)?
+    let mirror = history_vault(root,destination)?
+    let trust = private_directory(receipts)?
+    if replica_exists(owner_marker(trust))? || replica_exists("$mirror/$REGISTRY_FILE")? ||
+        replica_exists(owner_marker(vault))? { fail .Usage }
+    let folders = [root.clone(),vault.clone(),mirror.clone(),trust.clone()]
+    for i in 0u64..folders.len() {
+        let current = replica_parent_id("${folders[i]}/probe")?
+        for j in 0u64..i {
+            if overlapping(folders[i],folders[j]) ||
+                replica_parent_id("${folders[j]}/probe")? == current { fail .Usage }
+        }
+    }
+    // The live recorder and originals may already be gone. Use their
+    // recorded paths where possible without opening any live database.
+    let archive = if state.current_window.is_some() { std.path.parent(state.archive) ?? fail sql.Error.Decode }
+        else { state.archive.clone() }
+    let status = if state.current_window.is_some() { std.path.parent(state.status_file) ?? fail sql.Error.Decode }
+        else { state.status_file.clone() }
+    for output in [mirror.clone(),trust.clone()] {
+        if overlapping(archive,output) || overlapping(status,output) ||
+            has_replica(output)? || (std.sys.Fs.exists(protection_file(output)) ?? fail sql.Error.Connection) {
+            fail .Usage
+        }
+        if !state.policy.originals.is_empty() && (try resolve_alias("ORIGINALS",state.policy.originals)) is .Ok(media) {
+            if (try std.sys.Fs.resolve(media)) is .Ok(path) && overlapping(path,output) { fail .Usage }
+        }
+    }
+    ReplicaPaths { vault: .Some(vault), mirror, receipts: trust }
+}
+
+@derive(Copy)
+priv struct ReplicaTransfer {
+    uploaded: u64 = 0
+    reused: u64 = 0
+    bytes: u64 = 0
+}
+
+priv fn send_replica_file(mut transfer: ReplicaTransfer, input: str, output: str, size: u64, digest: str)
+    needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    if replicate_file(input,output,size,digest)? {
+        if size > std.u64.MAX - transfer.bytes { fail .Decode }
+        transfer.uploaded += 1
+        transfer.bytes += size
+    } else { transfer.reused += 1 }
+}
+
+priv fn recovery_set(root: str, state: Protection, paths: ReplicaPaths, destination: str) -> RecoverySet
+    needs { std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    if state.copies.is_empty() { fail .NotFound }
+    let set = RecoverySet { retained_seconds: state.policy.retainSeconds ?? 0, copies: [] }
+    for item in state.copies {
+        let copy = history_anchor(root,item.id)?
+        if std.json.encode(copy) != std.json.encode(item) { fail .Decode }
+        let path = std.sys.Fs.resolve(resolve_alias("KEY",item.key_ref)?) ?? fail sql.Error.Connection
+        if in_tree(path,paths.receipts) || in_tree(path,paths.mirror) { fail .Usage }
+        let key = std.crypto.Secret.new(policy_key(item.key_ref,root,paths.vault ?? fail sql.Error.Usage)?)
+        defer std.crypto.Secret.wipe(move key)
+        copy.destination = destination.clone()
+        set.copies.push(move copy)
+    }
+    validate_generation(set)?
+    move set
+}
+
+// The caller owns the schedule lock for the entire transfer. Expiry and
+// subsequent captures cannot change the source list during verification.
+priv fn replicate_retained(root: str, state: Protection, destination: str, paths: ReplicaPaths)
+    -> ReplicaResult needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    let authority = policy_lock(paths.receipts)?
+    defer std.sys.Fs.close_quiet(move authority)
+    let lock = policy_lock(paths.mirror)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let vault = paths.vault ?? fail sql.Error.Usage
+    let set = recovery_set(root,state,paths,destination)?
+    let managed = managed_transfer(root,state,paths,destination,mut set)?
+    let raw = generation_text(set)
+    if raw.len() > 1_048_576 { fail .Usage }
+    let transfer = ReplicaTransfer {}
+    for item in set.copies {
+        send_replica_file(mut transfer,history_copy_path(vault,item.id),
+            history_copy_path(paths.mirror,item.id),item.bytes,item.digest)?
+        if item.object_bytes is .Some(size) {
+            send_replica_file(mut transfer,original_path(vault,item.id),
+                original_path(paths.mirror,item.id),size,item.object_digest)?
+        }
+    }
+    // Verify decrypted bytes, every publication link, application data
+    // and any originals from the destination. Use primary scratch only.
+    let timeline = timeline_from_copies(root,set.copies,set.retained_seconds,"latest",false)?
+    if managed is .Some(index) && !index.adding.is_empty() { save_registry(paths,index)? }
+    let generation = publish_generation(root,paths.receipts,raw)?
+    if managed is .Some(index) {
+        if replica_binding(root,state,paths,destination)? != index.binding { fail .Constraint }
+        finish_registration(paths,mut index)?
+        if index.generations.is_empty() || index.generations[index.generations.len()-1] != generation { fail .Decode }
+    }
+    ReplicaResult { generation, destination: destination.clone(), uploaded: transfer.uploaded,
+        reused: transfer.reused, uploaded_bytes: transfer.bytes, timeline }
+}
+
+priv fn replicate_command(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    if args.len() != 4 { fail .Usage }
+    let root = private_directory(args[1])?
+    let lock = policy_lock(root)?
+    defer std.sys.Fs.close_quiet(move lock)
+    if has_replica(root)? { fail .Usage }
+    let state = read_protection(root)?
+    let paths = replica_paths(root,state,args[2],args[3])?
+    std.json.encode(replicate_retained(root,state,args[2],paths)?)
+}
+
+priv fn scheduled_replica_paths(root: str, state: Protection) -> ReplicaPaths
+    needs { std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    let receipts = resolve_alias("RECEIPTS",state.policy.replicaReceipts)?
+    let paths = replica_paths(root,state,state.policy.replicaDestination,receipts)?
+    if !state.replica_vault_id.is_empty() && (fingerprint(paths.mirror)? != state.replica_vault_id ||
+        fingerprint(paths.receipts)? != state.replica_receipts_id) { fail .Constraint }
+    let key_path = std.sys.Fs.resolve(resolve_alias("KEY",state.policy.keyRef)?) ?? fail sql.Error.Connection
+    if in_tree(key_path,paths.receipts) || in_tree(key_path,paths.mirror) { fail .Usage }
+    move paths
+}
+
+// Even interrupted primary expiry rechecks the independent generation.
+// A cancelled schedule can finish only through an approved cleanup.
+priv fn finish_replica(root: str, mut state: Protection)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    if state.policy.replicaDestination.is_empty() { return }
+    let paths = scheduled_replica_paths(root,state)?
+    if fingerprint(root)? != state.root_id || fingerprint(paths.vault ?? fail sql.Error.Usage)? != state.vault_id { fail .Constraint }
+    let result = replicate_retained(root,state,state.policy.replicaDestination,paths)?
+    if fingerprint(paths.mirror)? != state.replica_vault_id || fingerprint(paths.receipts)? != state.replica_receipts_id ||
+        (state.replica_pending.is_none() && state.last_replica != result.generation) { fail .Constraint }
+    state.last_replica = result.generation.clone()
+    state.replica_pending = .None
+    save_protection(root,state)?
+}

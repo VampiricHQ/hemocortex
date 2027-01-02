@@ -1,0 +1,155 @@
+namespace hc_maintain
+
+// Either stop just before the selected atomic write, or lose its reply
+// after the real filesystem has published it. All other I/O is unchanged.
+priv layer RetirementWriteCut(file: str, after: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        if path == file && !after { fail std.sys.io(.Invalid,"retirement write interrupted") }
+        std.sys.Fs.write(path,bytes)?
+        if path == file { fail std.sys.io(.Invalid,"retirement reply lost") }
+    }
+    ..
+}
+
+priv fn interrupted_retirement(base: str, approval: str = "") -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    let args: Vec<str> = ["schedule-plan","$base/group.json","$base/db","$base/state"]
+    if !approval.is_empty() {
+        args[0] = "schedule-retire"
+        args.push(approval.clone())
+    }
+    protection_command(args,100)?
+}
+
+@timeout(ms: 120_000)
+test "K03 retirement retries after archive, index, head and retiring ledger interruptions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        for cut in ["archive","index","before-head","after-head","before-ledger","after-ledger"] {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let base = dir.path()
+            let root = "$base/state"
+            let next = "$base/second"
+            let media = "$base/media"
+            let index = original_index(media)
+            let head = original_head(media)
+            let ledger = protection_file(root)
+            provide { PolicyEnv(base) } {
+                group_collection_fixture(base)?
+                let prior = group_collection_plan(base,100)?
+                let _ = protection_command(["cancel",root.clone()],100)?
+                let old = read_protection(root)?
+                let successor = read_control(protection_file(next))?
+                let previous = original_registry(media,old,false)?
+                let report = std.json.decode<ScheduleRetirement>(interrupted_retirement(base)?)?
+                assert report.status == "review" && report.retiring == old.root_id
+                let archive = schedule_archive_path(media,report.retiring)
+                let target = match cut {
+                    "archive" => archive.clone(),
+                    "index" => index.clone(),
+                    "before-head" | "after-head" => head.clone(),
+                    _ => ledger.clone(),
+                }
+                provide { RetirementWriteCut(target,!cut.starts_with("before-")) } {
+                    assert (try interrupted_retirement(base,report.approval)) is .Err(.Connection)
+                }
+
+                let expected = report.clone()
+                expected.status = "retired"
+                let receipt = std.json.decode<ScheduleArchive>(read_control(archive)?)?
+                assert receipt.previous == registry_digest(previous) && schedule_approval(receipt) == report.approval
+                assert std.json.encode(receipt.report) == std.json.encode(expected)
+                let updated = previous.clone()
+                updated.format = 2
+                updated.retired.push(ScheduleStamp { root: old.root_id.clone(), digest: schedule_digest(receipt) })
+                let committed = cut != "archive"
+                let mismatch = cut == "index" || cut == "before-head"
+                let controls = [archive.clone(),index.clone(),head.clone(),ledger.clone()]
+                let saved = Vec.new<str>()
+                for path in controls { saved.push(read_control(path)?) }
+                let observed = registry_data(media,old)?
+                if committed { assert registry_digest(observed) == registry_digest(updated) }
+                else { assert registry_digest(observed) == registry_digest(previous) }
+                let digest = if mismatch { registry_digest(previous) } else { registry_digest(observed) }
+                assert read_control(head)? == "$digest\n"
+                let state = read_protection(root)?
+                if cut == "after-ledger" { assert state.retirement == schedule_digest(receipt) }
+                else { assert std.json.encode(state) == std.json.encode(old) }
+
+                let solo = ["original-plan",next.clone(),"$base/db","7","1"]
+                if mismatch {
+                    assert (try protection_command(solo,100)) is .Err(.Constraint)
+                    assert (try group_collection_apply(base,prior,100)) is .Err(.Constraint)
+                    assert (try branch_for(next,"proof",20_000_000_000)) is .Err(.Constraint)
+                    assert !std.sys.Fs.exists("$root/hc-original-group-7-1.json")?
+                }
+                let wrong = if report.approval.starts_with("a") { "b" } else { "a" }
+                assert (try interrupted_retirement(base,std.text.repeat(wrong,64))) is .Err(.Constraint)
+                for i in 0u64..controls.len() { assert read_control(controls[i])? == saved[i] }
+                assert std.sys.Fs.read("$media/p7-u1.blob")? == b"morning"
+
+                // Only precommit recovery needs to open the retiring vault again.
+                if committed { std.sys.Fs.rename("$base/vault","$base/offline")? }
+                assert interrupted_retirement(base,report.approval)? == std.json.encode(expected)
+                assert read_control(index)? == "${std.json.encode(updated)}\n"
+                assert read_control(head)? == "${registry_digest(updated)}\n"
+                assert read_protection(root)?.retirement == schedule_digest(receipt)
+                assert read_control(protection_file(next))? == successor
+                assert read_control(archive)? == saved[0]
+                for path in controls {
+                    provide { RetirementWriteCut(path,false) } {
+                        assert interrupted_retirement(base,report.approval)? == std.json.encode(expected)
+                    }
+                }
+                let ready = std.json.decode<OriginalCollection>(protection_command(solo,100)?)?
+                assert ready.status == "review" && ready.protected_copy == prior.schedules[1].protected_copy
+                assert std.sys.Fs.read("$media/p7-u1.blob")? == b"morning"
+            }
+        }
+    }
+}
+
+test "K03 an orphan retirement archive cannot finish a review superseded by a branch hold and release" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        let next = "$base/second"
+        let media = "$base/media"
+        provide { PolicyEnv(base) } {
+            group_collection_fixture(base)?
+            let _ = protection_command(["cancel",root.clone()],100)?
+            let old = std.json.decode<ScheduleRetirement>(interrupted_retirement(base)?)?
+            let archive = schedule_archive_path(media,old.retiring)
+            let original = read_control(original_index(media))?
+            let head = read_control(original_head(media))?
+            let sentinel = std.text.repeat("X",32)
+            std.sys.write_text(archive,sentinel)?
+            assert (try interrupted_retirement(base,old.approval)) is .Err(.Decode)
+            assert read_control(archive)? == sentinel && read_control(original_index(media))? == original
+            assert read_control(original_head(media))? == head
+            std.sys.Fs.remove(archive)?
+            provide { RetirementWriteCut(archive,true) } {
+                assert (try interrupted_retirement(base,old.approval)) is .Err(.Connection)
+            }
+            let orphan = read_control(archive)?
+            let hold = branch_for(next,"proof",20_000_000_000)?
+            let _ = branch_for(next,"proof",hold.at_ns,hold.approval)?
+            let release = release_for(next,"proof")?
+            let _ = release_for(next,"proof",release.approval)?
+            let fresh = std.json.decode<ScheduleRetirement>(interrupted_retirement(base)?)?
+            assert fresh.approval != old.approval
+            assert (try interrupted_retirement(base,old.approval)) is .Err(.Constraint)
+            assert read_control(original_index(media))? == original && read_control(archive)? == orphan
+            assert registered_count(original_registry(media,read_protection(root)?,false)?) == 2
+            assert read_protection(root)?.retirement.is_empty()
+            let done = interrupted_retirement(base,fresh.approval)?
+            let saved = read_control(archive)?
+            assert saved != orphan && saved.contains(fresh.approval) && !saved.contains(old.approval)
+            assert (try interrupted_retirement(base,old.approval)) is .Err(.Constraint)
+            assert interrupted_retirement(base,fresh.approval)? == done
+            assert read_control(archive)? == saved && std.sys.Fs.read("$media/p7-u1.blob")? == b"morning"
+        }
+    }
+}

@@ -1,0 +1,117 @@
+namespace hc_maintain
+
+priv struct SchedulePaths {
+    group: CollectionGroup
+    journal: str
+    media: str
+    retiring: str
+    successor: str
+}
+
+priv struct ScheduleInputs {
+    proof: str
+    collected: Vec<str>
+}
+
+priv fn schedule_inputs(paths: SchedulePaths, index: OriginalRegistry)
+    -> ScheduleInputs needs { std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    let group = paths.group
+    if group.roots.len() != registered_count(index) || in_tree(group.file,paths.media) ||
+        collection_group(group.file)?.digest != group.digest { fail .Constraint }
+    check_retired_receipts(paths.media,index,"")?
+    let seen = Vec.new<str>()
+    let inputs: Vec<str> = ["hc-schedule-proof-1",registry_digest(index),group.digest.clone()]
+    let collected = Vec.new<str>()
+    for root in group.roots {
+        if in_tree(paths.journal,root) || has_replica(root)? { fail .Usage }
+        let state = read_protection(root)?
+        if seen.contains(state.root_id) || state.originals_pin != original_claim(index,state.root_id)? ||
+            state.originals_id != index.media || state.database != index.database ||
+            !state.retirement.is_empty() || state.active == (root == paths.retiring) ||
+            !state.pending.is_empty() || state.replica_pending.is_some() || !state.retiring.is_empty() {
+            fail .Constraint
+        }
+        seen.push(state.root_id.clone())
+        let binding = collection_binding(root,paths.journal,paths.media,state)?
+        let keys = schedule_receipts(root,paths.media,binding)?
+        inputs.push(binding.clone())
+        inputs.push(std.enc.hex_32(std.crypto.sha256(std.json.encode(state))))
+        inputs.push(std.enc.hex_32(std.crypto.sha256(std.json.encode(keys))))
+        if root == paths.retiring {
+            if !(state.branch_book ?? BranchBook {}).pins.is_empty() { fail .Constraint }
+            collected = move keys
+        }
+    }
+    let proof = std.enc.hex_32(std.crypto.sha256(std.json.encode(inputs)))
+    ScheduleInputs { proof, collected }
+}
+
+// A cancelled schedule can be behind. For every survivor, require a fresh
+// verified terminal copy and the replica promised by its own policy.
+priv fn current_schedule(root: str, state: Protection, now: i64) -> ProtectionTimeline
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    if !state.active || state.copies.is_empty() || state.last_attempt > now ||
+        !state.pending.is_empty() || !state.retiring.is_empty() || state.replica_pending.is_some() ||
+        (state.last_result != "verified" && state.last_result != "rechecked") { fail .Constraint }
+    let last = state.copies[state.copies.len()-1]
+    let (tip,_,projects) = checked_tip(state,now)?
+    if last.status.lineage != state.lineage || last.status.receipt != state.anchor ||
+        std.json.encode(tip) != std.json.encode(last.status) || projects != state.projects { fail .Constraint }
+    let timeline = verified_timeline(root,state,"latest")?
+    if !timeline.originals || timeline.id != last.id || timeline.plan.sequence == 0 { fail .Constraint }
+    collection_replica(root,state)?
+    move timeline
+}
+
+priv fn verify_other_schedules(paths: SchedulePaths, pin: hemocortex.RecoveryPin, now: i64)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    for root in paths.group.roots {
+        if root == paths.retiring || root == paths.successor { continue }
+        let state = read_protection(root)?
+        let _ = current_schedule(root,state,now)?
+        let scratch = scratch_directory(root)?
+        errdefer discard_scratch(scratch)
+        checked_window(root,state.copies[state.copies.len()-1],scratch)?
+        pin.check_restore("$scratch/drill/database.hcx")?
+        std.sys.Fs.remove_tree(scratch) ?? fail .Connection
+    }
+}
+
+priv fn schedule_review(paths: SchedulePaths, old: Protection, approval: str, now: i64) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    let index = original_registry(paths.media,old,false)?
+    if index.retired.len() >= SCHEDULE_RETIREMENTS || old.active || old.last_attempt > now { fail .Constraint }
+    let inputs = schedule_inputs(paths,index)?
+    let next = read_protection(paths.successor)?
+    let replicated = !next.policy.replicaDestination.is_empty()
+    if !old.policy.replicaDestination.is_empty() && !replicated { fail .Constraint }
+    let timeline = current_schedule(paths.successor,next,now)?
+    let scratch = scratch_directory(paths.successor)?
+    errdefer discard_scratch(scratch)
+    checked_window(paths.successor,next.copies[next.copies.len()-1],scratch)?
+    let pin = hemocortex.RecoveryPin.acquire(paths.journal,next.database,"$scratch/drill/database.hcx")?
+    defer hemocortex.RecoveryPin.close(move pin)
+    std.sys.Fs.remove_tree(scratch) ?? fail sql.Error.Connection
+    verify_other_schedules(paths,pin,now)?
+    if !old.copies.is_empty() {
+        let covered = verified_timeline(paths.retiring,old,"latest")?
+        if !covered.originals || covered.oldest_ns < timeline.oldest_ns ||
+            covered.through_ns > timeline.through_ns { fail .Constraint }
+        collection_replica(paths.retiring,old)?
+        verify_schedule_coverage(paths.retiring,old,paths.successor,next)?
+    }
+    let report = ScheduleRetirement { retiring: old.root_id.clone(), successor: next.root_id.clone(),
+        destination: old.policy.destination.clone(), replacement_destination: next.policy.destination.clone(),
+        remaining: registered_count(index)-1, oldest_ns: timeline.oldest_ns, through_ns: timeline.through_ns,
+        sequence: timeline.plan.sequence, copies: old.copies.len(), replicated, receipts: inputs.collected.len() }
+    let archive = ScheduleArchive { previous: registry_digest(index), group: paths.group.digest.clone(),
+        journal: fingerprint(paths.journal)?, ledger: schedule_ledger(old), proof: inputs.proof.clone(),
+        collected: inputs.collected.clone(), report }
+    archive.report.approval = schedule_approval(archive)
+    pin.check()?
+    if schedule_inputs(paths,index)?.proof != archive.proof ||
+        registry_digest(original_registry(paths.media,old,false)?) != archive.previous { fail .Constraint }
+    if approval.is_empty() { return std.json.encode(archive.report) }
+    if approval != archive.report.approval { fail .Constraint }
+    publish_schedule(paths,old,index,pin,archive)?
+}

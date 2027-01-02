@@ -1,0 +1,59 @@
+namespace hc_jobs
+
+@derive(sql.Row)
+priv struct ScheduleKey { project: i64, handler: str, handler_version: i64, schedule_id: str }
+
+@derive(sql.Row)
+priv struct Occurrence { seq: i64, event_id: str, row_id: i64, revision: i64, created_at: i64, scheduled_at: i64, phase: str }
+
+priv fn verify_occurrences(scope: Scope, state: ScheduleStatus) needs { sql.Db } fails { sql.Error } {
+    let id = state.plan.id
+    let pattern = "tick-$id-%"
+    let seen = 0i64
+    let last_seq = 0i64
+    let last: Option<i64> = .None
+    while true {
+        let page = sql"SELECT seq,event_id,row_id,revision,created_at,scheduled_at,phase FROM hc_outbox
+            WHERE project=${scope.project} AND handler=${scope.handler} AND handler_version=${scope.version}
+            AND seq>$last_seq AND event_id LIKE $pattern ORDER BY seq LIMIT 64".query_as<Occurrence>()?
+        for event in page {
+            let due = event.scheduled_at
+            seen += 1
+            if event.seq <= last_seq || event.seq > MAX_EVENTS || seen > state.enqueued ||
+                due <= (last ?? -1) || due < state.plan.first_at || due >= state.next_at || due > LAST_TICK ||
+                (due-state.plan.first_at) % state.plan.every_seconds != 0 ||
+                event.event_id != "tick-$id-$due" || event.row_id != state.plan.row_id ||
+                event.revision != state.plan.revision || event.created_at != due ||
+                (event.phase != "done" && (seen < state.enqueued ||
+                (event.phase != "dead" && event.phase != "pending" && event.phase != "leased"))) { fail .Decode }
+            last = .Some(due)
+            last_seq = event.seq
+        }
+        if page.len() < 64 { break }
+    }
+    if seen != state.enqueued || last != state.last_due { fail .Decode }
+}
+
+/// Passive recovery check for databases that opted into SCHEDULE_SCHEMA.
+/// No approval, clock, delivery or application callback is involved.
+pub fn verify_schedules() needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let _ = sql"SELECT COUNT(*) FROM hc_outbox".scalar<i64>()?
+            let _ = sql"SELECT COUNT(*) FROM hc_replays".scalar<i64>()?
+            let count = sql"SELECT COUNT(*) FROM hc_schedules".scalar<i64>()?
+            for i in 0i64..count {
+                let key = sql"SELECT project,handler,handler_version,schedule_id FROM hc_schedules
+                    ORDER BY project,handler,handler_version,schedule_id LIMIT 1 OFFSET $i".query_one<ScheduleKey>()?
+                let scope = Scope { project: key.project, handler: key.handler.clone(), version: key.handler_version }
+                if !valid_scope(scope) || !schedule_name(key.schedule_id) { fail sql.Error.Decode }
+                let total = sql"SELECT COUNT(*) FROM hc_schedules WHERE project=${scope.project}
+                    AND handler=${scope.handler} AND handler_version=${scope.version}".scalar<i64>()?
+                if total > MAX_SCHEDULES || sql"SELECT COUNT(*) FROM hc_schedules WHERE project=${scope.project}
+                    AND handler=${scope.handler} AND handler_version=${scope.version}
+                    AND schedule_id=${key.schedule_id}".scalar<i64>()? != 1 { fail sql.Error.Decode }
+                verify_occurrences(scope, schedule(scope, key.schedule_id)?)?
+            }
+        }
+    })?
+}

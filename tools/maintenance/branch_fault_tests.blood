@@ -1,0 +1,127 @@
+namespace hc_maintain
+
+priv layer BranchCut(root: str, cut: str): std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        if path != protection_file(root) { return std.sys.Fs.write(path,bytes)? }
+        if cut == "before" { fail std.sys.io(.Invalid,"interrupted branch update") }
+        std.sys.Fs.write(path,bytes)?
+        if cut == "saved" { fail std.sys.io(.Invalid,"lost branch write reply") }
+    }
+    fn sync_dir_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        if cut == "sync" && (path.to_str() ?? "") == root { fail std.sys.io(.Invalid,"branch sync") }
+        std.sys.Fs.sync_dir_os(path)?
+    }
+    ..
+}
+
+test "K03 branch holds and releases survive lost replies and refuse replays against a reused name" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        let root = "$base/state"
+        let at = 20_000_000_000i64
+        provide { PolicyEnv(base) } {
+            collection_fixture(base)?
+            let empty = held_branches(root)?
+            let prior = ""
+            for cut in ["before","saved","sync"] {
+                let hold = branch_for(root,"print",at)?
+                provide { BranchCut(root,cut) } {
+                    assert (try branch_for(root,"print",at,hold.approval)) is .Err(.Connection)
+                }
+                if cut == "before" { assert held_branches(root)? == empty }
+                else { assert (try collection_plan(base,100)) is .Err(.Constraint) }
+                assert branch_for(root,"print",at,hold.approval)?.status == "held"
+                if !prior.is_empty() {
+                    assert (try release_for(root,"print",prior)) is .Err(.Constraint)
+                    assert (try collection_plan(base,100)) is .Err(.Constraint)
+                }
+                let release = release_for(root,"print")?
+                assert release.approval != prior && release.approval != hold.approval
+                provide { BranchCut(root,cut) } {
+                    assert (try release_for(root,"print",release.approval)) is .Err(.Connection)
+                }
+                if cut == "before" { assert (try collection_plan(base,100)) is .Err(.Constraint) }
+                assert release_for(root,"print",release.approval)?.status == "released"
+                assert held_branches(root)? == empty
+                assert (try branch_for(root,"print",at,hold.approval)) is .Err(.Constraint)
+                prior = release.approval.clone()
+            }
+            assert collection_plan(base,100)?.bytes == 7
+        }
+    }
+}
+
+test "K03 changed media, broken export, busy directories and malformed branch records cannot authorize cleanup" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        let root = "$base/state"
+        let at = 20_000_000_000i64
+        provide { PolicyEnv(base) } {
+            collection_fixture(base)?
+            let plan = branch_for(root,"backup",at)?
+            let untouched = std.sys.Fs.read(protection_file(root))?
+            for name in ["","../name","Review",std.text.repeat("z",49)] {
+                assert (try branch_for(root,name,at)) is .Err(.Usage)
+            }
+            for point in ["-1","latest","020000000000","20000000000 ","50000000001"] {
+                assert (try protection_command(["branch-plan",root.clone(),"sample",point.clone()],100)) is .Err(.Usage)
+            }
+            assert (try branch_for(root,"empty",15_000_000_000)) is .Err(.Constraint)
+            for dir in [root.clone(),"$base/media","$base/vault"] {
+                let busy = policy_lock(dir)?
+                defer std.sys.Fs.close_quiet(move busy)
+                assert (try branch_for(root,"backup",at,plan.approval)) is .Err(.Busy)
+            }
+            for file in ["$base/media/p7-u1.blob",original_path("$base/vault",plan.copy_id)] {
+                let saved = std.sys.Fs.read(file)?
+                let damaged = saved.clone()
+                damaged[4] = damaged[4] ^ 1
+                std.sys.Fs.write(file,damaged)?
+                assert (try branch_for(root,"backup",at,plan.approval)) is .Err(_)
+                std.sys.Fs.write(file,saved)?
+            }
+            assert std.sys.Fs.read(protection_file(root))? == untouched
+            let _ = branch_for(root,"backup",at,plan.approval)?
+            let current = read_protection(root)?
+            let bad = current.clone()
+            let book = bad.branch_book ?? fail sql.Error.Decode
+            book.pins[0].originals[0].upload = 2
+            bad.branch_book = .Some(move book)
+            save_protection(root,bad)?
+            assert (try held_branches(root)) is .Err(.Decode)
+            assert (try collection_plan(base,100)) is .Err(.Decode)
+            save_protection(root,current)?
+            assert (try collection_plan(base,100)) is .Err(.Constraint)
+            assert std.sys.Fs.read("$base/media/p7-u1.blob")? == b"morning"
+        }
+    }
+}
+
+test "K03 an interrupted removal must honor a subsequent branch hold and a new review after release" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        let root = "$base/state"
+        let at = 20_000_000_000i64
+        provide { PolicyEnv(base) } {
+            collection_fixture(base)?
+            let plan = collection_plan(base,100)?
+            provide { CollectionCut(base,"intent") } {
+                assert (try collection_apply(base,plan,100)) is .Err(.Connection)
+            }
+            let hold = branch_for(root,"archive",at)?
+            let _ = branch_for(root,"archive",at,hold.approval)?
+            assert (try collection_apply(base,plan,100)) is .Err(.Constraint)
+            let release = release_for(root,"archive")?
+            let _ = release_for(root,"archive",release.approval)?
+            assert (try collection_apply(base,plan,100)) is .Err(.Constraint)
+            let safe = collection_plan(base,100)?
+            assert safe.approval != plan.approval && collection_apply(base,safe,100)?.status == "collected"
+        }
+    }
+}

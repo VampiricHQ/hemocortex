@@ -1,0 +1,116 @@
+namespace hc_job_handler
+
+/// The trusted host checks current permissions for this exact row,
+/// revision, scope, reviewed build and destination before every launch.
+pub service ProcessPermission {
+    fn authorize(call: hc_jobs.Invocation) -> bool
+}
+
+/// Approval for a native Linux handler. The executable and journal are
+/// selected by the operator, never by a row in either application table.
+pub linear struct ProcessHandler {
+    approval: hc_jobs.AppApproval
+    program: str
+    identity: std.sys.Stat
+    pin: std.os.Fd
+}
+
+priv fn pinned_program(pin: std.os.Fd) -> str {
+    let descriptor = pin.borrow().raw_fd()
+    "/proc/self/fd/$descriptor"
+}
+
+priv fn check_program(handler: ProcessHandler) needs { std.sys.Fs } fails { sql.Error } {
+    let path = std.sys.Fs.lstat(handler.program) ?? fail sql.Error.Connection
+    let pinned = std.sys.Fs.stat_fd(handler.pin) ?? fail sql.Error.Connection
+    if path != handler.identity || pinned != handler.identity { fail .Constraint }
+}
+
+pub fn ProcessHandler.open(journal: str, reviewed: hc_jobs.Deployment, executable: str)
+    -> ProcessHandler needs { std.sys.Fs } fails { sql.Error } {
+    if std.os.target() != .Linux || !executable.starts_with("/") || executable.len() > 4096 ||
+        executable.contains("\0") || executable.contains("//") || executable.contains("/../") ||
+        executable.contains("/./") { fail .Usage }
+    let path = std.sys.Fs.lstat(executable) ?? fail sql.Error.Connection
+    // Require a regular owner-executable file with a single name.
+    // Refuse setuid, setgid and group or other write permissions.
+    if path.kind != .File || path.nlink != 1 || path.mode & 64 == 0 || path.mode & 3090 != 0 ||
+        path.file_id().is_none() { fail .Usage }
+    let pin = std.sys.Fs.open(executable,.ReadNonBlockNoFollow) ?? fail sql.Error.Connection
+    errdefer std.sys.Fs.close_quiet(move pin)
+    if pin.borrow().raw_fd() < 3 || (std.sys.Fs.stat_fd(pin) ?? fail sql.Error.Connection) != path { fail .Constraint }
+    let magic = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(pin,0,4,mut magic) ?? fail sql.Error.Connection
+    if magic.view_of() != [127u8,69,76,70] { fail .Usage }
+    let approval = hc_jobs.AppApproval.open(journal,reviewed,.Deliver)?
+    ProcessHandler { approval: move approval, program: executable.clone(), identity: path, pin: move pin }
+}
+
+pub fn ProcessHandler.close(move handler: ProcessHandler) needs { std.sys.Fs } {
+    let ProcessHandler { approval, pin, .. } = move handler
+    std.sys.Fs.close_quiet(move pin)
+    hc_jobs.AppApproval.close(move approval)
+}
+
+// Keep the environment small, versioned and free of host credentials,
+// journal paths and arbitrary payloads. The row is still private metadata.
+priv fn child_environment(call: hc_jobs.Invocation) -> Vec<str> {
+    let scope = call.delivery.scope
+    let change = call.delivery.change
+    let release = call.deployment
+    ["HC_JOB_PROTOCOL=1", "HC_JOB_PROJECT=${scope.project}", "HC_JOB_HANDLER=${scope.handler}",
+        "HC_JOB_VERSION=${scope.version}", "HC_JOB_DEPLOYMENT=${release.generation}",
+        "HC_JOB_BUILD=${release.build.number}", "HC_JOB_DESTINATION=${release.build.destination}",
+        "HC_JOB_EVENT=${change.event_id}", "HC_JOB_ROW=${change.row_id}", "HC_JOB_REVISION=${change.revision}",
+        "HC_JOB_ATTEMPT=${call.delivery.attempt}", "HC_JOB_REPLAY=${call.delivery.generation}"]
+}
+
+// Both bounds started before authorization. Deduct its elapsed time and
+// the fractional part of the current lease second. Zero disables the
+// runtime timeout, so never dispatch when no time remains.
+priv fn child_budget(call: hc_jobs.Invocation) -> u64 needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall().ns
+    let now = std.sys.Clock.now()
+    if wall < 0 || now >= call.deadline_ns { return 0 }
+    let remaining = call.deadline_ns - now
+    if remaining > call.deployment.build.timeout_ms.to_u64() * 1_000_000 { return 0 }
+    let seconds = call.delivery.expires_at - wall / 1_000_000_000
+    if seconds <= 0 || seconds > hc_jobs.LEASE_SECONDS { return 0 }
+    let lease = seconds.to_u64() * 1_000_000_000 - (wall % 1_000_000_000).to_u64()
+    std.num.min(remaining,lease)
+}
+
+priv layer IsolatedApplication(handler: ProcessHandler): hc_jobs.Application
+    needs { ProcessPermission, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    fn authorize(call: hc_jobs.Invocation) -> bool { ProcessPermission.authorize(call) }
+    fn deliver(call: hc_jobs.Invocation) -> hc_jobs.Reply {
+        if (try check_program(handler)) is .Err { return .Retry }
+        // Execute the pinned inode even if the reviewed name changes
+        // between the final metadata check and exec. No shell or PATH.
+        let command = std.sys.command(pinned_program(handler.pin))
+        command.env = .Some(child_environment(call))
+        command.cwd = "/"
+        command.stdout = .Null
+        command.stderr = .Null
+        let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null,
+            own_group: true, reset_sigpipe: true }
+        command.timeout_ns = child_budget(call)
+        if command.timeout_ns == 0 { return .Retry }
+        let child = std.sys.spawn_io(command,options) ?? return .Retry
+        let status = std.sys.IoChild.wait(move child) ?? return .Retry
+        match status {
+            .Code(0) => .Accepted,
+            .Code(64) => .Reject,
+            _ => .Retry,
+        }
+    }
+}
+
+/// The existing deployment fence, retry budget, dead-letter policy and
+/// late-reply checks all apply to the child process.
+pub fn ProcessHandler.run_one(handler: ProcessHandler, worker: hc_jobs.Worker)
+    -> hc_jobs.Step needs { std.sys.Process, std.sys.Fs, std.sys.Clock, ProcessPermission } fails { sql.Error } {
+    if !worker.active()? { return .Disabled }
+    check_program(handler)?
+    provide { IsolatedApplication(handler) } { handler.approval.run_one(worker)? }
+}

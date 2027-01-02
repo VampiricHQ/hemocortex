@@ -1,0 +1,153 @@
+namespace hc_maintain
+
+// A lag probe reads the last independently published receipt. It never
+// opens a key or a vault and cannot vouch for the current storage medium.
+priv fn lag_replica(state: Protection) -> SealedHistory
+    needs { std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    let receipts = private_directory(resolve_alias("RECEIPTS",state.policy.replicaReceipts)?)?
+    if fingerprint(receipts)? != state.replica_receipts_id { fail .Constraint }
+    let reader = policy_lock(receipts,true)?
+    defer std.sys.Fs.close_quiet(move reader)
+    let dir = "$receipts/${state.last_replica}"
+    if private_directory(dir)? != dir { fail .Constraint }
+    let lock = policy_lock(dir,true)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let set = read_replica(dir)?
+    let item = set.copies[set.copies.len()-1].clone()
+    if item.destination != state.policy.replicaDestination { fail .Constraint }
+    item.destination = state.policy.destination.clone()
+    move item
+}
+
+priv fn lag_baseline(root: str, state: Protection) -> hemocortex.HistoryStatus
+    needs { std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    let newest = state.copies[state.copies.len()-1]
+    let item = if state.policy.replicaDestination.is_empty() { newest.clone() } else { lag_replica(state)? }
+    let text = std.json.encode(item)
+    // A pending transfer can move the last replicated primary into the
+    // retiring list. It must still be held until its replacement succeeds.
+    if item.id == newest.id {
+        if std.json.encode(newest) != text { fail .Constraint }
+    } else {
+        if state.replica_pending.is_none() { fail .Constraint }
+        let held = false
+        for list in [state.copies.clone(),state.retiring.clone()] {
+            for copy in list {
+                if copy.id == item.id && std.json.encode(copy) == text { held = true }
+            }
+        }
+        if !held { fail .Constraint }
+    }
+    if std.json.encode(history_anchor(root,item.id)?) != text { fail .Decode }
+    item.status.clone()
+}
+
+// On a failed first transfer in a new window the preceding terminal
+// receipt is still the protection boundary. Verify its exact rotation
+// before interpreting the successor's base as already protected.
+priv fn lag_previous(state: Protection, baseline: hemocortex.HistoryStatus, tip: hemocortex.HistoryStatus)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let number = state.current_window ?? fail sql.Error.Constraint
+    if number <= 1 { fail .Constraint }
+    let (archives, receipts) = follow_parents(state)?
+    let prior = number - 1
+    let previous = history_status("$receipts/$prior.json")?
+    if std.json.encode(previous) != std.json.encode(baseline) { fail .Constraint }
+    timeline_link(previous,private_directory("$archives/$prior")?,tip,state.archive)?
+}
+
+// Bracket the clock read with identical recorder statuses. Replay may
+// be slow. Never date an old tip at the end of that replay. If publication
+// races these short reads, the next probe can use the new status.
+priv fn lag_tip(state: Protection) -> (hemocortex.HistoryStatus, i64)
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let before = history_status(state.status_file)?
+    let at = std.sys.Clock.wall().ns
+    let (tip, _, projects) = recorded_tip(state)?
+    if std.json.encode(before) != std.json.encode(tip) || projects != state.projects { fail .Constraint }
+    (move tip,at)
+}
+
+priv fn lag_source(mut state: Protection, baseline: hemocortex.HistoryStatus) -> (hc_schema.LagSample,i64)
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let (tip, sampled) = lag_tip(state)?
+    let windows = 1u64
+    let anchor = Option.Some(baseline.receipt.clone())
+    if baseline.lineage != tip.lineage {
+        lag_previous(state,baseline,tip)?
+        windows += 1
+        anchor = .None
+    }
+    let first: Option<i64> = .None
+    let protected = baseline.receipt.sequence
+    // Include the first uncovered publication even when its UTC time
+    // ties the protected tip. Rotation bases repeat an existing sequence.
+    loop {
+        if first.is_none() {
+            let (_, times) = hemocortex.history_times(state.archive,tip.receipt,anchor)?
+            for point in times {
+                if point.sequence > protected {
+                    first = .Some(point.utc_ns)
+                    break
+                }
+            }
+        }
+        let earlier = state.archive.clone()
+        if !next_recording(mut state)? { break }
+        let (next, at) = lag_tip(state)?
+        if at < sampled { fail .Constraint }
+        timeline_link(tip,earlier,next,state.archive)?
+        sampled = at
+        tip = move next
+        windows += 1
+        anchor = .None
+    }
+    if tip.receipt.sequence < protected || windows > 64 { fail .Constraint }
+    let sample = hc_schema.LagSample { protected_sequence: protected, protected_ns: baseline.receipt.utc_ns,
+        latest_sequence: tip.receipt.sequence, latest_ns: tip.receipt.utc_ns, windows,
+        pending_sequences: tip.receipt.sequence - protected, first_pending_ns: first, lag_ns: 0 }
+    (move sample,sampled)
+}
+
+priv fn measure_lag(root: str, mut state: Protection, mut report: hc_schema.ProtectionLag)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if state.copies.is_empty() || (report.target == "replica" && state.last_replica.is_empty()) { return }
+    report.reason = "receipt_unavailable"
+    let .Ok(baseline) = try lag_baseline(root,state) else { return }
+    report.reason = "source_unavailable"
+    let .Ok((sample,now)) = try lag_source(mut state,baseline) else { return }
+    if now < report.sampled_ns || now < sample.latest_ns || now / 1_000_000_000 < state.last_attempt {
+        report.reason = "clock_regression"
+        return
+    }
+    report.sampled_ns = now
+    if sample.first_pending_ns is .Some(start) { sample.lag_ns = (now - start).to_u64() }
+    report.reason = "none"
+    report.status = hc_schema.drill_result(sample.lag_ns,report.goal_seconds)
+    report.alert = !report.active || report.replica_pending || report.status != "within_goal"
+    report.observation = .Some(move sample)
+}
+
+priv fn protection_lag(args: [str]) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { sql.Error } {
+    if args.len() != 3 { fail .Usage }
+    let goal = std.num.parse_u64(args[2]) ?? fail sql.Error.Usage
+    if !hc_schema.drill_goal(goal) || "$goal" != args[2] { fail .Usage }
+    let root = private_directory(args[1])?
+    let lock = policy_lock(root,true)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let state = read_protection(root)?
+    if fingerprint(root)? != state.root_id || has_replica(root)? { fail .Constraint }
+    let start = std.sys.Clock.wall().ns
+    if start < 0 { fail .Usage }
+    let report = hc_schema.ProtectionLag {
+        version: 1, status: "unmeasured", alert: true, reason: "no_copy",
+        target: if state.policy.replicaDestination.is_empty() { "primary" } else { "replica" },
+        active: state.active, replica_pending: state.replica_pending.is_some(),
+        sampled_ns: start, goal_seconds: goal, observation: .None
+    }
+    measure_lag(root,mut state,mut report)
+    let raw = std.json.encode(report)
+    if hc_schema.parse_protection_lag(raw) is .None { fail .Decode }
+    move raw
+}

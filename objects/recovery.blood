@@ -1,0 +1,155 @@
+namespace hc_objects
+
+priv fn transfer(src: std.os.Fd, offset: u64, dst: std.os.Fd, start: u64, size: u64)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let at = 0u64
+    while at < size {
+        let bytes = fetch(src, offset + at, std.num.min(CHUNK_BYTES, size - at))?
+        write_exact(dst, start + at, bytes.view_of())?
+        at += bytes.len()
+    }
+}
+
+priv fn original_file(root: str, dest: Option<str>, item: Stage, expected: str)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let source = existing(pathname(root, item, true))?
+    defer std.sys.Fs.close_quiet(move source)
+    if dest is .Some(target) {
+        let size = item.size.to_u64()
+        if (std.sys.Fs.size(source) ?? fail sql.Error.Connection) != size { fail .Decode }
+        let output = fresh(pathname(target, item, true))?
+        defer std.sys.Fs.close_quiet(move output)
+        transfer(source, 0, output, 0, size)?
+        std.sys.Fs.sync(output, .Stable) ?? fail .Connection
+        if scan(output, item)? != expected { fail .Decode }
+    } else if scan(source, item)? != expected { fail .Decode }
+}
+
+priv fn has_retirements() -> bool needs { sql.Db } fails { sql.Error } {
+    let .Rows { rows } = sql.Db.run(.Auto,.Query,"SHOW COLUMNS",[],0)? else { fail sql.Error.Decode }
+    for row in rows.items {
+        if row.vals.is_empty() { fail .Decode }
+        if row.vals[0] == .Text("hc_object_retirements") { return true }
+    }
+    false
+}
+
+// Quota is held through collection, even though the version can no longer
+// be referenced. Never allow a missing live row to look like a retirement.
+priv fn original_count() -> i64 needs { sql.Db } fails { sql.Error } {
+    let count = sql"SELECT COUNT(*) FROM hc_object_versions".scalar<i64>()?
+    let charged = sql"SELECT COUNT(*) FROM hc_object_uploads WHERE phase=1".scalar<i64>()?
+    let pending = 0i64
+    if has_retirements()? {
+        if sql"SELECT COUNT(*) FROM hc_object_versions v JOIN hc_object_retirements r
+            ON v.project=r.project AND v.upload_id=r.upload_id".scalar<i64>()? != 0 { fail .Decode }
+        pending = sql"SELECT COUNT(*) FROM hc_object_uploads u JOIN hc_object_retirements r
+            ON u.project=r.project AND u.upload_id=r.upload_id AND u.owner=r.owner
+            WHERE u.phase=1 AND u.object_id=r.object_id AND u.revision=r.revision AND u.size=r.size
+            AND u.digest=r.digest AND u.media_type=r.media_type AND u.received=u.size".scalar<i64>()?
+    }
+    if charged - pending != count { fail .Decode }
+    count
+}
+
+priv fn original_at(i: i64) -> (Stage, str) needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT project,object_id,owner,revision,upload_id,size,digest,media_type,blocks
+        FROM hc_object_versions ORDER BY project,upload_id LIMIT 1 OFFSET $i".query_one<Published>()?
+    let item = stage(row.project, row.owner, row.upload_id)?
+    check_link(row, item)?
+    if row.revision == 1 {
+        if row.object_id != row.upload_id { fail .Decode }
+    } else {
+        let previous = row.revision - 1
+        if sql"SELECT COUNT(*) FROM hc_object_versions WHERE project=${row.project}
+            AND owner=${row.owner} AND object_id=${row.object_id}
+            AND revision=$previous".scalar<i64>()? != 1 {
+            if !has_retirements()? { fail .Decode }
+            let upload = sql"SELECT upload_id FROM hc_object_retirements WHERE project=${row.project}
+                AND owner=${row.owner} AND object_id=${row.object_id} AND revision=$previous".scalar<i64>()?
+            let prior = retired_row(row.project,row.owner,upload)?
+            check_retired(prior,stage(row.project,row.owner,upload)?)?
+        }
+    }
+    (move item, move row.blocks)
+}
+
+// An operator may be reading an older SQL image while the live journal
+// is closed. Coordinate these readers with exclusive physical collection.
+priv fn original_reader(root: str) -> std.os.Fd needs { std.sys.Fs } fails { sql.Error } {
+    check_root(root)?
+    let fd = std.sys.Fs.open(root,.ReadNonBlockNoFollow) ?? fail sql.Error.Connection
+    errdefer std.sys.Fs.close_quiet(move fd)
+    if (try std.sys.Fs.lock(fd,.SharedNonBlocking)) is .Err(e) {
+        if e.kind == .WouldBlock { fail .Busy }
+        fail .Connection
+    }
+    if (std.sys.Fs.stat_fd(fd) ?? fail sql.Error.Connection).file_id() != .Some(expiry_root(root)?) { fail .Constraint }
+    move fd
+}
+
+priv fn walk(root: str, dest: Option<str>) -> u64 needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let reader = original_reader(root)?
+    defer std.sys.Fs.close_quiet(move reader)
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> u64 {
+        provide { sql.InTx(tx.id()) } {
+            let count = original_count()?
+            // Point restores select only live versions at this exact point.
+            for i in 0i64..count {
+                let (item, blocks) = original_at(i)?
+                original_file(root, dest, item, blocks)?
+            }
+            count.to_u64()
+        }
+    })?
+}
+
+/// Operator-only. Verify every committed version against this SQL snapshot
+/// and return the number checked. In-progress uploads are outside coverage.
+pub fn verify_originals(root: str) -> u64 needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    walk(root, .None)?
+}
+
+priv fn reserve(root: str, destination: str) -> str needs { std.sys.Fs } fails { sql.Error } {
+    check_root(root)?
+    if !destination.starts_with("/") || destination.ends_with(".head") { fail .Usage }
+    let parent = hemocortex.backup_parent(destination)?
+    let from = std.sys.Fs.resolve(root) ?? fail sql.Error.Connection
+    let to = std.sys.Fs.resolve(parent) ?? fail sql.Error.Connection
+    if to == from || to.starts_with("$from/") { fail .Usage }
+    if (try std.sys.Fs.create_dir_mode(destination, 448)) is .Err(error) {
+        if error.kind == .Exists { fail .Usage }
+        fail .Connection
+    }
+    check_root(destination)?
+    move parent
+}
+
+/// Operator-only. Copy the immutable originals of the supplied database
+/// snapshot to a NEW private plaintext directory. A failure can leave a
+/// partial directory. Never publish it or reuse it for a subsequent copy.
+pub fn copy_originals(root: str, destination: str) -> u64 needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let parent = reserve(root, destination)?
+    let count = walk(root, .Some(destination.clone()))?
+    sync_root(destination)?
+    sync_root(parent)?
+    count
+}
+
+/// Operator-only. After restoring the database and copying originals into
+/// a fresh root, cancel all unfinished reservations before serving traffic.
+/// Resolve any private recovery intent first or discard the isolated target.
+/// Changes SQL on the private target only. Never call on a live database.
+pub fn cancel_incomplete() -> u64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> u64 {
+        provide { sql.InTx(tx.id()) } {
+            let sentinel = std.i64.MAX
+            if sql"SELECT COUNT(*) FROM hc_object_uploads WHERE phase=0 AND expires=$sentinel".scalar<i64>()? != 0 {
+                fail sql.Error.Constraint
+            }
+            let count = sql"SELECT COUNT(*) FROM hc_object_uploads WHERE phase=0".scalar<i64>()?
+            if count != 0 { let _ = sql"UPDATE hc_object_uploads SET phase=2 WHERE phase=0".exec()? }
+            count.to_u64()
+        }
+    })?
+}

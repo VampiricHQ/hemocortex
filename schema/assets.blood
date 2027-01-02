@@ -1,0 +1,254 @@
+namespace hc_schema
+
+// Proposed v2 column fragments only. The v1 schema importer and document
+// validator do not acquire new capabilities by linking this module.
+pub const MAX_ASSET_FIELD_BYTES: u64 = 4096
+pub const MAX_PLACEMENTS: u64 = 32
+pub const IMAGE_UNITS: u64 = 10_000
+
+@derive(Copy, Eq)
+pub enum AssetKind { File, Image }
+
+@derive(Eq)
+pub struct AssetField {
+    pub name: str
+    pub kind: AssetKind
+    pub many: bool = false
+    pub max: u64 = 1
+    pub alt_required: bool = false
+    pub accept: Vec<str> = []
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AssetColumn {
+    name: str
+    kind: str
+    @std.Json(omit_empty) alt: std.FieldPatch<str> = .Unchanged
+    @std.Json(omit_empty) many: std.FieldPatch<bool> = .Unchanged
+    @std.Json(omit_empty) max: std.FieldPatch<u64> = .Unchanged
+    @std.Json(omit_empty) accept: std.FieldPatch<Vec<str>> = .Unchanged
+}
+
+/// All three IDs are mandatory. A legacy file ID, digest or replacement
+/// tag alone is never a reference to an immutable catalog version.
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AssetRef { pub project: i64, pub id: i64, pub version: i64 }
+
+/// Coordinates are integer ten-thousandths of the oriented original.
+/// A crop starts at (x,y) and has positive width and height.
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ImageCrop { pub x: u64, pub y: u64, pub width: u64, pub height: u64 }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ImageFocal { pub x: u64, pub y: u64 }
+
+/// The key belongs to this use, not the original. Reordering a gallery
+/// preserves its keys and can repeat the same version with different crops.
+@derive(Eq)
+pub struct AssetPlacement {
+    pub key: str
+    pub asset: AssetRef
+    pub alt: str = ""
+    pub caption: str = ""
+    pub decorative: bool = false
+    pub crop: Option<ImageCrop> = .None
+    pub focal: Option<ImageFocal> = .None
+}
+
+// Distinguish omitted image-only fields from explicit values (including
+// false and null). A file placement must not carry any of these keys.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PlacementInput {
+    key: str
+    asset: AssetRef
+    @std.Json(omit_empty) alt: std.FieldPatch<str> = .Unchanged
+    @std.Json(omit_empty) caption: str = ""
+    @std.Json(omit_empty) decorative: std.FieldPatch<bool> = .Unchanged
+    @std.Json(omit_empty) crop: std.FieldPatch<ImageCrop> = .Unchanged
+    @std.Json(omit_empty) focal: std.FieldPatch<ImageFocal> = .Unchanged
+}
+
+/// The host supplies these facts from an authorized catalog lookup. They
+/// never come from the placement request. Size is in bytes.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AssetMetadata {
+    pub asset: AssetRef
+    pub media_type: str
+    pub size: i64
+    pub width: i64 = 0
+    pub height: i64 = 0
+}
+
+priv fn image_type(value: str) -> bool {
+    value == "image/jpeg" || value == "image/png" || value == "image/avif" || value == "image/webp"
+}
+
+// Require one concrete, lowercase type/subtype. No media ranges, parameters,
+// filename extensions, paths or URLs can enter an accept list.
+priv fn media_type(value: str) -> bool {
+    if value.len() > 127 { return false }
+    let parts = value.split("/")
+    if parts.len() != 2 { return false }
+    match parts[0] {
+        "application" | "audio" | "font" | "image" | "message" | "model" | "multipart" | "text" | "video" => {},
+        _ => return false,
+    }
+    for part in parts {
+        if part.is_empty() { return false }
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            if std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) { continue }
+            if i == 0 || (c != '-' && c != '+' && c != '.' && c != '_') { return false }
+        }
+    }
+    true
+}
+
+pub fn valid_asset_field(field: AssetField) -> bool {
+    if !identifier(field.name) || field.accept.len() > 16 { return false }
+    for fixed in ["id", "title", "body", "owner", "version", "fields", "project", "collection"] {
+        if field.name == fixed { return false }
+    }
+    if field.max == 0 || field.max > MAX_PLACEMENTS || field.many != (field.max > 1) { return false }
+    if field.kind == .File && field.alt_required { return false }
+    let accepted: Vec<str> = []
+    for media in field.accept {
+        if !media_type(media) || accepted.contains(media) || (field.kind == .Image && !image_type(media)) { return false }
+        accepted.push(media.clone())
+    }
+    true
+}
+
+pub fn parse_asset_field(raw: str) -> Option<AssetField> {
+    if raw.len() > MAX_ASSET_FIELD_BYTES { return .None }
+    let column = std.json.decode<AssetColumn>(raw) ?? return .None
+    let kind: AssetKind = match column.kind {
+        "image" => .Image,
+        "file" => .File,
+        _ => return .None,
+    }
+    if column.alt.is_clear() || column.many.is_clear() || column.max.is_clear() || column.accept.is_clear() {
+        return .None
+    }
+    let field = AssetField { name: column.name.clone(), kind }
+    if column.alt is .Set { value } {
+        if value != "required" { return .None }
+        field.alt_required = true
+    }
+    if column.accept is .Set { value } {
+        if value.is_empty() { return .None }
+        field.accept = value.clone()
+    }
+    if column.many is .Set { value } { field.many = value }
+    if field.many != column.max.is_set() { return .None }
+    if column.max is .Set { value } { field.max = value }
+    if !valid_asset_field(field) { return .None }
+    .Some(move field)
+}
+
+pub fn encode_asset_field(field: AssetField) -> Option<str> {
+    if !valid_asset_field(field) { return .None }
+    let column = AssetColumn { name: field.name.clone(), kind: if field.kind == .Image { "image" } else { "file" } }
+    if field.alt_required { column.alt = .Set { value: "required" } }
+    if field.many { column.many = .Set { value: true }; column.max = .Set { value: field.max } }
+    if !field.accept.is_empty() { column.accept = .Set { value: field.accept.clone() } }
+    let raw = std.json.encode(column)
+    if raw.len() > MAX_ASSET_FIELD_BYTES { return .None }
+    .Some(move raw)
+}
+
+priv fn placement_text(value: str, limit: u64) -> bool {
+    if value.len() > limit || (!value.is_empty() && value.trim().is_empty()) { return false }
+    for i in 0..value.len() {
+        if value.byte(i) < 32 || value.byte(i) == 127 { return false }
+    }
+    true
+}
+
+priv fn valid_placement(project: i64, field: AssetField, p: AssetPlacement) -> bool {
+    if project <= 0 || p.asset.project != project || p.asset.id <= 0 || p.asset.version <= 0 ||
+        !identifier(p.key) || !placement_text(p.caption, 1024) { return false }
+    if field.kind == .File {
+        return p.alt.is_empty() && !p.decorative && p.crop is .None && p.focal is .None
+    }
+    if !placement_text(p.alt, 512) || (field.alt_required && p.alt.is_empty()) ||
+        (p.decorative && !p.alt.is_empty()) { return false }
+    let box = p.crop ?? ImageCrop { x: 0, y: 0, width: IMAGE_UNITS, height: IMAGE_UNITS }
+    if box.x >= IMAGE_UNITS || box.y >= IMAGE_UNITS || box.width == 0 || box.height == 0 ||
+        box.width > IMAGE_UNITS - box.x || box.height > IMAGE_UNITS - box.y { return false }
+    if p.focal is .Some(focus) {
+        if focus.x < box.x || focus.x > box.x + box.width ||
+            focus.y < box.y || focus.y > box.y + box.height { return false }
+    }
+    true
+}
+
+pub fn valid_placements(project: i64, field: AssetField, placements: [AssetPlacement]) -> bool {
+    if project <= 0 || !valid_asset_field(field) || placements.len() > field.max { return false }
+    let keys: Vec<str> = []
+    for p in placements {
+        if !valid_placement(project, field, p) || keys.contains(p.key) { return false }
+        keys.push(p.key.clone())
+    }
+    true
+}
+
+// Gallery fields and inline images use the same placement representation.
+priv fn read_placement(entry: PlacementInput, kind: AssetKind) -> Option<AssetPlacement> {
+    if entry.alt.is_clear() || entry.decorative.is_clear() || entry.crop.is_clear() || entry.focal.is_clear() {
+        return .None
+    }
+    if kind == .File && (entry.alt.is_set() || entry.decorative.is_set()) { return .None }
+    let p = AssetPlacement { key: entry.key.clone(), asset: entry.asset, caption: entry.caption.clone() }
+    if entry.alt is .Set { value } { p.alt = value.clone() }
+    if entry.decorative is .Set { value } { p.decorative = value }
+    if entry.crop is .Set { value } { p.crop = .Some(value) }
+    if entry.focal is .Set { value } { p.focal = .Some(value) }
+    .Some(move p)
+}
+
+priv fn placement_input(p: AssetPlacement) -> PlacementInput {
+    let entry = PlacementInput { key: p.key.clone(), asset: p.asset, caption: p.caption.clone() }
+    if !p.alt.is_empty() { entry.alt = .Set { value: p.alt.clone() } }
+    if p.decorative { entry.decorative = .Set { value: true } }
+    if p.crop is .Some(value) { entry.crop = .Set { value } }
+    if p.focal is .Some(value) { entry.focal = .Set { value } }
+    move entry
+}
+
+/// An empty array detaches a field. A single-valued field accepts at most
+/// one item. The enclosing row revision and field identify the ordered list.
+pub fn parse_placements(raw: str, project: i64, field: AssetField) -> Option<Vec<AssetPlacement>> {
+    if raw.len() > MAX_BYTES { return .None }
+    let items = std.json.decode<Vec<PlacementInput>>(raw) ?? return .None
+    if items.len() > MAX_PLACEMENTS { return .None }
+    let placements: Vec<AssetPlacement> = []
+    for entry in items { placements.push(read_placement(entry, field.kind) ?? return .None) }
+    if !valid_placements(project, field, placements) { return .None }
+    .Some(move placements)
+}
+
+pub fn encode_placements(project: i64, field: AssetField, placements: [AssetPlacement]) -> Option<str> {
+    if !valid_placements(project, field, placements) { return .None }
+    let items: Vec<PlacementInput> = []
+    for p in placements { items.push(placement_input(p)) }
+    let raw = std.json.encode(items)
+    if raw.len() > MAX_BYTES { return .None }
+    .Some(move raw)
+}
+
+/// After checking row and asset permissions, bind this placement to the
+/// exact immutable record in the caller's transaction. No lookup occurs here.
+pub fn matches_asset(field: AssetField, project: i64, placement: AssetPlacement, metadata: AssetMetadata) -> bool {
+    if !valid_asset_field(field) || !valid_placement(project, field, placement) ||
+        metadata.asset != placement.asset || metadata.size <= 0 || !media_type(metadata.media_type) ||
+        (!field.accept.is_empty() && !field.accept.contains(metadata.media_type)) { return false }
+    if metadata.width == 0 && metadata.height == 0 { return field.kind == .File }
+    metadata.width > 0 && metadata.height > 0 && image_type(metadata.media_type)
+}

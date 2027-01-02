@@ -1,0 +1,67 @@
+namespace hc_object_http
+
+priv fn loopback(port: u16) -> std.sys.SocketAddr {
+    .V4 { ip: std.sys.Ipv4Addr.from_bits(0x7f00_0001), port }
+}
+
+priv fn exchange(port: u16, move request: http.TestReq, status: u16) -> str
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let wire = request.header("Connection", "close").to_http1_bytes() ?? fail std.sys.io(.Invalid, "test request")
+    let socket = std.sys.Net.connect(loopback(port), .Some(.{ sec: 3, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.send(socket, wire)?
+    let data = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(socket, mut data, 1024)? != 0 {
+        if data.len() > 8192 { fail std.sys.io(.Invalid, "reply length") }
+    }
+    let raw = std.bytes.to_str(data.view_of()) ?? fail std.sys.io(.Invalid, "reply text")
+    if !raw.starts_with("HTTP/1.1 $status ") { fail std.sys.io(.Invalid, "expected $status") }
+    move raw
+}
+
+priv fn journey(port: u16) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let _ = exchange(port, http.TestReq.post(CREATE_URL).host("local.test"), 403)?
+    let _ = exchange(port, begin(b"lantern"), 201)?
+    let _ = exchange(port, send(0, b"lan"), 204)?
+    let _ = exchange(port, local(.Head, FIRST_URL), 200)?
+    let _ = exchange(port, send(3, b"tern"), 204)?
+    let receipt = exchange(port, local(.Post, "$FIRST_URL/finish"), 200)?
+    let again = exchange(port, local(.Post, "$FIRST_URL/finish"), 200)?
+    let digest = std.enc.hex_32(std.crypto.sha256(b"lantern"))
+    let range = exchange(port, get(2, 5), 206)?
+    receipt.contains(digest) && again.contains(digest) && range.ends_with("\r\n\r\nnter")
+}
+
+test "C02 HTTP loopback sends two chunks, retries completion and downloads a private byte range" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live,
+        std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("db")?
+        let root = dir.join("files")?
+        std.sys.Fs.create_dir_mode(root, 448)?
+        let listener = std.sys.Net.listen(loopback(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let done = std.sync.Atomic.new<bool>(false)
+        let deadline = std.sys.Clock.now() + 12_000_000_000
+        let options = http.ServeOptions { tick_ms: .Some(5), drain_ms: 200, max_conns: 8,
+            config: http.Config { max_body: hc_objects.CHUNK_BYTES, idle_ms: 2000, write_ms: 2000 } }
+        provide { hemocortex.Open(file), Fixture(root, Subject { project: 1, owner: 11 }), Adapter } {
+            initialize()?
+            scope {
+                let client = fork {
+                    defer done.store(true, .SeqCst)
+                    try journey(port)
+                }
+                let served: Option<()> = try http.serve_on(listener, options, |_ms: u64| -> http.TickAction {
+                    if done.load(.SeqCst) || std.sys.Clock.now() >= deadline { .Stop } else { .Continue }
+                })
+                let result = std.tasks.Task.join_ok(move client)
+                assert served is .Some
+                assert result?
+            }
+            assert sql"SELECT COUNT(*) FROM hc_object_versions".scalar<i64>()? == 1
+        }
+    }
+}

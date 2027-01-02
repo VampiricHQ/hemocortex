@@ -1,0 +1,55 @@
+namespace hc_maintain
+
+priv fn check_original_preview(base: str, grouped: bool, plan: OriginalCollection)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.r#test.Asserts } fails { sql.Error } {
+    let verb = if grouped { "original-group-preview" } else { "original-preview" }
+    let source = if grouped { "$base/group.json" } else { "$base/state" }
+    let raw = protection_command([verb.clone(),source.clone(),"$base/db","7","1"],200)?
+    let report = hc_schema.parse_original_preview(raw) ?? fail sql.Error.Decode
+    let review_id = std.enc.hex_32(std.crypto.sha256("hc-original-review-1/${plan.approval}"))
+    assert report.review_id == review_id && review_id != plan.approval
+    assert report.project == 7 && report.upload == 1 && report.object == 1 && report.revision == 1
+    assert report.retired_at == 40 && report.eligible_at == 100 && report.bytes == 7
+    for text in [base.clone(),"morning","backup-key","rotated","approval","status",plan.approval.clone()] {
+        assert !raw.contains(text)
+    }
+    if grouped {
+        assert report.schedules.len() == 2 && report.schedules == plan.schedules
+        assert !report.schedules[0].replicated && report.schedules[1].replicated
+    } else {
+        assert report.schedules.len() == 1 && report.schedules[0].destination == "offsite"
+        assert report.schedules[0].protected_copy == plan.protected_copy
+        assert report.schedules[0].replacement == plan.replacement
+    }
+    let collect = verb.replace("preview","collect")
+    assert (try protection_command([collect,source.clone(),"$base/db","7","1",review_id],200)) is .Err(.Constraint)
+    assert (try protection_command([verb,source,"$base/db","7","1",plan.approval.clone()],200)) is .Err(.Usage)
+}
+
+@timeout(ms: 120_000)
+test "K03 redacted previews verify solo and grouped recovery without creating an intent or exposing approval" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        provide { PolicyEnv(base), MirrorEnv(base) } {
+            collection_fixture(base)?
+            check_original_preview(base,false,collection_plan(base,200)?)?
+            second_collection_schedule(base,true)?
+            assert (try protection_command(["original-preview","$base/state","$base/db","7","1"],200)) is .Err(.Constraint)
+            let plan = group_collection_plan(base,200)?
+            check_original_preview(base,true,plan)?
+            assert !std.sys.Fs.exists("$base/state/hc-original-7-1.json")?
+            assert !std.sys.Fs.exists("$base/state/hc-original-group-7-1.json")?
+            assert std.sys.Fs.read("$base/media/p7-u1.blob")? == b"morning"
+            provide { CollectionCut(base,"unlink") } {
+                assert (try group_collection_apply(base,plan,200)) is .Err(.Connection)
+            }
+            // Never pass a private pending receipt through the preview branch.
+            let args = ["original-group-preview","$base/group.json","$base/db","7","1"]
+            assert (try protection_command(args,201)) is .Err(.Constraint)
+            assert group_collection_apply(base,plan,201)?.status == "collected"
+            assert (try protection_command(args,201)) is .Err(.Constraint)
+        }
+    }
+}

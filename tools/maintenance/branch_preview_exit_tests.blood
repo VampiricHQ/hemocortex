@@ -1,0 +1,92 @@
+namespace hc_maintain
+
+priv fn stop_preview_child(executable: str, base: str, branch: str, term: BranchTerm)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock, std.r#test.Asserts }
+    fails { sql.Error, std.sys.IoError } {
+    let root = "$base/state"
+    let scratch = "$root/hc-preview-${term.id}"
+    let command = std.sys.command(executable)
+    std.sys.write_text("$base/preview-test","$branch/${term.id}")?
+    command.env = .Some(["HC_TEST_PREVIEW_BASE=$base","HC_TEST_PREVIEW_BRANCH=$branch","HC_TEST_PREVIEW_ID=${term.id}",
+        "HC_BACKUP_ORIGINALS_MEDIA=$base/media","HC_BACKUP_DEST_OFFSITE=$base/vault",
+        "HC_BACKUP_KEY_BACKUP_KEY=$base/key","HC_BACKUP_KEY_ROTATED=$base/new"])
+    command.timeout_ns = 30_000_000_000
+    let child = std.sys.spawn_io(command,std.sys.SpawnOptions.piped())?
+    defer child.abort()
+    let signal = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 15_000_000_000
+    while signal.len() < 6 {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail sql.Error.Timeout }
+        if child.read_stdout_within(mut signal,deadline-now)? == 0 { fail sql.Error.Connection }
+    }
+    assert signal.view_of() == b"READY\n"
+    assert (try expire_leases(root,term.expires_at)) is .Err(.Busy)
+    let entries = std.sys.Fs.list(scratch)?
+    assert entries.len() == 1 && entries[0].kind == .Dir
+    let journal = "$scratch/${entries[0].name}/point/database.hcx"
+    let bytes = std.sys.Fs.read(journal)?
+    assert !bytes.is_empty()
+    let sidecar = std.sys.Fs.read("$scratch.json")?
+    assert !sidecar.is_empty()
+    // The handle returned by spawn is the sole source of the PID.
+    std.sys.Process.kill(child.pid().to_u64(),std.sys.SIGKILL) ?? fail sql.Error.Connection
+    let status = child.wait_within(5_000_000_000)? ?? fail sql.Error.Timeout
+    assert status is .Signal { number: 9 }
+    let guard = policy_lock("$base/media")?
+    defer std.sys.Fs.close_quiet(move guard)
+    assert std.sys.Fs.read(journal)? == bytes && std.sys.Fs.read("$scratch.json")? == sidecar
+}
+
+@timeout(ms: 90_000)
+test "K03 SIGKILL drops the preview lock and reap removes only the expired lease's abandoned files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let exe = std.sys.Env.var("HC_BRANCH_TEST_PREVIEW") ?? ""
+        if exe.is_empty() {
+            std.r#test.skip("Set HC_BRANCH_TEST_PREVIEW to the absolute path of a trusted hc_example.branch_exit.main build")
+        }
+        assert exe.starts_with("/") && std.sys.Fs.lstat(exe)?.kind == .File
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        provide { PolicyEnv(base) } {
+            provide { std.sys.Clock.Fixed } { collection_fixture(base)? }
+            let story = lease_for(root,"story",120)?
+            let first = lease_for(root,"story",120,story.approval)?.lease ?? fail sql.Error.Decode
+            let later = lease_for(root,"later",130)?
+            let second = lease_for(root,"later",130,later.approval)?.lease ?? fail sql.Error.Decode
+            let abandoned = "$root/hc-preview-${first.id}"
+            let pending = "$root/hc-preview-${second.id}"
+            let state = std.sys.Fs.read(protection_file(root))?
+            let journal = std.sys.Fs.read("$base/db")?
+            std.sys.Fs.create_dir_mode("$root/unrelated",448)?
+            std.sys.write_text("$root/unrelated/keep","private")?
+            stop_preview_child(exe,base,"story",first)?
+            stop_preview_child(exe,base,"later",second)?
+            assert std.sys.Fs.read(protection_file(root))? == state
+            assert expire_leases(root,119)?.expired.is_empty()
+            assert std.sys.Fs.exists(abandoned)? && std.sys.Fs.exists("$abandoned.json")?
+            let preserved = std.sys.Fs.read("$pending.json")?
+            let files = std.sys.Fs.list(pending)?
+            assert files.len() == 1 && files[0].kind == .Dir
+            let point = "$pending/${files[0].name}/point/database.hcx"
+            let content = std.sys.Fs.read(point)?
+            let released = expire_leases(root,120)?
+            assert released.expired.len() == 1 && released.expired[0].lease == .Some(first.clone())
+            assert !std.sys.Fs.exists(abandoned)? && !std.sys.Fs.exists("$abandoned.json")?
+            assert std.sys.Fs.read("$pending.json")? == preserved && std.sys.Fs.read(point)? == content
+            assert expire_leases(root,120)?.expired.is_empty()
+            assert (try admit_job(root,"story",first.id,121)) is .Err(.NotFound)
+            admit_job(root,"later",second.id,121)?
+            let last = expire_leases(root,130)?
+            assert last.expired.len() == 1 && last.expired[0].lease == .Some(second)
+            assert !std.sys.Fs.exists(pending)? && !std.sys.Fs.exists("$pending.json")?
+            assert std.sys.Fs.read("$root/unrelated/keep")? == b"private"
+            assert std.sys.Fs.read("$base/db")? == journal
+            assert std.sys.Fs.read("$base/media/p7-u1.blob")? == b"morning"
+            assert std.sys.Fs.read("$base/media/p7-u2.blob")? == b"afternoon"
+            assert collection_plan(base,130)?.protected_copy == story.copy_id
+        }
+    }
+}

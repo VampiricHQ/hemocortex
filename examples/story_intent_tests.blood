@@ -1,0 +1,115 @@
+namespace hc_example
+
+priv fn retired_copies(base: str, gallery: bool = false, shared: bool = false) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { sql.Error, std.sys.IoError } {
+    let demo = "$base/archive"
+    let mode = if shared { StoryArchive.SharedGallery } else if gallery { StoryArchive.Gallery } else { StoryArchive.Retired }
+    object_story(demo,mode)?
+    for (name, target) in [("morning","early"),("afternoon","late"),("status","working")] {
+        let saved = std.json.decode<hemocortex.HistoryStatus>(std.sys.Fs.read_text("$demo/$name.json") ?? fail sql.Error.Decode) ?? fail sql.Error.Decode
+        copy_edition(demo,saved,"$base/$target")?
+    }
+    std.sys.Fs.remove_tree(demo)?
+}
+
+priv fn recovery_plan(target: str, source: str) -> StoryPlan
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    std.json.decode<StoryPlan>(story_recovery(target,source,.None)?) ?? fail sql.Error.Decode
+}
+
+priv fn pending_repair(target: str, source: str, plan: StoryPlan)
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { sql.Error } {
+    let frozen = hemocortex.backup_scope(target,0)?
+    assert (try story_recovery(target,source,.None)) is .Err(.Transaction)
+    assert (try story_recovery(target,source,.Some(plan.review_id.clone()))) is .Err(.Transaction)
+    assert frozen == hemocortex.backup_scope(target,0)?
+    provide { hemocortex.Open(target) } {
+        let row = deleted_story()?
+        let intent = pending_story(row.selected, WorkingJournal {
+            path: target.clone(), directory: download_root_for(target)?,
+            identity: (std.sys.Fs.lstat(target) ?? fail sql.Error.Connection).file_id() ?? fail sql.Error.Decode,
+            sequence: frozen.sequence, bytes: frozen.bytes }, .Some(plan.approval.clone()))?
+        assert row.approval.is_empty() && intent.new_id == 3
+        assert sql"SELECT COUNT(*) FROM hc_object_uploads WHERE project=8 AND owner=12 AND phase=0
+            AND upload_id=3 AND received=0".scalar<i64>()? == 1
+        assert sql"SELECT COUNT(*) FROM stories WHERE id=3".scalar<i64>()? == 0
+        assert sql"SELECT COUNT(*) FROM hc_asset_versions".scalar<i64>()? == 0
+        assert sql"SELECT COUNT(*) FROM hc_rich_fields".scalar<i64>()? == 0
+        assert sql"SELECT COUNT(*) FROM hc_object_versions".scalar<i64>()? == 0
+        assert sql"SELECT COUNT(*) FROM downloads".scalar<i64>()? == 0
+        assert sql"SELECT COUNT(*) FROM hc_outbox".scalar<i64>()? == 0
+    }
+}
+
+// The event timestamp is read after staging the file, the story and its
+// links. Refusing the final event must roll back all of these SQL writes.
+priv layer InvalidEventTime: std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: -1 } }
+    ..
+}
+
+test "K04 the approved afternoon file resumes after rollback of the story and its event" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        retired_copies(base)?
+        let working = "$base/working"
+        let target = "$working/database.hcx"
+        let source = "$base/late/database.hcx"
+        let other = "$base/early/database.hcx"
+        let original = "$base/late/objects/p8-u2.blob"
+        let output = "$working/objects/p8-u3.blob"
+        let unchanged = hemocortex.backup_scope(source,0)?
+        let before = hemocortex.backup_scope(target,0)?
+        let plan = recovery_plan(target,source)?
+        let proposed = story_recovery(target,source,.None,true)?
+        let view = hc_schema.parse_repair_preview(proposed) ?? fail sql.Error.Decode
+        assert view.version == 2 && view.review_id() == plan.review_id && plan.new_download_id == .Some(3)
+        assert view.attachment is .Some(file) && file.id == 1 && file.revision == 2 &&
+            file.size == 1_114_112 && file.new_id == .Some(3)
+        assert !proposed.contains(base) && !proposed.contains(plan.approval) && plan.queued_handler == "story_recovered"
+        let token = Option<str>.Some(plan.approval.clone())
+        assert (try story_recovery(target,source,.Some(plan.review_id.clone()))) is .Err(.Transaction)
+        assert (try story_recovery(target,other,token)) is .Err(.Transaction)
+        assert before == hemocortex.backup_scope(target,0)?
+        assert std.sys.Fs.list("$working/objects")?.is_empty()
+        provide { InvalidEventTime } { assert (try story_recovery(target,source,token)) is .Err(.Usage) }
+        assert hemocortex.backup_scope(target,0)?.sequence == before.sequence + 1
+        pending_repair(target,source,plan)?
+        let published = std.sys.Fs.lstat(output)?
+        assert published.len == 1_114_112 && std.sys.Fs.read(output)? == std.sys.Fs.read(original)?
+        assert (try story_recovery(target,other,token)) is .Err(.Transaction)
+        assert story_recovery(target,source,token)?.contains("recovered")
+        let after = hemocortex.backup_scope(target,0)?
+        assert after.sequence == before.sequence + 2 && story_recovery(target,source,token)?.contains("replayed")
+        assert after == hemocortex.backup_scope(target,0)? && unchanged == hemocortex.backup_scope(source,0)?
+        assert std.sys.Fs.lstat(output)?.file_id() == published.file_id()
+        assert std.sys.Fs.list("$working/objects")?.len() == 1
+        read_object_story(working)?
+        assert !story_shared(working)? && story_shared("$base/late")?
+        provide { hemocortex.Open(target) } {
+            assert sql"SELECT title FROM stories WHERE id=4 AND revision=2".scalar<str>()? == "Harbor at dusk"
+            assert sql"SELECT COUNT(*) FROM hc_object_retirements".scalar<i64>()? == 2
+            assert sql"SELECT COUNT(*) FROM hc_object_versions".scalar<i64>()? == 1
+            assert sql"SELECT SUM(size) FROM hc_object_uploads WHERE phase=1".scalar<i64>()? == 3 * PART * PARTS
+            assert sql"SELECT COUNT(*) FROM hc_read_shares".scalar<i64>()? == 0
+            assert deleted_story()?.approval == plan.approval
+            let event = hc_jobs.lookup(recovery_events(),event_key(plan))?
+            assert event.row_id == 3 && event.revision == 9 && event.seq == 1
+            let body = hc_schema.import_portable_text(export_story()?,8,hc_schema.RichField {})?
+            assert body.images[0].asset.id == 2 && body.images[0].asset.version == 1 && body.rows[0].row == 4
+        }
+        // Do not report success on receipt replay when the copy was lost.
+        std.sys.Fs.rename(output,"$base/away")?
+        assert (try story_recovery(target,source,token)) is .Err(_)
+        assert after == hemocortex.backup_scope(target,0)?
+        std.sys.Fs.rename("$base/away",output)?
+        provide { hemocortex.Open(target) } {
+            assert sql"DELETE FROM hc_outbox WHERE project=8 AND handler='story_recovered'".exec()? == 1
+        }
+        let broken = hemocortex.backup_scope(target,0)?
+        assert (try story_recovery(target,source,token)) is .Err(.NotFound)
+        assert broken == hemocortex.backup_scope(target,0)?
+    }
+}

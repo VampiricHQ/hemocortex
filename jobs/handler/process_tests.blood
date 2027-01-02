@@ -1,0 +1,215 @@
+namespace hc_job_handler
+
+priv fn story_scope() -> hc_jobs.Scope {
+    hc_jobs.Scope { project: 8, handler: "story_published", version: 1 }
+}
+
+priv fn handler_store(path: str) needs { std.sys.Fs } fails { sql.Error } {
+    provide { hemocortex.Open(path) } {
+        sql.exec_script(hc_jobs.SCHEMA)?
+        sql.exec_script(hc_jobs.DEPLOYMENT_SCHEMA)?
+        sql.tx_with(.Immediate, |mut tx: sql.Tx| -> () {
+            for id in ["ok","later","reject","failed","denied","timeout"] {
+                let event = hc_jobs.Event { event_id: id.clone(), row_id: 9, revision: 3,
+                    created_at: 100, scheduled_at: if id == "timeout" { 110 } else { 100 } }
+                let _ = hc_jobs.enqueue(tx,story_scope(),event)?
+            }
+        })?
+    }
+}
+
+priv fn input_status(worker: hc_jobs.Worker, id: str) -> hc_jobs.Activity needs { std.sys.Fs } fails { sql.Error } {
+    provide { hc_jobs.Local(worker) } { hc_jobs.activity(story_scope(),id)? }
+}
+
+priv layer At(second: i64): std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: second * 1_000_000_000 } }
+    ..
+}
+
+priv layer AllowStory: ProcessPermission {
+    fn authorize(call: hc_jobs.Invocation) -> bool {
+        let item = call.delivery
+        call.deployment.build.number == 7 && call.deployment.build.destination == 17 &&
+            item.scope == story_scope() && item.change.row_id == 9 && item.change.revision == 3 &&
+            item.change.event_id != "denied"
+    }
+}
+
+priv layer HandlerClocks(mono: u64, utc: i64): std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: utc } }
+    fn now() -> u64 { mono }
+    ..
+}
+
+test "L03 remaining child time subtracts authorization cost and stops at the fractional lease boundary" {
+    let build = hc_jobs.Build { number: 7, destination: 17, max_attempts: 2, max_replays: 0,
+        max_in_flight: 1, timeout_ms: 700 }
+    let release = hc_jobs.Deployment { scope: story_scope(), generation: 1, build, rollback_to: 0, actor: 5, created_at: 100 }
+    let change = hc_jobs.Change { seq: 1, event_id: "ok", row_id: 9, revision: 3, created_at: 100, scheduled_at: 100 }
+    let item = hc_jobs.Delivery { scope: story_scope(), generation: 0, attempt: 1, expires_at: 130, change }
+    let call = hc_jobs.Invocation { deployment: release, delivery: item, deadline_ns: 800_000_000 }
+    provide { std.sys.Clock.Fixed } {
+        provide { HandlerClocks(300_000_000,100_000_000_000) } { assert child_budget(call) == 500_000_000 }
+        provide { HandlerClocks(300_000_000,129_999_999_999) } { assert child_budget(call) == 1 }
+        provide { HandlerClocks(300_000_000,130_000_000_000) } { assert child_budget(call) == 0 }
+        provide { HandlerClocks(300_000_000,99_999_999_999) } { assert child_budget(call) == 0 }
+        provide { HandlerClocks(800_000_000,100_000_000_000) } { assert child_budget(call) == 0 }
+        provide { HandlerClocks(99_999_999,100_000_000_000) } { assert child_budget(call) == 0 }
+    }
+}
+
+priv fn poll_handler(handler: ProcessHandler, worker: hc_jobs.Worker, second: i64)
+    -> hc_jobs.Step needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error } {
+    provide { At(second), AllowStory } { handler.run_one(worker)? }
+}
+
+// A standalone Blood executable with no access to the application's
+// package or native-test services. Compile only inside the private fixture.
+priv fn compile_probe(base: str) -> str needs { std.sys.Fs, std.sys.Process, std.r#test.Asserts }
+    fails { std.sys.IoError, std.Malformed } {
+    let folder = "$base/build"
+    std.sys.Fs.create_dir_mode(folder,448)?
+    std.sys.write_text("$folder/package.blood",
+        "Package { name: \"hc_job_probe\", version: \"0.0.1\", caps: [.Process, .Fs, .Env, .Stdio, .Clock] }")?
+    std.sys.write_text("$folder/probe.blood",std.sys.Fs.read_text("jobs/handler/fixture.blood.in")?)?
+    let program = "$base/handler"
+    let cmd = std.sys.command("blood")
+    cmd.cwd = folder.clone()
+    cmd.args = ["build","hc_job_probe.main","--dev","--opt","0","--slot","l03-worker-fixture","-o",program.clone()]
+    cmd.timeout_ns = 120_000_000_000
+    let build = std.sys.Process.run_status(cmd)?
+    std.r#test.assert_eq(build.stderr,build.status,.Code(0))
+    move program
+}
+
+priv fn check_reaped(program: str, id: str, attempt: i64)
+    needs { std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed, sql.Error } {
+    let raw = std.sys.Fs.read_text("$program-$id-$attempt")?
+    let pid = std.num.parse_u64(raw) ?? fail sql.Error.Decode
+    assert pid != std.sys.Process.pid().to_u64()
+    let .Err(error) = try std.sys.Process.kill(pid,0) else { fail sql.Error.Transaction }
+    assert error.code == std.os.ESRCH
+}
+
+priv fn invalid_program(journal: str, release: hc_jobs.Deployment, path: str)
+    needs { std.sys.Fs, std.r#test.Asserts } {
+    match try ProcessHandler.open(journal,release,path) {
+        .Err(_) => {},
+        .Ok(handler) => { ProcessHandler.close(move handler); assert false },
+    }
+}
+
+priv layer ReplaceOnApproval(path: str): ProcessPermission needs { std.sys.Fs } {
+    fn authorize(_call: hc_jobs.Invocation) -> bool {
+        std.sys.Fs.rename(path,"$path-old") ?? return false
+        std.sys.write_text(path,"changed") ?? return false
+        true
+    }
+}
+
+priv fn initial_deployment(path: str, build: hc_jobs.Build)
+    -> hc_jobs.Deployment needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    handler_store(path)?
+    let deployer = hc_jobs.Deployer.open(path,story_scope(),42)?
+    defer hc_jobs.Deployer.close(move deployer)
+    let original = hc_jobs.Worker.open(path,story_scope())?
+    defer hc_jobs.Worker.close(move original)
+    provide { At(100) } { deployer.deploy(original,0,build)? }
+}
+
+// Restore exactly the reviewed deployment. The first approval still pins
+// the original file, and a path swap during the new grant cannot dispatch.
+priv fn restore_and_replace(path: str, build: hc_jobs.Build, program: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.r#test.Asserts } fails { sql.Error } {
+    let release = initial_deployment(path,build)?
+    let prior = ProcessHandler.open(path,release,program)?
+    defer ProcessHandler.close(move prior)
+    let info = hemocortex.backup(path,"$path-archive")?
+    assert hemocortex.restore("$path-archive","$path-copy")? == info
+    let target = "$path-copy/database.hcx"
+    let worker = hc_jobs.Worker.open(target,story_scope())?
+    defer hc_jobs.Worker.close(move worker)
+    assert poll_handler(prior,worker,100)? == .Disabled
+    let permit = hc_jobs.approve(target,story_scope())?
+    defer hc_jobs.Approval.close(move permit)
+    worker.enable(permit)?
+    assert (try poll_handler(prior,worker,100)) is .Err(.Usage)
+    assert input_status(worker,"ok")?.attempts == 0
+    let fresh = ProcessHandler.open(target,release,program)?
+    defer ProcessHandler.close(move fresh)
+    provide { At(100), ReplaceOnApproval(program) } {
+        assert fresh.run_one(worker)? == .Retrying
+    }
+    assert input_status(worker,"ok")?.attempts == 1
+    assert (try std.sys.Fs.lstat("$program-old-ok-1")) is .Err(_)
+    assert (try poll_handler(fresh,worker,105)) is .Err(.Constraint)
+    assert input_status(worker,"ok")?.attempts == 1
+}
+
+@timeout(ms: 180_000)
+test "L03 the approved child receives only metadata, runs with null streams and is reaped on timeout" {
+    if std.os.target() != .Linux { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let program = compile_probe(dir.path())?
+        let path = dir.join("journal")?
+        handler_store(path)?
+        let permit = hc_jobs.approve(path,story_scope())?
+        defer hc_jobs.Approval.close(move permit)
+        let deployer = hc_jobs.Deployer.open(path,story_scope(),42)?
+        defer hc_jobs.Deployer.close(move deployer)
+        let worker = hc_jobs.Worker.open(path,story_scope())?
+        defer hc_jobs.Worker.close(move worker)
+        let build = hc_jobs.Build { number: 7, destination: 17, max_attempts: 2, max_replays: 0,
+            max_in_flight: 1, timeout_ms: 700 }
+        let release = provide { At(100) } { deployer.deploy(worker,0,build)? }
+        std.sys.Fs.symlink(program,"$program-alias")?
+        for invalid in ["handler",path.clone(),"$program-alias","$program/../handler"] {
+            invalid_program(path,release,invalid)
+        }
+        let handler = ProcessHandler.open(path,release,program)?
+        defer ProcessHandler.close(move handler)
+        assert poll_handler(handler,worker,100)? == .Disabled
+        worker.enable(permit)?
+        assert poll_handler(handler,worker,100)? == .Delivered
+        check_reaped(program,"ok",1)?
+        assert poll_handler(handler,worker,100)? == .Retrying
+        assert poll_handler(handler,worker,100)? == .Dead
+        assert poll_handler(handler,worker,100)? == .Retrying
+        assert poll_handler(handler,worker,100)? == .Dead
+        check_reaped(program,"reject",1)?
+        check_reaped(program,"failed",1)?
+        assert (try std.sys.Fs.lstat("$program-denied-1")) is .Err(_)
+        assert poll_handler(handler,worker,104)? == .Idle
+        assert poll_handler(handler,worker,105)? == .Delivered
+        assert poll_handler(handler,worker,105)? == .Dead
+        check_reaped(program,"later",2)?
+        check_reaped(program,"failed",2)?
+        assert input_status(worker,"failed")?.attempts == 2
+        assert input_status(worker,"failed")?.phase == "dead"
+        assert input_status(worker,"later")?.phase == "done"
+        for now in [110i64,145] {
+            let start = std.sys.Clock.now()
+            assert poll_handler(handler,worker,now)? == .Expired
+            assert std.sys.Clock.now()-start < 7_000_000_000
+            let state = input_status(worker,"timeout")?
+            assert state.phase == "leased" && state.expires_at == now+30
+            check_reaped(program,"timeout",state.attempts)?
+            assert poll_handler(handler,worker,now+29)? == .Idle
+        }
+        assert poll_handler(handler,worker,175)? == .Idle
+        assert input_status(worker,"timeout")?.phase == "dead"
+        assert (try std.sys.Fs.lstat("$program-late")) is .Err(_)
+
+        worker.pause()
+        let upgrade = build
+        upgrade.number = 8
+        let _ = provide { At(176) } { deployer.deploy(worker,1,upgrade)? }
+        worker.enable(permit)?
+        assert (try poll_handler(handler,worker,176)) is .Err(.Transaction)
+        restore_and_replace("$path-original",build,program)?
+        assert (try poll_handler(handler,worker,176)) is .Err(.Constraint)
+    }
+}

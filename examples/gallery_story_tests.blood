@@ -1,0 +1,93 @@
+namespace hc_example
+
+// The same moon appears twice in each gallery and also supplies the cover
+// and inline image. Only the afternoon cover and its matching use select v2.
+priv fn check_gallery_review(view: hc_schema.RepairPreview, edition: Edition, version: i64)
+    needs { std.r#test.Asserts } {
+    let keys: Vec<str> = if version == 1 { ["first","harbor","close"] } else { ["harbor","close","first"] }
+    assert view.version == 3 && view.gallery.len() == 3 && edition.gallery.len() == 3
+    assert edition.images.versions.len() == (version + 1).to_u64()
+    assert view.original_asset == 1 && view.new_asset == 3 && view.cover_version == version
+    assert view.inline_version == 1 && view.deleted_revision == 9 && view.linked_revision == 2
+    assert view.attachment is .Some(file) && file.id == 1 && file.revision == version && file.new_id == .Some(3)
+    for i in 0..keys.len() {
+        let old = edition.gallery[i]
+        let id = if keys[i] == "harbor" { 2i64 } else { 1i64 }
+        let revision = if keys[i] == "first" { version } else { 1i64 }
+        assert old.key == keys[i] && old.asset.project == 8 && old.asset.id == id && old.asset.version == revision
+        assert !old.alt.is_empty() && old.caption.is_empty() == (old.key == "close")
+        assert view.gallery[i] == hc_schema.repair_placement(old, id + 2)
+    }
+    let first = edition.gallery[if version == 1 { 0u64 } else { 2u64 }]
+    let close = edition.gallery[if version == 1 { 2u64 } else { 1u64 }]
+    let caption = if version == 1 { "At daybreak" } else { "At dusk" }
+    assert first.caption == caption && first.alt != close.alt
+    assert first.crop != close.crop && first.focal != close.focal
+}
+
+test "K04 both gallery editions recover ordered crops and exact originals once under fresh IDs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        for (name, version, revision) in [("early", 1i64, 4i64), ("late", 2, 6)] {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let base = dir.path()
+            retired_copies(base, true)?
+            let working = "$base/working"
+            let target = "$working/database.hcx"
+            let source = "$base/$name/database.hcx"
+            assert story_shared("$base/$name")? && !story_shared(working)?
+            assert std.sys.Fs.list("$working/objects")?.is_empty()
+            let initial = hemocortex.backup_scope(target, 0)?
+            let unchanged = hemocortex.backup_scope(source, 0)?
+            let (selected, originals) = provide { hemocortex.Open(source), Editor } {
+                let edition = read_edition()?
+                let bytes: Vec<Vec<u8>> = []
+                for item in edition.gallery { bytes.push(hc_assets.download(item.asset)?) }
+                (move edition, move bytes)
+            }
+            let plan = recovery_plan(target, source)?
+            let raw = story_recovery(target, source, .None, true)?
+            let view = hc_schema.parse_repair_preview(raw) ?? fail sql.Error.Decode
+            check_gallery_review(view, selected, version)
+            assert view.selected_revision == revision && selected.revision == revision
+            assert plan.gallery == view.gallery && view.review_id() == plan.review_id
+            assert plan.new_download_id == .Some(3) && plan.queued_handler == "story_recovered"
+            assert !raw.contains(base) && !raw.contains("approval") && !raw.contains(plan.approval)
+            assert hemocortex.backup_scope(target, 0)? == initial
+
+            let approval = Option<str>.Some(plan.approval.clone())
+            assert story_recovery(target, source, approval)?.contains("recovered")
+            let after = hemocortex.backup_scope(target, 0)?
+            assert after.sequence == initial.sequence + 2
+            assert story_recovery(target, source, approval)?.contains("replayed")
+            assert after == hemocortex.backup_scope(target, 0)? && unchanged == hemocortex.backup_scope(source, 0)?
+            assert !story_shared(working)?
+            assert std.sys.Fs.list("$working/objects")?.len() == 1
+            assert std.sys.Fs.read("$working/objects/p8-u3.blob")? == std.sys.Fs.read("$base/$name/objects/p8-u$version.blob")?
+            provide { hemocortex.Open(target), Editor, hc_objects.Local("$working/objects", 8, 12, 4_194_304) } {
+                let summary = read_story_download()?
+                assert summary == "story=3 cover_version=$version inline_version=1 attachment_version=1 bytes=1114112 attachment_id=3 gallery=3\n"
+                let restored = read_edition()?
+                assert restored.revision == 13 && restored.gallery.len() == 3
+                assert restored.cover.asset.id == 3 && restored.cover.asset.version == version
+                for i in 0..selected.gallery.len() {
+                    let expected = selected.gallery[i].clone()
+                    expected.asset = hc_schema.AssetRef { project: 8, id: expected.asset.id + 2, version: expected.asset.version }
+                    assert restored.gallery[i] == expected
+                    assert hc_assets.download(expected.asset)? == originals[i]
+                }
+                let body = hc_schema.import_portable_text(export_story()?, 8, hc_schema.RichField {})?
+                assert body.images[0].asset.id == 3 && body.images[0].asset.version == 1 && body.rows[0].row == 4
+                assert sql"SELECT COUNT(*) FROM hc_assets WHERE project=8 AND latest>0".scalar<i64>()? == 2
+                assert sql"SELECT COUNT(*) FROM hc_asset_versions WHERE project=8".scalar<i64>()? == version + 1
+                assert sql"SELECT title FROM stories WHERE project=8 AND id=4 AND revision=2".scalar<str>()? == "Harbor at dusk"
+                assert deleted_story()?.approval == plan.approval
+                assert sql"SELECT COUNT(*) FROM hc_outbox".scalar<i64>()? == 1
+                let event = hc_jobs.lookup(recovery_events(), event_key(plan))?
+                assert event.row_id == 3 && event.revision == 13 && event.seq == 1
+                let queued = hc_jobs.activity(recovery_events(), event.event_id)?
+                assert queued.phase == "pending" && queued.attempts == 0
+            }
+        }
+    }
+}

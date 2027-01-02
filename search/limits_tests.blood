@@ -1,0 +1,60 @@
+namespace hc_search
+
+test "X02 scan refuses partial totals and checks query, story and token limits" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let db = seed(d.join("data")?)?
+        defer hemocortex.Store.close(move db)
+        let session = db.app_session(reader(2), [grant()])?
+        defer hemocortex.AppSession.close(move session)
+        for bad in [Query { text: "!!!" }, Query { text: "two words", mode: .Typo },
+            Query { text: "blue", limit: 0 }, Query { text: "blue", limit: 51 },
+            Query { text: "blue", offset: 1025 }, Query { text: "1 2 3 4 5 6 7 8 9" },
+            Query { text: std.text.repeat("z",65) }, Query { text: std.text.repeat(" ",257) }] {
+            assert (try search(db, session, bad)) is .Err(.Usage)
+        }
+        assert (try similarity("x",std.text.repeat("x",257))) is .Err(.Usage)
+        let query = Query { text: "blue", limit: 1 }
+        let over = std.text.repeat(" ",32_769)
+        let _ = db.run(.Auto, .Exec, "UPDATE stories SET body=? WHERE published=FALSE OR project=9 OR owner=3",
+            [.Text(over.clone())])?
+        assert search(db, session, query)?.total == 4
+        let update = "UPDATE stories SET body=? WHERE project=8 AND owner=1 AND id=3"
+        for body in [over, std.text.repeat("a",65), std.text.repeat("a ",4096)] {
+            let _ = db.run(.Auto, .Exec, update, [.Text(body.clone())])?
+            assert (try search(db, session, query)) is .Err(.Usage)
+        }
+        let _ = db.run(.Auto, .Exec, update, [.Text(std.text.repeat("a ",4095))])?
+        assert search(db, session, query)?.total == 4
+    }
+}
+
+test "X02 scan rejects duplicate keys, oversized corpora and malformed projections" {
+    let q = Query { text: "moon", limit: 1 }
+    let pattern = prepare(q)?
+    let rows = sql.Rows { columns: ["owner","id","revision","title","body"], items: [] }
+    for i in 1i64..1025 {
+        rows.items.push(sql.Record { vals: [.Int(1),.Int(i),.Int(1),.Text("moon"),.Text("")] })
+    }
+    assert rank(q, pattern, rows)?.total == 1024
+    rows.items.push(sql.Record { vals: [.Int(1),.Int(1025),.Int(1),.Text("moon"),.Text("")] })
+    assert (try rank(q, pattern, rows)) is .Err(.Usage)
+    rows.items.truncate(2)
+    rows.items[1].vals[1] = .Int(1)
+    assert (try rank(q, pattern, rows)) is .Err(.Decode)
+    rows.items[1].vals[1] = .Int(2)
+    rows.items[1].vals[4] = .Null
+    assert (try rank(q, pattern, rows)) is .Err(.Decode)
+    rows.items.clear()
+    for i in 1i64..34 {
+        rows.items.push(sql.Record { vals: [.Int(1),.Int(i),.Int(1),.Text(""),.Text(std.text.repeat(" ",32_768))] })
+    }
+    assert (try rank(q, pattern, rows)) is .Err(.Usage)
+    rows.items.truncate(32)
+    assert rank(q, pattern, rows)?.total == 0
+    for row in mut rows.items { row.vals[4] = .Text(std.text.repeat("moon ",2048)) }
+    assert rank(q, pattern, rows)?.total == 32
+    rows.items[0].vals[3] = .Text("extra")
+    assert (try rank(q, pattern, rows)) is .Err(.Usage)
+}

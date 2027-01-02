@@ -1,0 +1,185 @@
+namespace hemocortex
+
+priv const FRIEND_FEED: str = "SELECT s.id AS story, s.score FROM stories s
+    WHERE EXISTS (SELECT 1 FROM friends f WHERE f.author=s.author AND f.viewer=$$1)
+    ORDER BY score DESC NULLS LAST, story LIMIT $$2 OFFSET $$3"
+
+priv fn exists_provider(seed: bool) needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    if seed {
+        sql.exec_script("CREATE TABLE stories(id INTEGER PRIMARY KEY, author INTEGER, score INTEGER);
+            CREATE TABLE friends(viewer INTEGER, author INTEGER);
+            CREATE INDEX followers ON friends(viewer, author);
+            INSERT INTO stories VALUES (1,10,8),(2,20,8),(3,20,NULL),(4,30,9),(5,NULL,10);
+            INSERT INTO friends VALUES (7,10),(7,10),(7,20),(7,NULL),(8,30)")?
+        sql.exec_script("CREATE TABLE muted(author INTEGER, viewer INTEGER, note TEXT);
+            INSERT INTO muted VALUES (20,7,'hide'),(10,7,'keep'),(NULL,7,'hide')")?
+    }
+    let args: Vec<sql.Val> = [.Int(7), .Int(2), .Int(1)]
+    assert sql.Db.run(.Auto, .Query, FRIEND_FEED, args, 0)? == (.Rows { rows: .{
+        columns: ["story","score"], items: [.{ vals: [.Int(2),.Int(8)] }, .{ vals: [.Int(3),.Null] }] } })
+    args[0] = .Null
+    assert sql.Db.run(.Auto, .Query, FRIEND_FEED, args, 0)? == (.Rows { rows: .{
+        columns: ["story","score"], items: [] } })
+    let missing = "SELECT id FROM stories s
+        WHERE NOT EXISTS (SELECT 1 FROM friends WHERE author=s.author AND viewer=?) ORDER BY id"
+    let old = sql.Db.run(.Auto, .Query, missing, [.Int(7)], 0)?
+    assert old == (.Rows { rows: .{ columns: ["id"], items: [.{ vals: [.Int(4)] }, .{ vals: [.Int(5)] }] } })
+    let visible = "SELECT s.id FROM stories s
+        WHERE EXISTS (SELECT 1 FROM friends f WHERE f.author=s.author AND f.viewer=?)
+        AND NOT EXISTS (SELECT 1 FROM muted m WHERE m.author=s.author AND m.viewer=? AND note='hide')
+        ORDER BY s.id"
+    assert sql.Db.run(.Auto, .Query, visible, [.Int(7),.Int(7)], 0)? ==
+        (.Rows { rows: .{ columns: ["id"], items: [.{ vals: [.Int(1)] }] } })
+    let count = "SELECT author, COUNT(*) AS n FROM stories s
+        WHERE EXISTS (SELECT 1 FROM friends f WHERE f.viewer=7 AND f.author=s.author)
+        GROUP BY author HAVING COUNT(*) > 1"
+    assert sql.Db.run(.Auto, .Query, count, [], 0)? == (.Rows { rows: .{
+        columns: ["author","n"], items: [.{ vals: [.Int(20),.Int(2)] }] } })
+    let reader = sql.Db.begin(.ReadOnly)?
+    let writer = sql.Db.begin(.Immediate)?
+    let _ = sql.Db.run(.In(writer), .Exec, "INSERT INTO friends VALUES (7,30)", [], 0)?
+    let own = sql.Db.run(.In(writer), .Query, missing, [.Int(7)], 0)?
+    assert own == (.Rows { rows: .{ columns: ["id"], items: [.{ vals: [.Int(5)] }] } })
+    assert sql.Db.run(.In(reader), .Query, missing, [.Int(7)], 0)? == old
+    sql.Db.rollback(writer)?
+    assert sql.Db.run(.Auto, .Query, missing, [.Int(7)], 0)? == old
+    let _ = sql.Db.run(.Auto, .Exec, "INSERT INTO friends VALUES (7,30)", [], 0)?
+    assert sql.Db.run(.In(reader), .Query, missing, [.Int(7)], 0)? == old
+    assert sql.Db.run(.Auto, .Query, missing, [.Int(7)], 0)? == own
+    sql.Db.rollback(reader)?
+    let _ = sql.Db.run(.Auto, .Exec, "DELETE FROM friends WHERE viewer=7 AND author=30", [], 0)?
+    assert (try sql.Db.run(.Auto, .Query, "SELECT id FROM stories
+        WHERE EXISTS (SELECT 1 FROM friends WHERE viewer='bad') LIMIT 0", [], 0)) is .Err(.Constraint)
+}
+
+test "P03 EXISTS and NOT EXISTS preserve correlated matches across rollback, commit, reopen and restore" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("friends.hcx")?
+        let pages = dir.join("friends-pages")?
+        for seed in [true, false] {
+            provide { Open(file) } { exists_provider(seed)? }
+            provide { Paged(pages, 195, seed) } { exists_provider(seed)? }
+        }
+        let journal_copy = dir.join("journal-copy")?
+        let image_copy = dir.join("image-copy")?
+        let journal = backup(file, "$file-archive")?
+        assert restore("$file-archive", journal_copy)? == journal
+        let sequence = backup_paged(pages, 195, "$pages-archive")?
+        assert restore_paged("$pages-archive", 195, image_copy)? == sequence
+        provide { Open("$journal_copy/database.hcx") } { exists_provider(false)? }
+        provide { Paged(image_copy, 195, false) } { exists_provider(false)? }
+    }
+}
+
+test "P03 EXISTS binds both scopes on empty inputs and refuses unsupported reads" {
+    let tx = PageCatalog.from_entries([], 1, 221)?
+    let create = "CREATE TABLE posts(id INTEGER PRIMARY KEY, title TEXT)"
+    let _ = tx.run(.Exec, create, [])?
+    let base = "SELECT id FROM posts p WHERE EXISTS"
+    let valid = "$base (SELECT 1 FROM posts q WHERE q.id=p.id)"
+    assert tx.bind(valid, [])?.types == [.Integer]
+    assert tx.read(valid, [])?.items.is_empty()
+    let unqualified = "$base (SELECT 1 FROM posts q WHERE id=p.id)"
+    assert tx.bind(unqualified, [])?.types == [.Integer]
+    assert (try tx.bind("$base (SELECT 1 FROM gone)", [])) is .Err(.NotFound)
+    assert (try tx.bind("$base (SELECT 1 FROM posts q WHERE p.bad=q.id)", [])) is .Err(.NotFound)
+    assert (try tx.bind("$base (SELECT 1 FROM posts q WHERE q.bad=p.id)", [])) is .Err(.NotFound)
+    assert (try tx.bind("$base (SELECT 1 FROM posts q WHERE q.title=p.id)", [])) is .Err(.Constraint)
+    assert (try tx.bind("$base (SELECT 1 FROM posts q WHERE q.id)", [])) is .Err(.Constraint)
+    assert (try tx.bind("$base (SELECT 1 FROM posts p)", [])) is .Err(.Usage)
+    let second = " AND NOT EXISTS (SELECT 1 FROM posts r WHERE r.title=p.title)"
+    let third = " AND EXISTS (SELECT 1 FROM posts t WHERE t.id=p.id)"
+    let fourth = " AND EXISTS (SELECT 1 FROM posts u WHERE u.id=p.id)"
+    assert tx.bind("$valid$second$third$fourth", [])?.types == [.Integer]
+    assert (try tx.bind("$valid$second$third$fourth AND EXISTS (SELECT 1 FROM posts v)", [])) is .Err(.Usage)
+    assert (try tx.bind("$valid AND EXISTS (SELECT 1 FROM posts r WHERE r.id=q.id)", [])) is .Err(.NotFound)
+    assert (try tx.bind("$valid AND EXISTS (SELECT 1 FROM posts r WHERE r.title=p.id)", [])) is .Err(.Constraint)
+    assert (try tx.bind("$base (SELECT 1 FROM posts q WHERE id=?) LIMIT $$1", [.Int(1)])) is .Err(.Usage)
+    let _ = tx.run(.Exec, "CREATE TABLE flags(exists BOOLEAN)", [])?
+    let _ = tx.run(.Exec, "INSERT INTO flags VALUES (TRUE),(FALSE),(NULL)", [])?
+    assert tx.read("SELECT exists FROM flags WHERE NOT exists", [])?.items == [.{ vals: [.Bool(false)] }]
+    assert tx.read("SELECT exists FROM flags WHERE exists AND TRUE", [])?.items == [.{ vals: [.Bool(true)] }]
+    assert (try tx.read("$base (SELECT 1 FROM flags WHERE title='x')", [])) is .Err(.NotFound)
+    for bad in ["SELECT q.id FROM posts p WHERE EXISTS (SELECT 1 FROM posts q)",
+        "SELECT q.* FROM posts p WHERE EXISTS (SELECT 1 FROM posts q)",
+        "$valid ORDER BY q.title", "$valid GROUP BY q.id", "$valid AND TRUE", "$valid OR FALSE",
+        "SELECT 1 WHERE EXISTS (SELECT 1 FROM posts)", "SELECT EXISTS (SELECT 1 FROM posts)",
+        "$base (SELECT *)", "$base (SELECT id FROM posts q)", "$base (SELECT 1 FROM posts q LIMIT 0)",
+        "$base (SELECT 1 FROM posts q WHERE EXISTS (SELECT 1 FROM posts r))",
+        "$base (SELECT 1 FROM posts q JOIN posts r ON q.id=r.id)",
+        "SELECT p.id FROM posts p JOIN posts t ON p.id=t.id WHERE EXISTS (SELECT 1 FROM posts q)",
+        "$valid UNION ALL SELECT 2", "SELECT 2 UNION ALL $valid", "$valid; DELETE FROM posts"] {
+        assert (try tx.read(bad, [])) is .Err(_)
+    }
+    assert pg_preflight("$create; $valid").blocked > 0
+    provide { std.sys.Clock.Fixed } {
+        let scope = DiagnosticScope { project: 9, role: 1 }
+        let meter = ReadMeter.open(scope)?
+        assert (try tx.db.explain(scope, valid, [], ReadLimits {})) is .Err(_)
+        assert (try meter.measure(scope, tx.db, valid, [], ReadLimits {})) is .Err(_)
+    }
+}
+
+test "P03 EXISTS bounds probes, scratch pairs, operands and the outer result independently" {
+    let tx = PageCatalog.from_entries([], 1, 222)?
+    let _ = tx.run(.Exec, "CREATE TABLE posts(id INTEGER PRIMARY KEY)", [])?
+    let _ = tx.run(.Exec, "CREATE TABLE votes(id INTEGER)", [])?
+    let _ = tx.run(.Exec, "INSERT INTO posts VALUES (1),(2)", [])?
+    let any = "SELECT * FROM posts WHERE EXISTS (SELECT 1 FROM votes)"
+    assert tx.read(any, [])?.items.is_empty()
+    let _ = tx.run(.Exec, "INSERT INTO votes VALUES (1),(1),(2)", [])?
+    assert tx.read(any, [])?.columns == ["id"]
+    let query = "SELECT * FROM posts p WHERE EXISTS (SELECT 1 FROM votes v WHERE id=p.id)"
+    let binding = tx.bind(query, [])?
+    for path in [ReadPath.Automatic, .Reference] {
+        let trace = tx.inspect(binding, path, ReadLimits { rows: 2, row_bytes: 192, workspace_bytes: 256 })?
+        assert trace.rows == (sql.Rows { columns: ["id"], items: [.{ vals: [.Int(1)] }, .{ vals: [.Int(2)] }] })
+        assert trace.plan.sources.len() == 2 && trace.plan.rows_visited == 6
+        assert trace.plan.sources[1].probes == 2 && trace.plan.sources[1].visited == 4
+        let both = "$query AND NOT EXISTS (SELECT 1 FROM votes v WHERE v.id=p.id AND id=2)"
+        let filtered = tx.inspect(tx.bind(both, [])?, path, ReadLimits {
+            rows: 2, row_bytes: 192, workspace_bytes: 256 })?
+        assert filtered.rows == (sql.Rows { columns: ["id"], items: [.{ vals: [.Int(1)] }] })
+        assert filtered.plan.sources.len() == 3 && filtered.plan.rows_visited == 12
+        assert (try tx.read(query, [], path, ReadLimits { row_bytes: 191 })) is .Err(.Usage)
+        assert (try tx.read(query, [], path, ReadLimits { workspace_bytes: 255 })) is .Err(.Usage)
+        assert (try tx.read("$query LIMIT 1", [], path, ReadLimits { rows: 1 })) is .Err(.Usage)
+        assert (try tx.read(query, [], path, ReadLimits { result_bytes: 321 })) is .Err(.Usage)
+        let wide = "SELECT id FROM posts p WHERE EXISTS (SELECT 1 FROM votes v WHERE v.id IN (1,2,3,4))"
+        assert (try tx.read(wide, [], path, ReadLimits { workspace_bytes: 256 })) is .Err(.Usage)
+        let early = "SELECT id FROM posts WHERE EXISTS (SELECT 1 FROM votes WHERE 1 / (2-id) > 0)"
+        assert tx.read(early, [], path)?.items.len() == 2
+    }
+}
+
+test "P03 EXISTS cannot recover hidden fields, rows, projects or revoked shares" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let store = Store.open(d.join("app")?)?
+        defer Store.close(move store)
+        app_seed(store)?
+        let session = store.app_session(app_user(8,2), grants_for_test())?
+        defer AppSession.close(move session)
+        let base = "SELECT * FROM notes n WHERE EXISTS"
+        let linked = "$base (SELECT 1 FROM tags t WHERE t.id=n.id)"
+        let two = "$linked AND NOT EXISTS (SELECT 1 FROM tags t WHERE t.title='Private')"
+        let rows = store.query_as(session, linked, [])?
+        assert rows.columns == ["id","title","revision"] && rows.items.len() == 1
+        assert rows.items[0].vals == [.Int(1),.Text("Moon"),.Int(1)]
+        assert store.query_as(session, two, [])? == rows
+        assert (try store.query_as(session, "$linked AND NOT EXISTS (SELECT 1 FROM tags WHERE owner=1)", [])) is .Err(.NotFound)
+        assert store.query_as(session, "$base (SELECT 1 FROM tags WHERE title='Private')", [])?.items.is_empty()
+        for hidden in ["n.secret='private'", "t.owner=1", "n.project=8"] {
+            assert (try store.query_as(session, "$base (SELECT 1 FROM tags t WHERE $hidden)", [])) is .Err(.NotFound)
+        }
+        let any = "SELECT id FROM notes WHERE NOT EXISTS (SELECT 1 FROM tags)"
+        assert store.query_as(session, any, [])?.items.is_empty()
+        store.exec_script("DELETE FROM hc_read_shares WHERE project=8 AND owner=1 AND reader=2")?
+        assert store.query_as(session, any, [])?.items == [.{ vals: [.Int(2)] }]
+        assert store.query_as(session, linked, [])?.items.is_empty()
+        assert store.query_as(session, two, [])?.items.is_empty()
+    }
+}

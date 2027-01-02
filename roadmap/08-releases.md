@@ -6,6 +6,8 @@ The prototype can ship with published limitations. It cannot skip the agreed dur
 
 ## R01 Release the opt-in prototype with reproducible evidence
 
+**Verified work.** [Experimental release 0.0.1](../releases/0.0.1/).
+
 **Requires** N04 V05 A07
 
 **Files** In `hemocortex`, `README.md`, `CHANGELOG.md`, `spec/support.md` and `releases/<version>/manifest.json`. In each companion repository, the release guide and dependency locks.
@@ -19,6 +21,8 @@ The prototype can ship with published limitations. It cannot skip the agreed dur
 **Stop** No default change, public database listener or general production claim. If an acceptance case fails, keep the affected artifact experimental and the milestone open.
 
 ## R02 Prove restore, capacity and upgrade behavior
+
+**Verified work.** [Offline recovery](../docs/operations.md).
 
 **Requires** R01
 

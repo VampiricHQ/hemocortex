@@ -1,0 +1,84 @@
+namespace hc_maintain
+
+priv fn rotation_with_originals(base: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode("$base/media", 448)?
+    let owner = provide { WindowClock(100) } {
+        hemocortex.HistoryOwner.start(hemocortex.Store.open("$base/db")?, "$base/archive", 16_777_216, 10_000_000_000)?
+    }
+    let db = hemocortex.HistoryDb.attach(move owner)
+    defer hemocortex.HistoryDb.close(move db)
+    record_rotation(base, db)?
+}
+
+priv fn record_rotation(base: str, db: hemocortex.HistoryDb)
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    let first = provide { WindowClock(200), hemocortex.Recording(db), hc_objects.Local("$base/media", 7, 23, 1_000_000) } {
+        sql.exec_script(hc_objects.SCHEMA)?
+        upload_version(b"first")?
+    }
+    assert db.status().receipt.utc_ns == 200 && db.status().gap.is_empty()
+    let rotation = provide { WindowClock(210) } { db.rotate("$base/next", 16_777_216, 10_000_000_000)? }
+    std.sys.write_text("$base/status.json", std.json.encode(rotation.previous))?
+    provide { WindowClock(300), hemocortex.Recording(db), hc_objects.Local("$base/media", 7, 23, 1_000_000) } {
+        let _ = upload_version(b"replacement", .Some(first))?
+        // Equal content under another object still occupies its own bytes.
+        let _ = upload_version(b"first")?
+    }
+    assert db.status().receipt.utc_ns == 300 && db.status().gap.is_empty()
+    std.sys.write_text("$base/now.json", std.json.encode(db.status()))?
+}
+
+priv fn protection_pair(base: str, root: str, next: bool) -> PolicyResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let args: Vec<str> = ["plan", "$base/policy", if next { "$base/next" } else { "$base/archive" },
+        if next { "$base/now.json" } else { "$base/status.json" }, root.clone()]
+    let plan = std.json.decode<ProtectionPlan>(review_protection(args, 100)?) ?? fail sql.Error.Decode
+    args[0] = "apply"
+    args.push(plan.approval.clone())
+    let _ = review_protection(args, 100)?
+    test_tick(root,100)?
+}
+
+test "K03 review the exact original bytes shared across a rollover without expiring any copy" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        policy_fixture(base)?
+        let first = "$base/state"
+        let second = "$base/second"
+        std.sys.Fs.create_dir_mode(second, 448)?
+        provide { PolicyEnv(base) } {
+            rotation_with_originals(base)?
+            let config = FREQUENT.replace("}",",\"originals\":\"media\"}")
+            std.sys.write_text("$base/policy", config)?
+            let old = protection_pair(base, first, false)?
+            std.sys.write_text("$base/policy", config.replace("backup-key","rotated"))?
+            let new = protection_pair(base, second, true)?
+            for part in ["archive","next","media"] { std.sys.Fs.remove_tree("$base/$part")? }
+            let a = history_anchor(first, old.id)?
+            let b = history_anchor(second, new.id)?
+            let args: Vec<str> = ["retention",first.clone(),old.id.clone(),second.clone(),new.id.clone(),"100"]
+            for time in ["100","199","200","latest"] {
+                args[5] = time.clone()
+                let result = std.json.decode<HistoryRetention>(sealed_history_command(args)?)?
+                let keep = time == "100" || time == "199"
+                assert result.requires_first == keep && result.originals
+                assert result.oldest_ns == 100 && result.boundary_ns == 200 && result.through_ns == 300
+                assert result.shared_versions == 1 && result.shared_original_bytes == 5 && result.additional_original_bytes == 16
+                assert result.first_bytes == a.bytes + (a.object_bytes ?? 0)
+                assert result.second_bytes == b.bytes + (b.object_bytes ?? 0)
+                assert result.bytes_outside_window == (if keep { 0u64 } else { result.first_bytes })
+            }
+            assert std.sys.Fs.list("$base/vault")?.len() == 4
+            for time in ["99","301"] {
+                args[5] = time.clone()
+                assert (try sealed_history_command(args)) is .Err(.Usage)
+            }
+            args[5] = "latest"
+            std.sys.Fs.write(original_path("$base/vault", old.id), b"damaged")?
+            assert (try sealed_history_command(args)) is .Err(.Decode)
+            assert read_protection(first)?.copies[0].id == old.id && read_protection(second)?.copies[0].id == new.id
+        }
+    }
+}

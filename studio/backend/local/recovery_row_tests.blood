@@ -1,0 +1,291 @@
+namespace studio
+
+// notes already owns the first table and row. Delete the highest row ID in
+// the second table so recovery must respect the journal's allocation history.
+priv fn seed_recovery_rows(owner: i64) needs { sql.Db } fails { sql.Error } {
+    let table = backend_create_table(2, "soundings", "number", "owner")?
+    let _ = field_add(2, table, "memo", "text")?
+    for (name,kind) in [("rank","number"),("verified","boolean"),("label","text"),("missing","text")] {
+        let field = field_add(2, table, name, kind)?
+        field_expose(2, table, field, true)?
+    }
+    let entry = backend_table(2, table)?
+    let _ = backend_insert(2, entry, owner, "Initial reading", "17")?
+    let row = backend_insert(2, entry, owner, "Initial depth", "1")?
+    let _ = backend_save(2, table, row, 1, "Hidden inlet", "-27359")?
+    let cells = r#"{"memo":"Cabin key","rank":-17,"verified":false,"label":""}"#
+    field_write(2, table, row, std.json.decode<std.json.Value>(cells) ?? fail sql.Error.Decode)?
+}
+
+priv fn check_recovered_rows(owner: i64, head: i64, events: i64, activity: i64)
+    needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    let rows = backend_rows(2, 2)?
+    assert rows.len() == 2
+    let saved = rows[0]
+    assert saved.id == 4 && saved.version == 1 && saved.owner == owner
+    assert saved.title == "Hidden inlet" && saved.body == "-27359"
+    let neighbor = rows[1]
+    assert neighbor.id == 2 && neighbor.version == 2 && neighbor.owner == owner
+    assert neighbor.title == "Current reading" && neighbor.body == "53"
+    let fields = field_values(2, 2, saved.id)?
+    assert (fields.get("memo") ?? fail sql.Error.Decode) == .Str("Cabin key")
+    assert field_cells(2, 2, false, 3)?.is_empty() && field_cells(2, 2, false, saved.id)?.len() == 4
+    assert sql"SELECT COUNT(*) FROM activity".scalar<i64>()? == activity + 1
+    assert sql"SELECT COUNT(*) FROM activity WHERE project_id=2 AND actor=11
+        AND action='Recovered row 3 in table 2' AND revision=4".scalar<i64>()? == 1
+    assert sql"SELECT COUNT(*) FROM api_changes".scalar<i64>()? == events + 1
+    assert change_head(change_scope(2, 2, owner))? == head + 1
+    let position = head + 1
+    assert sql"SELECT COUNT(*) FROM api_changes WHERE project=2 AND collection=2 AND audience=$owner
+        AND position=$position AND row_id=4 AND version=1 AND operation='upsert'".scalar<i64>()? == 1
+}
+
+priv fn row_operator(exe: str) -> std.sys.Command {
+    let cmd = std.sys.command(exe)
+    cmd.env = .Some([])
+    cmd.timeout_ns = 30_000_000_000
+    cmd
+}
+
+priv fn row_input_file(path: str, text: str, mode: u32 = 384) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+}
+
+priv fn compare_studio_rows(exe: str, earlier: str, current: str, table: str, title: str = "") -> hc_schema.RowComparison
+    needs { std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError, sql.Error } {
+    let cmd = row_operator(exe)
+    cmd.args = ["recovery","row-list",earlier.clone(),current.clone(),"2",table.clone()]
+    if !title.is_empty() { cmd.args.push(title.clone()) }
+    let result = std.sys.Process.run_status(cmd)?
+    std.r#test.assert_eq(result.stderr, result.status, .Code(0))
+    let raw = result.stdout
+    let report = hc_schema.parse_row_comparison(raw) ?? fail sql.Error.Decode
+    assert result.stderr.is_empty() && raw.trim() == std.json.encode(report)
+    assert !raw.contains(earlier) && !raw.contains(current) && (title.is_empty() || !raw.contains(title))
+    for secret in ["soundings","Hidden inlet","Initial reading","Current reading","-27359","Cabin key","reader@garden.test",
+        "\"memo\"","\"rank\"","\"verified\"","\"label\"","\"owner\":","\"email\":","approval","binding","journal_sha256"] {
+        assert !raw.contains(secret)
+    }
+    move report
+}
+
+priv fn check_row_filters(exe: str, base: str, earlier: str, current: str, report: hc_schema.RowComparison)
+    needs { std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError, sql.Error } {
+    let matching = "$base/private title"
+    let different = "$base/different title"
+    row_input_file(matching, "Hidden inlet")?
+    row_input_file(different, "Hidden inlét")?
+    let exact = compare_studio_rows(exe, earlier, current, "soundings", matching)?
+    assert exact.filtered && exact.comparison_id == report.comparison_id && exact.entries == report.entries
+    let none = compare_studio_rows(exe, earlier, current, "2", different)?
+    assert none.filtered && none.comparison_id == report.comparison_id && none.entries.is_empty()
+    assert none.earlier_rows == 2 && none.current_rows == 1 && none.deleted == 1 && none.changed == 1
+    let cmd = row_operator(exe)
+    let link = "$base/title link"
+    std.sys.Fs.symlink(matching, link)?
+    row_input_file("$base/empty", "")?
+    row_input_file("$base/newline", "Hidden inlet\n")?
+    row_input_file("$base/shared", "Hidden inlet", 420)?
+    let invalid: Vec<str> = ["$base/empty","$base/newline",link]
+    if (std.sys.Fs.lstat("$base/shared")?.mode & 63) != 0 { invalid.push("$base/shared") }
+    for bad in invalid {
+        cmd.args = ["recovery","row-list",earlier.clone(),current.clone(),"2","soundings",bad.clone()]
+        let denied = std.sys.Process.run_status(cmd)?
+        assert denied.status == .Code(2) && denied.stderr.starts_with("HC_ROW_INPUT ") && denied.stdout.is_empty()
+        assert !denied.stderr.contains(base) && !denied.stderr.contains("Hidden inlet") && !denied.stderr.contains("soundings")
+    }
+    cmd.args = ["recovery","row-list",earlier.clone(),current.clone(),"2","2","$base/not found"]
+    let missing = std.sys.Process.run_status(cmd)?
+    assert missing.status == .Code(1) && missing.stderr.starts_with("HC_ROW_FAILED ") && missing.stdout.is_empty()
+    assert !missing.stderr.contains(base)
+}
+
+// A new backup can have the very same row counts, candidates and schema.
+// The earlier comparison must still be rejected for this other journal tip.
+priv fn check_row_comparison_binding(exe: str, base: str, earlier: str, current: str, report: hc_schema.RowComparison)
+    needs { std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError, sql.Error } {
+    let branch = "$base/other branch"
+    let archive = "$base/another snapshot"
+    let target = "$base/another output"
+    let _ = hemocortex.restore(current, branch)?
+    let journal = "$branch/database.hcx"
+    provide { hemocortex.Open(journal) } { audit(2, "Unrelated fixture event", 1)? }
+    let snapshot = hemocortex.backup(journal, archive)?
+    let fresh = compare_studio_rows(exe, earlier, archive, "2")?
+    assert fresh.entries == report.entries && fresh.sequence == snapshot.sequence && fresh.sequence > report.sequence
+    assert fresh.comparison_id != report.comparison_id
+    let cmd = row_operator(exe)
+    cmd.args = ["recovery","row-plan",earlier.clone(),archive,target.clone(),"2","2","3",report.comparison_id.clone()]
+    let stale = std.sys.Process.run_status(cmd)?
+    assert stale.status == .Code(2) && stale.stderr.starts_with("HC_ROW_REVIEW ") && stale.stdout.is_empty()
+    assert !stale.stderr.contains(base) && !stale.stderr.contains(report.comparison_id)
+    cmd.args[8] = fresh.comparison_id.clone()
+    let refreshed = std.sys.Process.run_status(cmd)?
+    std.r#test.assert_eq(refreshed.stderr, refreshed.status, .Code(0))
+    assert !std.sys.Fs.exists(target)?
+}
+
+@timeout(ms: 480_000)
+test "K04 Studio row recovery preserves current edits and republishes only the chosen private row once" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = std.sys.Fs.resolve(dir.path())?
+        let source = "$base/source.hcx"
+        let earlier = "$base/earlier"
+        let current = "$base/current"
+        let target = "$base/working copy"
+        let journal = "$target/database.hcx"
+        let exe = "$base/hc_maintain"
+        let build = std.sys.command("blood")
+        build.args = ["build", "--frozen", "--dev", "--opt", "0", "--slot", "hc-studio-recover-row", "hc_maintain.main", "-o", exe.clone()]
+        build.timeout_ns = 420_000_000_000
+        let built = std.sys.Process.run_status(build)?
+        std.r#test.assert_eq(built.stderr, built.status, .Code(0))
+
+        let editor = LocalEditor { host: "127.0.0.1:4121", token: "fixture" }
+        let old = provide { hemocortex.Open(source), AccessDrillTime, ListenerTest(editor) } {
+            let grants = seed_studio_grants()?
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                provide { sql.InTx(tx.id()) } { seed_recovery_rows(grants.session.user)? }
+            })?
+            move grants
+        }
+        let morning = hemocortex.backup(source, earlier)?
+        let (head, events, activity) = provide { hemocortex.Open(source) } {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                provide { sql.InTx(tx.id()) } {
+                    backend_delete(2, 2, 3, 2)?
+                    let _ = backend_save(2, 2, 2, 1, "Current reading", "53")?
+                }
+            })?
+            (change_head(change_scope(2, 2, old.session.user))?,
+                sql"SELECT COUNT(*) FROM api_changes".scalar<i64>()?,
+                sql"SELECT COUNT(*) FROM activity".scalar<i64>()?)
+        }
+        let evening = hemocortex.backup(source, current)?
+        let original = std.sys.Fs.read(source)?
+        let listed = compare_studio_rows(exe, earlier, current, "2")?
+        assert listed == compare_studio_rows(exe, earlier, current, "soundings")?
+        assert listed.earlier_sequence == morning.sequence && listed.sequence == evening.sequence
+        assert listed.project == 2 && listed.table == 2 && listed.policy == "owner" && !listed.schema_changed
+        assert listed.earlier_rows == 2 && listed.current_rows == 1 && !listed.filtered
+        assert listed.added == 0 && listed.changed == 1 && listed.deleted == 1
+        assert listed.entries == [hc_schema.DeletedRow { row: 3, source_version: 2, cells: 4, exposed_cells: 3,
+            app_owned: true, status: "candidate" }]
+        check_row_filters(exe, base, earlier, current, listed)?
+        check_row_comparison_binding(exe, base, earlier, current, listed)?
+
+        let cmd = row_operator(exe)
+        cmd.args = ["recovery", "row-plan", earlier.clone(), current.clone(), target.clone(), "2", "2", "3"]
+        let plain = std.sys.Process.run_status(cmd)?
+        std.r#test.assert_eq(plain.stderr, plain.status, .Code(0))
+        let wrong = std.text.repeat(if listed.comparison_id.starts_with("0") { "1" } else { "0" }, 64)
+        cmd.args.push(wrong.clone())
+        let mismatched = std.sys.Process.run_status(cmd)?
+        assert mismatched.status == .Code(2) && mismatched.stderr.starts_with("HC_ROW_REVIEW ") && mismatched.stdout.is_empty()
+        assert !mismatched.stderr.contains(wrong) && !mismatched.stderr.contains(base) && !std.sys.Fs.exists(target)?
+        cmd.args[8] = listed.comparison_id.clone()
+        let plan = std.sys.Process.run_status(cmd)?
+        std.r#test.assert_eq(plan.stderr, plan.status, .Code(0))
+        assert plan.stdout == plain.stdout && !plan.stdout.contains(listed.comparison_id)
+        assert !std.sys.Fs.exists(target)? && plan.stderr.is_empty()
+        let review = std.json.Value.parse(plan.stdout)?
+        assert review.get("status")? == .Str("review")
+        let approval = review.get("approval")?.as_str() ?? fail sql.Error.Decode
+        assert approval.len() == 64 && std.enc.is_lower_hex(approval)
+        let change = review.get("change")?
+        let pick = change.get("pick")?
+        assert pick.get("project")?.as_i64() == .Some(2) && pick.get("table")?.as_i64() == .Some(2)
+        assert pick.get("row")?.as_i64() == .Some(3) && change.get("source_version")?.as_i64() == .Some(2)
+        assert change.get("new_id")?.as_i64() == .Some(4) && change.get("policy")? == .Str("owner")
+        assert change.get("app_owned")?.as_bool() == .Some(true) && change.get("notified")?.as_bool() == .Some(true)
+        assert change.get("columns")?.as_i64() == .Some(5) && change.get("cells")?.as_i64() == .Some(4)
+        assert change.get("exposed_cells")?.as_i64() == .Some(3)
+
+        let path = "$base/private plan"
+        row_input_file(path, plan.stdout)?
+        cmd.args = ["recovery", "row-preview", path]
+        let summary = std.sys.Process.run_status(cmd)?
+        std.r#test.assert_eq(summary.stderr, summary.status, .Code(0))
+        let preview = hc_schema.parse_access_preview(summary.stdout) ?? fail sql.Error.Decode
+        assert preview.version == 2 && preview.earlier_sequence == .Some(morning.sequence)
+        assert preview.sequence == evening.sequence && preview.studio is .Some(s) && s.rows == 2
+        assert std.json.Value.parse(summary.stdout)?.get("change")? == change
+        assert !summary.stdout.contains(approval) && !summary.stdout.contains(morning.journal_sha256)
+        assert !summary.stdout.contains(evening.journal_sha256) && !summary.stdout.contains("binding")
+        let page = provide { PolicyNoDatabase, ListenerTest(editor) } { access_preview_post(summary.stdout) }
+        assert page.status == 200 && page.header("Cache-Control") == .Some("private, no-store")
+        let html = edit_response(page)
+        assert html.contains(preview.review_id) && html.contains("New row</dt><dd>4 · version 1")
+        assert html.contains("API-enabled values</dt><dd>3") && !html.contains(approval)
+        assert !std.sys.Fs.exists(target)?
+
+        // A real approval does not authorize publishing the same row elsewhere.
+        let other = "$base/other"
+        cmd.args = ["recovery", "row-apply", earlier.clone(), current.clone(), other.clone(), "2", "2", "3", approval.clone()]
+        let denied = std.sys.Process.run_status(cmd)?
+        assert denied.status == .Code(2) && denied.stderr.starts_with("HC_ROW_REVIEW ") && denied.stdout.is_empty()
+        assert !std.sys.Fs.exists(other)? && !std.sys.Fs.exists(target)?
+        cmd.args[4] = target.clone()
+        let applied = std.sys.Process.run_status(cmd)?
+        std.r#test.assert_eq(applied.stderr, applied.status, .Code(0))
+        let prepared = std.sys.Fs.read(journal)?
+        let retry = std.sys.Process.run_status(cmd)?
+        std.r#test.assert_eq(retry.stderr, retry.status, .Code(0))
+        assert std.sys.Fs.read(journal)? == prepared
+        assert applied.stderr.is_empty() && retry.stderr.is_empty()
+        for (raw,status) in [(applied.stdout.clone(),"prepared"),(retry.stdout.clone(),"replayed")] {
+            let receipt = std.json.Value.parse(raw)?
+            assert receipt.get("status")? == .Str(status.clone()) && receipt.get("change")? == change
+            assert receipt.get("output")? == review.get("output")? && (try receipt.get("approval")) is .Err
+            assert !raw.contains(approval)
+        }
+        for raw in [plan.stdout, summary.stdout, applied.stdout, retry.stdout, denied.stderr] {
+            assert !raw.contains(base) && !raw.contains(old.session.token) && !raw.contains(old.link.ticket)
+            for secret in ["reader@garden.test", "Hidden inlet",
+                "-27359", "Cabin key", "Current reading", "soundings", "\"owner\":", "\"email\":"] {
+                assert !raw.contains(secret)
+            }
+        }
+
+        // Capture the closed, prepared journal before the client signs in.
+        let repaired = "$base/repaired"
+        let output = hemocortex.backup(journal, repaired)?
+        let after = compare_studio_rows(exe, earlier, repaired, "soundings")?
+        assert after.sequence == output.sequence && after.comparison_id != listed.comparison_id
+        assert after.earlier_rows == 2 && after.current_rows == 2 && after.added == 1 && after.changed == 1 && after.deleted == 1
+        assert after.entries.len() == 1 && after.entries[0].row == 3 && after.entries[0].status == "already_recovered"
+        cmd.args = ["recovery","row-plan",earlier.clone(),repaired.clone(),other.clone(),"2","2","3",listed.comparison_id.clone()]
+        let stale = std.sys.Process.run_status(cmd)?
+        assert stale.status == .Code(2) && stale.stderr.starts_with("HC_ROW_REVIEW ") && stale.stdout.is_empty()
+        assert !std.sys.Fs.exists(other)? && hemocortex.verify_backup(repaired)? == output
+
+        provide { hemocortex.Open(journal), AccessDrillTime, ListenerTest(editor) } {
+            check_recovered_rows(old.session.user, head, events, activity)?
+            check_studio_grants(old)?
+            let client = backend_clients(2)?[0].id
+            let auth = listener_auth(2, client, "reader@garden.test")?
+            let table = "/api/v1/2/tables/soundings"
+            let visible = std.json.Value.parse(listener_text("$table/4", auth))?
+            assert visible.get("title")? == .Str("Hidden inlet") && visible.get("body")?.as_i64() == .Some(-27359)
+            assert visible.get("version")?.as_i64() == .Some(1) && (try visible.get("owner")) is .Err
+            let fields = visible.get("fields")?
+            assert fields.get("rank")?.as_i64() == .Some(-17) && fields.get("verified")?.as_bool() == .Some(false)
+            assert fields.get("label")? == .Str("") && (try fields.get("missing")) is .Err
+            assert (try fields.get("memo")) is .Err && !listener_text(table, auth).contains("Cabin key")
+            assert http.call(.Get, "$table/3", auth).status == 404
+            let stranger = listener_auth(2, client, "other@garden.test")?
+            assert http.call(.Get, "$table/4", stranger).status == 404 && listener_text(table, stranger) == "[]"
+        }
+
+        provide { hemocortex.Open(source) } {
+            assert backend_owner(2, old.client, old.session.token, 100)? == old.session.user
+            assert backend_rows(2, 2)?.len() == 1 && change_head(change_scope(2, 2, old.session.user))? == head
+        }
+        assert std.sys.Fs.read(source)? == original
+        assert hemocortex.verify_backup(earlier)? == morning && hemocortex.verify_backup(current)? == evening
+    }
+}

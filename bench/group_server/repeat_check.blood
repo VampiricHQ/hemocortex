@@ -1,0 +1,60 @@
+namespace hc_group_server
+
+// The table creation is the first journal publication. Every subsequent
+// publication is one acknowledged INSERT, so count bounds also bound sequence.
+priv fn check_repeat_sample(sample: ReplicaSample, expected: u64, least: u64, most: u64,
+    previous_ns: u64, previous_utc: i64) fails { sql.Error } {
+    if !trial_hex(sample.generation, 64) || sample.sample_ns <= previous_ns ||
+        sample.sample_utc_ns < previous_utc || sample.restore_ns == 0 ||
+        sample.acknowledged != expected || sample.recovered < least || sample.recovered > most ||
+        sample.sequence != sample.recovered + 1 ||
+        (sample.lag_ns == 0) != (sample.recovered == expected) { fail .Decode }
+}
+
+priv fn check_repeat(run: RepeatRun, rounds: u64 = 3) fails { sql.Error } {
+    let prolonged = rounds == 1
+    if rounds != 3 && ((rounds != 5 && !prolonged) || !run.waited_for_slots) { fail .Decode }
+    let extra = if prolonged { 60u64 } else { 0u64 }
+    if run.clients != WIDTH || run.bursts != 17 + 20*rounds + extra || run.windows < 1 || run.windows > 8 ||
+        run.write_p95_ns == 0 || run.write_p95_ns > run.write_max_ns || run.write_max_ns > run.elapsed_ns ||
+        run.largest_pause_ns == 0 || run.largest_pause_ns > run.elapsed_ns || run.replica_files < rounds + 2 ||
+        run.replica_bytes == 0 || run.outages.len() != rounds { fail .Decode }
+
+    let generations = [run.outages[0].outage.generation.clone()].to_vec()
+    let recovered = WIDTH
+    let previous_ns = 0u64
+    let previous_utc = 0i64
+    for i in 0u64..run.outages.len() {
+        let cycle = run.outages[i]
+        // Fast trials re-approve the policy. Only a timed trial must reach
+        // the previous retry's next scheduled slot without skipping a slot.
+        let interval = if prolonged { 360i64 } else { 60i64 }
+        if cycle.due < 0 || cycle.next_run < cycle.due || cycle.next_run - cycle.due != interval ||
+            (run.waited_for_slots && i > 0 && cycle.due != run.outages[i-1].next_run) ||
+            cycle.retry_ns == 0 || cycle.outage.generation != generations[i] ||
+            generations.contains(cycle.resumed.generation) { fail .Decode }
+
+        if prolonged {
+            let duration = cycle.unavailable_ns ?? fail sql.Error.Decode
+            if duration <= 300_000_000_000 || duration > run.elapsed_ns ||
+                cycle.failed_attempts != .Some(6) || cycle.missed_slots != .Some(5) { fail .Decode }
+        } else if cycle.unavailable_ns.is_some() || cycle.failed_attempts.is_some() ||
+            cycle.missed_slots.is_some() { fail .Decode }
+        // One protected burst, then sixteen before each outage and two
+        // or 62 during it. A retry can see any subset of its concurrent burst,
+        // but must miss the whole burst issued after it returns.
+        let observed = (1 + 20*i + 18 + extra) * WIDTH
+        let lost = cycle.outage
+        let retry = cycle.resumed
+        check_repeat_sample(lost, observed, recovered, recovered, previous_ns, previous_utc)?
+        check_repeat_sample(retry, observed + 2*WIDTH, observed, observed + WIDTH,
+            lost.sample_ns, lost.sample_utc_ns)?
+        generations.push(retry.generation.clone())
+        recovered = retry.recovered
+        previous_ns = retry.sample_ns
+        previous_utc = retry.sample_utc_ns
+    }
+    if generations.contains(run.caught_up.generation) { fail .Decode }
+    let total = run.bursts * WIDTH
+    check_repeat_sample(run.caught_up, total, total, total, previous_ns, previous_utc)?
+}

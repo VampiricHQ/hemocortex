@@ -1,0 +1,168 @@
+namespace hc_group_server
+
+// Use absolute UTC targets for the approved timer. Monotonic deadlines
+// bound waits even if the host clock is adjusted during the exercise.
+priv fn pace_waiting(target: i64, started: u64) -> bool needs { std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.now()
+    let wall = std.sys.Clock.wall().ns
+    if now < started || now-started > 3_000_000_000 || wall < 0 || target-wall > 3_000_000_000 { fail .Timeout }
+    wall < target
+}
+
+priv fn pace_wait(target: i64) needs { std.sys.Clock } fails { sql.Error } {
+    let start = std.sys.Clock.now()
+    while pace_waiting(target,start)? { std.sys.Clock.sleep(std.time.millis(5)) }
+}
+
+priv fn pace_poll(mut tick: std.sys.IoChild, mut timing: PaceTiming, count: u64, prior: u64)
+    needs { std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    if timing.observed_ns != 0 { return }
+    let before = std.sys.Clock.now()
+    let exit = tick.wait_within(0)?
+    if exit.is_none() {
+        timing.last_running_ns = before
+        timing.overlap_acks = count-prior
+        return
+    }
+    timing.observed_ns = std.sys.Clock.now()
+    timing.observed_acks = count
+    if exit == .Some(.Code(2)) { fail sql.Error.Constraint }
+    if exit != .Some(.Code(0)) { fail sql.Error.Connection }
+}
+
+priv fn write_paced_burst(client: RepeatClient, mut trace: Vec<Ack>, mut clocks: Vec<BurstClocks>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let burst = run_burst(client.port,client.pid,client.path,mut trace,true)? ?? fail sql.Error.Internal
+    clocks.push(burst)
+}
+
+// Poll between sends and immediately after each durable observer write.
+// Read the tiny result and check status only after the paced series, so
+// the status process cannot block a scheduled burst.
+priv fn paced_capture(trial: ReplicaTrial, client: RepeatClient, mut trace: Vec<Ack>, mut timing: PaceTiming,
+    mut clocks: Vec<BurstClocks>, prior: u64 = PACE_PRIOR)
+    -> TrialStatus needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll }
+    fails { sql.Error, std.sys.IoError } {
+    let state = trial.root
+    let cmd = trial_command(trial,["protection","tick","$state/primary/state"],false)?
+    let first = timing.first_due*1_000_000_000+250_000_000
+    if trace.len() != prior { fail sql.Error.Decode }
+    pace_wait(first)?
+    timing.spawned_ns = std.sys.Clock.now()
+    let tick = std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped())?
+    defer tick.abort()
+    for i in 0u64..PACE_HALF {
+        let target = first+(i*PACE_PERIOD).to_i64()
+        let started = std.sys.Clock.now()
+        while pace_waiting(target,started)? {
+            pace_poll(mut tick,mut timing,trace.len(),prior)?
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        write_paced_burst(client,mut trace,mut clocks)?
+        pace_poll(mut tick,mut timing,trace.len(),prior)?
+    }
+    if timing.observed_ns == 0 || timing.overlap_acks == 0 { fail sql.Error.Timeout }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    if tick.read_stderr_within(mut err,1_000_000_000)? != 0 { fail sql.Error.Connection }
+    while tick.read_stdout_within(mut out,1_000_000_000)? != 0 {
+        if out.len() > 1_048_576 { fail sql.Error.Decode }
+    }
+    verify_trial_tick(trial,out.to_str() ?? fail sql.Error.Decode,false)?
+}
+
+priv fn paced_points(mode: str) -> Option<u64> {
+    match mode {
+        "--replica-load-timer" => .Some(4096),
+        "--replica-rolling-load-timer" => .Some(161),
+        "--replica-tight-load-timer" => .Some(113),
+        _ => .None,
+    }
+}
+
+priv fn paced_owner(trial: ReplicaTrial, points: u64) -> std.sys.IoChild
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let root = trial.root
+    let cmd = std.sys.command(trial.server)
+    cmd.args = ["--rolling-history","$root/primary/journal","$root/primary/windows","$root/primary/live",
+        "16777216","$points","${trial.window_limit}","0"]
+    cmd.env = .Some([])
+    std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped())?
+}
+
+// First minute shared by the two-minute and sustained exercises.
+priv fn paced_opening(trial: ReplicaTrial, client: RepeatClient, mut trace: Vec<Ack>,
+    mut clocks: Vec<BurstClocks>, minutes: i64) -> (PaceTiming,TrialStatus)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs }
+    fails { sql.Error, std.sys.IoError } {
+    {
+        let conn = hc_client.Connection.open(client.port)?
+        defer hc_client.Connection.close(move conn)
+        conn.exec_script("CREATE TABLE stories (id BIGINT PRIMARY KEY, score BIGINT NOT NULL)")?
+    }
+    let epoch = std.sys.Clock.wall().ns/1_000_000_000+2
+    if (minutes != 2 && minutes != 6) || epoch < 0 || epoch > 9_000_000_000-minutes*60 { fail sql.Error.Usage }
+    let start = epoch*1_000_000_000
+    pace_wait(start-500_000_000)?
+    write_paced_burst(client,mut trace,mut clocks)?
+    pace_wait(start)?
+    let timing = PaceTiming { first_due: epoch+60, final_due: epoch+minutes*60, pace_start_ns: std.sys.Clock.now(),
+        spawned_ns: 0, last_running_ns: 0, observed_ns: 0, overlap_acks: 0, observed_acks: 0,
+        stopped_ns: 0, final_done_ns: 0 }
+    approve_trial(trial)?
+    let _ = burst_inventory(trial,true)?
+    let seed = tick_trial(trial,false)?
+    paced_status(seed,epoch)?
+    for i in 0u64..PACE_HALF {
+        pace_wait(start+250_000_000+(i*PACE_PERIOD).to_i64())?
+        write_paced_burst(client,mut trace,mut clocks)?
+    }
+    (move timing,move seed)
+}
+
+// Vary only the recorder's rotation threshold. All modes use the same
+// clients, timer, retention, replication and durability settings.
+priv fn paced_run(trial: ReplicaTrial, points: u64) -> PacedRun
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs }
+    fails { sql.Error, std.sys.IoError } {
+    let root = trial.root
+    let rolling = points != 4096
+    let child = paced_owner(trial,points)?
+    defer child.abort()
+    let port = ready(mut child)?
+    let client = RepeatClient { port, pid: child.pid(), path: "$root/observer/acks.json", timed: true }
+    let trace = Vec.new<Ack>()
+    let clocks = Vec.with_capacity<BurstClocks>(PACE_COUNT/WIDTH)
+    let (timing,seed) = paced_opening(trial,client,mut trace,mut clocks,2)?
+    let mid = paced_capture(trial,client,mut trace,mut timing,mut clocks)?
+    paced_status(mid,timing.first_due,if rolling { seed.current_window } else { 0u64 })?
+    pace_wait(timing.final_due*1_000_000_000)?
+    timing.stopped_ns = std.sys.Clock.now()
+    let last = tick_trial(trial,false)?
+    timing.final_done_ns = std.sys.Clock.now()
+    // Keep raw clock observations alongside the independent reply trace
+    // even if the schedule or recovered data later fails validation.
+    std.sys.write_text("$root/observer/timing.json","${std.json.encode(timing)}\n")?
+    save_deadlines("$root/observer",timing,trace)?
+    save_paced_stages("$root/observer",timing,trace,clocks)?
+    paced_status(last,timing.final_due,if rolling { mid.current_window } else { 0u64 })?
+    if seed.last_replica == mid.last_replica || seed.last_replica == last.last_replica ||
+        mid.last_replica == last.last_replica { fail sql.Error.Decode }
+    let inventory = burst_inventory(trial,false)?
+    let lag: Option<hc_schema.ProtectionLag> = .None
+    if rolling { lag = .Some(trial_lag(trial,trace,last.current_window,false,false)?) }
+    take_primary_offline(root,mut child)?
+    if std.sys.Fs.exists("$root/primary")? { fail sql.Error.Decode }
+    let cut = trial_window(trial,mid.last_replica,"latest")?
+    let latest = trial_window(trial,last.last_replica,"latest")?
+    let first = sample_replica(trial,mid.last_replica,"$root/first",trace,true)?
+    let final = sample_replica(trial,last.last_replica,"$root/final",trace,true)?
+    let run = paced_report(timing,trace,first,final,cut,latest)?
+    if lag is .Some(report) { lag_restored(report,final,latest.through_ns)? }
+    run.lag_caught_up = move lag
+    run.first_window = mid.current_window
+    run.final_window = last.current_window
+    run.replica_files = inventory.unique_files
+    run.replica_bytes = inventory.unique_bytes
+    move run
+}

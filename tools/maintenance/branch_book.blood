@@ -1,0 +1,136 @@
+namespace hc_maintain
+
+// This ledger stays with the trusted schedule across exports and rotation.
+// A pin covers original versions, not the lifetime of the encrypted export.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct BranchTerm {
+    id: str
+    expires_at: i64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BranchView {
+    branch: str
+    at_ns: i64
+    sequence: u64
+    copy_id: str
+    objects: u64
+    bytes: u64
+    @std.Json(omit_empty) lease: Option<BranchTerm> = .None
+}
+
+@derive(std.Json)
+priv struct BranchList {
+    branches: Vec<BranchView> = []
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BranchResult {
+    status: str
+    branch: str
+    at_ns: i64
+    sequence: u64
+    copy_id: str
+    objects: u64
+    bytes: u64
+    approval: str
+    @std.Json(omit_empty) lease: Option<BranchTerm> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BranchPin {
+    view: BranchView
+    originals: Vec<hc_objects.BranchOriginal>
+    approval: str
+    @std.Json(omit_empty) issued_at: Option<i64> = .None
+    @std.Json(omit_empty) journal_digest: str = ""
+    @std.Json(omit_empty) selected: Vec<str> = []
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BranchBook {
+    pins: Vec<BranchPin> = []
+    @std.Json(omit_empty) released: Option<BranchResult> = .None
+    digest: str = ""
+}
+
+priv fn branch_result(view: BranchView, status: str, approval: str) -> BranchResult {
+    BranchResult { status: status.clone(), branch: view.branch.clone(), at_ns: view.at_ns,
+        sequence: view.sequence, copy_id: view.copy_id.clone(), objects: view.objects, bytes: view.bytes,
+        approval: approval.clone(), lease: view.lease.clone() }
+}
+
+priv fn valid_branch_term(term: BranchTerm) -> bool {
+    hex_id(term.id,64) && term.expires_at > 0 && term.expires_at <= 9_223_372_036
+}
+
+priv fn branch_digest(state: Protection, book: BranchBook) -> str {
+    let inputs: Vec<str> = ["hc-original-branches-1", state.database.clone(),state.root_id.clone(),
+        state.originals_id.clone(), state.originals_pin.clone(), std.json.encode(book.pins), std.json.encode(book.released)]
+    std.enc.hex_32(std.crypto.sha256(std.json.encode(inputs)))
+}
+
+// Each point contains at most 1 GiB, and the entire schedule can hold at
+// most 4096 entries including repeated uses by separate branches.
+priv fn branch_bytes(originals: [hc_objects.BranchOriginal]) -> u64 fails { sql.Error } {
+    if originals.is_empty() || originals.len() > 4096 { fail .Decode }
+    let size = 0u64
+    let project = 0i64
+    let upload = 0i64
+    for item in originals {
+        if item.project < project || item.project < 1 || item.upload < 1 ||
+            (item.project == project && item.upload <= upload) ||
+            item.bytes < 1 || item.bytes > 67_108_864 || item.bytes > 1_073_741_824 - size { fail .Decode }
+        size += item.bytes
+        project = item.project
+        upload = item.upload
+    }
+    size
+}
+
+priv fn verify_branch_book(state: Protection) fails { sql.Error } {
+    let book = state.branch_book ?? return
+    if state.originals_pin.is_empty() || book.pins.len() > 16 ||
+        book.digest != branch_digest(state,book) { fail .Decode }
+    let names = Vec.new<str>()
+    let leases = Vec.new<str>()
+    let count = 0u64
+    for pin in book.pins {
+        let view = pin.view
+        if view.lease is .Some(term) {
+            let issued = pin.issued_at ?? fail sql.Error.Decode
+            if !valid_branch_term(term) || !hex_id(pin.journal_digest,64) || issued < 0 || issued >= term.expires_at ||
+                term.expires_at - issued > 31_536_000 || leases.contains(term.id) { fail .Decode }
+            leases.push(term.id.clone())
+            if pin.selected.len() != pin.originals.len() { fail .Decode }
+            for identity in pin.selected { if !hex_id(identity,64) { fail .Decode } }
+        } else if pin.issued_at.is_some() || !pin.journal_digest.is_empty() || !pin.selected.is_empty() { fail .Decode }
+        if !hc_schema.policy_alias(view.branch) || names.contains(view.branch) ||
+            view.at_ns < 0 || view.sequence == 0 || !hex_id(view.copy_id,32) ||
+            !hex_id(pin.approval,64) || view.objects != pin.originals.len() ||
+            view.bytes != branch_bytes(pin.originals)? { fail .Decode }
+        count += view.objects
+        if count > 4096 { fail .Decode }
+        names.push(view.branch.clone())
+    }
+    if book.released is .Some(done) {
+        if done.lease is .Some(term) && (!valid_branch_term(term) || leases.contains(term.id)) { fail .Decode }
+        if done.status != "released" || !hc_schema.policy_alias(done.branch) || names.contains(done.branch) ||
+            done.at_ns < 0 || done.sequence == 0 || !hex_id(done.copy_id,32) || !hex_id(done.approval,64) ||
+            done.objects < 1 || done.objects > 4096 || done.bytes < 1 || done.bytes > 1_073_741_824 { fail .Decode }
+    } else if book.pins.is_empty() { fail .Decode }
+}
+
+priv fn check_branch_pins(state: Protection, project: i64, upload: i64) fails { sql.Error } {
+    let book = state.branch_book ?? return
+    for pin in book.pins {
+        for item in pin.originals {
+            if item.project == project && item.upload == upload { fail .Constraint }
+        }
+    }
+}

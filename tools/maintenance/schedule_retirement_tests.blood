@@ -1,0 +1,120 @@
+namespace hc_maintain
+
+priv fn retire_member(base: str, name: str, approval: str = "") -> ScheduleRetirement
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let args: Vec<str> = ["schedule-plan","$base/group.json","$base/db","$base/$name"]
+    if !approval.is_empty() {
+        args[0] = "schedule-retire"
+        args.push(approval.clone())
+    }
+    std.json.decode<ScheduleRetirement>(protection_command(args,100)?) ?? fail .Decode
+}
+
+test "K03 retire the first schedule without losing its successor's holds, backups or mirror" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        let root = "$base/state"
+        let next = "$base/second"
+        let media = "$base/media"
+        provide { PolicyEnv(base), MirrorEnv(base) } {
+            group_collection_fixture(base,true)?
+            let original = group_collection_plan(base,100)?
+            assert (try retire_member(base,"state")) is .Err(.Constraint)
+            let early = branch_for(root,"press",20_000_000_000)?
+            let _ = branch_for(root,"press",early.at_ns,early.approval)?
+            let _ = protection_command(["cancel",root.clone()],100)?
+            assert (try retire_member(base,"state")) is .Err(.Constraint)
+            let release = release_for(root,"press")?
+            let _ = release_for(root,"press",release.approval)?
+            let prior = retire_member(base,"state")?
+            let cover = branch_for(next,"edition",20_000_000_000)?
+            let _ = branch_for(next,"edition",cover.at_ns,cover.approval)?
+            assert (try retire_member(base,"state",prior.approval)) is .Err(.Constraint)
+            let before = std.sys.Fs.read(protection_file(next))?
+            let index = read_control(original_index(media))?
+            let plan = retire_member(base,"state")?
+            assert plan.status == "review" && plan.retiring == fingerprint(root)? && plan.successor == fingerprint(next)?
+            assert plan.destination == "offsite" && plan.replacement_destination == "alternate"
+            assert plan.sequence > 0 && plan.remaining == 1 && plan.receipts == 0 && plan.copies == 2
+            assert plan.replicated && plan.through_ns == 50_000_000_000 && plan.oldest_ns == 10_000_000_000
+            assert !std.json.encode(plan).contains(base) && !std.json.encode(plan).contains("edition")
+            assert read_control(original_index(media))? == index
+            let mirror = original_path("$base/mirror",cover.copy_id)
+            std.sys.Fs.rename(mirror,"$base/hold")?
+            assert (try retire_member(base,"state",plan.approval)) is .Err(_)
+            std.sys.Fs.rename("$base/hold",mirror)?
+            let done = retire_member(base,"state",plan.approval)?
+            assert done.status == "retired" && done.approval == plan.approval
+            assert std.json.encode(retire_member(base,"state",plan.approval)?) == std.json.encode(done)
+            assert (try retire_member(base,"state")) is .Err(.Constraint)
+            assert (try retire_member(base,"state",prior.approval)) is .Err(.Constraint)
+            assert std.sys.Fs.read(protection_file(next))? == before
+            for verb in ["status","cancel","tick"] {
+                assert protection_command([verb.clone(),root.clone()],100)?.contains(r#""status":"retired""#)
+            }
+            assert (try group_collection_apply(base,original,100)) is .Err(.Constraint)
+            assert (try branch_for(root,"new",20_000_000_000)) is .Err(.Constraint)
+            assert (try protection_pair(base,root,true)) is .Err(.Constraint)
+            let saved = original_registry(media,read_protection(next)?,false)?
+            assert registered_count(saved) == 1 && saved.retired.len() == 1 && saved.format == 2
+            assert held_branches(next)?.contains("edition")
+            let list = ["original-plan",next.clone(),"$base/db","7","1"]
+            assert (try protection_command(list,100)) is .Err(.Constraint)
+            let end = release_for(next,"edition")?
+            let _ = release_for(next,"edition",end.approval)?
+            let fresh = std.json.decode<OriginalCollection>(protection_command(list,100)?)?
+            assert fresh.protected_copy == cover.copy_id
+            let archive = schedule_archive_path(media,plan.retiring)
+            std.sys.Fs.rename(archive,"$base/hidden")?
+            assert (try protection_command(list,100)) is .Err(_)
+            std.sys.Fs.rename("$base/hidden",archive)?
+            std.sys.Fs.rename(root,"$base/offline")?
+            std.sys.Fs.rename("$base/vault","$base/lost")?
+            let _ = protection_command(["original-collect",next.clone(),"$base/db","7","1",fresh.approval.clone()],100)?
+            assert !std.sys.Fs.exists("$media/p7-u1.blob")?
+            std.sys.Fs.rename(media,"$base/inactive")?
+            std.sys.Fs.rename("$base/db","$base/source")?
+            recover_group_window(next,fresh.protected_copy,"$base/early",true)?
+            recover_group_window(next,fresh.replacement,"$base/late",false)?
+        }
+    }
+}
+
+test "K03 a retired receipt home cannot conceal an earlier removal or a pending collection" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        let root = "$base/state"
+        let media = "$base/media"
+        provide { PolicyEnv(base) } {
+            group_collection_fixture(base)?
+            let ready = group_collection_plan(base,100)?
+            provide { GroupReceiptCut(base,"intent") } {
+                assert (try group_collection_apply(base,ready,100)) is .Err(.Connection)
+            }
+            let _ = protection_command(["cancel",root.clone()],100)?
+            assert (try retire_member(base,"state")) is .Err(.Constraint)
+            std.sys.write_text("$base/policy",FREQUENT.replace("}",r#","originals":"media","retainSeconds":300}"#))?
+            let _ = protection_pair(base,root,true)?
+            let retry = group_collection_plan(base,100)?
+            assert group_collection_apply(base,retry,100)?.status == "collected"
+            let _ = protection_command(["cancel",root.clone()],100)?
+            let plan = retire_member(base,"state")?
+            assert plan.receipts == 1
+            let _ = retire_member(base,"state",plan.approval)?
+            std.sys.Fs.rename(root,"$base/removed")?
+            std.sys.Fs.write("$media/p7-u1.blob",b"morning")?
+            let list = ["original-plan","$base/second","$base/db","7","1"]
+            assert (try protection_command(list,100)) is .Err(.Constraint)
+            let guard = schedule_archive_path(media,plan.retiring)
+            let raw = std.sys.Fs.read_text(guard)?
+            assert raw.contains("7-1") && !raw.contains(base)
+            std.sys.write_text(guard,raw.replace("7-1","7-2"))?
+            assert (try protection_command(list,100)) is .Err(.Decode)
+            assert std.sys.Fs.read("$media/p7-u1.blob")? == b"morning"
+        }
+    }
+}

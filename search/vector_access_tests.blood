@@ -1,0 +1,168 @@
+namespace hc_search
+
+test "X03 vector codec rejects unsupported dimensions, stale source stamps and non-finite components" {
+    for invalid in ["", "Model", "model secret", "bad/name", std.text.repeat("a",65)] {
+        assert (try Space.approve(invalid,3)) is .Err(.Usage)
+    }
+    assert (try Space.approve("demo-v1",0)) is .Err(.Usage)
+    assert (try Space.approve("demo-v1",257)) is .Err(.Usage)
+    let space = Space.approve("demo-v1",3)?
+    let source = key(1,1)
+    let axis: Vec<f32> = [1.0,0.0,0.0]
+    let zero: Vec<f32> = [0.0,0.0,0.0]
+    assert distance(axis,zero,.L2)? == 1.0
+    assert (try distance(zero,axis,.Cosine)) is .Err(.Constraint)
+    assert (try distance(axis,zero,.Cosine)) is .Err(.Constraint)
+    assert (try distance(axis,[1.0],.L2)) is .Err(.Usage)
+    assert (try encode_embedding(space,source,.Body,"x","y",[1.0])) is .Err(.Usage)
+    for bad in [std.f32.NAN,std.f32.INFINITY,std.f32.NEG_INFINITY] {
+        assert (try distance(axis,[1.0,bad,0.0],.L2)) is .Err(.Constraint)
+        assert (try encode_embedding(space,source,.Body,"x","y",[bad,0.0,0.0])) is .Err(.Constraint)
+    }
+    let large = Vec.filled<f32>(256,std.f32.MAX)
+    assert distance(large,large,.Cosine)? == 0.0
+    assert distance(large,Vec.filled<f32>(256,-std.f32.MAX),.L2)?.is_finite()
+    let data = encode_embedding(space,source,.Body,"x","y",axis)?
+    assert data.len() == 49 && data[37..41] == [0u8,0,128,63]
+    assert decode_embedding(space,source,"x","y",data)? == .Some((.Body,axis))
+    assert decode_embedding(space,source,"y","x",data)?.is_none()
+    assert decode_embedding(space,key(1,2),"x","y",data)?.is_none()
+    assert decode_embedding(Space.approve("demo-v2",3)?,source,"x","y",data)?.is_none()
+    let another = source
+    another.project = 9
+    assert decode_embedding(space,another,"x","y",data)?.is_none()
+    assert (try decode_embedding(space,source,"x","y",data[0..48])) is .Err(.Decode)
+    data[40] = 127
+    assert (try decode_embedding(space,source,"x","y",data)) is .Err(.Decode)
+}
+
+test "X03 models, dimensions, vector grants, source fingerprints and current shares constrain ranking" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let db = corpus(d.join("data")?)?
+        defer hemocortex.Store.close(move db)
+        let session = db.app_session(reader(2),vector_grants())?
+        defer hemocortex.AppSession.close(move session)
+        let space = Space.approve("local-v1",3)?
+        let q = vector_query()
+        let limited = db.app_session(reader(2),vector_grants(false))?
+        defer hemocortex.AppSession.close(move limited)
+        assert order(nearest(db,limited,space,q)?) == [key(2,2),key(2,1),key(2,3)]
+        let no_vectors = db.app_session(reader(2),[grant()])?
+        defer hemocortex.AppSession.close(move no_vectors)
+        assert (try nearest(db,no_vectors,space,q)) is .Err(.NotFound)
+        let other = Space.approve("local-v2",3)?
+        add_vector(db,other,key(2,2),"Solar","",[1.0,0.0,0.0])?
+        assert (try nearest(db,session,other,q)) is .Err(.Constraint)
+        assert (try nearest(db,session,Space.approve("local-v1",4)?,q)) is .Err(.Constraint)
+        q.model = "local-v2"
+        assert order(nearest(db,session,other,q)?) == [key(2,2)]
+        q = vector_query()
+        q.k = 0
+        assert (try nearest(db,session,space,q)) is .Err(.Usage)
+        q.k = 51
+        assert (try nearest(db,session,space,q)) is .Err(.Usage)
+        q.k = 1
+        q.values = [0.0,0.0,0.0]
+        assert (try nearest(db,session,space,q)) is .Err(.Constraint)
+        q.metric = .L2
+        assert order(nearest(db,session,space,q)?) == [key(2,4)]
+        // Simulate a divergent source with an accidentally reused revision.
+        db.exec_script("UPDATE stories SET body='Changed text' WHERE project=8 AND owner=1 AND id=1")?
+        q = vector_query()
+        assert !order(nearest(db,session,space,q)?).contains(key(1,1))
+        q.text = "changed text"
+        q.mode = .Phrase
+        let hybrid = nearest(db,session,space,q)?
+        assert hybrid[0].source == key(1,1) && hybrid[0].vector_rank == 0 && hybrid[0].distance.is_none()
+        db.exec_script("DELETE FROM hc_read_shares WHERE project=8 AND owner=1 AND reader=2")?
+        assert order(nearest(db,session,space,q)?) == [key(2,2),key(2,1),key(2,3)]
+        let _ = db.run(.Auto,.Exec,"UPDATE story_vectors SET embedding=? WHERE owner=2 AND id=2", [.Bytes([0])])?
+        assert (try nearest(db,session,space,q)) is .Err(.Decode)
+        db.exec_script("UPDATE hc_role_members SET epoch=2 WHERE project=8 AND principal=2")?
+        assert (try nearest(db,session,space,q)) is .Err(.NotFound)
+    }
+}
+
+test "X03 rank fusion includes lexical-only matches beyond the first ordinary page" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let db = corpus(d.join("data")?)?
+        defer hemocortex.Store.close(move db)
+        for i in 5i64..30 {
+            let _ = db.run(.Auto,.Exec,"INSERT INTO stories VALUES (8,2,?,1,'Meadow','',TRUE)", [.Int(i)])?
+        }
+        let session = db.app_session(reader(2),vector_grants())?
+        defer hemocortex.AppSession.close(move session)
+        let q = vector_query()
+        q.text = "meadow"
+        q.k = 40
+        let hits = nearest(db,session,Space.approve("local-v1",3)?,q)?
+        assert hits.len() == 31 && hits[30].source == key(2,29) && hits[30].lexical_rank == 25
+    }
+}
+
+priv fn interrupt_rebuild(db: hemocortex.HistoryDb, session: hemocortex.AppSession, space: Space)
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { sql.Error } {
+    provide { hemocortex.Recording(db), At(150) } {
+        let tx = sql.Db.begin(.Immediate)?
+        let _ = sql.Db.run(.In(tx), .Exec,"DELETE FROM story_vectors WHERE project=8", [], 0)?
+        assert nearest_history(db,session,space,vector_query())?.len() == 6
+        sql.Db.rollback(tx)?
+    }
+}
+
+test "X03 exact hybrid search drops stale revisions, withdrawn and deleted stories and reopens after restore" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let root = d.join("history")?
+        let db = corpus(d.join("database")?)?
+        let history = provide { At(100) } { hemocortex.HistoryOwner.start(move db,root,1_048_576,10_000_000_000)? }
+        let owner = hemocortex.HistoryDb.attach(move history)
+        defer hemocortex.HistoryDb.close(move owner)
+        let author = owner.app_session(reader(1),vector_grants())?
+        defer hemocortex.AppSession.close(move author)
+        let session = owner.app_session(reader(2),vector_grants())?
+        defer hemocortex.AppSession.close(move session)
+        let space = Space.approve("local-v1",3)?
+        let q = vector_query()
+        let initial = order(nearest_history(owner,session,space,q)?)
+        interrupt_rebuild(owner,session,space)?
+        assert order(nearest_history(owner,session,space,q)?) == initial
+        provide { At(200) } {
+            let _ = owner.change_as(author, hemocortex.AppChange { table: "stories", id: 1, expected: 1,
+                operation: .Update, fields: [("title",.Text("Rainfall"))] })?
+        }
+        assert nearest_history(owner,session,space,q)?.len() == 5
+        q.text = "rainfall"
+        let updated = nearest_history(owner,session,space,q)?
+        assert updated[0].source.revision == 2 && updated[0].vector_rank == 0 && updated[0].lexical_rank == 1
+        provide { At(300) } {
+            let _ = owner.change_as(author, hemocortex.AppChange { table: "stories", id: 2, expected: 1,
+                operation: .Update, fields: [("published",.Bool(false))] })?
+        }
+        provide { At(400) } {
+            let _ = owner.change_as(author, hemocortex.AppChange { table: "stories", id: 3, expected: 1,
+                operation: .Remove })?
+        }
+        q.text = "blue water"
+        // The updated story still contains both terms in its body.
+        let after = nearest_history(owner,session,space,q)?
+        assert order(after) == [key(2,1),key(2,2),updated[0].source,key(2,3)]
+        assert after[2].vector_rank == 0 && after[2].lexical_rank == 2
+        let status = owner.status()
+        assert status.points == 4 && status.gap.is_empty()
+        let out = d.join("restored")?
+        let _ = hemocortex.restore_history(root,status.receipt,100,out)?
+        let restored = hemocortex.Store.open("$out/database.hcx")?
+        defer hemocortex.Store.close(move restored)
+        assert (try nearest(restored,session,space,q)) is .Err(.Constraint)
+        let fresh = restored.app_session(reader(2),vector_grants())?
+        defer hemocortex.AppSession.close(move fresh)
+        assert order(nearest(restored,fresh,space,vector_query())?) == initial
+        assert nearest(restored,fresh,space,q)?.len() == 6
+    }
+}

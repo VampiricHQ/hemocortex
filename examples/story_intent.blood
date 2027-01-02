@@ -1,0 +1,69 @@
+namespace hc_example
+
+// Pending state is private to the host. The original slot holds this value
+// only between reservation and publication, with its approval field empty.
+// A successful story edit replaces it with the final selection digest.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct StoryReservation {
+    sequence: u64
+    bytes: u64
+    new_id: i64
+    proof: str
+}
+
+priv struct WorkingJournal {
+    path: str
+    identity: std.sys.FileId
+    sequence: u64
+    bytes: u64
+    directory: str
+}
+
+priv fn review_identity(target: WorkingJournal, bytes: u64) -> str needs { std.sys.Fs } fails { sql.Error } {
+    let file = std.sys.Fs.lstat(target.path) ?? fail sql.Error.Connection
+    if file.kind != .File || file.file_id() != .Some(target.identity) || file.nlink != 1 ||
+        file.len != target.bytes || bytes > file.len { fail .Transaction }
+    let identity = "${file.dev}/${file.inode}/${file.inode_hi}/$bytes"
+    if !target.directory.is_empty() {
+        let root = std.sys.Fs.lstat(target.directory) ?? fail sql.Error.Connection
+        if root.kind != .Dir || root.file_id().is_none() { fail .Usage }
+        identity.push("/${root.dev}/${root.inode}/${root.inode_hi}")
+    }
+    move identity
+}
+
+priv fn intent_proof(approval: str, seq: u64) -> str {
+    std.enc.hex_32(std.crypto.sha256("hc-story-reserve-v1/$approval/$seq"))
+}
+
+priv fn reserve_story(tx: sql.Tx, target: WorkingJournal, file: hc_objects.RecoverySource, plan: StoryPlan)
+    needs { sql.Db, hc_objects.Host, std.sys.Fs } fails { sql.Error } {
+    let id = plan.new_download_id ?? fail sql.Error.Constraint
+    let intent = StoryReservation { sequence: target.sequence, bytes: target.bytes, new_id: id,
+        proof: intent_proof(plan.approval, target.sequence) }
+    let marker = std.json.encode(intent)
+    hc_objects.reserve_recovery(tx, file, id)?
+    if sql"UPDATE story_recovery SET selected=$marker
+        WHERE project=8 AND story=3 AND owner=12 AND deleted_revision=${plan.deleted_revision}
+            AND approval='' AND selected=''".exec()? != 1 { fail .Transaction }
+}
+
+priv fn pending_story(raw: str, target: WorkingJournal, approval: Option<str>) -> StoryReservation fails { sql.Error } {
+    let token = approval ?? fail sql.Error.Transaction
+    let intent = std.json.decode<StoryReservation>(raw) ?? fail sql.Error.Transaction
+    if std.json.encode(intent) != raw || intent.new_id <= 0 || target.sequence == 0 ||
+        target.sequence - 1 != intent.sequence || target.bytes <= intent.bytes ||
+        intent.proof != intent_proof(token, intent.sequence) { fail .Transaction }
+    move intent
+}
+
+priv fn publish_story_file(tx: sql.Tx, file: hc_objects.RecoverySource, plan: StoryPlan)
+    needs { sql.Db, hc_objects.Host, std.sys.Fs } fails { sql.Error } {
+    let id = plan.new_download_id ?? fail sql.Error.Constraint
+    let original = plan.attachment ?? fail sql.Error.Constraint
+    let saved = hc_objects.publish_recovery(tx,file,id)?
+    if saved.object.project != plan.project || saved.object.id != id || saved.object.version != 1 ||
+        saved.digest != original.digest || saved.size != original.size { fail .Decode }
+    recovery_role()?
+}

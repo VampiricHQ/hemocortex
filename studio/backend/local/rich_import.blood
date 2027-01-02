@@ -1,0 +1,42 @@
+namespace studio
+
+// Resolve the complete body against the same menu and editor limits used
+// by GET. A valid database document can still be too large to edit here.
+priv fn importable_body(tx: u64, review: hc_schema.RichReview, opening: hc_assets.RichOpening,
+    menu: RichMenu) -> hc_schema.RichText needs { hc_assets.RichHost } fails { sql.Error } {
+    let project = opening.subject.project
+    let doc = hc_schema.parse_rich_text(review.canonical, project, opening.field) ?? fail sql.Error.Decode
+    rich_choices_check(tx, doc, menu, opening.subject)?
+    let _ = editor_draft(doc, project, opening.field) ?? fail sql.Error.Constraint
+    move doc
+}
+
+/// Trusted application call for replacing a saved Studio field. Bind the
+/// authenticated editor services and choose the target on the server. The
+/// Portable Text array supplies content only, never a grant or source row.
+pub fn import_rich_portable_text(target: hc_assets.Target, expected: i64, raw: str) -> i64
+    needs { sql.Db, hc_assets.Host, hc_assets.RichHost, RichEditorHost } fails { sql.Error } {
+    if expected <= 0 || expected == std.i64.MAX || raw.len() > hc_schema.MAX_PORTABLE_BYTES { fail .Usage }
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> i64 {
+        let before = hc_assets.open_rich_in(tx, target)?
+        let menu = rich_menu(tx.id(), target, before)?
+        let prior: Option<hc_schema.RichText> = if before.review is .Some(saved) {
+            .Some(importable_body(tx.id(), saved, before, menu)?)
+        } else { .None }
+        if before.revision != expected { fail sql.Error.Transaction }
+        // Reject any target outside the menu before asking the underlying
+        // writer to resolve submitted references or advance the revision.
+        let preview = hc_schema.import_portable_text(raw, before.subject.project, before.field) ?? fail sql.Error.Usage
+        let next = importable_body(tx.id(), preview, before, menu)?
+        let revision = hc_assets.import_portable_text_in(tx, target, expected, raw)?
+        let after = hc_assets.open_rich_in(tx, target)?
+        if after.subject != before.subject || after.field != before.field { fail sql.Error.NotFound }
+        if after.revision != revision { fail sql.Error.Transaction }
+        let stored = after.review.clone() ?? fail sql.Error.Decode
+        if stored != preview { fail sql.Error.Decode }
+        let refreshed = rich_menu(tx.id(), target, after)?
+        if prior is .Some(old) { rich_choices_check(tx.id(), old, refreshed, after.subject)? }
+        rich_choices_check(tx.id(), next, refreshed, after.subject)?
+        revision
+    })?
+}

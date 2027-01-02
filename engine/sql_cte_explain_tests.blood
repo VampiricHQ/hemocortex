@@ -1,0 +1,171 @@
+namespace hemocortex
+
+priv const CTE_DIAGNOSTIC: str = "/* private request */ WITH ranked AS (
+    SELECT id,score,ROW_NUMBER() OVER (PARTITION BY score ORDER BY id) AS pos,
+        RANK() OVER (ORDER BY score DESC NULLS LAST) AS place,
+        DENSE_RANK() OVER (ORDER BY score DESC NULLS LAST) AS tier
+    FROM hidden_stories WHERE title=?)
+    SELECT id FROM ranked WHERE pos<=? ORDER BY score DESC NULLS LAST,id LIMIT ? OFFSET ?"
+
+test "X01 ranked CTE planning estimates base access and measurement counts the temporary scan" {
+    provide { std.sys.Clock.Fixed } {
+        let db = diagnostic_fixture()?
+        let scope = DiagnosticScope { project: 7, role: 3 }
+        let meter = ReadMeter.open(scope)?
+        let limits = ReadLimits {}
+        let args: Vec<sql.Val> = [.Text("Luna"),.Int(1),.Int(10),.Int(0)]
+        let estimate = db.explain(scope,CTE_DIAGNOSTIC,args,limits)?
+        assert estimate.source_rows == 3 && estimate.candidate_upper_bound == 3 && estimate.access == "scan"
+        let (page,scan) = meter.measure(scope,db,CTE_DIAGNOSTIC,args,limits)?
+        assert page.items == [.{ vals: [.Int(1)] }] && scan.shape == estimate.shape
+        assert scan.access == ["scan","scan"] && scan.visited == 4 && scan.probes == 2 && scan.returned == 1
+        let _ = evaluate(mut db,.Exec,"CREATE UNIQUE INDEX private_title ON hidden_stories(title)",[])?
+        let indexed = db.explain(scope,CTE_DIAGNOSTIC,args,limits)?
+        assert indexed.shape == estimate.shape && indexed.access == "unique_point"
+        assert indexed.source_rows == 3 && indexed.candidate_upper_bound == 1 && indexed.equality_columns == 1
+        let (again,point) = meter.measure(scope,db,CTE_DIAGNOSTIC,args,limits)?
+        assert again == page && point.access == ["unique_point","scan"] && point.index_steps > 0
+        assert point.visited == 2 && point.returned == 1 && point.probes == 2
+        args[0] = .Text("unseen")
+        let (empty,miss) = meter.measure(scope,db,CTE_DIAGNOSTIC,args,limits)?
+        assert empty.items.is_empty() && miss.visited == 0 && miss.returned == 0 && miss.shape == indexed.shape
+        for other in [DiagnosticScope { project: 8, role: 3 },DiagnosticScope { project: 7, role: 4 }] {
+            assert db.explain(other,CTE_DIAGNOSTIC,args,limits)?.shape != estimate.shape
+            assert (try meter.measure(other,db,CTE_DIAGNOSTIC,args,limits)) is .Err(.Usage)
+            assert (try meter.snapshot(other)) is .Err(.Usage)
+        }
+        let summary = meter.snapshot(scope)?
+        assert summary.groups.len() == 1 && summary.groups[0].calls == 3 && summary.groups[0].visited == 6
+        let raw = "${std.json.encode(summary)}${std.json.encode(indexed)}"
+        for secret in ["ranked","hidden_stories","private_title","private request","Luna","unseen","SELECT"] {
+            assert !raw.contains(secret)
+        }
+    }
+}
+
+test "X01 a ranked CTE plan binds both reads without executing a predicate, projection or page" {
+    provide { std.sys.Clock.Fixed } {
+        let db = diagnostic_fixture()?
+        let scope = DiagnosticScope { project: 7, role: 3 }
+        let meter = ReadMeter.open(scope)?
+        let limits = ReadLimits {}
+        let rank = "ROW_NUMBER() OVER (ORDER BY id) AS pos"
+        let body = "WITH x AS (SELECT id,$rank FROM hidden_stories)"
+        for text in [
+            "WITH x AS (SELECT 1/0 AS bad,$rank FROM hidden_stories) SELECT pos FROM x WHERE FALSE LIMIT 0",
+            "WITH x AS (SELECT id,$rank FROM hidden_stories WHERE 1/0=1) SELECT pos FROM x",
+            "$body SELECT 1/0 FROM x WHERE pos=1 ORDER BY id LIMIT 1"
+        ] {
+            assert db.explain(scope,text,[],limits)?.access == "scan"
+            assert (try meter.measure(scope,db,text,[],limits)) is .Err(_)
+        }
+        assert meter.snapshot(scope)?.groups[0].errors == 1
+        assert (try db.explain(scope,"$body SELECT title FROM x LIMIT 0",[],limits)) is .Err(.NotFound)
+        assert (try db.explain(scope,"$body SELECT pos FROM x WHERE pos='bad'",[],limits)) is .Err(.Constraint)
+        assert (try db.explain(DiagnosticScope { project: 7, role: 0 },"$body SELECT id FROM x",[],limits)) is .Err(.Usage)
+        for bad in [
+            "WITH x AS (SELECT id FROM hidden_stories) SELECT * FROM x",
+            "WITH x AS (SELECT $rank FROM hidden_stories WHERE EXISTS (SELECT 1 FROM hidden_stories t)) SELECT * FROM x",
+            "WITH x AS (SELECT $rank FROM hidden_stories JOIN hidden_stories t ON t.id=1) SELECT * FROM x",
+            "WITH x AS (SELECT $rank FROM hidden_stories ORDER BY id) SELECT * FROM x",
+            "WITH x AS (SELECT DISTINCT $rank FROM hidden_stories) SELECT * FROM x",
+            "$body SELECT DISTINCT id FROM x",
+            "$body SELECT $rank FROM x","$body SELECT id FROM x UNION ALL SELECT 1",
+            "$body DELETE FROM hidden_stories","$body SELECT id FROM x; DELETE FROM hidden_stories",
+            "WITH x AS (DELETE FROM hidden_stories RETURNING id) SELECT id FROM x"
+        ] {
+            assert (try db.explain(scope,bad,[],limits)) is .Err(_)
+            assert (try meter.measure(scope,db,bad,[],limits)) is .Err(_)
+        }
+        assert db.tables[0].rows.len() == 3
+    }
+}
+
+test "X01 ranked CTE analysis charges both scans, materialized labels and rows before outer paging" {
+    provide { std.sys.Clock.Fixed } {
+        let db = empty_catalog()
+        let _ = evaluate(mut db,.Exec,"CREATE TABLE ids(id INTEGER)",[])?
+        let _ = evaluate(mut db,.Exec,"INSERT INTO ids VALUES (2),(1)",[])?
+        let scope = DiagnosticScope { project: 7, role: 3 }
+        let meter = ReadMeter.open(scope)?
+        let text = "WITH x AS (SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS pos FROM ids)
+            SELECT id FROM x WHERE pos=1 LIMIT 1"
+        // 2 projected records of 192 bytes, plus 66 and 67 bytes for their labels.
+        let limits = ReadLimits { rows: 2, row_bytes: 192, workspace_bytes: 517, result_bytes: 194 }
+        let (page,trace) = meter.measure(scope,db,text,[],limits)?
+        assert page.items == [.{ vals: [.Int(1)] }] && trace.visited == 4 && trace.peak_stage_bytes == 517
+        assert db.inspect(text,[],.Reference,limits)?.plan.materialized_bytes == trace.peak_stage_bytes
+        for smaller in [ReadLimits { rows: 1 }, ReadLimits { workspace_bytes: 516 },
+            ReadLimits { row_bytes: 191 }, ReadLimits { result_bytes: 193 }] {
+            assert (try meter.measure(scope,db,text,[],smaller)) is .Err(.Usage)
+        }
+        let .With(raw) = hc_parse(.Query,text,[],true)? else { fail sql.Error.Internal }
+        assert (try execute_cte(db,bind_cte(db,move raw)?,.Automatic,limits,3)) is .Err(.Usage)
+        let wide = "$text${std.text.repeat(" ",16_385-text.len())}"
+        assert (try db.explain(scope,wide,[],limits)) is .Err(.Usage)
+        assert (try meter.measure(scope,db,wide,[],limits)) is .Err(.Usage)
+        assert meter.snapshot(scope)?.unclassified == 1
+    }
+}
+
+test "X01 verified journal reports round trip a ranked feed without exposing its rows or identifiers" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("live")?
+        let archive = dir.join("backup")?
+        provide { Open(file) } { sql.exec_script("$CTE_STORIES; $CTE_ROWS")? }
+        let saved = backup(file,archive)?
+        let text = CTE_FEED.replace("$$1","TRUE").replace("$$2","1").replace("$$3","10").replace("$$4","0")
+        let preview = explain_backup(archive,text,false)?
+        let analysis = explain_backup(archive,text,true)?
+        round_trip_explanation(preview)?
+        round_trip_explanation(analysis)?
+        let estimate = preview.estimate ?? fail sql.Error.Internal
+        let measured = analysis.measured ?? fail sql.Error.Internal
+        assert estimate.shape == measured.shape && estimate.source_rows == 8 && estimate.candidate_upper_bound == 8
+        assert measured.access == ["scan","scan"] && measured.visited == 15 && measured.returned == 3
+        assert !std.json.encode(analysis).contains("ranked") && !std.json.encode(preview).contains("stories")
+        assert (try trial_index(archive,text,"CREATE INDEX other ON stories(score)")) is .Err(_)
+        assert verify_backup(archive)? == saved
+    }
+}
+
+// Diagnostics take an already authorized catalog. Build it exactly as the
+// application read path does, including a fresh membership check per call.
+priv fn cte_visible_catalog(store: Store, session: AppSession) -> Catalog fails { sql.Error } {
+    std.sync.Mutex.with<Database,Result<Catalog,sql.Error>>(store.state,
+        |mut db: Database| -> Result<Catalog,sql.Error> { try allowed_input(db,session) })?
+}
+
+test "X01 ranked CTE diagnostics use only the host's permitted catalog after shares change" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let store = Store.open(dir.join("app")?)?
+        defer Store.close(move store)
+        app_seed(store)?
+        let session = store.app_session(app_user(8,2),grants_for_test())?
+        defer AppSession.close(move session)
+        let scope = DiagnosticScope { project: 8, role: 3 }
+        let meter = ReadMeter.open(scope)?
+        let limits = ReadLimits {}
+        let text = "WITH x AS (SELECT title, ROW_NUMBER() OVER (ORDER BY id) AS pos FROM notes)
+            SELECT title FROM x WHERE pos=1"
+        let shared = cte_visible_catalog(store,session)?
+        assert shared.explain(scope,text,[],limits)?.source_rows == 2
+        let (first,trace) = meter.measure(scope,shared,text,[],limits)?
+        assert first.items == [.{ vals: [.Text("Moon")] }] && trace.visited == 4
+        for hidden in [text.replace("ORDER BY id","ORDER BY secret"),text.replace("SELECT title FROM x","SELECT id FROM x")] {
+            assert (try shared.explain(scope,hidden,[],limits)) is .Err(.NotFound)
+            assert (try meter.measure(scope,shared,hidden,[],limits)) is .Err(.NotFound)
+        }
+        store.exec_script("DELETE FROM hc_read_shares WHERE project=8 AND owner=1 AND reader=2")?
+        let own = cte_visible_catalog(store,session)?
+        assert own.explain(scope,text,[],limits)?.source_rows == 1
+        let (after,smaller) = meter.measure(scope,own,text,[],limits)?
+        assert after.items == [.{ vals: [.Text("Sun")] }] && smaller.visited == 2
+        store.exec_script("UPDATE hc_role_members SET epoch=2 WHERE project=8 AND principal=2")?
+        assert (try cte_visible_catalog(store,session)) is .Err(.NotFound)
+    }
+}

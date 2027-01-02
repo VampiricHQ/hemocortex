@@ -1,0 +1,99 @@
+namespace hc_maintain
+
+priv fn sample_head(base: str, known: str, clock: i64 = 1_000_000_000) -> ReplicaHead
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    let raw = provide { WindowClock(clock) } {
+        protection_command(["replica-head","$base/safe","mirror",known.clone()],clock / 1_000_000_000)?
+    }
+    std.json.decode<ReplicaHead>(raw) ?? fail sql.Error.Decode
+}
+
+test "K02 identify the last registered recovery point after primary loss even at a tied publication time" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        provide { PolicyEnv(base), MirrorEnv(base) } {
+            let (plan,first,second) = managed_pair(base)?
+            let pin = plan.generation
+            let latest = "$base/safe/${plan.replacement}"
+            let registry = "$base/safe/$REGISTRY_FILE"
+            let saved = read_control(registry)?
+            for path in ["state","vault","archive"] { std.sys.Fs.remove_tree("$base/$path")? }
+            for path in ["status.json","events","policy"] { std.sys.Fs.remove("$base/$path")? }
+            let head = sample_head(base,pin)?
+            assert head.generation == plan.replacement && head.known_generation == pin && head.destination == "mirror"
+            assert head.publication == 2 && head.known_publication == 1 && head.timeline.id == second
+            assert head.status == "verified" && head.age_ns == 999_999_700 && head.recorded_lag == "unmeasured"
+            assert head.timeline.through_ns == 300 && head.timeline.plan.selected_ns == 300 && !head.timeline.originals
+            assert sample_head(base,plan.replacement,300)?.age_ns == 0
+            assert (try sample_head(base,pin,299)) is .Err(.Constraint)
+            assert (try sample_head(base,std.text.repeat("0",64))) is .Err(.Constraint)
+            assert (try sample_head(base,"not-a-generation")) is .Err(.Usage)
+            assert (try protection_command(["replica-head","$base/safe","mirror"],500)) is .Err(.Usage)
+            assert (try protection_command(["replica-head","$base/safe","alternate",pin.clone()],500)) is .Err(_)
+            for path in ["$base/safe","$base/mirror",latest.clone()] {
+                let lock = policy_lock(path)?
+                defer std.sys.Fs.close_quiet(move lock)
+                assert (try sample_head(base,pin)) is .Err(.Busy)
+            }
+            // An earlier usable backup must not conceal a missing newest file.
+            let file = history_copy_path("$base/mirror",second)
+            std.sys.Fs.rename(file,"$base/missing")?
+            assert timed_sample("$base/safe/$pin",500)?.id == first
+            assert (try sample_head(base,pin)) is .Err(_)
+            std.sys.Fs.rename("$base/missing",file)?
+            std.sys.Fs.rename(latest,"$base/held")?
+            assert (try sample_head(base,pin)) is .Err(_)
+            std.sys.Fs.rename("$base/held",latest)?
+            let _ = sealed_history_command(["recover",latest.clone(),head.timeline.id.clone(),"latest","$base/result"])?
+            provide { hemocortex.Open("$base/result/database.hcx") } {
+                assert sql"SELECT title FROM stories WHERE id=3".scalar<str>()? == "Evening"
+            }
+            assert read_control(registry)? == saved && std.sys.Fs.list(latest)?.len() == 1
+        }
+    }
+}
+
+test "K02 never repair an ambiguous registry, accept a withdrawn anchor or rewind over a known publication" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        provide { PolicyEnv(base), MirrorEnv(base) } {
+            let (plan,_,_) = managed_pair(base)?
+            let pin = plan.generation
+            let head = plan.replacement
+            let registry = "$base/safe/$REGISTRY_FILE"
+            let marker = owner_marker("$base/mirror")
+            let saved = read_control(registry)?
+            let index = std.json.decode<ReplicaRegistry>(saved)?
+            std.sys.write_text(marker,"${std.text.repeat("a",64)}\n")?
+            assert (try sample_head(base,pin)) is .Err(.Decode)
+            std.sys.write_text(marker,"${index.binding}\n")?
+            index.adding = std.text.repeat("a",64)
+            let pending = "${std.json.encode(index)}\n"
+            std.sys.write_text(registry,pending)?
+            assert (try sample_head(base,pin)) is .Err(.Busy)
+            assert read_control(registry)? == pending
+            index.adding = ""
+            index.generations = [pin.clone()]
+            index.publication = 1
+            std.sys.write_text(registry,"${std.json.encode(index)}\n")?
+            // Even the older pin cannot excuse a second unregistered manifest.
+            assert (try sample_head(base,pin)) is .Err(.Constraint)
+            std.sys.Fs.rename("$base/safe/$head","$base/held")?
+            assert (try sample_head(base,head)) is .Err(.Constraint)
+            std.sys.Fs.rename("$base/held","$base/safe/$head")?
+            std.sys.write_text(registry,saved)?
+            provide { RegistryCut(base,"rename") } { assert (try expire_generation(base,plan)) is .Err(.Connection) }
+            let before = read_control(registry)?
+            assert (try sample_head(base,head)) is .Err(.Busy)
+            assert read_control(registry)? == before
+            assert expire_generation(base,plan)?.status == "retired"
+            assert (try sample_head(base,pin)) is .Err(.Constraint)
+            let last = sample_head(base,head)?
+            assert last.known_publication == 2 && last.publication == 2 && last.generation == head
+        }
+    }
+}

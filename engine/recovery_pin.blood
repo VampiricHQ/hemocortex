@@ -1,0 +1,66 @@
+namespace hemocortex
+
+/// Non-mutating exclusive ownership of a closed journal. Held while an
+/// operator retires external bytes covered by a particular verified restore.
+pub linear struct RecoveryPin {
+    input: std.os.Fd
+    source: str
+    identity: std.sys.FileId
+    position: Position
+    digest: str
+}
+
+pub fn RecoveryPin.check(pin: RecoveryPin) needs { std.sys.Fs } fails { sql.Error } {
+    let _ = copy_parent(pin.source)?
+    let info = std.sys.Fs.lstat(pin.source) ?? fail sql.Error.Connection
+    if info.kind != .File || info.nlink != 1 || info.file_id() != .Some(pin.identity) ||
+        info != (std.sys.Fs.stat_fd(pin.input) ?? fail sql.Error.Connection) ||
+        info.len != pin.position.offset || backup_tip(pin.input,pin.source)? != pin.position ||
+        backup_digest(pin.input,info.len)? != pin.digest { fail .Constraint }
+}
+
+/// Verify another independently restored copy against the same pinned
+/// publication while the original journal stays locked throughout.
+pub fn RecoveryPin.check_restore(pin: RecoveryPin, restored: str) needs { std.sys.Fs } fails { sql.Error } {
+    let _ = copy_parent(restored)?
+    let image = backup_input(restored)?
+    defer close_file(move image)
+    if (std.sys.Fs.size(image) ?? fail sql.Error.Connection) != pin.position.offset ||
+        backup_tip(image,restored)? != pin.position || backup_digest(image,pin.position.offset)? != pin.digest {
+        fail .Constraint
+    }
+}
+
+/// Compare both the durable publication and every journal byte. A copy on a
+/// different inode cannot authorize maintenance on the recorder's database.
+/// Leave pending tails and damaged journals untouched for the normal owner.
+pub fn RecoveryPin.acquire(source: str, database: str, restored: str) -> RecoveryPin
+    needs { std.sys.Fs } fails { sql.Error } {
+    let _ = copy_parent(source)?
+    let _ = copy_parent(restored)?
+    let image = backup_input(restored)?
+    defer close_file(move image)
+    let position = backup_tip(image,restored)?
+    if position.offset != (std.sys.Fs.size(image) ?? fail sql.Error.Connection) { fail .Decode }
+    let digest = backup_digest(image,position.offset)?
+    let pin = pin_source(source,database,position,move digest)?
+    errdefer RecoveryPin.close(move pin)
+    pin.check()?
+    move pin
+}
+
+priv fn pin_source(source: str, database: str, position: Position, move digest: str) -> RecoveryPin
+    needs { std.sys.Fs } fails { sql.Error } {
+    let input = backup_input(source)?
+    errdefer close_file(move input)
+    lock_owner(input)?
+    let info = std.sys.Fs.stat_fd(input) ?? fail sql.Error.Connection
+    if std.enc.hex_32(std.crypto.sha256("${info.dev}/${info.inode}/${info.inode_hi}")) != database { fail .Constraint }
+    let identity = info.file_id() ?? fail sql.Error.Usage
+    RecoveryPin { input: move input, source: source.clone(), identity, position, digest: move digest }
+}
+
+pub fn RecoveryPin.close(move pin: RecoveryPin) needs { std.sys.Fs } {
+    let RecoveryPin { input, .. } = move pin
+    close_file(move input)
+}

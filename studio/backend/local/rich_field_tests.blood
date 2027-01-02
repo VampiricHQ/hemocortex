@@ -1,0 +1,316 @@
+namespace studio
+
+priv const FIELD_URL: str = "/stories/3/edit"
+priv const FIELD_HOST: str = "127.0.0.1:4121"
+priv const FIELD_SESSION: str = "fictional-secret-for-test-session-only"
+priv const FIELD_MOON: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+priv fn field_target(row: i64 = 3) -> hc_assets.Target {
+    hc_assets.Target { table: "stories", row, field: "body" }
+}
+
+// A real application authenticates the session before binding these layers.
+// This fixture deliberately keeps read permission separate from edit access.
+priv layer StorySession(owner: i64, allow_image: bool, allow_row: bool):
+    hc_assets.Host, hc_assets.RichHost, RichEditorHost needs { sql.Db } {
+    fn subject() -> hc_assets.Subject { hc_assets.Subject { project: 8, owner } }
+
+    fn access(_tx: u64, _who: hc_assets.Subject, _target: hc_assets.Target, _expected: Option<i64>)
+        -> hc_assets.Access fails { sql.Error } { fail .NotFound }
+
+    fn authorize(tx: u64, who: hc_assets.Subject, target: hc_assets.Target, expected: Option<i64>)
+        -> hc_assets.RichAccess fails { sql.Error } {
+        if target.table != "stories" || target.field != "body" { fail .NotFound }
+        provide { sql.InTx(tx) } {
+            let project = who.project
+            let id = target.row
+            if expected is .Some(v) {
+                if sql"UPDATE stories SET revision=revision+1 WHERE project=$project AND id=$id AND owner=$owner
+                    AND editable>0 AND revision=$v".exec()? != 1 { fail .Transaction }
+            }
+            let revision = sql"SELECT revision FROM stories WHERE project=$project AND id=$id
+                AND owner=$owner".scalar_opt<i64>()? ?? fail sql.Error.NotFound
+            hc_assets.RichAccess { field: hc_schema.RichField {}, revision }
+        }
+    }
+
+    fn follow(tx: u64, who: hc_assets.Subject, link: hc_schema.RichRow) fails { sql.Error } {
+        if link.table != "stories" || link.project != who.project { fail .NotFound }
+        provide { sql.InTx(tx) } {
+            if sql"SELECT COUNT(*) FROM stories WHERE project=${who.project}
+                AND id=${link.row} AND owner=$owner".scalar<i64>()? != 1 { fail .NotFound }
+        }
+    }
+
+    fn choices(tx: u64, who: hc_assets.Subject, target: hc_assets.Target) -> RichChoices fails { sql.Error } {
+        provide { sql.InTx(tx) } {
+            if sql"SELECT COUNT(*) FROM stories WHERE project=${who.project} AND id=${target.row}
+                AND owner=$owner AND (editable=1 OR (editable=2 AND revision=1))".scalar<i64>()? != 1 { fail .NotFound }
+            let choices = RichChoices {}
+            if allow_image { choices.images.push(hc_schema.AssetRef { project: who.project, id: 1, version: 1 }) }
+            if allow_row {
+                choices.rows.push(RichRowChoice { label: "Harbor & pier",
+                    target: hc_schema.RichTarget { project: who.project, table: "stories", row: 4 } })
+            }
+            move choices
+        }
+    }
+}
+
+priv layer StoryEditor(host: str): http.App needs { sql.Db, hc_assets.Host, hc_assets.RichHost, RichEditorHost } {
+    fn routes(mut router: http.RouterBuilder) fails { http.RouteConflict } {
+        let policy = http.RoutePolicy { max_body: .Some(vamp_web.MAX_FORM_BYTES) }
+        router.add(.Get, FIELD_URL, 1, policy)?
+        router.add(.Post, FIELD_URL, 2, policy)?
+        router.add(.Post, "/stories/5/edit", 3, policy)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let target = if req.route_id == 3 { field_target(5) } else { field_target() }
+        rich_editor(req, RichEditor { host: host.clone(), secure: false, secret: FIELD_SESSION, target })
+    }
+}
+
+priv fn field_seed() needs { sql.Db, hc_assets.Host } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE stories(project INTEGER NOT NULL, id INTEGER NOT NULL, owner INTEGER NOT NULL,
+        editable INTEGER NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(project,id));
+        INSERT INTO stories VALUES (8,3,12,1,1),(8,4,12,0,1),(8,5,12,1,1),(8,6,19,1,1);
+        ${hc_assets.SCHEMA}; ${hc_assets.RICH_SCHEMA}")?
+    let bytes = std.enc.base64_decode_vec(FIELD_MOON, .Standard) ?? fail sql.Error.Decode
+    let photo = hc_assets.Upload { name: "moon.png", media_type: "image/png", bytes }
+    let version = hc_assets.save(photo)?
+    photo.bytes = std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4AWO4AAAA0gDR4AOr3gAAAABJRU5ErkJggg==", .Standard) ?? fail sql.Error.Decode
+    let _ = hc_assets.save(photo, .Some(version.metadata.asset))?
+}
+
+priv fn field_controls(page: str, intent: str) -> Vec<(str, str)> fails { sql.Error } {
+    let draft = import_header(page, "draft")?
+    let current = editor_load(draft, 8, hc_schema.RichField {}) ?? fail sql.Error.Decode
+    let controls: Vec<(str, str)> = [("token", import_header(page, "token")?), ("draft", draft.clone()),
+        ("previous", import_header(page, "previous")?), ("revision", import_header(page, "revision")?),
+        ("intent", intent.clone()), ("new_style", "paragraph"), ("new_text", ""),
+        ("add_image", ""), ("image_alt", ""), ("image_caption", "")]
+    for block in current.doc.blocks {
+        if block.image is .Some(p) {
+            controls.push(("alt_${block.key}", p.alt.clone()))
+            controls.push(("caption_${block.key}", p.caption.clone()))
+            continue
+        }
+        controls.push(("style_${block.key}", draft_style(block)))
+        for span in block.spans {
+            controls.push(("text_${span.key}", span.text.clone()))
+            controls.push(("href_${span.key}", draft_link(current.doc, span)))
+            let selected = if draft_mark(current.doc, span, "row") is .Some { "stories:4" } else { "" }
+            controls.push(("row_${span.key}", selected))
+        }
+    }
+    move controls
+}
+
+priv fn field_submit(form: [(str,str)], overrides: [(str,str)] = [], url: str = FIELD_URL,
+    origin: str = "http://127.0.0.1:4121") -> http.Response needs { http.App } {
+    let body = ""
+    for pair in form {
+        let value = for change in overrides { if change.0 == pair.0 { break change.1.clone() } } else { pair.1.clone() }
+        if !body.is_empty() { body.push("&") }
+        body.push("${pair.0}=")
+        std.url.encode_component(mut body, value)
+    }
+    let headers = "Host: $FIELD_HOST\r\nContent-Type: application/x-www-form-urlencoded\r\nOrigin: $origin"
+    http.call(.Post, url, headers, body)
+}
+
+test "C04 an app-mounted Studio session saves private text, links and a pinned image through backup and restore" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("article.hcx")?
+        provide { hemocortex.Open(path), StorySession(12,true,true), StoryEditor(FIELD_HOST) } {
+            field_seed()?
+            let fresh = http.call(.Get, FIELD_URL, "Host: $FIELD_HOST")
+            assert fresh.status == 200 && fresh.header("Cache-Control") == .Some("private, no-store")
+            assert fresh.header("Referrer-Policy") == .Some("same-origin")
+            let page = edit_response(fresh)
+            assert page.contains("Edit body") && page.contains("stories #3") && page.contains("moon.png")
+            assert !page.contains("Local · Owner") && !page.contains(FIELD_SESSION)
+            assert hc_assets.open_rich(field_target())?.review.is_none()
+            assert (try hc_assets.read_rich(field_target())) is .Err(.NotFound)
+            let compose = field_controls(page, "add")?
+            let added = field_submit(compose, [("new_text", "Read <next>"), ("new_style", "h2")])
+            assert added.status == 200
+            let one = edit_response(added)
+            assert one.contains("<h2>Read &lt;next&gt;</h2>") && one.contains("Harbor &amp; pier")
+            let image = field_controls(one, "insert_image")?
+            let linked = field_submit(image, [("row_span_1", "stories:4"), ("add_image", "1:1"),
+                ("image_alt", "Moon over water"), ("image_caption", "After sunset")])
+            assert linked.status == 200
+            let preview = edit_response(linked)
+            assert preview.contains("data-hc-row=") && preview.contains("data-hc-image=")
+            assert preview.contains("Moon over water") && preview.contains("After sunset")
+            assert !preview.contains("iVBOR") && !preview.contains("append:photo_1")
+            assert sql"SELECT COUNT(*) FROM hc_rich_fields".scalar<i64>()? == 0
+            let undo = field_submit(field_controls(preview, "undo")?)
+            assert undo.status == 200 && import_header(edit_response(undo), "draft")? == import_header(one, "draft")?
+            let move_image = field_submit(field_controls(preview, "up:photo_1")?)
+            assert move_image.status == 200
+            let form = field_controls(edit_response(move_image), "save")?
+            let save = field_submit(form, [("caption_photo_1", "By moonlight")])
+            assert save.status == 200 && edit_response(save).contains("Saved revision 2.")
+            assert import_header(edit_response(save), "previous")? == ""
+            assert field_submit(form).status == 409
+            assert sql"SELECT COUNT(*) FROM hc_rich_links WHERE target_row=4".scalar<i64>()? == 1
+            assert sql"SELECT COUNT(*) FROM hc_asset_placements WHERE revision=1".scalar<i64>()? == 1
+        }
+        let archive = dir.join("backup")?
+        let copy = dir.join("restored")?
+        let manifest = hemocortex.backup(path, archive)?
+        provide { hemocortex.Open(path), StorySession(12,true,true), StoryEditor(FIELD_HOST) } {
+            let saved = hc_assets.read_rich(field_target())?
+            assert saved.revision == 2 && saved.review.text == "Read <next>"
+            assert saved.review.images[0].asset.version == 1 && saved.review.images[0].caption == "By moonlight"
+            assert saved.review.rows[0].row == 4
+            let page = listener_text(FIELD_URL, "Host: $FIELD_HOST")
+            assert page.contains("1 · photo_1") && page.contains("stories:4\" selected")
+            let change = field_controls(page, "save")?
+            assert field_submit(change, [("row_span_1", ""), ("text_span_1", "Shore")]).status == 200
+            assert sql"SELECT COUNT(*) FROM hc_rich_links".scalar<i64>()? == 0
+            assert hc_assets.read_rich(field_target())?.review.text == "Shore"
+        }
+        assert hemocortex.restore(archive, copy)? == manifest
+        provide { hemocortex.Open("$copy/database.hcx") } {
+            provide { StorySession(19,true,true), StoryEditor(FIELD_HOST) } {
+                assert http.call(.Get, FIELD_URL, "Host: $FIELD_HOST").status == 404
+                assert (try hc_assets.render_native_rich(field_target())) is .Err(.NotFound)
+            }
+            provide { StorySession(12,true,true), StoryEditor(FIELD_HOST) } {
+                let restored = listener_text(FIELD_URL, "Host: $FIELD_HOST")
+                assert restored.contains("By moonlight") && restored.contains("Read &lt;next&gt;")
+                let saved = hc_assets.read_rich(field_target())?
+                let rules = hc_schema.RichField {}
+                let doc = hc_schema.parse_rich_text(saved.review.canonical, 8, rules) ?? fail sql.Error.Decode
+                let exported = hc_schema.export_portable_text(8, rules, doc)?
+                let imported = hc_schema.import_portable_text(exported, 8, rules)?
+                assert imported == saved.review && imported.rows[0].row == 4 && imported.images[0].asset.version == 1
+                let phone = hc_assets.render_native_rich(field_target())?
+                assert phone.revision == 2 && phone.pngs.len() == 1 && phone.pngs[0].base64 == FIELD_MOON
+                assert phone.blocks[0].image is .Some(p) && p.caption == "By moonlight"
+                let key = phone.blocks[1].spans[0].marks[0]
+                assert hc_assets.follow_rich_row(field_target(), phone.revision, key)? == imported.rows[0]
+                assert sql"UPDATE stories SET owner=19 WHERE id=4".exec()? == 1
+                assert http.call(.Get, FIELD_URL, "Host: $FIELD_HOST").status == 404
+                assert (try hc_assets.follow_rich_row(field_target(), phone.revision, key)) is .Err(.NotFound)
+                assert (try hc_assets.render_native_rich(field_target())) is .Err(.NotFound)
+            }
+        }
+    }
+}
+
+priv layer PhotoField: hc_assets.RichHost needs { hc_assets.RichHost } {
+    fn authorize(tx: u64, who: hc_assets.Subject, target: hc_assets.Target, expected: Option<i64>)
+        -> hc_assets.RichAccess fails { sql.Error } {
+        let grant = hc_assets.RichHost.authorize(tx, who, target, expected)?
+        let rules = hc_schema.RichField { blocks: ["image"], marks: [], max_bytes: 1024 }
+        hc_assets.RichAccess { field: rules, revision: grant.revision }
+    }
+    ..
+}
+
+test "C04 a photo-only field enforces its rules and preserves the crop and focal point on caption edits" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("image.hcx")?
+        provide { hemocortex.Open(path), StorySession(12,true,false), PhotoField, StoryEditor(FIELD_HOST) } {
+            field_seed()?
+            let p = hc_schema.AssetPlacement { key: "moon", asset: hc_schema.AssetRef { project: 8, id: 1, version: 1 },
+                alt: "Moon over water", crop: .Some(hc_schema.ImageCrop { x: 500, y: 500, width: 6000, height: 6000 }),
+                focal: .Some(hc_schema.ImageFocal { x: 900, y: 1000 }) }
+            let doc = hc_schema.RichText { blocks: [
+                hc_schema.RichBlock { key: "moon", kind: "image", image: .Some(p.clone()) }] }
+            let raw = hc_schema.encode_rich_text(8, hc_schema.RichField {}, doc) ?? fail sql.Error.Decode
+            assert hc_assets.edit_rich(field_target(), 1, raw)? == 2
+            let page = listener_text(FIELD_URL, "Host: $FIELD_HOST")
+            assert !page.contains("Add text") && !page.contains("Harbor &amp; pier")
+            assert page.contains("Moon over water") && page.contains("name=\"caption_moon\"")
+            let form = field_controls(page, "save")?
+            assert field_submit(form, [("new_text", "Forged paragraph")]).status == 422
+            assert field_submit(form, [("caption_moon", "Blue hour")]).status == 200
+            let saved = hc_assets.read_rich(field_target())?
+            assert saved.revision == 3 && saved.review.images.len() == 1
+            p.caption = "Blue hour"
+            assert saved.review.images[0] == p
+        }
+    }
+}
+
+test "C04 Studio rejects cross-source forms, stale permissions, hidden choices and forged undo without writes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("denied.hcx")?
+        provide { hemocortex.Open(path) } {
+            let controls = provide { StorySession(12,true,true), StoryEditor(FIELD_HOST) } {
+                field_seed()?
+                assert http.call(.Get, FIELD_URL, "Host: other.test").status == 403
+                assert http.call(.Get, "$FIELD_URL?row=5", "Host: $FIELD_HOST").status == 422
+                let start = listener_text(FIELD_URL, "Host: $FIELD_HOST")
+                let initial = field_controls(start, "save")?
+                assert field_submit(initial, [], "/stories/5/edit").status == 403
+                assert field_submit(initial, [], FIELD_URL, "https://other.test").status == 403
+                assert field_submit(initial, [], FIELD_URL, "null").status == 403
+                assert field_submit(initial, [("token", "wrong")]).status == 403
+                assert field_submit(initial, [("new_text", "Story"), ("add_image", "1:1")]).status == 422
+                assert field_submit(initial, [("add_image", "1:2"), ("image_alt", "Hidden")]).status == 422
+                let first = field_submit(initial, [("intent", "add"), ("new_text", "Private story")])
+                let edit = field_controls(edit_response(first), "save")?
+                assert field_submit(edit, [("previous", import_header(edit_response(first), "draft")?)]).status == 403
+                assert field_submit(edit, [("draft", import_header(start, "draft")?)]).status == 403
+                assert field_submit(edit, [("row_span_1", "stories:5")]).status == 422
+                assert field_submit(edit, [("href_span_1", "javascript:alert(1)")]).status == 422
+                let extra = edit.clone()
+                extra.push(("owner", "12"))
+                assert field_submit(extra).status == 422
+                let private = field_submit(edit, [("intent", "preview"), ("row_span_1", "stories:4"),
+                    ("add_image", "1:1"), ("image_alt", "Secret moon")])
+                assert private.status == 200
+                let save = field_controls(edit_response(private), "save")?
+                assert sql"UPDATE stories SET editable=0 WHERE id=3".exec()? == 1
+                assert http.call(.Get, FIELD_URL, "Host: $FIELD_HOST").status == 404
+                assert field_submit(save).status == 404
+                assert sql"UPDATE stories SET editable=1 WHERE id=3".exec()? == 1
+                move save
+            }
+            provide { StorySession(19,true,true), StoryEditor(FIELD_HOST) } {
+                assert http.call(.Get, FIELD_URL, "Host: $FIELD_HOST").status == 404
+                assert field_submit(controls).status == 404
+            }
+            provide { StorySession(12,false,true), StoryEditor(FIELD_HOST) } {
+                let refused = field_submit(controls)
+                assert refused.status == 404 && !edit_response(refused).contains("Secret moon")
+            }
+            provide { StorySession(12,true,false), StoryEditor(FIELD_HOST) } {
+                assert field_submit(controls).status == 404
+            }
+            provide { StorySession(12,true,true), StoryEditor(FIELD_HOST) } {
+                assert sql"SELECT COUNT(*) FROM hc_rich_fields".scalar<i64>()? == 0
+                assert sql"SELECT revision FROM stories WHERE id=3".scalar<i64>()? == 1
+                // This grant would disappear after the write. Reopening
+                // inside the transaction must abort every effect together.
+                assert sql"UPDATE stories SET editable=2 WHERE id=3".exec()? == 1
+                assert field_submit(controls).status == 404
+                assert sql"SELECT COUNT(*) FROM hc_rich_fields".scalar<i64>()? == 0
+                assert sql"SELECT COUNT(*) FROM hc_rich_links".scalar<i64>()? == 0
+                assert sql"SELECT COUNT(*) FROM hc_asset_placements".scalar<i64>()? == 0
+                assert sql"SELECT revision FROM stories WHERE id=3".scalar<i64>()? == 1
+                assert sql"UPDATE stories SET editable=1 WHERE id=3".exec()? == 1
+                assert field_submit(controls).status == 200
+                let pending = field_controls(listener_text(FIELD_URL, "Host: $FIELD_HOST"), "save")?
+                assert sql"UPDATE stories SET owner=19 WHERE id=4".exec()? == 1
+                let denied = http.call(.Get, FIELD_URL, "Host: $FIELD_HOST")
+                assert denied.status == 404 && !edit_response(denied).contains("Private story")
+                assert field_submit(pending, [("row_span_1", "")]).status == 404
+                assert sql"SELECT revision FROM stories WHERE id=3".scalar<i64>()? == 2
+            }
+        }
+    }
+}

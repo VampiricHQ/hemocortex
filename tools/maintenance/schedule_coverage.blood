@@ -1,0 +1,50 @@
+namespace hc_maintain
+
+// Use the locked receipt and the encrypted pair, never the live archive
+// or a comparison of time ranges. The checked drill authenticates both
+// the SQL tip and the live and retired originals needed by this window.
+priv fn rehearse_coverage_copy(root: str, item: SealedHistory,
+    anchor: Option<hemocortex.HistoryReceipt> = .None)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    if std.json.encode(history_anchor(root,item.id)?) != std.json.encode(item) { fail .Decode }
+    let work = scratch_directory(root)?
+    errdefer discard_scratch(work)
+    checked_window(root,item,work)?
+    if anchor.is_some() {
+        // Require the exact old receipt in the authenticated chain back
+        // to the successor's full base, including tied publications.
+        let _ = hemocortex.history_times("$work/history",item.status.receipt,anchor)?
+    }
+    std.sys.Fs.remove_tree(work) ?? fail .Connection
+}
+
+// The caller holds both schedules and has verified both timelines. Each
+// terminal export therefore contains all earlier exports of that lineage.
+// A successor may retain more windows and extend the last common one.
+priv fn verify_schedule_coverage(old_root: str, old: Protection, new_root: str, successor: Protection)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    if old.copies.is_empty() { return }
+    if old.database != successor.database || old.originals_id != successor.originals_id { fail .Constraint }
+    // A shared encrypted ID is unsafe even among nonterminal exports.
+    for prior in old.copies {
+        for next in successor.copies {
+            if prior.id == next.id { fail .Constraint }
+        }
+    }
+    let cursor = 0u64
+    for i in 0u64..old.copies.len() {
+        let prior = old.copies[i]
+        let lineage = prior.status.lineage
+        if i+1 < old.copies.len() && old.copies[i+1].status.lineage == lineage { continue }
+        while cursor < successor.copies.len() && successor.copies[cursor].status.lineage != lineage {
+            cursor += 1
+        }
+        if cursor == successor.copies.len() { fail .Constraint }
+        while cursor+1 < successor.copies.len() && successor.copies[cursor+1].status.lineage == lineage {
+            cursor += 1
+        }
+        rehearse_coverage_copy(old_root,prior)?
+        rehearse_coverage_copy(new_root,successor.copies[cursor],.Some(prior.status.receipt.clone()))?
+        cursor += 1
+    }
+}

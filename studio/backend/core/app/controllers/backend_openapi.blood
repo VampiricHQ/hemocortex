@@ -20,6 +20,15 @@ priv const BACKEND_SPEC: str = r##"{
       "Ticket":{"type":"object","required":["id","ticket","expires"],"additionalProperties":false,"properties":{
         "id":{"type":"integer","format":"int64","minimum":1},"ticket":{"type":"string","pattern":"^[0-9a-f]{64}$"},
         "expires":{"type":"integer","format":"int64","description":"Unix seconds"}}},
+      "CurrentUser":{"type":"object","required":["user","email","expires"],"additionalProperties":false,"properties":{
+        "user":{"type":"integer","format":"int64","minimum":1},"email":{"type":"string","maxLength":120},
+        "expires":{"type":"integer","format":"int64","description":"Current session expiry in Unix seconds."}}},
+      "ActiveSessions":{"type":"object","required":["sessions"],"additionalProperties":false,"properties":{
+        "sessions":{"type":"array","minItems":1,"maxItems":128,"items":{
+          "type":"object","additionalProperties":false,"required":["client","name","expires","current"],"properties":{
+            "client":{"type":"integer","format":"int64","minimum":1},"name":{"type":"string","maxLength":64},
+            "expires":{"type":"integer","format":"int64","description":"Session expiry in Unix seconds."},
+            "current":{"type":"boolean","description":"True only for the calling session."}}}}}},
       "Session":{"type":"object","required":["user","token","expires"],"additionalProperties":false,"properties":{
         "user":{"type":"integer","format":"int64","minimum":1},"token":{"type":"string","pattern":"^[0-9a-f]{64}$"},
         "expires":{"type":"integer","format":"int64","description":"Unix seconds, up to one hour after issue."}}},
@@ -53,6 +62,12 @@ priv const BACKEND_SPEC: str = r##"{
   },
   "security":[{"client":[],"session":[]}],
   "paths":{
+    "/schema":{"get":{"operationId":"appSchema","summary":"Get schema v1 for accessible tables and exposed columns without a session","security":[{"client":[]}],
+      "parameters":[{"in":"header","name":"Origin","required":true,"schema":{"type":"string"}}],
+      "responses":{"200":{"description":"Confirmed registration and app schema","content":{"application/json":{"schema":{"type":"object","required":["connection","schema"],"properties":{"connection":{"type":"object","required":["project","client","origin"]},"schema":{"type":"object","required":["format","version","tables"]}}}}}},COMMON}}},
+    "/connect":{"get":{"operationId":"checkConnection","summary":"Verify the registered origin and client without a session","security":[{"client":[]}],
+      "parameters":[{"in":"header","name":"Origin","required":true,"schema":{"type":"string"}}],
+      "responses":{"200":{"description":"Confirmed registration","content":{"application/json":{"schema":{"type":"object","required":["project","client","origin"],"properties":{"project":{"type":"integer"},"client":{"type":"integer"},"origin":{"type":"string"}}}}}},"403":{"description":"Origin denied"},"404":{"description":"Unknown project or client"},"422":{"description":"Invalid request"}}}},
     "/auth/start":{"post":{"operationId":"startSignIn","summary":"Request local approval in Studio","security":[{"client":[]}],
       "requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Address"}}}},
       "responses":{"202":{"description":"Single-use ticket valid for ten minutes","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Ticket"}}}},QUOTA,COMMON}}},
@@ -64,9 +79,44 @@ priv const BACKEND_SPEC: str = r##"{
         "properties":{"ticket":{"type":"string","pattern":"^[0-9a-f]{64}$"}},"additionalProperties":false}}}},
       "responses":{"200":{"description":"A recovery exchange revokes older sessions and pending requests for this user.",
         "content":{"application/json":{"schema":{"$ref":"#/components/schemas/Session"}}}},QUOTA,COMMON}}},
+    "/auth/user":{"get":{"operationId":"getUser","summary":"Read the signed-in user without refreshing the session",
+      "responses":{"200":{"description":"Current app user and session expiry","content":{"application/json":{"schema":{"$ref":"#/components/schemas/CurrentUser"}}}},COMMON}}},
+    "/auth/sessions":{"get":{"operationId":"listSessions","summary":"List active sessions for this app user in this project",
+      "responses":{"200":{"description":"One entry per session, including the caller","content":{"application/json":{"schema":{"$ref":"#/components/schemas/ActiveSessions"}}}},COMMON}}},
+    "/auth/logout-others":{"post":{"operationId":"logoutOthers","summary":"Keep this session and cancel all pending sign-in and recovery requests",
+      "responses":{"204":{"description":"Other sessions for this app user in this project ended"},COMMON}}},
+    "/auth/logout-all":{"post":{"operationId":"logoutAll","summary":"End every session and cancel pending sign-in and recovery requests",
+      "responses":{"204":{"description":"All sessions for this app user in this project ended, including the caller"},COMMON}}},
     "/auth/refresh":{"post":{"operationId":"refreshSession","summary":"Replace a session token, up to 24 hours from exchange",
       "responses":{"200":{"description":"Previous token revoked","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Session"}}}},QUOTA,COMMON}}},
     "/auth/logout":{"post":{"operationId":"endSession","responses":{"204":{"description":"Signed out of the current session"},COMMON}}},
+    "/transactions":{"post":{"operationId":"writeTransaction","summary":"Commit up to 16 ordered inserts, updates and deletes",
+      "description":"Use each row once. Updates and deletes require the current version. Retry using the same operation key and exact JSON. A failure rolls back the entire request.",
+      "parameters":[{"$ref":"#/components/parameters/operation"}],
+      "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,
+        "required":["rows"],"properties":{"rows":{"type":"array","minItems":1,"maxItems":16,"items":{
+          "type":"object","additionalProperties":false,"required":["op","table"],
+          "properties":{"op":{"enum":["insert","update","delete"]},"table":{"type":"string","pattern":"^[a-z][a-z0-9_]{0,47}$"},
+            "id":{"type":"integer","minimum":1},"version":{"type":"integer","minimum":1},
+            "title":{"type":"string","minLength":1,"maxLength":160},"body":{"type":["string","integer","boolean"]},"fields":{"type":"object"}},
+          "oneOf":[{"properties":{"op":{"const":"insert"},"id":false,"version":false},"required":["title","body"]},
+            {"properties":{"op":{"const":"update"}},"required":["id","version","title","body"]},
+            {"properties":{"op":{"const":"delete"},"title":false,"body":false,"fields":false},"required":["id","version"]}]
+        }}}}}}},
+      "responses":{"200":{"description":"Rows in request order with null for each delete",
+        "content":{"application/json":{"schema":{"type":"array","items":{"type":["object","null"]}}}}},
+        CONFLICT,QUOTA,COMMON}}},
+    "/batch":{"post":{"operationId":"insertBatch","summary":"Insert 1 to 16 rows atomically across tables",
+      "description":"Send the exact original JSON and operation key to retry. The key is scoped to this app user and project across clients and tables. Each row uses its table's create rules. Results follow input order.",
+      "parameters":[{"$ref":"#/components/parameters/operation"}],
+      "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,
+        "required":["rows"],"properties":{"rows":{"type":"array","minItems":1,"maxItems":16,"items":{
+          "type":"object","additionalProperties":false,"required":["table","title","body"],
+          "properties":{"table":{"type":"string","pattern":"^[a-z][a-z0-9_]{0,47}$"},"title":{"type":"string","minLength":1,"maxLength":160},
+            "body":{"type":["string","integer","boolean"]},"fields":{"type":"object"}}}}}}}}},
+      "responses":{"201":{"description":"Created all rows","content":{"application/json":{"schema":{"type":"array","items":{"type":"object"}}}}},
+        "200":{"description":"Replayed original rows still at version 1","content":{"application/json":{"schema":{"type":"array","items":{"type":"object"}}}}},
+        CONFLICT,QUOTA,COMMON}}},
     "/files":{
       "get":{"operationId":"listPrivateFiles","responses":{"200":{"description":"Only this app user's file metadata",
         "content":{"application/json":{"schema":{"type":"array","items":{"$ref":"#/components/schemas/File"}}}}},COMMON}},
@@ -74,6 +124,19 @@ priv const BACKEND_SPEC: str = r##"{
         "requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/FileWrite"}}}},
         "responses":{"201":{"description":"Stored file metadata",FILE_TAG,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/File"}}}},
           "200":{"description":"Previous upload, still current",FILE_TAG,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/File"}}}},CONFLICT,QUOTA,COMMON}}},
+    "/files/{id}/link":{"parameters":[{"$ref":"#/components/parameters/id"},
+      {"name":"If-Match","in":"header","required":true,"schema":{"type":"string"}}],
+      "post":{"operationId":"createFileLink","summary":"Replace the temporary link to your current file",
+        "description":"Expires at the earlier of the requested lifetime or the issuing session ending. Keep the ticket private.",
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["seconds"],
+          "additionalProperties":false,"properties":{"seconds":{"type":"integer","minimum":1,"maximum":900}}}}}},
+        "responses":{"201":{"description":"Use the ticket at /downloads/{ticket}. Expiry is Unix seconds.",
+          "content":{"application/json":{"schema":{"type":"object","required":["ticket","expires"],
+            "properties":{"ticket":{"type":"string","pattern":"^[0-9a-f]{64}$"},"expires":{"type":"integer"}}}}}},COMMON}},
+      "delete":{"operationId":"revokeFileLink","responses":{"204":{"description":"No active link remains"},COMMON}}},
+    "/downloads/{ticket}":{"get":{"operationId":"downloadSharedFile","security":[],
+      "parameters":[{"name":"ticket","in":"path","required":true,"schema":{"type":"string"}}],
+      "responses":{"200":{"description":"File attachment","content":{"application/octet-stream":{"schema":{"type":"string","format":"binary"}}}},COMMON}}},
     "/files/{id}":{"parameters":[{"$ref":"#/components/parameters/id"}],
       "get":{"operationId":"downloadPrivateFile","responses":{"200":{"description":"Private file with base64 content",FILE_TAG,
         "content":{"application/json":{"schema":{"$ref":"#/components/schemas/FileContent"}}}},COMMON}},
@@ -137,6 +200,12 @@ priv const BACKEND_TABLE_PATHS: str = r##",
         "parameters":[{"name":"Last-Event-ID","in":"header","schema":{"type":"string","maxLength":96}}],
         "responses":{"200":{"description":"Resync, upsert and delete events, or an idle comment","content":{"text/event-stream":{"schema":{"type":"string"}}}},COMMON}}
     },
+    "/counts/TABLE":{
+      "get":{"operationId":"count_TABLE","summary":"Count matching visible rows","security":[READ],
+        "description":"AUDIENCE All filters must match. No paging or ordering parameters. The encoded query is limited to QUERY_BYTES bytes.",
+        "parameters":[{"name":"title","in":"query","description":"Exact match. At most 160 UTF-8 bytes.","schema":{"type":"string","minLength":1,"maxLength":160}}FILTERS],
+        "responses":{"200":{"description":"Exact count","content":{"application/json":{"schema":{"type":"object","required":["count"],"properties":{"count":{"type":"integer","format":"int64","minimum":0}}}}}},COMMON}}
+    },
     "/tables/TABLE":{
       "get":{"operationId":"list_TABLE","summary":"List visible rows","security":[READ],
         "description":"AUDIENCE All filters must match. Keep order and filters unchanged between pages. Send the last returned ID as after. An empty array is the end. The encoded query is limited to QUERY_BYTES bytes.",
@@ -185,7 +254,7 @@ priv fn backend_schema_filters(specs: [FieldSpec]) -> str fails { sql.Error } {
     let names: Vec<str> = []
     let kinds: Vec<str> = []
     let types: Vec<std.json.Value> = []
-    let description = "One exposed column. Supply together with equals."
+    let description = "Choose one exposed field and one comparison mode. Use equals or is_null."
     for spec in specs {
         names.push(spec.name.clone())
         let kind = if spec.kind == "number" { "integer" } else { spec.kind.clone() }
@@ -198,10 +267,34 @@ priv fn backend_schema_filters(specs: [FieldSpec]) -> str fails { sql.Error } {
         r#"{"anyOf":TYPES}"#.replace("TYPES", std.json.encode(types))
     }
     let empty = if kinds.contains("text") { r#","allowEmptyValue":true"# } else { "" }
-    r#",{"name":"field","in":"query","description":DETAIL,"schema":{"type":"string","enum":NAMES}},
-        {"name":"equals","in":"query"EMPTY,"description":"Use once with field. Exact text up to 512 UTF-8 bytes, a signed decimal int64 without a plus or extra zeros, or true or false in lowercase. Empty text matches only a stored empty string. Unset fields never match.","schema":SCHEMA}"#
+    let bounds = ""
+    if kinds.contains("number") {
+        description.push(" For integers you can instead supply one lower bound (gt or gte), one upper bound (lt or lte), or both. The range must include at least one signed int64. Use decimal integers without a plus, leading zeros or negative zero.")
+        for pair in [("gt", "Greater than"), ("gte", "Greater than or equal to"),
+                     ("lt", "Less than"), ("lte", "Less than or equal to")] {
+            bounds.push(r#",{"name":"KEY","in":"query","description":"LABEL this integer. Requires an exposed integer field.","schema":{"type":"integer","format":"int64"}}"#
+                .replace("KEY", pair.0).replace("LABEL", pair.1))
+        }
+    }
+    let filters = r#",{"name":"field","in":"query","description":DETAIL,"schema":{"type":"string","enum":NAMES}},
+        {"name":"equals","in":"query"EMPTY,"description":"Use once with field. Exact text up to 512 UTF-8 bytes, a signed decimal int64 without a plus or extra zeros, or true or false in lowercase. Empty text matches only a stored empty string. Unset fields never match.","schema":SCHEMA},
+        {"name":"is_null","in":"query","description":"Use true for an unset field or false for a stored value, including empty text, zero and false. Supply with field only, without other field comparisons.","schema":{"type":"boolean"}}"#
         .replace("DETAIL", std.json.encode(description)).replace("NAMES", std.json.encode(names))
         .replace("EMPTY", empty).replace("SCHEMA", schema)
+    let parameters = "$filters$bounds"
+    if specs.len() < 2 { return parameters }
+    let second = parameters.replace(r#""name":"field""#, r#""name":"field2""#)
+        .replace(r#""name":"equals""#, r#""name":"equals2""#)
+        .replace(r#""name":"is_null""#, r#""name":"is_null2""#)
+        .replace(r#""name":"gt""#, r#""name":"gt2""#)
+        .replace(r#""name":"gte""#, r#""name":"gte2""#)
+        .replace(r#""name":"lt""#, r#""name":"lt2""#)
+        .replace(r#""name":"lte""#, r#""name":"lte2""#)
+        .replace(std.json.encode(description), std.json.encode(
+            "Optional second field. Choose a different exposed name and use the comparison keys ending in 2. Both comparisons must match. $description"))
+        .replace("Use once with field.", "Use once with field2.")
+        .replace("Supply with field only,", "Supply with field2 only,")
+    "$parameters$second"
 }
 
 priv fn backend_schema_fields(kind: str, specs: [FieldSpec], writing: bool) -> str fails { sql.Error } {
@@ -238,7 +331,7 @@ priv fn backend_openapi(project: i64, change_stream: bool) -> http.Response need
     let rows = HOST_API_SCHEMAS.clone()
     if function_config(project)?.revision != 0 { paths.push(BACKEND_FUNCTION_PATH) }
     for table in backend_tables(project)? {
-        if table.policy != "owner" && table.policy != "public" { continue }
+        if !app_table_visible(table) { continue }
         if !backend_name(table.name) { fail .Decode }
         let read = if table.policy == "public" { r#"{"client":[]}"# } else { r#"{"client":[],"session":[]}"# }
         let audience = if table.policy == "public" { "All rows are readable with a registered client ID." }

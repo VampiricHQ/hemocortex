@@ -1,0 +1,140 @@
+namespace hemocortex
+
+priv const UNION_FEED: str = "SELECT id AS item, score AS points, 'post' AS kind FROM posts WHERE id >= $$1
+    UNION ALL SELECT id AS ignored, votes, 'reply' FROM replies WHERE id >= $$1
+    ORDER BY points DESC NULLS LAST, 1, kind LIMIT $$2 OFFSET $$3"
+
+priv fn union_provider(seed: bool) needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    if seed {
+        sql.exec_script("CREATE TABLE posts(id INTEGER PRIMARY KEY, score INTEGER);
+            CREATE TABLE replies(id INTEGER PRIMARY KEY, votes INTEGER);
+            INSERT INTO posts VALUES (1,20),(3,NULL),(5,20);
+            INSERT INTO replies VALUES (1,20),(2,30),(4,NULL)")?
+    }
+    let args: Vec<sql.Val> = [.Int(1), .Int(4), .Int(1)]
+    let .Rows { rows } = sql.Db.run(.Auto, .Query, UNION_FEED, args, 0)? else { fail sql.Error.Internal }
+    assert rows.columns == ["item", "points", "kind"]
+    assert rows.items == [.{ vals: [.Int(1), .Int(20), .Text("post")] },
+        .{ vals: [.Int(1), .Int(20), .Text("reply")] },
+        .{ vals: [.Int(5), .Int(20), .Text("post")] },
+        .{ vals: [.Int(3), .Null, .Text("post")] }]
+    let empty = sql.Db.run(.Auto, .Query, UNION_FEED, [.Int(10), .Int(4), .Int(0)], 0)?
+    assert empty == (.Rows { rows: .{ columns: ["item", "points", "kind"], items: [] } })
+    let stmt = "SELECT id FROM posts WHERE id=? UNION ALL SELECT id FROM replies WHERE id=?"
+    let reader = sql.Db.begin(.ReadOnly)?
+    let writer = sql.Db.begin(.Immediate)?
+    let _ = sql.Db.run(.In(writer), .Exec, "INSERT INTO replies VALUES (5,50)", [], 0)?
+    let ids: Vec<sql.Val> = [.Int(5), .Int(5)]
+    let own = sql.Db.run(.In(writer), .Query, stmt, ids, 0)?
+    assert own == (.Rows { rows: .{ columns: ["id"], items: [.{ vals: [.Int(5)] }, .{ vals: [.Int(5)] }] } })
+    let old = sql.Db.run(.In(reader), .Query, stmt, ids, 0)?
+    assert old == (.Rows { rows: .{ columns: ["id"], items: [.{ vals: [.Int(5)] }] } })
+    sql.Db.rollback(writer)?
+    assert sql.Db.run(.Auto, .Query, stmt, ids, 0)? == old
+    let _ = sql.Db.run(.Auto, .Exec, "INSERT INTO replies VALUES (5,50)", [], 0)?
+    assert sql.Db.run(.In(reader), .Query, stmt, ids, 0)? == old
+    assert sql.Db.run(.Auto, .Query, stmt, ids, 0)? == own
+    sql.Db.rollback(reader)?
+    let _ = sql.Db.run(.Auto, .Exec, "DELETE FROM replies WHERE id=5", [], 0)?
+    assert (try sql.Db.run(.Auto, .Query, "SELECT id FROM posts UNION ALL SELECT 'x' WHERE FALSE LIMIT 0", [], 0)) is .Err(.Constraint)
+}
+
+test "P03 UNION ALL reads the same journal and page snapshots through rollback and reopen" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("feed.hcx")?
+        let pages = dir.join("feed-pages")?
+        for seed in [true, false] {
+            provide { Open(file) } { union_provider(seed)? }
+            provide { Paged(pages, 183, seed) } { union_provider(seed)? }
+        }
+    }
+}
+
+test "P03 UNION ALL keeps duplicate and null rows, first labels, stable ties and one parameter stream" {
+    let db = empty_catalog()
+    let q = "SELECT ? AS label, ? AS rank UNION /* arm */ ALL SELECT ?, ? UNION ALL SELECT ?, ?
+        ORDER BY rank DESC LIMIT ? OFFSET ?"
+    let args: Vec<sql.Val> = [.Text("a"), .Int(1), .Text("b"), .Null, .Text("c"), .Int(1), .Int(3), .Int(0)]
+    let ordered = hc_test_read(mut db, q, args)?
+    assert ordered.columns == ["label", "rank"]
+    assert ordered.items == [.{ vals: [.Text("b"), .Null] }, .{ vals: [.Text("a"), .Int(1)] },
+        .{ vals: [.Text("c"), .Int(1)] }]
+    let text = "SELECT $$2 AS \"First\" UNION ALL SELECT $$1 AS ignored UNION ALL SELECT $$2"
+    let rows = hc_test_read(mut db, text, [.Int(4), .Null])?
+    assert rows.columns == ["First"] && rows.items == [.{ vals: [.Null] }, .{ vals: [.Int(4)] }, .{ vals: [.Null] }]
+    let tx = PageCatalog.from_entries([], 1, 197)?
+    assert tx.bind(text, [.Int(4), .Null])?.types == [.Integer]
+    assert tx.bind("SELECT NULL UNION ALL SELECT NULL", [])?.types == [.Null]
+    assert tx.bind("SELECT NULL UNION ALL SELECT ?", [.Bytes([0, 255])])?.types == [.Bytes]
+    assert tx.read("SELECT 1 AS a WHERE FALSE UNION ALL SELECT 2 WHERE FALSE", [])? ==
+        (sql.Rows { columns: ["a"], items: [] })
+    let later = tx.read("SELECT NULL AS n WHERE FALSE UNION ALL SELECT 9 AS different ORDER BY n", [])?
+    assert later == (sql.Rows { columns: ["n"], items: [.{ vals: [.Int(9)] }] })
+    assert pg_preflight("SELECT 1 AS n UNION ALL SELECT 2 ORDER BY n").blocked > 0
+}
+
+test "P03 UNION ALL binds the whole result before reading and rejects unsupported grammar" {
+    let tx = PageCatalog.from_entries([], 1, 89)?
+    let _ = tx.run(.Exec, "CREATE TABLE nothing_here(id INTEGER PRIMARY KEY, body TEXT)", [])?
+    assert (try tx.read("SELECT 1/0 UNION ALL SELECT missing FROM nothing_here", [])) is .Err(.NotFound)
+    assert (try tx.read("SELECT 1/0 UNION ALL SELECT body FROM nothing_here", [])) is .Err(.Constraint)
+    assert (try tx.read("SELECT id FROM nothing_here UNION ALL SELECT id FROM nothing_here WHERE body=?", [.Int(12)])) is .Err(.Constraint)
+    assert (try tx.read("SELECT 1 UNION ALL SELECT 1.0 LIMIT 0", [])) is .Err(.Constraint)
+    assert (try tx.read("SELECT 1 UNION ALL SELECT TRUE", [])) is .Err(.Constraint)
+    assert (try tx.read("SELECT ? UNION ALL SELECT $$1", [.Int(1)])) is .Err(.Usage)
+    assert (try tx.read("SELECT 1 UNION ALL SELECT 2 ORDER BY ?", [.Int(1)])) is .Err(_)
+    for bad in [
+        "SELECT 1 UNION SELECT 2", "SELECT 1 UNION DISTINCT SELECT 2", "SELECT 1 INTERSECT SELECT 1",
+        "SELECT 1 EXCEPT SELECT 2", "SELECT 1 UNION ALL DELETE FROM nothing_here",
+        "SELECT 1 UNION ALL (SELECT 2)", "SELECT 1 ORDER BY 1 UNION ALL SELECT 2",
+        "SELECT 1 LIMIT 1 UNION ALL SELECT 2", "SELECT 1 OFFSET 0 UNION ALL SELECT 2",
+        "SELECT DISTINCT 1 UNION ALL SELECT 1", "SELECT 1 UNION ALL SELECT COUNT(*) FROM nothing_here",
+        "SELECT 1 UNION ALL SELECT id FROM nothing_here GROUP BY id",
+        "SELECT 1 UNION ALL SELECT a.id FROM nothing_here a JOIN nothing_here b ON a.id=b.id",
+        "SELECT 1 UNION ALL SELECT 2, 3", "SELECT * FROM nothing_here UNION ALL SELECT 2",
+        "SELECT 1 AS n UNION ALL SELECT 2 AS x ORDER BY x", "SELECT 1 AS n UNION ALL SELECT 2 ORDER BY n+1",
+        "SELECT 1 AS n, 2 AS n UNION ALL SELECT 3, 4 ORDER BY n", "SELECT 1 UNION ALL SELECT 2 ORDER BY 2",
+        "SELECT 1 UNION ALL SELECT 2; DELETE FROM nothing_here"
+    ] { assert (try tx.read(bad, [])) is .Err(_) }
+    let eight = "SELECT 1${std.text.repeat(" UNION ALL SELECT 1", 7)}"
+    assert tx.read(eight, [])?.items.len() == 8
+    assert (try tx.read("$eight UNION ALL SELECT 1", [])) is .Err(.Usage)
+    assert (try tx.run(.Exec, eight, [])) is .Err(.Usage)
+}
+
+test "P03 UNION ALL charges both arms and every key before the final page" {
+    let query = "SELECT 1 AS n UNION ALL SELECT 1 ORDER BY n LIMIT 1"
+    let tx = PageCatalog.from_entries([], 1, 56)?
+    let bound = tx.bind(query, [])?
+    let exact = ReadLimits { rows: 2, row_bytes: 128, workspace_bytes: 384, result_bytes: 193 }
+    for path in [ReadPath.Automatic, .Reference] {
+        let result = tx.inspect(bound, path, exact)?
+        assert result.rows.items.len() == 1 && result.plan.projection_bytes == 384
+        for limits in [ReadLimits { rows: 1 }, ReadLimits { row_bytes: 127 },
+            ReadLimits { workspace_bytes: 383 }, ReadLimits { result_bytes: 192 }] {
+            assert (try tx.read(query, [], path, limits)) is .Err(.Usage)
+        }
+    }
+}
+
+test "P03 UNION ALL shares indexed access diagnostics and invalidates the entire page binding on DDL" {
+    let tx = PageCatalog.from_entries([], 1, 72)?
+    let _ = tx.run(.Exec, "CREATE TABLE posts(id INTEGER PRIMARY KEY, label TEXT)", [])?
+    let _ = tx.run(.Exec, "INSERT INTO posts VALUES (1,'one'),(2,'two'),(3,NULL)", [])?
+    let q = "SELECT p.* FROM posts p WHERE id=? UNION ALL SELECT * FROM posts WHERE id=? ORDER BY 2 NULLS FIRST"
+    let args: Vec<sql.Val> = [.Int(2), .Int(3)]
+    let binding = tx.bind(q, args)?
+    assert binding.columns == ["id", "label"] && binding.types == [.Integer, .Text]
+    let hit = tx.inspect(binding)?
+    let scan = tx.inspect(binding, .Reference)?
+    assert hit.rows == scan.rows && hit.rows.items == [.{ vals: [.Int(3), .Null] }, .{ vals: [.Int(2), .Text("two")] }]
+    assert hit.plan.sources.len() == 2 && hit.plan.rows_visited == 2 && scan.plan.rows_visited == 6
+    for source in hit.plan.sources { assert source.access == .PrimaryPoint }
+    assert tx.db.inspect(q, args)?.rows == hit.rows
+    let _ = tx.run(.Exec, "ALTER TABLE posts ADD COLUMN note TEXT", [])?
+    assert (try tx.query(binding)) is .Err(.Transaction)
+    assert (try tx.inspect(binding)) is .Err(.Transaction)
+    assert tx.read(q, args)?.columns == ["id", "label", "note"]
+}

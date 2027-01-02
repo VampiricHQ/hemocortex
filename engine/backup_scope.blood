@@ -1,0 +1,143 @@
+namespace hemocortex
+
+/// Committed source bytes, excluding unpublished tails and inactive page
+/// generations. This is a sizing input, not the size of an encrypted copy.
+@derive(std.Json, Eq)
+pub struct BackupScope {
+    pub projects: Vec<i64>
+    pub bytes: u64
+    pub sequence: u64
+}
+
+/// Apply the same reserved-directory and no-link checks to maintenance
+/// metadata as to a new backup. Parents must remain private and stable.
+pub fn backup_parent(path: str) -> str needs { std.sys.Fs } fails { sql.Error } {
+    maintenance_parent(path)?
+}
+
+priv fn search_column(table: HcTable, name: str, kind: CatalogType, key: bool = false) -> bool {
+    let slot = hc_column(table, name) ?? return false
+    let column = table.columns[slot]
+    catalog_kind(column) == kind && (!key || (column.required && !column.identity))
+}
+
+// Recognize the three hc_search inputs without depending on the optional
+// package. Their canonical keys also identify a staging import before the
+// access catalog is installed. Apps with grants can use other primary keys.
+priv fn search_scope_table(table: HcTable, access: bool) -> bool {
+    for name in ["project", "owner", "id", "revision"] {
+        if !search_column(table, name, .Integer, true) { return false }
+    }
+    if table.name == "story_vectors" {
+        return (access || table.primary == ["project","owner","id","model","dimensions"]) &&
+            search_column(table, "model", .Text) && search_column(table, "dimensions", .Integer) &&
+            search_column(table, "embedding", .Bytes)
+    }
+    if !access && table.primary != ["project","owner","id"] { return false }
+    if !search_column(table, "published", .Bool) { return false }
+    if table.name == "stories" {
+        return search_column(table, "title", .Text) && search_column(table, "body", .Text)
+    }
+    table.name == "venues" && search_column(table, "longitude_e6", .Integer) &&
+        search_column(table, "latitude_e6", .Integer) && search_column(table, "srid", .Integer)
+}
+
+// A table named projects alone is an ordinary user table. Studio's local
+// marker and the shared backend catalog identify databases with project scope.
+// Include archived and staging projects without disclosing names or owners.
+priv fn collect_projects(db: Catalog, mut ids: Map<i64, bool>) fails { sql.Error } {
+    if (try hc_table(db, "hc_revisions")) is .Ok(_) && (try hc_table(db, "hc_story_heads")) is .Ok(_) &&
+        (try hc_table(db, "hc_releases")) is .Ok(_) && (try hc_table(db, "hc_publications")) is .Ok(_) {
+        for name in ["hc_revisions","hc_story_heads","hc_releases","hc_publications"] {
+            project_ids(db, name, "project", mut ids)?
+        }
+    }
+    let access = (try hc_table(db, "hc_role_members")) is .Ok(_) && (try hc_table(db, "hc_read_shares")) is .Ok(_)
+    if access {
+        project_ids(db, "hc_role_members", "project", mut ids)?
+        project_ids(db, "hc_read_shares", "project", mut ids)?
+    }
+    // A draft, an unshared venue or an obsolete embedding can outlive every
+    // member. Backups include all such rows, regardless of search visibility.
+    for name in ["stories","story_vectors","venues"] {
+        let slot = hc_table(db, name) ?? continue
+        if search_scope_table(db.tables[slot], access) { project_ids(db, name, "project", mut ids)? }
+    }
+    if (try hc_table(db, "hc_object_uploads")) is .Ok(_) && (try hc_table(db, "hc_object_versions")) is .Ok(_) {
+        project_ids(db, "hc_object_uploads", "project", mut ids)?
+        project_ids(db, "hc_object_versions", "project", mut ids)?
+    }
+    if (try hc_table(db, "hc_outbox")) is .Ok(_) && (try hc_table(db, "hc_replays")) is .Ok(_) {
+        project_ids(db, "hc_outbox", "project", mut ids)?
+        project_ids(db, "hc_replays", "project", mut ids)?
+        if (try hc_table(db, "hc_schedules")) is .Ok(_) {
+            project_ids(db, "hc_schedules", "project", mut ids)?
+        }
+        if (try hc_table(db, "hc_deployments")) is .Ok(_) {
+            project_ids(db, "hc_deployments", "project", mut ids)?
+        }
+    }
+    if (try hc_table(db, "hc_assets")) is .Ok(_) && (try hc_table(db, "hc_asset_versions")) is .Ok(_) &&
+        (try hc_table(db, "hc_asset_placements")) is .Ok(_) {
+        project_ids(db, "hc_assets", "project", mut ids)?
+        // A project can publish text and row marks without uploading any file.
+        if (try hc_table(db, "hc_rich_fields")) is .Ok(_) && (try hc_table(db, "hc_rich_links")) is .Ok(_) {
+            project_ids(db, "hc_rich_fields", "project", mut ids)?
+        }
+    }
+    if (try hc_table(db, "hc_studio_backend")) is .Err(_) &&
+        ((try hc_table(db, "api_tables")) is .Err(_) || (try hc_table(db, "api_rows")) is .Err(_)) {
+        return
+    }
+    project_ids(db, "projects", "id", mut ids)?
+}
+
+priv fn project_ids(db: Catalog, name: str, key: str, mut ids: Map<i64, bool>) fails { sql.Error } {
+    let table = hc_table(db, name) ?? fail sql.Error.Decode
+    let column = hc_column(db.tables[table], key) ?? fail sql.Error.Decode
+    if db.tables[table].columns[column].kind != .Integer { fail .Decode }
+    for row in db.tables[table].rows {
+        let .Int(id) = row.vals[column] else { fail .Decode }
+        if id <= 0 { fail .Decode }
+        ids.insert(id, true)
+    }
+}
+
+// A logical backup includes the entire committed prefix. Keep project IDs
+// present before an overwrite or deletion, even within one transaction.
+priv fn may_replace_project(tree: HcStatement) -> bool {
+    match tree {
+        .Update(change) => project_source(change.name),
+        .Delete(change) => project_source(change.name),
+        .Insert(insert) => project_source(insert.name) && insert.on_conflict is .Some(_),
+        _ => false,
+    }
+}
+
+priv fn project_source(name: str) -> bool {
+    name == "projects" || name == "hc_assets" || name == "hc_rich_fields" ||
+        name == "hc_object_uploads" || name == "hc_object_versions" || name == "hc_outbox" || name == "hc_replays" ||
+        name == "hc_role_members" || name == "hc_read_shares" || name == "hc_schedules" || name == "hc_deployments" ||
+        name == "hc_revisions" || name == "hc_story_heads" || name == "hc_releases" || name == "hc_publications" ||
+        name == "stories" || name == "story_vectors" || name == "venues"
+}
+
+priv fn backup_tip(input: std.os.Fd, source: str) -> Position needs { std.sys.Fs } fails { sql.Error } {
+    let version = backup_header(input)?
+    let tip = committed_tip(source, std.sys.Fs.size(input) ?? fail sql.Error.Connection)?
+    if tip.version != version { fail .Decode }
+    tip
+}
+
+/// Inspect an offline logical journal (identity zero) or SQL page store.
+/// Never initialize, seal, truncate or clean up the source during a preview.
+pub fn backup_scope(source: str, identity: u64) -> BackupScope needs { std.sys.Fs } fails { sql.Error } {
+    if identity != 0 { return page_backup_scope(source, identity)? }
+    let _ = copy_parent(source)?
+    let input = backup_input(source)?
+    defer close_file(move input)
+    lock_owner(input)?
+    let tip = backup_tip(input, source)?
+    let snapshot = backup_replay(input, tip, true)?
+    BackupScope { projects: move snapshot.projects, sequence: tip.sequence, bytes: tip.offset }
+}

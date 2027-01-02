@@ -76,8 +76,32 @@ priv fn flush_writes(mut peers: Vec<Peer>, mut poll: std.sys.Poller, mut pending
     pending.bytes = 0
 }
 
+// An archive writes a segment, point and receipt for each publication.
+// Check once for frames that became ready while decoding the first batch.
+// Never wait for a client, admit a new one or drain queued responses here.
+priv fn collect_ready(mut peers: Vec<Peer>, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>,
+    mut pending: PendingWrites)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, sql.Db, hemocortex.CommitGroup }
+    fails { std.sys.IoError } {
+    if pending.ops.is_empty() { return }
+    let candidate = for peer in peers {
+        if !peer.sending && peer.next > 1 && !pending.tokens.contains(peer.token) { break true }
+    } else { false }
+    if !candidate { return }
+    let first = pending.tokens[0]
+    let _ = std.sys.Poll.wait(mut poll, mut events, .Some(0))?
+    for event in events {
+        let i = peer_index(peers, event.token) ?? continue
+        if peers[i].sending || peers[i].next == 1 { continue }
+        handle_peer(mut peers, mut poll, mut pending, event, true, true)
+        // Crossing the byte limit can flush the old group and queue the
+        // current command in its place. Leave further reads for next turn.
+        if pending.ops.is_empty() || pending.tokens[0] != first { break }
+    }
+}
+
 priv fn handle_peer(mut peers: Vec<Peer>, mut poll: std.sys.Poller, mut pending: PendingWrites,
-    event: std.sys.PollEvent, can_group: bool = true)
+    event: std.sys.PollEvent, can_group: bool = true, read_body: bool = false)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, sql.Db, hemocortex.CommitGroup } {
     let token = event.token
     let i = peer_index(peers, token) ?? return
@@ -87,7 +111,7 @@ priv fn handle_peer(mut peers: Vec<Peer>, mut poll: std.sys.Poller, mut pending:
         if event.error { remove_peer(mut peers, mut poll, token) }
         return
     }
-    let command = match try pump(mut peers[i], mut poll, event) {
+    let command = match try pump(mut peers[i], mut poll, event, read_body) {
         .Ok(.None) => return,
         .Ok(.Some(cmd)) => move cmd,
         .Err(_) => {
@@ -97,8 +121,7 @@ priv fn handle_peer(mut peers: Vec<Peer>, mut poll: std.sys.Poller, mut pending:
             return
         },
     }
-    // A single ready event cannot share a publication. Dispatch it directly
-    // without allocating queues or validating its session twice.
+    // Dispatch directly when no other command could share a publication.
     let bytes = peers[i].buffer.len()
     let eligible = can_group && bytes <= PENDING_BYTES && command is .Run { tx: .Auto, kind: .Exec, .. } &&
         (try peers[i].state.session.validate_run(.Auto, .Exec)) is .Ok(_)

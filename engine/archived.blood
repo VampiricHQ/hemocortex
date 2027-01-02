@@ -1,0 +1,143 @@
+namespace hemocortex
+
+/// Publish to an independent, trusted location. The first receipt is required
+/// before serving. Later reporting failures freeze the chain without turning
+/// an already durable SQL publication into a failed response.
+pub service HistoryReporter {
+    fn publish(status: HistoryStatus) fails { sql.Error }
+}
+
+priv fn open_archived(path: str, root: str, max_bytes: u64, pin_ns: u64)
+    -> std.sync.Mutex<HistoryOwner> needs { std.sys.Fs, std.sys.Clock, HistoryReporter } fails { sql.Error } {
+    let owner = HistoryOwner.start(Store.open(path)?, root, max_bytes, pin_ns)?
+    errdefer HistoryOwner.close(move owner)
+    HistoryReporter.publish(owner.report)?
+    std.sync.Mutex.new<HistoryOwner>(move owner)
+}
+
+priv fn report_archive_tip(mut owner: HistoryOwner) needs { HistoryReporter } {
+    if (try HistoryReporter.publish(owner.report)) is .Err(_) {
+        if owner.report.gap.is_empty() { owner.report.gap = "receipt_unavailable" }
+    } else {
+        owner.gap_reported = !owner.report.gap.is_empty()
+    }
+}
+
+priv fn report_publication(mut owner: HistoryOwner, prior: u64)
+    needs { std.sys.Fs, std.sys.Clock, HistoryReporter } {
+    if owner.gap_reported || (owner.report.points == prior && owner.report.gap.is_empty()) { return }
+    report_archive_tip(mut owner)
+    if !owner.report.gap.is_empty() { return }
+    let .Some(current) = owner.rolling else { return }
+    if owner.report.points < current.points || current.number >= current.windows { return }
+    let schedule = current.clone()
+    // A durable SQL result is independent of rotation. Do not attempt a
+    // second switch or infer success from a partially built destination.
+    if (try roll_window(mut owner, schedule)) is .Err(_) { owner.report.gap = "rotation_failed" }
+    report_archive_tip(mut owner)
+}
+
+priv fn archived_step(mut owner: HistoryOwner, tx: sql.TxScope, kind: sql.BatchKind, text: str, params: [sql.Val])
+    -> sql.BatchOut needs { std.sys.Fs, std.sys.Clock, HistoryReporter } fails { sql.Error } {
+    if tx != .Auto { return owner.live.run(tx, kind, text, params)? }
+    let prior = owner.report.points
+    let answer = try owner.run(kind, text, params)
+    report_publication(mut owner, prior)
+    answer?
+}
+
+priv fn archived_group(mut owner: HistoryOwner, ops: [sql.BatchOp])
+    -> Option<Vec<sql.BatchOut>> needs { std.sys.Fs, std.sys.Clock, HistoryReporter } fails { sql.Error } {
+    let prior = owner.report.points
+    let answer = try owner.try_commit_group(ops)
+    report_publication(mut owner, prior)
+    answer?
+}
+
+// A fallback batch can publish once per operation. Observe each successful
+// prefix even if a later operation fails and the batch returns an error.
+priv fn archived_batch(mut owner: HistoryOwner, tx: sql.TxScope, ops: [sql.BatchOp])
+    -> Vec<sql.BatchOut> needs { std.sys.Fs, std.sys.Clock, HistoryReporter } fails { sql.Error } {
+    let results = Vec.new<sql.BatchOut>()
+    let i = 0u64
+    while i < ops.len() {
+        let end = i + 1
+        if tx == .Auto && ops[i].kind == .Exec {
+            while end < ops.len() && end - i < MAX_GROUP && ops[end].kind == .Exec { end += 1 }
+            if end > i + 1 && archived_group(mut owner, ops[i..end])? is .Some(group) {
+                results.append_move(move group)
+                i = end
+                continue
+            }
+        }
+        while i < end {
+            results.push(archived_step(mut owner, tx, ops[i].kind, ops[i].sql, ops[i].params)?)
+            i += 1
+        }
+    }
+    move results
+}
+
+priv fn close_archived(move state: std.sync.Mutex<HistoryOwner>) needs { std.sys.Fs } {
+    HistoryOwner.close(std.sync.Mutex.into_inner<HistoryOwner>(move state))
+}
+
+/// Opt-in SQL owner for a new local history. Closing and reopening always
+/// starts a fresh base, so recovery never guesses across an owner change.
+pub layer Archived(path: str, root: str, max_bytes: u64, pin_ns: u64): sql.Db, CommitGroup, ArchiveControl
+    needs { std.sys.Fs, std.sys.Clock, HistoryReporter } fails { sql.Error } {
+    let state: std.sync.Mutex<HistoryOwner> = open_archived(path, root, max_bytes, pin_ns)?
+    defer close_archived(move state)
+
+    fn dialect() -> sql.Dialect { .Postgres }
+    fn configure(points: u64, windows: u64) fails { sql.Error } {
+        std.sync.Mutex.with<HistoryOwner, Result<(), sql.Error>>(state,
+            |mut owner: HistoryOwner| -> Result<(), sql.Error> {
+                try configure_windows(mut owner, points, windows, pin_ns)
+            })?
+    }
+    fn try_commit_group(ops: [sql.BatchOp]) -> Option<Vec<sql.BatchOut>> fails { sql.Error } {
+        std.sync.Mutex.with<HistoryOwner, Result<Option<Vec<sql.BatchOut>>, sql.Error>>(state,
+            |mut owner: HistoryOwner| -> Result<Option<Vec<sql.BatchOut>>, sql.Error> {
+                try archived_group(mut owner, ops)
+            })?
+    }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64)
+        -> sql.BatchOut fails { sql.Error } {
+        std.sync.Mutex.with<HistoryOwner, Result<sql.BatchOut, sql.Error>>(state,
+            |mut owner: HistoryOwner| -> Result<sql.BatchOut, sql.Error> { try archived_step(mut owner, tx, kind, s, params) })?
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        std.sync.Mutex.with<HistoryOwner, Result<Vec<sql.BatchOut>, sql.Error>>(state,
+            |mut owner: HistoryOwner| -> Result<Vec<sql.BatchOut>, sql.Error> { try archived_batch(mut owner, tx, ops) })?
+    }
+    fn exec_script(s: str) fails { sql.Error } {
+        std.sync.Mutex.with<HistoryOwner, Result<(), sql.Error>>(state, |mut owner: HistoryOwner| -> Result<(), sql.Error> {
+            let prior = owner.report.points
+            let answer = try owner.exec_script(s)
+            report_publication(mut owner, prior)
+            answer
+        })?
+    }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        std.sync.Mutex.with<HistoryOwner, Result<u64, sql.Error>>(state,
+            |mut owner: HistoryOwner| -> Result<u64, sql.Error> { try owner.live.begin(mode) })?
+    }
+    fn commit(tx_id: u64) fails { sql.Error } {
+        std.sync.Mutex.with<HistoryOwner, Result<(), sql.Error>>(state, |mut owner: HistoryOwner| -> Result<(), sql.Error> {
+            let prior = owner.report.points
+            let answer = try owner.live.commit(tx_id)
+            observe_publication(mut owner)
+            report_publication(mut owner, prior)
+            answer
+        })?
+    }
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        std.sync.Mutex.with<HistoryOwner, Result<(), sql.Error>>(state,
+            |mut owner: HistoryOwner| -> Result<(), sql.Error> { try owner.live.rollback(tx_id) })?
+    }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        std.sync.Mutex.with<HistoryOwner, Result<(), sql.Error>>(state,
+            |mut owner: HistoryOwner| -> Result<(), sql.Error> { try owner.live.save(tx_id, op, seq) })?
+    }
+}

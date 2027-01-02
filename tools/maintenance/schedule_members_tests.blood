@@ -1,0 +1,129 @@
+namespace hc_maintain
+
+priv layer ThirdMemberMirror(base: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        match name {
+            "HC_BACKUP_DEST_RESERVE" => .Some("$base/reserve"),
+            "HC_BACKUP_RECEIPTS_PROOF" => .Some("$base/proof"),
+            _ => std.sys.Env.var(name),
+        }
+    }
+    ..
+}
+
+priv fn third_member_policy(base: str, policy: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode("$base/third-vault",448)?
+    std.sys.Fs.write("$base/third-key",std.bytes.of_str(std.text.repeat("g",32)))?
+    policy.replace("offsite","third").replace("backup-key","third-key")
+}
+
+@timeout(ms: 120_000)
+test "K03 retiring a replicated member requires a replicated first successor and every survivor" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let a = "$base/state"
+        let b = "$base/second"
+        let c = "$base/third"
+        let file = "$base/group.json"
+        let media = "$base/media"
+        provide { PolicyEnv(base), MirrorEnv(base), ThirdVault(base), ThirdMemberMirror(base) } {
+            group_collection_fixture(base,true)?
+            for folder in ["reserve","proof"] { std.sys.Fs.create_dir_mode("$base/$folder",448)? }
+            let policy = mirrored_policy().replace("mirror","reserve").replace("safe","proof")
+            export_group_windows(base,c,third_member_policy(base,policy)?)?
+            let plain = read_protection(a)?
+            let retiring = read_protection(b)?
+            let replacement = read_protection(c)?
+            assert plain.last_replica.is_empty() && hex_id(retiring.last_replica,64) && hex_id(replacement.last_replica,64)
+            let _ = protection_command(["cancel",b.clone()],100)?
+            let before = read_control(original_index(media))?
+            let ledger = read_control(protection_file(b))?
+            let archive = schedule_archive_path(media,retiring.root_id)
+
+            // A later replicated member cannot silently replace the first
+            // listed survivor. Omitting the plain member is also unsafe.
+            for text in [group_file_text([a.clone(),b.clone(),c.clone()]),group_file_text([b.clone(),c.clone()])] {
+                std.sys.write_text(file,text)?
+                assert (try retire_member(base,"second")) is .Err(.Constraint)
+            }
+            std.sys.write_text(file,group_file_text([c.clone(),b.clone(),a.clone()]))?
+            let plan = retire_member(base,"second")?
+            assert plan.remaining == 2 && plan.copies == 2 && plan.replicated && plan.receipts == 0
+            assert plan.retiring == retiring.root_id && plan.successor == replacement.root_id
+            assert plan.destination == "alternate" && plan.replacement_destination == "third"
+
+            // The successor is healthy when the last member loses its
+            // originals. Both promised replicas must also verify at apply.
+            for path in [original_path("$base/vault",plain.copies[1].id),
+                original_path("$base/mirror",retiring.copies[0].id),
+                original_path("$base/reserve",replacement.copies[0].id)] {
+                let saved = std.sys.Fs.read(path)?
+                std.sys.Fs.write(path,b"truncated")?
+                assert (try retire_member(base,"second")) is .Err(_)
+                assert (try retire_member(base,"second",plan.approval)) is .Err(_)
+                assert read_control(original_index(media))? == before && read_control(protection_file(b))? == ledger
+                assert !std.sys.Fs.exists(archive)? && std.sys.Fs.read("$media/p7-u1.blob")? == b"morning"
+                std.sys.Fs.write(path,saved)?
+            }
+            let done = retire_member(base,"second",plan.approval)?
+            assert done.status == "retired" && done.approval == plan.approval
+            assert registered_count(original_registry(media,replacement,false)?) == 2
+            assert (try group_collection_plan(base,100)) is .Err(.Constraint)
+            std.sys.write_text(file,group_file_text([c.clone(),a.clone()]))?
+            let fresh = group_collection_plan(base,100)?
+            assert fresh.schedules.len() == 2 && fresh.schedules[0].replicated && !fresh.schedules[1].replicated
+            assert fresh.schedules[0].protected_copy == replacement.copies[0].id
+            assert fresh.schedules[1].protected_copy == plain.copies[0].id
+            assert group_collection_apply(base,fresh,100)?.status == "collected"
+        }
+    }
+}
+
+test "K03 a cancelled enrollment with no exports retires without inventing a first backup" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let a = "$base/state"
+        let b = "$base/second"
+        let c = "$base/third"
+        let media = "$base/media"
+        provide { PolicyEnv(base), ThirdVault(base) } {
+            group_collection_fixture(base)?
+            let policy = third_member_policy(base,FREQUENT)?
+            std.sys.write_text("$base/policy",policy.replace("}",r#","originals":"media","retainSeconds":300}"#))?
+            let enroll = new_group_root(base,c)?
+            let _ = review_protection(enroll,100)?
+            assert read_protection(c)?.copies.is_empty() && (try group_collection_plan(base,100)) is .Err(.Constraint)
+            std.sys.write_text("$base/group.json",group_file_text([a.clone(),b.clone(),c.clone()]))?
+            assert (try retire_member(base,"third")) is .Err(.Constraint)
+            let _ = protection_command(["cancel",c.clone()],100)?
+            let plan = retire_member(base,"third")?
+            assert plan.copies == 0 && plan.receipts == 0 && plan.remaining == 2 && !plan.replicated
+            assert plan.successor == fingerprint(a)? && plan.through_ns == 50_000_000_000 && plan.sequence > 0
+            let done = retire_member(base,"third",plan.approval)?
+            assert done.status == "retired" && done.copies == 0
+            assert std.json.encode(retire_member(base,"third",plan.approval)?) == std.json.encode(done)
+            let tick = std.json.decode<PolicyResult>(protection_command(["tick",c.clone()],101)?)?
+            assert tick.status == "retired" && tick.id.is_empty() && read_protection(c)?.copies.is_empty()
+            assert std.sys.Fs.list("$base/third-vault")?.is_empty()
+            assert (try review_protection(enroll,100)) is .Err(.Constraint)
+
+            // The remaining two can complete a second retirement while
+            // retaining the audit record for the unrun schedule.
+            std.sys.write_text("$base/group.json",group_file_text([a.clone(),b.clone()]))?
+            let _ = protection_command(["cancel",b.clone()],100)?
+            let second = retire_member(base,"second")?
+            assert second.remaining == 1 && second.copies == 2
+            assert retire_member(base,"second",second.approval)?.status == "retired"
+            let index = original_registry(media,read_protection(a)?,false)?
+            assert index.retired.len() == 2 && registered_count(index) == 1
+            assert archived_schedule(media,index.retired[0])?.report.approval == plan.approval
+            assert archived_schedule(media,index.retired[1])?.report.approval == second.approval
+            assert collection_plan(base,100)?.status == "review" && std.sys.Fs.read("$media/p7-u1.blob")? == b"morning"
+        }
+    }
+}

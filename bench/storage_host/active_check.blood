@@ -1,0 +1,102 @@
+namespace hc_storage_host
+
+priv const ACTIVE_TOTAL: u64 = 5768
+priv const ACTIVE_LIMIT: u64 = 1_048_576
+
+// Validate all 720 scheduled bursts, including the ones after the first
+// rotation. The seed precedes activation by half a second.
+priv fn active_trace(trace: [Ack], t: ExportTiming, elapsed: u64) fails { sql.Error } {
+    if trace.len() != ACTIVE_TOTAL || t.first_due < 60 || t.first_due > 9_000_000_000 ||
+        t.pace_start_ns > std.u64.MAX-361_000_000_000 ||
+        t.stopped_ns < t.pace_start_ns+359_900_000_000 || t.stopped_ns > t.pace_start_ns+360_250_000_000 ||
+        t.final_done_ns <= t.stopped_ns || elapsed < 360_000_000_000 || elapsed > 361_000_000_000 {
+        fail .Decode
+    }
+    let finish = 0u64
+    let wall = 0i64
+    for n in 0u64..721u64 {
+        let first = n*8
+        let send = trace[first].start_ns
+        if send < finish || trace[first].utc_ns < wall || (n > 0 && send-finish > 1_000_000_000) { fail .Decode }
+        wall = trace[first].utc_ns
+        if n > 0 {
+            let offset = (n-1)*500_000_000+250_000_000
+            let due = (t.first_due-60)*1_000_000_000 + offset.to_i64()
+            let target = t.pace_start_ns+offset
+            if send < target-100_000_000 || send > target+250_000_000 || wall < due || wall >= due+250_000_000 {
+                fail .Decode
+            }
+        }
+        for i in first..(first+8) {
+            let item = trace[i]
+            if item.id != i.to_i64() || item.score != 17+1009*item.id || item.utc_ns != wall ||
+                (i > first && item.start_ns < trace[i-1].start_ns) ||
+                item.ack_ns < trace[first+7].start_ns || item.ack_ns > t.stopped_ns ||
+                (n == 0 && item.ack_ns > t.pace_start_ns) { fail .Decode }
+            finish = std.num.max(finish,item.ack_ns)
+        }
+    }
+    if finish-trace[0].start_ns != elapsed { fail .Decode }
+}
+
+priv fn active_capture(point: ExportPoint, first: ExportTiming, trace: [Ack], minute: u64) fails { sql.Error } {
+    let t = point.timing
+    let prior = 968+minute*960
+    let sample = point.restored
+    if t.first_due != first.first_due+minute.to_i64()*60 || t.final_due != first.first_due+300 ||
+        t.pace_start_ns != first.pace_start_ns || t.stopped_ns != first.stopped_ns ||
+        t.final_done_ns != first.final_done_ns || t.spawned_ns >= t.last_running_ns ||
+        t.last_running_ns >= t.observed_ns || t.observed_ns >= t.stopped_ns ||
+        t.observed_acks < prior || t.observed_acks > prior+960 || t.observed_acks%8 != 0 ||
+        t.overlap_acks == 0 || t.overlap_acks%8 != 0 || t.overlap_acks > t.observed_acks-prior ||
+        t.observed_acks-prior-t.overlap_acks > 8 ||
+        sample.recovered < prior || sample.recovered > t.observed_acks || sample.recovered >= ACTIVE_TOTAL ||
+        sample.acknowledged != ACTIVE_TOTAL || sample.sequence != sample.recovered+1 ||
+        sample.lag_ns == 0 || sample.lag_ns > sample.sample_ns ||
+        point.missing_at_exit != t.observed_acks-sample.recovered ||
+        point.through_ns > trace[sample.recovered-1].utc_ns ||
+        point.through_ns < trace[(sample.recovered-1)/8*8-1].utc_ns { fail .Decode }
+    for i in 0u64..trace.len() {
+        let ack = trace[i]
+        if (i < prior && ack.ack_ns > t.spawned_ns) || (i == prior && ack.start_ns < t.spawned_ns) ||
+            (i < prior+t.overlap_acks && ack.ack_ns > t.last_running_ns) ||
+            (i == prior+t.overlap_acks && ack.start_ns < t.last_running_ns) ||
+            (i < t.observed_acks && ack.ack_ns > t.observed_ns) ||
+            (i >= t.observed_acks && ack.start_ns < t.observed_ns) { fail .Decode }
+    }
+}
+
+priv fn validate_active(e: ActiveEvidence) -> Vec<str> fails { sql.Error } {
+    let run = e.run
+    if e.version != 2 || run.captures.len() != 5 || e.hashes.len() != 5 || run.clients != 8 ||
+        run.bursts != 721 || run.windows < 3 || run.windows > 32 ||
+        !hex(e.latest_hash,64) || !hex(e.retained_hash,64) { fail .Decode }
+    let first = run.captures[0].timing
+    active_trace(e.trace,first,run.elapsed_ns)?
+    let ids = Vec.new<str>()
+    let previous = first.final_done_ns
+    let prior_window = 1u64
+    let through = 0i64
+    for i in 0u64..5u64 {
+        let point = run.captures[i]
+        active_capture(point,first,e.trace,i)?
+        let sample = point.restored
+        if point.window < prior_window || point.window > run.windows || point.through_ns <= through ||
+            sample.sample_ns <= previous || !hex(sample.generation,64) || ids.contains(sample.generation) ||
+            !hex(e.hashes[i],64) { fail .Decode }
+        prior_window = point.window
+        previous = sample.sample_ns
+        through = point.through_ns
+        ids.push(sample.generation.clone())
+    }
+    let end = run.final
+    let past = run.cutoff
+    let known = run.acknowledged_by_cutoff
+    if end.acknowledged != ACTIVE_TOTAL || end.recovered != ACTIVE_TOTAL || end.sample_ns <= previous ||
+        end.sequence != ACTIVE_TOTAL+1 || end.lag_ns != 0 || !hex(end.generation,64) || ids.contains(end.generation) ||
+        past.acknowledged != ACTIVE_TOTAL || past.generation != end.generation || past.sample_ns <= end.sample_ns ||
+        past.recovered >= ACTIVE_TOTAL || past.sequence != past.recovered+1 || known == 0 || known > past.recovered ||
+        past.recovered > known+8 || past.lag_ns == 0 || past.lag_ns > past.sample_ns { fail .Decode }
+    ids.push(end.generation.clone())
+    move ids
+}

@@ -16,6 +16,36 @@ priv fn app_routes(editor: bool, streams: bool = false) -> RouteTable {
     app_route(mut table, .Get, "/assets/{file}", "assets")
     if editor {
         app_route(mut table, .Get, "/", "home", true)
+        app_route(mut table, .Get, "/local/backup", "backup_policy", true)
+        app_route(mut table, .Post, "/local/backup", "backup_policy_save", true)
+        app_route(mut table, .Get, "/local/backup/expiry", "daily_expiry_form", true)
+        app_route(mut table, .Post, "/local/backup/expiry", "daily_expiry_review", true)
+        app_route(mut table, .Get, "/local/worker", "worker_form", true)
+        app_route(mut table, .Post, "/local/worker", "worker_review", true)
+        app_route(mut table, .Get, "/local/backup/history", "history_policy", true)
+        app_route(mut table, .Post, "/local/backup/history", "history_policy_save", true)
+        app_route(mut table, .Get, "/local/backup/drill", "drill_report", true)
+        app_route(mut table, .Post, "/local/backup/drill", "drill_report_review", true)
+        app_route(mut table, .Get, "/local/backup/lag", "lag_report", true)
+        app_route(mut table, .Post, "/local/backup/lag", "lag_report_review", true)
+        app_route(mut table, .Get, "/local/backup/access", "recovery_access_form", true)
+        app_route(mut table, .Post, "/local/backup/access", "recovery_access_review", true)
+        app_route(mut table, .Get, "/local/backup/selection", "row_selection_form", true)
+        app_route(mut table, .Post, "/local/backup/selection", "row_selection_review", true)
+        app_route(mut table, .Get, "/local/backup/replica", "replica_form", true)
+        app_route(mut table, .Post, "/local/backup/replica", "replica_review", true)
+        app_route(mut table, .Get, "/local/backup/original", "original_preview_form", true)
+        app_route(mut table, .Post, "/local/backup/original", "original_preview_review", true)
+        app_route(mut table, .Get, "/local/backup/repair", "repair_form", true)
+        app_route(mut table, .Post, "/local/backup/repair", "repair_review", true)
+        app_route(mut table, .Get, "/local/preflight", "pg_preflight", true)
+        app_route(mut table, .Post, "/local/preflight", "pg_preflight_review", true)
+        app_route(mut table, .Get, "/local/explain", "query_form", true)
+        app_route(mut table, .Post, "/local/explain", "query_review", true)
+        app_route(mut table, .Get, "/local/rich-text", "rich_draft", true)
+        app_route(mut table, .Post, "/local/rich-text", "rich_draft_edit", true)
+        app_route(mut table, .Get, "/local/content", "content_form", true)
+        app_route(mut table, .Post, "/local/content", "content_review", true)
         studio_editor_routes(mut table)
     }
     studio_public_routes(mut table)
@@ -34,7 +64,9 @@ priv fn register_routes(mut router: http.RouterBuilder, table: RouteTable) fails
     vamp_server.validate_routes(named)?
     for i in 0..table.routes.len() {
         let row = table.routes[i]
-        let limit = if row.info.pattern.starts_with("/api/") { vamp_web.MAX_API_BYTES } else { vamp_web.MAX_FORM_BYTES }
+        let limit = if row.info.pattern == "/local/backup" || row.info.pattern == "/local/backup/history" { POLICY_FORM_LIMIT }
+            else if row.info.pattern.starts_with("/api/") { vamp_web.MAX_API_BYTES }
+            else { vamp_web.MAX_FORM_BYTES }
         let policy = http.RoutePolicy { max_body: .Some(limit) }
         if row.info.name == "backend_stream" { policy.route_kind = .Sse }
         router.add(row.method, row.info.pattern, (i + 1).to_u32(), policy)?
@@ -51,7 +83,7 @@ pub fn routes(mut router: http.RouterBuilder, changes: Changes = .Batch) fails {
 // The listener resolves only the loopback owner's browser session.
 // Application clients authenticate independently on API routes.
 priv fn dispatch(req: http.Request, host: str, token: str, project: str, authorized: bool, secure: bool = false,
-                 streams: bool = false)
+                 streams: bool = false, sandbox: Option<Sandbox> = .None)
     -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let table = app_routes(true, streams)
     let index = req.route_id.to_u64()
@@ -59,7 +91,7 @@ priv fn dispatch(req: http.Request, host: str, token: str, project: str, authori
     let route = table.routes[index - 1].info
     let action = route.name
     if action == "assets" { return local_asset(req.param(0) ?? "") }
-    if !route.editor { return studio_public(req, action, streams)? }
+    if !route.editor { return studio_public(req, action, streams, sandbox)? }
     if !authorized || token.is_empty() {
         if req.head.method == .Get { return go("/auth") }
         return http.Response.status(403)
@@ -67,21 +99,71 @@ priv fn dispatch(req: http.Request, host: str, token: str, project: str, authori
     let editor = LocalEditor { host: host.clone(), token: token.clone(), secure }
     if !editor_allowed(req, editor) { return http.Response.status(403) }
     if action == "home" { return go("/backends/2") }
+    if action == "backup_policy" || action == "backup_policy_save" {
+        return local_backup_policy(req, project, token)
+    }
+    if action == "daily_expiry_form" || action == "daily_expiry_review" {
+        return local_daily_expiry(req, project, token)
+    }
+    if action == "worker_form" || action == "worker_review" {
+        return local_worker(req, project, token)
+    }
+    if action == "history_policy" || action == "history_policy_save" {
+        return local_history_policy(req, project, token)
+    }
+    if action == "drill_report" || action == "drill_report_review" {
+        return local_drill(req, project, token)
+    }
+    if action == "lag_report" || action == "lag_report_review" {
+        return local_protection_lag(req, project, token)
+    }
+    if action == "recovery_access_form" || action == "recovery_access_review" {
+        return local_access_preview(req, project, token)
+    }
+    if action == "row_selection_form" || action == "row_selection_review" {
+        return local_row_selection(req, project, token)
+    }
+    if action == "replica_form" || action == "replica_review" {
+        return local_replica_review(req, project, token)
+    }
+    if action == "original_preview_form" || action == "original_preview_review" {
+        return local_original_preview(req, project, token)
+    }
+    if action == "repair_form" || action == "repair_review" {
+        return local_repair_preview(req, project, token)
+    }
+    if action == "pg_preflight" || action == "pg_preflight_review" {
+        return local_preflight(req, project, token)
+    }
+    if action == "query_form" || action == "query_review" {
+        return local_explain(req, project, token)
+    }
+    if action == "rich_draft" || action == "rich_draft_edit" {
+        return local_rich_draft(req, project, token)
+    }
+    if action == "content_form" || action == "content_review" {
+        return local_content(req, project, token)
+    }
     let id = cms_id(req.param(0) ?? "")?
     let mode: sql.TxMode = if req.head.method == .Get { .ReadOnly } else { .Immediate }
     sql.tx_with(mode, |mut tx: sql.Tx| -> http.Response {
         provide { sql.InTx(tx.id()) } {
             let current = owned_project(id, "backend", LOCAL_OWNER)?
             if id == 2 && !project.is_empty() { current.name = project.clone() }
+            if sandbox is .Some(mode) {
+                let label = if mode.approve && id == 2 { "Sandbox · auto-approved .test sign-ins" } else { "Sandbox" }
+                current.name = "$label · ${current.name}"
+            }
             database_dispatch(req, current, token, streams, editor.secure)?
         }
     })?
 }
 
-pub fn handle(req: http.Request, host: str, token: str, project: str, authorized: bool, changes: Changes = .Batch)
+pub fn handle(req: http.Request, host: str, token: str, project: str, authorized: bool, changes: Changes = .Batch,
+              sandbox: Option<Sandbox> = .None)
     -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
     try {
-        dispatch(req, host, token, project, authorized, false, changes == .Continuous)?
+        dispatch(req, host, token, project, authorized, false, changes == .Continuous, sandbox)?
     } catch {
         sql.Error.NotFound => http.Response.status(404),
         sql.Error.Usage => http.Response.text(422, "Check the form fields and try again."),

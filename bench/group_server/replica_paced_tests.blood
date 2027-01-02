@@ -1,0 +1,146 @@
+namespace hc_group_server
+
+priv struct PacedFixture {
+    timing: PaceTiming
+    trace: Vec<Ack>
+    first: ReplicaSample
+    final: ReplicaSample
+    cut: RetainedWindow
+    latest: RetainedWindow
+}
+
+priv fn pace_fixture_point(through: i64, sequence: u64) -> RetainedWindow {
+    RetainedWindow { oldest_ns: 199_000_000_000, through_ns: through, retained_seconds: 300, target_met: false,
+        plan: RetainedPosition { target_ns: through, selected_ns: through, sequence } }
+}
+
+// The two clocks have an offset of 199 seconds. Replies arrive in reverse
+// socket order. The operator spans exactly one complete eight-way burst.
+priv fn pace_fixture(count: u64) -> PacedFixture {
+    let timing = PaceTiming { first_due: 260, final_due: 320, pace_start_ns: 1_000_000_000,
+        spawned_ns: 61_250_000_000, last_running_ns: 61_400_000_000, observed_ns: 61_500_000_000,
+        overlap_acks: 8, observed_acks: 976, stopped_ns: 121_000_000_000, final_done_ns: 122_000_000_000 }
+    let trace = lag_bursts(1928)
+    for i in 0u64..trace.len() {
+        let n = i/8
+        let target = if n == 0 { 500_000_000u64 } else { 1_250_000_000+(n-1)*500_000_000 }
+        trace[i].start_ns += target
+        trace[i].ack_ns += target
+        trace[i].utc_ns = target.to_i64()+199_001_000_000
+    }
+    let first = repeat_fixture_sample("a",323,1928,count)
+    let final = repeat_fixture_sample("b",324,1928,1928)
+    first.sample_ns = 123_000_000_000
+    final.sample_ns = 124_000_000_000
+    first.lag_ns = first.sample_ns-trace[count/8*8+7].ack_ns
+    let through = if count == 968 { 259_750_001_000i64 } else { 260_250_001_000i64 }
+    PacedFixture { timing, trace, first, final, cut: pace_fixture_point(through,count+1),
+        latest: pace_fixture_point(319_750_001_000,1929) }
+}
+
+priv fn pace_eval(f: PacedFixture) -> PacedRun fails { sql.Error } {
+    paced_report(f.timing,f.trace,f.first,f.final,f.cut,f.latest)?
+}
+
+test "K02 paced replica load derives elapsed throughput and lag at both observation times" {
+    for count in 968u64..977 {
+        let f = pace_fixture(count)
+        let run = pace_eval(f)?
+        assert run.clients == 8 && run.bursts == 241 && run.first.recovered == count
+        assert run.first_tick_ns == 250_000_000 && run.final_tick_ns == 1_000_000_000
+        assert run.elapsed_ns == f.trace[1920].ack_ns-f.trace[0].start_ns
+        assert run.acks_per_second_milli == 1_928_000_000_000_000/run.elapsed_ns
+        assert run.largest_pause_ns == f.trace[8].start_ns-f.trace[0].ack_ns
+        assert run.write_p95_ns == 27 && run.write_max_ns == 27
+        let oldest = if count < 976 { f.trace[975].ack_ns } else { f.trace[983].ack_ns }
+        assert run.missing_at_first_exit == 976-count && run.missing_at_stop == 1928-count
+        if count == 976 { assert run.lag_at_first_exit_ns == 0 }
+        else { assert run.lag_at_first_exit_ns == f.timing.observed_ns-oldest }
+        assert run.lag_at_stop_ns == f.timing.stopped_ns-oldest
+        assert run.final.recovered == 1928 && run.final.sequence == 1929 && run.final.lag_ns == 0
+    }
+}
+
+test "K02 paced load rejects missed slots, incomplete overlap and fabricated clock evidence" {
+    let status = TrialStatus { status: "active", last_result: "verified", last_replica: std.text.repeat("a",64),
+        current_window: 1, next_run: 320, last_attempt: 260, missed: 0 }
+    paced_status(status,260)?
+    let next = status.clone()
+    for n in 1u64..10 {
+        next.current_window = n
+        if n > 2 && n <= 8 { paced_status(next,260,2)? }
+        else { assert (try paced_status(next,260,2)) is .Err(.Decode) }
+    }
+    for fault in 0u64..6 {
+        let s = status.clone()
+        match fault {
+            0 => s.missed = 1,
+            1 => s.next_run += 60,
+            2 => s.last_attempt += 1,
+            3 => s.current_window = 2,
+            4 => s.last_result = "rechecked",
+            _ => s.replica_pending = .Some(true),
+        }
+        assert (try paced_status(s,260)) is .Err(.Decode)
+    }
+    for fault in 0u64..17 {
+        let f = pace_fixture(972)
+        match fault {
+            0 => f.timing.first_due = std.i64.MAX,
+            1 => f.timing.final_due += 1,
+            2 => f.timing.pace_start_ns = std.u64.MAX,
+            3 => f.timing.overlap_acks = 0,
+            4 => f.timing.overlap_acks = 7,
+            5 => f.timing.overlap_acks = 16,
+            6 => f.timing.observed_acks = 984,
+            7 => f.timing.observed_acks = 977,
+            8 => f.timing.observed_ns = f.timing.last_running_ns,
+            9 => f.timing.spawned_ns = f.trace[968].start_ns+1,
+            10 => f.timing.last_running_ns = f.trace[968].ack_ns-1,
+            11 => f.timing.stopped_ns -= 500_000_000,
+            12 => f.timing.final_done_ns = f.timing.stopped_ns,
+            13 => f.trace.truncate(1920),
+            14 => f.trace[80].score += 1,
+            15 => { for i in 80u64..88 { f.trace[i].utc_ns += 300_000_000 } },
+            _ => {
+                for i in 80u64..88 {
+                    f.trace[i].start_ns += 300_000_000
+                    f.trace[i].ack_ns += 300_000_000
+                }
+            },
+        }
+        std.r#test.assert_eq("clock $fault",(try pace_eval(f)) is .Err(.Decode),true)
+    }
+}
+
+test "K02 paced restore bounds reject the wrong snapshot, inconsistent timings and missing final replies" {
+    for fault in 0u64..20 {
+        let f = pace_fixture(972)
+        match fault {
+            0 => f.first.recovered = 967,
+            1 => f.first.recovered = 977,
+            2 => f.first.acknowledged -= 8,
+            3 => f.first.sequence += 1,
+            4 => f.first.sample_ns = f.timing.final_done_ns,
+            5 => f.first.lag_ns = std.u64.MAX,
+            6 => f.first.lag_ns = f.first.sample_ns-f.trace[968].ack_ns,
+            7 => f.cut.plan.sequence -= 1,
+            8 => f.cut.plan.selected_ns += 1,
+            9 => f.cut = pace_fixture_point(259_000_000_000,973),
+            10 => f.cut = pace_fixture_point(261_000_000_000,973),
+            11 => f.final.generation = f.first.generation.clone(),
+            12 => f.final.lag_ns = 1,
+            13 => f.final.recovered -= 1,
+            14 => f.final.sequence += 1,
+            15 => f.latest.oldest_ns -= 1,
+            16 => f.latest.plan.target_ns -= 1,
+            17 => f.latest = pace_fixture_point(319_000_000_000,1929),
+            18 => f.latest = pace_fixture_point(320_000_000_000,1929),
+            _ => {
+                f = pace_fixture(968)
+                f.cut = pace_fixture_point(260_000_000_000,969)
+            },
+        }
+        std.r#test.assert_eq("evidence $fault",(try pace_eval(f)) is .Err(.Decode),true)
+    }
+}

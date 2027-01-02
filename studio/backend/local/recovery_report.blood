@@ -1,0 +1,126 @@
+namespace studio
+
+priv fn drill_input(project: Project, token: str, status: u16 = 200) -> http.Response {
+    let notice = if status == 200 { html.Html.empty() } else {
+        html"""
+          <p role="alert">Use the complete drill report from the operator. Check its format and size.</p>
+        """
+    }
+    let body = html"""
+      <main class="vc-wrap vc-recovery">
+        <a href="/local/backup/history">Encrypted history copies</a>
+        <h1>Review a restore drill</h1>
+        <p>On the operator host run <code>hc_maintain protection drill STATE 300 1800</code>.
+          The example goals allow five minutes of recorded lag and thirty minutes for the private restore.</p>
+        <form class="vc-panel" method="post" action="/local/backup/drill" autocomplete="off">
+          ${cms_token(token)}
+          $notice
+          <label for="report">Drill report JSON</label>
+          <p id="report-help">Paste only the operator’s report, up to 4 KiB. Keep keys, paths and receipts private.
+            Studio checks the report for consistency without opening a database or saving it.</p>
+          <textarea id="report" name="report" rows="10" spellcheck="false" maxlength="4096"
+            aria-describedby="report-help" required></textarea>
+          <button class="primary" name="intent" value="review">Review drill</button>
+        </form>
+      </main>
+    """
+    let response = studio_page(project, "database", body)
+    response.status = status
+    response.with_header("Cache-Control", "private, no-store")
+}
+
+priv fn goal_label(value: str) -> str {
+    match value {
+        "within_goal" => "Within goal",
+        "missed" => "Missed goal",
+        _ => "Unmeasured",
+    }
+}
+
+priv fn drill_time(ns: i64) -> str {
+    let time = hc_schema.PgTimestamptz.from_sql(ns / 1_000) ?? return "$ns ns"
+    time.text()
+}
+
+priv fn drill_duration(ns: u64) -> str {
+    if ns == 0 { return "0 ms" }
+    if ns < 1_000_000 { return "Under 1 ms" }
+    let ms = ns / 1_000_000
+    if ns % 1_000_000 == 0 { "$ms ms" } else { "${ms+1} ms (rounded up)" }
+}
+
+priv fn drill_summary(r: hc_schema.RecoveryReport) -> html.Html {
+    let lag = if r.lag_ns() is .Some(ns) { drill_duration(ns) } else { "Unavailable" }
+    let source = if r.observed is .Some(tip) {
+        html"""
+          <p>The status file reached sequence ${tip.latest_sequence}. It showed
+            <strong>${tip.latest_sequence-r.sequence}</strong> journal frames awaiting export.
+            Lag measures the age of the oldest pending publication at the sample time.</p>
+        """
+    } else {
+        html"""
+          <p role="alert">The live history could not be verified. Check the recorder and its latest trusted status before relying on coverage.</p>
+        """
+    }
+    let files = if r.original_bytes > 0 {
+        html"""
+          <p>The encrypted originals used another <strong>${r.original_bytes} bytes</strong>. The drill checked both files.</p>
+        """
+    } else {
+        html"""
+          <p>Database only. Any externally stored files need separate recovery.</p>
+        """
+    }
+    let checks = Vec.new<html.Html>()
+    for name in r.checks {
+        let label = name.replace("_", " ")
+        checks.push(html"<li>$label</li>")
+    }
+    html"""
+      <main class="vc-wrap vc-recovery">
+        <a href="/local/backup/drill">Review another report</a>
+        <h1>Restore drill at sequence ${r.sequence}</h1>
+        <p>Sampled at ${drill_time(r.sampled_ns)}. Copy <code>${r.id}</code> covers recorded publications through
+          ${drill_time(r.protected_ns)}. The encrypted history used ${r.bytes} bytes.</p>
+        $files
+        <section class="vc-panel">
+          <h2>Recovery goals</h2>
+          <div class="vc-review-table vc-goals" role="region" aria-label="Drill measurements" tabindex="0">
+            <table>
+              <thead><tr><th>Measure</th><th>Observed</th><th>Goal</th><th>Result</th></tr></thead>
+              <tbody>
+                <tr><td>Recorded lag</td><td>$lag</td><td>${r.lag_goal_seconds} s</td>
+                  <td data-goal="${r.recorded_lag}">${goal_label(r.recorded_lag)}</td></tr>
+                <tr><td>Private restore</td><td>${drill_duration(r.duration_ns)}</td>
+                  <td>${r.restore_goal_seconds} s</td><td data-goal="${r.restore_time}">${goal_label(r.restore_time)}</td></tr>
+              </tbody>
+            </table>
+          </div>
+          $source
+          <p>A stopped recorder may leave an old status file. Check live writes separately.
+            The restore time excludes service cutover and client reconnection.</p>
+        </section>
+        <h2>Reported checks</h2>
+        <ul>${html.Html.concat(checks)}</ul>
+        <p>This imported sample cannot prove the origin of a backup. Verify the trusted receipt on the operator host.</p>
+        <details><summary>Exact times in nanoseconds</summary>
+          <p>Sample ${r.sampled_ns} · Protected through ${r.protected_ns} · Restore duration ${r.duration_ns}</p>
+        </details>
+      </main>
+    """
+}
+
+priv fn local_drill(req: http.Request, name: str, token: str) -> http.Response {
+    let title = if name.is_empty() { "Local database" } else { name.clone() }
+    let project = Project { id: 2, name: move title, kind: "backend" }
+    if !req.query().is_empty() { return drill_input(project, token, 422) }
+    if req.head.method == .Get {
+        if !req.body_bytes().is_empty() { return drill_input(project, token, 422) }
+        return drill_input(project, token)
+    }
+    let fields = form_fields(req, ["report","intent"]) ?? return drill_input(project, token, 422)
+    if fields[1] != "review" { return drill_input(project, token, 422) }
+    if fields[0].len() > 4096 { return drill_input(project, token, 413) }
+    let report = hc_schema.parse_recovery_report(fields[0]) ?? return drill_input(project, token, 422)
+    studio_page(project, "database", drill_summary(report)).with_header("Cache-Control", "private, no-store")
+}

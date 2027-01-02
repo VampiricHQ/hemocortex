@@ -1,0 +1,175 @@
+namespace hc_maintain
+
+// Interrupt normal atomic control-file writes. Do not simulate successful
+// persistence by directly changing any of the inputs in the fault layer.
+priv layer RegistrationCut(file: str): std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        if path == file { fail std.sys.io(.Invalid,"interrupted enrollment") }
+        std.sys.Fs.write(path,bytes)?
+    }
+    ..
+}
+
+priv fn new_group_root(base: str, root: str) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(root,448)?
+    let args: Vec<str> = ["plan","$base/policy","$base/archive","$base/status.json",root.clone()]
+    let plan = std.json.decode<ProtectionPlan>(review_protection(args,100)?) ?? fail sql.Error.Decode
+    args[0] = "apply"
+    args.push(plan.approval.clone())
+    move args
+}
+
+@timeout(ms: 120_000)
+test "K03 a partial second enrollment holds the file until that root resumes and proves both windows" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        for cut in ["head","state"] {
+            let d = std.r#test.TempDir.new()?
+            defer d.close_quiet()
+            let base = d.path()
+            let root = "$base/second"
+            let media = "$base/media"
+            provide { PolicyEnv(base) } {
+                collection_fixture(base)?
+                let plan = collection_plan(base,100)?
+                let before = read_control(original_index(media))?
+                assert !before.contains(base) && !before.contains("backup-key")
+                let args = new_group_root(base,root)?
+                assert read_control(original_index(media))? == before
+                let file = if cut == "head" { original_head(media) } else { protection_file(root) }
+                provide { RegistrationCut(file) } {
+                    assert (try review_protection(args,100)) is .Err(.Connection)
+                }
+                assert !std.sys.Fs.exists(protection_file(root))?
+                assert read_control(original_index(media))? != before
+                assert (try collection_apply(base,plan,101)) is .Err(.Constraint)
+                assert std.sys.Fs.read("$media/p7-u1.blob")? == b"morning"
+                let _ = review_protection(args,100)?
+                let second = read_protection(root)?
+                assert second.copies.is_empty() && hex_id(second.originals_pin,64)
+                assert original_registry(media,second,false)?.roots.len() == 2
+                replica_fixture_file("$base/group.json",group_file_text(["$base/state",root.clone()]))?
+                assert (try group_collection_plan(base,101)) is .Err(.Constraint)
+                let _ = test_tick(root,100)?
+                assert (try group_collection_plan(base,101)) is .Err(.Constraint)
+                let _ = protection_pair(base,root,true)?
+                let ready = group_collection_plan(base,102)?
+                assert group_collection_apply(base,ready,102)?.status == "collected"
+            }
+        }
+    }
+}
+
+test "K03 missing and stale membership records cannot turn a shared store into a solo schedule" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        let media = "$base/media"
+        let file = original_index(media)
+        let head = original_head(media)
+        provide { PolicyEnv(base) } {
+            collection_fixture(base)?
+            let plan = collection_plan(base,100)?
+            let single = read_control(file)?
+            let next = new_group_root(base,"$base/waiting")?
+            second_collection_schedule(base,false)?
+            assert (try review_protection(next,100)) is .Err(.Constraint)
+            assert !std.sys.Fs.exists("$base/waiting/hc-protection.json")?
+            let group = group_collection_plan(base,100)?
+            for path in [file.clone(),head.clone()] {
+                std.sys.Fs.rename(path,"$base/held")?
+                assert (try collection_apply(base,plan,100)) is .Err(_)
+                assert (try group_collection_apply(base,group,100)) is .Err(_)
+                std.sys.Fs.rename("$base/held",path)?
+            }
+            let pair = read_control(file)?
+            std.sys.write_text(file,single)?
+            assert (try collection_apply(base,plan,100)) is .Err(.Constraint)
+            std.sys.write_text(file,pair)?
+            let _ = protection_command(["cancel","$base/second"],100)?
+            assert (try group_collection_apply(base,group,100)) is .Err(.Constraint)
+            assert (try collection_plan(base,100)) is .Err(.Constraint)
+            assert std.sys.Fs.read("$media/p7-u1.blob")? == b"morning"
+        }
+    }
+}
+
+test "K03 the group input is a private, bounded list of distinct stable state directories" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        let file = "$base/input"
+        let paths = Vec.new<str>()
+        for n in 0u64..17u64 {
+            std.sys.Fs.create_dir_mode("$base/d$n",448)?
+            paths.push("$base/d$n")
+        }
+        let text = group_file_text(["$base/d0","$base/d1"])
+        replica_fixture_file(file,text)?
+        let group = collection_group(file)?
+        assert group.roots.len() == 2 && hex_id(group.digest,64)
+        std.sys.Fs.symlink(file,"$base/link")?
+        assert (try collection_group("$base/link")) is .Err(.Usage)
+        replica_fixture_file("$base/wide",text,420)?
+        if (std.sys.Fs.lstat("$base/wide")?.mode & 63) != 0 {
+            assert (try collection_group("$base/wide")) is .Err(.Usage)
+        }
+        std.sys.Fs.create_dir_mode("$base/d0/inside",448)?
+        for bad in ["","{}",text.replace("version\":1","version\":2"),text.replace("}",",\"path\":\"foreign\"}"),
+            text.replace("$base/d0","d0"),text.replace("$base/d1","$base/d0"),text.replace("$base/d1","$base/d0/inside"),
+            group_file_text(["$base/d0"]),group_file_text(paths),std.text.repeat(" ",65_537)] {
+            std.sys.write_text(file,bad)?
+            assert (try collection_group(file)) is .Err(.Usage)
+        }
+        paths.truncate(16)
+        std.sys.write_text(file,group_file_text(paths))?
+        assert collection_group(file)?.roots.len() == 16
+    }
+}
+
+test "K03 a pre-registration ledger stays readable and enrolls on its first tick without moving the next export" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        let root = "$base/state"
+        let media = "$base/media"
+        provide { PolicyEnv(base) } {
+            collection_fixture(base)?
+            let saved = read_protection(root)?
+            let old = saved.clone()
+            old.originals_pin = ""
+            save_protection(root,old)?
+            std.sys.Fs.remove(original_index(media))?
+            std.sys.Fs.remove(original_head(media))?
+            let _ = protection_command(["status",root.clone()],101)?
+            assert !std.sys.Fs.exists(original_index(media))?
+            assert (try collection_plan(base,101)) is .Err(.Constraint)
+            let result = live_tick(base,101)?
+            assert result.status == "not_due" && std.json.encode(read_protection(root)?) == std.json.encode(saved)
+            assert collection_plan(base,101)?.status == "review"
+            let before = std.sys.Fs.lstat(original_index(media))?
+            assert live_tick(base,102)?.status == "not_due" && std.sys.Fs.lstat(original_index(media))? == before
+        }
+    }
+}
+
+test "K03 changing the receipt home never permits a second removal after a completed collection" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        provide { PolicyEnv(base) } {
+            group_collection_fixture(base)?
+            let plan = group_collection_plan(base,100)?
+            assert group_collection_apply(base,plan,101)?.status == "collected"
+            let path = "$base/media/p7-u1.blob"
+            std.sys.Fs.write(path,b"morning")?
+            std.sys.write_text("$base/group.json",group_file_text(["$base/second","$base/state"]))?
+            assert (try group_collection_plan(base,102)) is .Err(.Constraint)
+            assert std.sys.Fs.read(path)? == b"morning"
+        }
+    }
+}

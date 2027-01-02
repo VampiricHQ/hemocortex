@@ -12,7 +12,10 @@ priv fn backend_open(session: BackendLaunch, req: http.Request, token: str, auth
     -> http.Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { hc_client.OpenVerified(session.port, session.pid) } {
         if req.route_id == 10003 || req.route_id == 10005 { return studio.deploy_local(req, session.schema_key, session.project) }
-        studio.handle(req, session.host, token, session.project, authorized, .Continuous)
+        if req.route_id == 10006 || req.route_id == 10007 {
+            return studio.deploy_access_local(req, session.access_read_key, session.access_key, session.project)
+        }
+        studio.handle(req, session.host, token, session.project, authorized, .Continuous, session.sandbox)
     }
 }
 
@@ -20,7 +23,8 @@ priv fn backend_request(session: BackendLaunch, req: http.Request) -> http.Respo
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, vamp_web.Sessions } {
     if req.header("Host") != .Some(session.host.clone()) { return http.Response.status(403) }
     if http.unmatched_response(req) is .Some(response) { return response }
-    if req.route_id == 10003 || req.route_id == 10005 {
+    // Deployment endpoints accept their own credentials, never an owner session.
+    if req.route_id == 10003 || req.route_id == 10005 || req.route_id == 10006 || req.route_id == 10007 {
         return backend_open(session, req, "", false) ?? http.Response.status(503)
     }
     let token = ""
@@ -47,6 +51,8 @@ priv layer BackendBrowser(session: BackendLaunch): http.App
         router.add(.Post, "/local/schema", 10004, .{ max_body: .Some(256) })?
         router.add(.Post, "/deploy/schema/{id}", 10003, .{ max_body: .Some(40_960) })?
         router.add(.Get, "/deploy/schema/{id}", 10005, .{})?
+        router.add(.Get, "/deploy/access/{id}", 10006, .{})?
+        router.add(.Post, "/deploy/access/{id}", 10007, .{ max_body: .Some(57_344) })?
         studio.routes(mut router, .Continuous)?
     }
 
@@ -62,6 +68,39 @@ priv layer BackendBrowser(session: BackendLaunch): http.App
 
 priv fn backend_prepare(port: u16, pid: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
     provide { hc_client.OpenVerified(port, pid) } { studio.prepare()? }
+}
+
+priv fn sandbox_setup(config: Options, port: u16, pid: u32) -> studio.Sandbox
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    provide { hc_client.OpenVerified(port, pid) } {
+        studio.prepare_sandbox(config.app_origin, config.schema, config.access, config.approve_test_users)?
+    }
+}
+
+@derive(std.Json)
+priv struct SandboxReady {
+    event: str = "ready"
+    mode: str = "sandbox"
+    url: str
+    client: i64 = 1
+    origin: str
+    approve_test_users: bool
+}
+
+priv fn backend_notice(config: Options, host: str, port: u16, key: str) -> str {
+    if config.sandbox && config.sandbox_ready {
+        let event = SandboxReady { url: "http://$host/api/v1/2", origin: config.app_origin.clone(),
+            approve_test_users: config.approve_test_users }
+        return "${std.json.encode(event)}\n"
+    }
+    let notice = "Hemocortex  hc://127.0.0.1:$port\nStudio      ${backend_url(host)}\nStudio key  $key\nKeep the key private. Press Ctrl+C to stop.\n"
+    if !config.sandbox { return notice }
+    let fixtures = if config.schema.is_empty() { "Private notes and public-read posts." } else { "Loaded schema and access files." }
+    let sign_in = if config.approve_test_users {
+        "Client 1 automatically approves .test sign-ins. Use fictional data only."
+    } else { "Approve sign-in requests under App users." }
+    let command = "vamp db connect --origin http://$host --project 2 --client 1 --app-origin ${config.app_origin}"
+    "${notice}Sandbox     Temporary database removed on shutdown. $fixtures\n$sign_in\n$command\n"
 }
 
 priv fn backend_tick(port: u16, pid: u32)
@@ -83,13 +122,29 @@ priv fn backend_cleanup(handle: http.ServerHandle, port: u16, pid: u32)
     }
 }
 
+priv fn backend_access_keys(owner: str, schema: str) -> Option<(str, str)> needs { std.sys.Random } {
+    let reader = std.enc.hex_str(std.sys.Random.bytes(32) ?? return .None)
+    let publisher = std.enc.hex_str(std.sys.Random.bytes(32) ?? return .None)
+    if reader == publisher || reader == owner || reader == schema || publisher == owner || publisher == schema {
+        return .None
+    }
+    .Some((reader, publisher))
+}
+
 priv fn serve_backend(config: Options, port: u16, signals: std.sys.SignalWatcher) -> u8
-    needs { std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock,
             std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
     let owner = hc_client.identity(port) ?? return report("Cannot reach the Hemocortex server on port $port.")
-    backend_prepare(port, owner.pid) ?? return report("Cannot prepare this database. Choose an empty database or an existing Hemocortex Studio database.")
+    let sandbox: Option<studio.Sandbox> = .None
+    if config.sandbox {
+        sandbox = .Some(sandbox_setup(config, port, owner.pid) ??
+            return report("Cannot prepare the sandbox. Check the loopback app origin and supply a complete matching schema and access file pair."))
+    } else {
+        backend_prepare(port, owner.pid) ?? return report("Cannot prepare this database. Choose an empty database or an existing Hemocortex Studio database.")
+    }
     let key = std.enc.hex_str(std.sys.Random.bytes(32) ?? return report("Cannot create Studio key."))
     let schema_key = std.enc.hex_str(std.sys.Random.bytes(32) ?? return report("Cannot create schema key."))
+    let (access_read_key, access_key) = backend_access_keys(key, schema_key) ?? return report("Cannot create API access keys.")
     // Browsers send Origin: null on form POSTs under no-referrer. Keep
     // same-origin form submissions verifiable without forwarding a referrer
     // to another origin. The launch key is never part of the URL.
@@ -102,8 +157,9 @@ priv fn serve_backend(config: Options, port: u16, signals: std.sys.SignalWatcher
     defer handle.release()
     let host = "127.0.0.1:${handle.port()}"
     let url = backend_url(host)
-    let notice = "Hemocortex  hc://127.0.0.1:$port\nStudio      $url\nStudio key  $key\nKeep the key private. Press Ctrl+C to stop.\n"
-    let session = BackendLaunch { host, key, schema_key, port, pid: owner.pid, project: config.project.clone(), cookie: "hc_studio_${handle.port()}" }
+    let notice = backend_notice(config, host, port, key)
+    let session = BackendLaunch { host, key, schema_key, access_read_key, access_key, port, pid: owner.pid, project: config.project.clone(),
+        cookie: "hc_studio_${handle.port()}", sandbox }
     provide { BackendTokens, BackendClock, vamp_web.Sessions.Memory(backend_policy()), BackendBrowser(session),
               http.Exchange.FromApp, LocalStreams(session, handle), vamp_server.Guarded(profile),
               http.Ticker.None, http.SseHub.None, http.PipeLane.None, http.WorkerLane.None,

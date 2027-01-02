@@ -1,0 +1,110 @@
+namespace studio
+
+priv fn query_post(report: str, after: str = "", intent: str = "review") -> http.Response needs { http.App } {
+    import_post("/local/explain", [("report", report.clone()), ("after", after.clone()), ("intent", intent.clone())])
+}
+
+test "X01 the owner can compare redacted reads from real journal backups with SQL unavailable to Studio" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let database = dir.join("private-journal")?
+        let original = dir.join("snapshot-before")?
+        let indexed = dir.join("snapshot-after")?
+        provide { hemocortex.Open(database) } {
+            sql.exec_script("CREATE TABLE nightlights(id INTEGER PRIMARY KEY, title TEXT);
+                INSERT INTO nightlights VALUES (1,'Lantern'),(2,'Mirror'),(3,'Moon')")?
+        }
+        let source = "SELECT id FROM nightlights WHERE title = 'Lantern'"
+        let _ = hemocortex.backup(database, original)?
+        let before = hemocortex.explain_backup(original, source, true)?
+        provide { hemocortex.Open(database) } {
+            sql.exec_script("CREATE UNIQUE INDEX private_title ON nightlights(title)")?
+        }
+        let _ = hemocortex.backup(database, indexed)?
+        let plan = std.json.encode(hemocortex.explain_backup(indexed, source, false)?)
+        let after = std.json.encode(hemocortex.explain_backup(indexed, source, true)?)
+        let missed = std.json.encode(hemocortex.explain_backup(indexed, source.replace("Lantern", "Missing"), true)?)
+        let no_source = std.json.encode(hemocortex.explain_backup(indexed, "SELECT 1", true)?)
+        let shape = (before.measured ?? fail sql.Error.Decode).shape
+        let raw = std.json.encode(before)
+        provide { PolicyNoDatabase, ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+            let host = "Host: 127.0.0.1:4121"
+            let path = "/local/explain"
+            let start = listener_text("/local/preflight", host)
+            assert start.contains("href=\"$path\">Inspect query reports</a>")
+            let form = listener_text(path, host)
+            assert import_header(form, "token")? == "fixture" && form.contains("Query inspection")
+            assert form.contains("Query report JSON") && form.contains("After analysis JSON (optional)")
+            assert form.contains("hc_maintain explain plan") && form.contains("hc_maintain explain analyze")
+            assert form.contains("hc_maintain explain trial")
+            let estimate = edit_response(import_post(path, [("intent","review"),("report",plan.clone())]))
+            assert estimate.contains("<h1>Query plan</h1>") && estimate.contains("Unique index lookup")
+            assert estimate.contains("Rows in source</th><td>3") && estimate.contains("Candidate upper bound</th><td>1")
+            assert !estimate.contains("Rows visited") && !estimate.contains("Read time")
+            let measured = edit_response(query_post(raw))
+            assert measured.contains("<h1>Query analysis</h1>") && measured.contains("Table scan")
+            assert measured.contains("Index steps") && measured.contains("Peak stage bytes")
+            assert measured.contains("Rows visited</th><td>3") && measured.contains("Rows returned</th><td>1")
+            assert edit_response(query_post(no_source)).contains("No source table")
+            let pair = query_post(raw, after)
+            assert pair.status == 200 && pair.header("Cache-Control") == .Some("private, no-store")
+            let result = edit_response(pair)
+            assert result.contains("<h1>Query comparison</h1>") && result.contains("id=\"query-summary\"")
+            assert result.contains("Table scan</td><td>Unique index lookup")
+            assert result.contains("Rows visited</th><td>3</td><td>1")
+            assert result.contains("Rows returned</th><td>1</td><td>1")
+            assert result.contains("2 fewer") && result.contains("Unchanged")
+            assert result.contains("sources, inputs or results") && result.contains("query shape")
+            assert edit_response(query_post(after, raw)).contains("2 more")
+            let changed = edit_response(query_post(after, missed))
+            assert changed.contains("Rows returned</th><td>1</td><td>0") && changed.contains("1 fewer")
+            for page in [estimate, measured, result, changed] {
+                for value in ["nightlights", "Lantern", "private_title", "snapshot-before", "fixture",
+                              "SELECT id", "Missing", shape.clone(), "<form"] { assert !page.contains(value) }
+            }
+            for bad in [query_post(plan, raw), query_post(after, plan), query_post(after, no_source)] {
+                assert bad.status == 422 && edit_response(bad).contains("two analyses with the same query shape")
+            }
+            assert listener_text(path, host) == form
+        }
+    }
+}
+
+test "X01 query inspector refuses foreign actions, unredacted reports and partial comparisons" {
+    let host = "127.0.0.1:4121"
+    let path = "/local/explain"
+    let raw = r#"{"sequence":42,"measured":{"request":1,"shape":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","access":["scan"],"elapsed_ns":457,"visited":3,"returned":1,"probes":1,"index_steps":0,"peak_stage_bytes":64}}"#
+    for route in app_routes(false).routes { assert route.info.pattern != path }
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase } {
+        provide { ListenerTest(LocalEditor { host: host.clone(), token: "" }) } {
+            assert http.call(.Get, path, "Host: $host").status == 303
+            assert query_post(raw).status == 403
+        }
+        provide { ListenerTest(LocalEditor { host: host.clone(), token: "fixture" }) } {
+            let form = "Host: $host\r\nContent-Type: application/x-www-form-urlencoded"
+            let fields = "token=fixture&report=%7B%7D&after=&intent=review"
+            assert http.call(.Post, path, "$form\r\nOrigin: https://other.test", fields).status == 403
+            assert http.call(.Post, path, "$form\r\nOrigin: http://$host", fields.replace("fixture","wrong")).status == 403
+            assert http.call(.Get, "$path?report=private", "Host: $host").status == 422
+            assert query_post(raw, "", "execute").status == 422
+            assert import_post(path, [("report", raw.clone()), ("intent","review"), ("sql","private")]).status == 422
+            assert import_post(path, [("report", raw.clone()), ("intent","review"), ("after",""), ("after","")]).status == 422
+            for invalid in ["SELECT 'private-data'", raw.replace("scan", "</textarea><img src=x>"),
+                    raw.replace("\"sequence\":42", "\"sequence\":42,\"sql\":\"private-data\""),
+                    raw.replace("\"request\":1", "\"request\":2"), "{\"before\":$raw,\"after\":$raw}"] {
+                for rejection in [query_post(invalid), query_post(raw, invalid)] {
+                    assert rejection.status == 422 && rejection.header("Cache-Control") == .Some("private, no-store")
+                    let text = edit_response(rejection)
+                    assert text.contains("role=\"alert\"") && !text.contains("id=\"query-summary\"")
+                    assert !text.contains("private-data") && !text.contains("<img src=x>") && !text.contains("0123456789abcdef")
+                }
+            }
+            let padding = std.text.repeat(" ", QUERY_REPORT_BYTES - raw.len())
+            let full = "$raw$padding"
+            assert query_post(full, full).status == 200
+            assert query_post("$full ").status == 413
+            assert query_post(raw, "$full ").status == 413
+        }
+    }
+}

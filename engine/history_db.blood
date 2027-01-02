@@ -1,0 +1,77 @@
+namespace hemocortex
+
+/// Attach the journal and its publication observer to one SQL service.
+/// A committed transaction and its archive observation keep the same lock.
+/// An archive gap cannot turn an acknowledged SQL write into a failed write.
+pub struct HistoryDb {
+    owner: std.sync.Mutex<HistoryOwner>
+}
+
+pub fn HistoryDb.attach(move owner: HistoryOwner) -> HistoryDb {
+    HistoryDb { owner: std.sync.Mutex.new<HistoryOwner>(move owner) }
+}
+
+pub fn HistoryDb.close(move db: HistoryDb) needs { std.sys.Fs } {
+    let HistoryDb { owner } = move db
+    HistoryOwner.close(std.sync.Mutex.into_inner<HistoryOwner>(move owner))
+}
+
+pub fn HistoryDb.status(db: HistoryDb) -> HistoryStatus {
+    std.sync.Mutex.with<HistoryOwner, HistoryStatus>(db.owner,
+        |mut owner: HistoryOwner| -> HistoryStatus { owner.status() })
+}
+
+// Embedded clients retrieve the authoritative receipt through db.status().
+// Use the same per-publication batch path as the server with no file sink.
+priv layer EmbeddedReport: HistoryReporter {
+    fn publish(_status: HistoryStatus) fails { sql.Error } {}
+}
+
+pub layer Recording(db: HistoryDb): sql.Db, CommitGroup needs { std.sys.Fs, std.sys.Clock } {
+    fn dialect() -> sql.Dialect { .Postgres }
+    fn try_commit_group(ops: [sql.BatchOp]) -> Option<Vec<sql.BatchOut>> fails { sql.Error } {
+        std.sync.Mutex.with<HistoryOwner, Result<Option<Vec<sql.BatchOut>>, sql.Error>>(db.owner,
+            |mut owner: HistoryOwner| -> Result<Option<Vec<sql.BatchOut>>, sql.Error> {
+                try owner.try_commit_group(ops)
+            })?
+    }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64)
+        -> sql.BatchOut fails { sql.Error } {
+        std.sync.Mutex.with<HistoryOwner, Result<sql.BatchOut, sql.Error>>(db.owner,
+            |mut owner: HistoryOwner| -> Result<sql.BatchOut, sql.Error> {
+                let result = try owner.live.run(tx, kind, s, params)
+                observe_publication(mut owner)
+                move result
+            })?
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        std.sync.Mutex.with<HistoryOwner, Result<Vec<sql.BatchOut>, sql.Error>>(db.owner,
+            |mut owner: HistoryOwner| -> Result<Vec<sql.BatchOut>, sql.Error> {
+                provide { EmbeddedReport } { try archived_batch(mut owner, tx, ops) }
+            })?
+    }
+    fn exec_script(s: str) fails { sql.Error } {
+        std.sync.Mutex.with<HistoryOwner, Result<(), sql.Error>>(db.owner,
+            |mut owner: HistoryOwner| -> Result<(), sql.Error> { try owner.exec_script(s) })?
+    }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        std.sync.Mutex.with<HistoryOwner, Result<u64, sql.Error>>(db.owner,
+            |mut owner: HistoryOwner| -> Result<u64, sql.Error> { try owner.live.begin(mode) })?
+    }
+    fn commit(tx_id: u64) fails { sql.Error } {
+        std.sync.Mutex.with<HistoryOwner, Result<(), sql.Error>>(db.owner,
+            |mut owner: HistoryOwner| -> Result<(), sql.Error> {
+                let result = try owner.live.commit(tx_id)
+                observe_publication(mut owner)
+                move result
+            })?
+    }
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        std.sync.Mutex.with<HistoryOwner, Result<(), sql.Error>>(db.owner,
+            |mut owner: HistoryOwner| -> Result<(), sql.Error> { try owner.live.rollback(tx_id) })?
+    }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        std.sync.Mutex.with<HistoryOwner, Result<(), sql.Error>>(db.owner,
+            |mut owner: HistoryOwner| -> Result<(), sql.Error> { try owner.live.save(tx_id, op, seq) })?
+    }
+}

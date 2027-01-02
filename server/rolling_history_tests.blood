@@ -1,0 +1,171 @@
+namespace hc_server
+
+priv fn rolling_status(root: str, number: u64) -> hemocortex.HistoryStatus
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode<hemocortex.HistoryStatus>(std.sys.Fs.read_text("$root/$number.json")?)?
+}
+
+test "K02 a new numbered receipt cannot replace an occupied path even after validation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("trusted")?
+        let anchor = new_history_root(root)?
+        let path = "$root/1.json"
+        check_history_root(root, anchor, path)?
+        std.sys.write_text(path, "occupied")?
+        assert (try start_history_status(root, anchor, path, "new")) is .Err(_)
+        assert std.sys.Fs.read_text(path)? == "occupied"
+        let saved = dir.join("saved")?
+        std.sys.Fs.rename(root, saved)?
+        let _ = new_history_root(root)?
+        assert (try check_history_root(root, anchor, path)) is .Err(.Usage)
+        assert std.sys.Fs.list(root)?.is_empty()
+    }
+}
+
+@timeout(ms: 480_000)
+test "K02 rolling loopback keeps terminal receipts, freezes at its bound and survives blocked archives or receipts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let exe = dir.join("hc_server")?
+        let build = std.sys.command("blood")
+        build.args = ["build", "--frozen", "--dev", "--opt", "0", "--slot", "hc-rolling-loopback", "hc_server.main", "-o", exe.clone()]
+        build.timeout_ns = 420_000_000_000
+        let result = std.sys.Process.run_status(build)?
+        std.r#test.assert_eq(result.stderr, result.status, .Code(0))
+
+        let source = dir.join("journal")?
+        let archives = dir.join("archives")?
+        let root = dir.join("receipts")?
+        let cmd = std.sys.command(exe)
+        cmd.timeout_ns = 5_000_000_000
+        let valid: Vec<str> = ["--rolling-history", source.clone(), archives.clone(), root.clone(), "1048576", "3", "3", "0"]
+        for bad in [(4u64, "0"), (5u64, "1"), (5u64, "4097"), (6u64, "1"), (6u64, "65"), (7u64, "65536")] {
+            cmd.args = valid.clone()
+            cmd.args[bad.0] = bad.1.clone()
+            assert std.sys.Process.run_status(cmd)?.status == .Code(2)
+        }
+        cmd.args = valid.clone()
+        cmd.args.push("extra")
+        assert std.sys.Process.run_status(cmd)?.status == .Code(2)
+        cmd.args = ["--rolling-history", source.clone(), archives.clone(), root.clone(), "1048576", "3", "3"]
+        assert std.sys.Process.run_status(cmd)?.status == .Code(2)
+        let alias = dir.join("alias")?
+        std.sys.Fs.symlink(dir.path(), alias)?
+        for bad in [archives.clone(), "$alias/target", "$root/../target", "$source.head"] {
+            cmd.args = valid.clone()
+            cmd.args[3] = bad.clone()
+            let refused = std.sys.Process.run_status(cmd)?
+            assert refused.status == .Code(1) && refused.stdout.is_empty()
+        }
+        assert !std.sys.Fs.exists(source)? && !std.sys.Fs.exists(archives)? && !std.sys.Fs.exists(root)?
+
+        cmd.args = valid.clone()
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer child.abort()
+        let port = ready(mut child)?
+        let base = rolling_status(root, 1)?
+        assert base.points == 1 && base.receipt.sequence == 0 && base.gap.is_empty()
+        assert std.sys.Fs.lstat(root)?.mode & 511 == 448 && std.sys.Fs.lstat(archives)?.mode & 511 == 448
+        assert !std.sys.Fs.exists("$root/status.json")? && !std.sys.Fs.exists("$root/2.json")?
+        provide { hc_client.Open(port) } {
+            sql.exec_script("CREATE TABLE entries(id INTEGER PRIMARY KEY, label TEXT NOT NULL)")?
+            let rolled = sql.Db.begin(.Immediate)?
+            insert_entry(rolled, 77)?
+            sql.Db.rollback(rolled)?
+            assert count_entries()? == 0 && rolling_status(root, 1)?.points == 2
+            assert !std.sys.Fs.exists("$root/2.json")?
+            assert sql"INSERT INTO entries VALUES(1,'morning')".exec()? == 1
+            let one = rolling_status(root, 1)?
+            let second_base = rolling_status(root, 2)?
+            assert one.points == 3 && one.receipt.sequence == 2 && second_base.points == 1
+            assert second_base.receipt.sequence == 2 && second_base.receipt.utc_ns == one.receipt.utc_ns
+            assert second_base.lineage != one.lineage && second_base.database == one.database
+            let tx = sql.Db.begin(.Immediate)?
+            insert_entry(tx, 2)?
+            sql.Db.commit(tx)?
+            assert sql"UPDATE entries SET label='evening' WHERE id=1".exec()? == 1
+            let two = rolling_status(root, 2)?
+            let third_base = rolling_status(root, 3)?
+            assert two.points == 3 && two.receipt.sequence == 4 && third_base.points == 1
+            assert third_base.receipt.utc_ns == two.receipt.utc_ns && third_base.lineage != two.lineage
+            assert sql"INSERT INTO entries VALUES(3,'night')".exec()? == 1
+            assert sql"UPDATE entries SET label='late' WHERE id=1".exec()? == 1
+            let three = rolling_status(root, 3)?
+            assert three.points == 3 && three.receipt.sequence == 6 && three.gap.is_empty()
+            let boundary = hemocortex.plan_rotated_history("$archives/1", one, "$archives/2", two, one.receipt.utc_ns)?
+            assert boundary.lineage == two.lineage
+            let next = hemocortex.plan_rotated_history("$archives/2", two, "$archives/3", three, two.receipt.utc_ns)?
+            assert next.lineage == three.lineage
+            assert sql"DELETE FROM entries WHERE id=2".exec()? == 1
+            assert sql"DELETE FROM entries WHERE id=3".exec()? == 1 && count_entries()? == 1
+            let gap = rolling_status(root, 3)?
+            assert gap.gap == "archive_limit" && gap.receipt == three.receipt
+            assert rolling_status(root, 1)?.receipt == one.receipt && rolling_status(root, 2)?.receipt == two.receipt
+        }
+        let limited = stop_history(mut child)?
+        assert limited.starts_with("HC_HISTORY_GAP archive_limit") && limited.lines().len() == 1
+        assert std.sys.Fs.list(archives)?.len() == 3 && std.sys.Fs.list(root)?.len() == 3
+        assert std.sys.Process.run_status(cmd)?.status == .Code(1)
+        cmd.args[2] = dir.join("other")?
+        assert std.sys.Process.run_status(cmd)?.status == .Code(1)
+        for number in 1u64..4 {
+            assert std.sys.Fs.lstat("$archives/$number")?.mode & 511 == 448
+            assert std.sys.Fs.lstat("$root/$number.json")?.mode & 511 == 384
+            let saved = rolling_status(root, number)?
+            let target = dir.join("restored-$number")?
+            let copy = hemocortex.restore_history("$archives/$number", saved.receipt, saved.receipt.utc_ns, target)?
+            assert copy.sequence == 2 * number
+            provide { hemocortex.Open("$target/database.hcx") } { assert count_entries()? == number.to_i64() }
+        }
+        provide { hemocortex.Open(source) } { assert count_entries()? == 1 }
+
+        let restarted = dir.join("restarted")?
+        cmd.args = ["--rolling-history", source.clone(), dir.join("restart-archives")?, restarted.clone(),
+            "1048576", "4096", "64", "0"]
+        let maximum = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer maximum.abort()
+        let _ = ready(mut maximum)?
+        let newest = rolling_status(restarted, 1)?
+        assert newest.points == 1 && newest.lineage != base.lineage && newest.receipt.sequence == 8
+        assert stop_history(mut maximum)?.is_empty()
+
+        for failure in ["archive", "receipt", "unavailable"] {
+            let journal = dir.join("$failure.hcx")?
+            let chains = dir.join("$failure-archives")?
+            let trusted = dir.join("$failure-receipts")?
+            cmd.args = ["--rolling-history", journal.clone(), chains.clone(), trusted.clone(), "1048576", "2", "2", "0"]
+            let live = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+            defer live.abort()
+            let listener = ready(mut live)?
+            if failure == "archive" { std.sys.Fs.symlink(dir.path(), "$chains/2")? }
+            if failure == "receipt" { std.sys.write_text("$trusted/2.json", "occupied")? }
+            if failure == "unavailable" { std.sys.Fs.rename("$chains/1", dir.join("unavailable-old")?)? }
+            provide { hc_client.Open(listener) } {
+                sql.exec_script("CREATE TABLE entries(id INTEGER PRIMARY KEY, label TEXT NOT NULL)")?
+                assert sql"INSERT INTO entries VALUES(9,'live')".exec()? == 1
+                assert count_entries()? == 1
+            }
+            let alert = stop_history(mut live)?
+            let old = rolling_status(trusted, 1)?
+            assert alert.lines().len() == 1
+            if failure == "receipt" {
+                assert alert.starts_with("HC_HISTORY_STATUS ") && old.receipt.sequence == 1 && old.gap.is_empty()
+                assert std.sys.Fs.read_text("$trusted/2.json")? == "occupied"
+            } else {
+                assert !std.sys.Fs.exists("$trusted/2.json")?
+                if failure == "archive" {
+                    assert old.gap == "rotation_failed" && old.receipt.sequence == 1
+                    assert std.sys.Fs.lstat("$chains/2")?.kind == .Symlink
+                } else {
+                    assert old.gap == "archive_unavailable" && old.points == 1 && old.receipt.sequence == 0
+                }
+                assert alert.starts_with("HC_HISTORY_GAP ${old.gap} ")
+            }
+            provide { hemocortex.Open(journal) } { assert count_entries()? == 1 }
+        }
+    }
+}

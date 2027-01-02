@@ -1,0 +1,181 @@
+namespace hc_maintain
+
+priv fn branch_names(book: BranchBook) -> str {
+    let list = BranchList {}
+    for pin in book.pins { list.branches.push(pin.view.clone()) }
+    std.json.encode(list)
+}
+
+priv fn branch_scope(root: str, media: str, state: Protection) -> str
+    needs { std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    let vault = history_vault(root,state.policy.destination)?
+    if fingerprint(root)? != state.root_id || fingerprint(vault)? != state.vault_id ||
+        originals_root(root,vault,state)? != media || state.originals_pin.is_empty() ||
+        std.json.encode(read_protection(root)?) != std.json.encode(state) { fail .Constraint }
+    let index = original_registry(media,state,false)?
+    let inputs: Vec<str> = ["hc-branch-scope-1",registry_digest(index),std.json.encode(state)]
+    std.enc.hex_32(std.crypto.sha256(std.json.encode(inputs)))
+}
+
+// Restore the selected publication, not the terminal catalog of the export.
+// A complete encrypted history can contain versions invisible at this point.
+priv fn branch_snapshot(root: str, media: str, state: Protection, branch: str, at: i64, scope_id: str,
+    lease: Option<BranchTerm>)
+    -> BranchPin needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    let timeline = verified_timeline(root,state,"$at")?
+    let item = history_anchor(root,timeline.id)?
+    if !timeline.originals || timeline.plan.database != state.database ||
+        timeline.plan.sequence == 0 || item.status.database != state.database { fail .Constraint }
+    let work = scratch_directory(root)?
+    errdefer discard_scratch(work)
+    checked_window(root,item,work)?
+    let info = hemocortex.restore_history("$work/history",item.status.receipt,at,"$work/point")?
+    if info.sequence != timeline.plan.sequence { fail .Constraint }
+    let (originals,identities) = provide { hemocortex.Open("$work/point/database.hcx") } {
+        hc_objects.branch_inventory(media)?
+    }
+    std.sys.Fs.remove_tree(work) ?? fail sql.Error.Connection
+    if originals.is_empty() || originals.len() > (item.object_count ?? 0) { fail .Constraint }
+    let view = BranchView { branch: branch.clone(), at_ns: at, sequence: info.sequence, copy_id: item.id.clone(),
+        objects: originals.len(), bytes: branch_bytes(originals)?, lease: lease.clone() }
+    let inputs: Vec<str> = ["hc-branch-hold-1",scope_id.clone(),info.journal_sha256.clone(),
+        std.json.encode(view),std.json.encode(originals)]
+    let approval = std.enc.hex_32(std.crypto.sha256(std.json.encode(inputs)))
+    let journal_digest = if lease.is_some() { info.journal_sha256.clone() } else { "" }
+    let selected = if lease.is_some() { move identities } else { Vec.new<str>() }
+    BranchPin { view, originals, approval, journal_digest, selected }
+}
+
+priv fn publish_branch(root: str, media: str, state: Protection, mut book: BranchBook, expected: str)
+    needs { std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    book.digest = branch_digest(state,book)
+    let updated = state.clone()
+    updated.branch_book = .Some(book.clone())
+    verify_branch_book(updated)?
+    if branch_scope(root,media,state)? != expected { fail .Constraint }
+    save_protection(root,updated)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root)) ?? fail .Connection
+    if std.json.encode(read_protection(root)?) != std.json.encode(updated) { fail .Constraint }
+}
+
+priv fn hold_branch(root: str, media: str, state: Protection, mut book: BranchBook,
+    branch: str, at: i64, approval: str, scope_id: str, until: Option<i64>, now: i64) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    let count = 0u64
+    for pin in book.pins {
+        if pin.view.branch == branch {
+            if pin.view.at_ns != at || pin.approval != approval { fail .Constraint }
+            if pin.view.lease is .Some(term) {
+                if until != .Some(term.expires_at) || now < state.last_attempt || now < (pin.issued_at ?? fail sql.Error.Decode) ||
+                    now >= term.expires_at { fail .Constraint }
+            } else if until.is_some() { fail .Constraint }
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root)) ?? fail .Connection
+            return std.json.encode(branch_result(pin.view,"held",pin.approval))
+        }
+        count += pin.view.objects
+    }
+    if !state.active || book.pins.len() >= 16 { fail .Constraint }
+    let reader = policy_lock(history_vault(root,state.policy.destination)?,true)?
+    defer std.sys.Fs.close_quiet(move reader)
+    let lease: Option<BranchTerm> = .None
+    if until is .Some(expiry) {
+        if now < state.last_attempt || expiry <= now || expiry > 9_223_372_036 || expiry-now > 31_536_000 { fail .Usage }
+        let id = std.enc.hex_32(std.crypto.sha256("hc-branch-lease-1/$scope_id/$branch/$at/$expiry"))
+        lease = .Some(BranchTerm { id, expires_at: expiry })
+    }
+    let pin = branch_snapshot(root,media,state,branch,at,scope_id,lease)?
+    if lease is .Some(term) {
+        let issued = std.sys.Clock.wall().ns / 1_000_000_000
+        if issued < now || issued >= term.expires_at { fail .Timeout }
+        pin.issued_at = .Some(issued)
+    }
+    if pin.view.objects > 4096 - count { fail .Constraint }
+    if approval.is_empty() { return std.json.encode(branch_result(pin.view,"review",pin.approval)) }
+    if approval != pin.approval { fail .Constraint }
+    let held = branch_result(pin.view,"held",pin.approval)
+    book.pins.push(move pin)
+    book.released = .None
+    publish_branch(root,media,state,mut book,scope_id)?
+    std.json.encode(held)
+}
+
+// Keep the last release receipt through routine ticks. A later branch
+// mutation includes this receipt in its approval, even if the alias, time
+// and bytes are reused. A replay can never relinquish a recreated pin.
+priv fn release_branch(root: str, media: str, state: Protection, mut book: BranchBook,
+    branch: str, approval: str, scope_id: str) -> str needs { std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    let kept = Vec.new<BranchPin>()
+    let selected: Option<BranchPin> = .None
+    for pin in book.pins {
+        if pin.view.branch == branch { selected = .Some(pin.clone()) }
+        else { kept.push(pin.clone()) }
+    }
+    if selected is .Some(pin) {
+        let inputs: Vec<str> = ["hc-branch-release-1",scope_id.clone(),pin.approval.clone()]
+        let digest = std.enc.hex_32(std.crypto.sha256(std.json.encode(inputs)))
+        let report = branch_result(pin.view,"release_review",digest)
+        if approval.is_empty() { return std.json.encode(report) }
+        if approval != digest { fail .Constraint }
+        if pin.view.lease is .Some(term) { drain_preview(root,term.id)? }
+        report.status = "released"
+        book.pins = move kept
+        book.released = .Some(report.clone())
+        publish_branch(root,media,state,mut book,scope_id)?
+        return std.json.encode(report)
+    }
+    if book.released is .Some(done) {
+        if done.branch == branch && done.approval == approval {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root)) ?? fail .Connection
+            return std.json.encode(done)
+        }
+    }
+    fail .Constraint
+}
+
+priv fn branch_command(args: [str], now: i64) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    let length = match args[0] {
+        "branch-list" | "branch-reap" => 2u64,
+        "branch-plan" | "branch-release" => 4,
+        "branch-hold" | "branch-lease-plan" => 5,
+        "branch-lease" => 6,
+        "branch-release-plan" => 3,
+        _ => fail sql.Error.Usage,
+    }
+    let apply = args[0] == "branch-release" || args[0] == "branch-hold" || args[0] == "branch-lease"
+    if args.len() != length || (length > 2 && !hc_schema.policy_alias(args[2])) ||
+        (apply && !hex_id(args[length-1],64)) { fail .Usage }
+    let root = private_directory(args[1])?
+    let lock = policy_lock(root,!apply && args[0] != "branch-reap")?
+    defer std.sys.Fs.close_quiet(move lock)
+    if has_replica(root)? { fail .Usage }
+    let state = read_protection(root)?
+    if state.originals_pin.is_empty() || state.root_id != fingerprint(root)? { fail .Constraint }
+    let book = state.branch_book ?? BranchBook {}
+    if args[0] == "branch-list" { return branch_names(book) }
+    if args[0] == "branch-reap" {
+        let result = reap_branches(root,state,now)?
+        if result.expired.is_empty() { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root)) ?? fail .Connection }
+        return std.json.encode(result)
+    }
+    let media = originals_root(root,history_vault(root,state.policy.destination)?,state)?
+    // Even an approved early release must drain managed readers first.
+    let drain = args[0] == "branch-release" &&
+        book.pins.any(|pin: BranchPin| pin.view.branch == args[2] && pin.view.lease.is_some())
+    let reader = policy_lock(media,!drain)?
+    defer std.sys.Fs.close_quiet(move reader)
+    let scope_id = branch_scope(root,media,state)?
+    let approval = if apply { args[length-1].clone() } else { "" }
+    if args[0].starts_with("branch-release") {
+        return release_branch(root,media,state,mut book,args[2],approval,scope_id)?
+    }
+    let at = std.num.parse_i64(args[3]) ?? fail sql.Error.Usage
+    if at < 0 || "$at" != args[3] { fail .Usage }
+    let until: Option<i64> = .None
+    if args[0] == "branch-lease" || args[0] == "branch-lease-plan" {
+        let expiry = std.num.parse_i64(args[4]) ?? fail sql.Error.Usage
+        if "$expiry" != args[4] { fail .Usage }
+        until = .Some(expiry)
+    }
+    hold_branch(root,media,state,mut book,args[2],at,approval,scope_id,until,now)?
+}

@@ -1,0 +1,206 @@
+namespace hemocortex
+
+priv const CTE_FEED: str = "WITH ranked AS (
+    SELECT s.id AS story, s.author, s.score,
+        ROW_NUMBER() OVER (PARTITION BY s.author ORDER BY s.score DESC NULLS LAST, s.id) AS pos,
+        RANK() OVER (PARTITION BY s.author ORDER BY s.score DESC NULLS LAST) AS place
+    FROM stories s WHERE s.visible=$$1
+) SELECT r.story,r.author,r.score,r.pos,r.place FROM ranked r
+    WHERE r.pos <= $$2 ORDER BY r.score DESC NULLS LAST, r.story LIMIT $$3 OFFSET $$4"
+
+priv const CTE_STORIES: str = "CREATE TABLE stories(id INTEGER PRIMARY KEY, author INTEGER, score INTEGER, visible BOOLEAN)"
+priv const CTE_ROWS: str = "INSERT INTO stories VALUES (2,10,7,TRUE),(1,10,7,TRUE),(3,10,4,TRUE),(4,20,9,TRUE),
+    (5,20,NULL,TRUE),(6,NULL,NULL,TRUE),(7,NULL,3,TRUE),(8,10,100,FALSE)"
+
+// The ordered pages, labels and changes across rollback also ran against
+// PostgreSQL 18.6 using PREPARE with boolean and integer parameters.
+priv fn cte_provider(seed: bool) needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    if seed {
+        sql.exec_script("$CTE_STORIES; CREATE INDEX feed ON stories(author,score,id); $CTE_ROWS")?
+    }
+    let args: Vec<sql.Val> = [.Bool(true),.Int(1),.Int(10),.Int(0)]
+    let old = sql.Db.run(.Auto,.Query,CTE_FEED,args,0)?
+    let columns: Vec<str> = ["story","author","score","pos","place"]
+    assert old == (.Rows { rows: .{ columns: columns.clone(), items: [
+        .{ vals: [.Int(4),.Int(20),.Int(9),.Int(1),.Int(1)] },
+        .{ vals: [.Int(1),.Int(10),.Int(7),.Int(1),.Int(1)] },
+        .{ vals: [.Int(7),.Null,.Int(3),.Int(1),.Int(1)] }] } })
+    let page = sql.Db.run(.Auto,.Query,CTE_FEED,[.Bool(true),.Int(2),.Int(4),.Int(1)],0)?
+    assert page == (.Rows { rows: .{ columns: columns.clone(), items: [
+        .{ vals: [.Int(1),.Int(10),.Int(7),.Int(1),.Int(1)] },
+        .{ vals: [.Int(2),.Int(10),.Int(7),.Int(2),.Int(1)] },
+        .{ vals: [.Int(7),.Null,.Int(3),.Int(1),.Int(1)] },
+        .{ vals: [.Int(5),.Int(20),.Null,.Int(2),.Int(2)] }] } })
+    for i in 0u64..2 {
+        let empty = args.clone()
+        empty[i] = .Null
+        assert sql.Db.run(.Auto,.Query,CTE_FEED,empty,0)? == (.Rows { rows: .{ columns: columns.clone(), items: [] } })
+    }
+    let reader = sql.Db.begin(.ReadOnly)?
+    let writer = sql.Db.begin(.Immediate)?
+    let publish = "UPDATE stories SET visible=TRUE WHERE id=8"
+    let _ = sql.Db.run(.In(writer),.Exec,publish,[],0)?
+    let own = sql.Db.run(.In(writer),.Query,CTE_FEED,args,0)?
+    assert own == (.Rows { rows: .{ columns: columns.clone(), items: [
+        .{ vals: [.Int(8),.Int(10),.Int(100),.Int(1),.Int(1)] },
+        .{ vals: [.Int(4),.Int(20),.Int(9),.Int(1),.Int(1)] },
+        .{ vals: [.Int(7),.Null,.Int(3),.Int(1),.Int(1)] }] } })
+    assert sql.Db.run(.In(reader),.Query,CTE_FEED,args,0)? == old
+    assert (try sql.Db.run(.In(writer),.Query,"WITH x AS (SELECT id FROM stories) SELECT score FROM x",[],0)) is .Err(.NotFound)
+    assert sql.Db.run(.In(writer),.Query,CTE_FEED,args,0)? == own
+    sql.Db.rollback(writer)?
+    assert sql.Db.run(.Auto,.Query,CTE_FEED,args,0)? == old
+    let _ = sql.Db.run(.Auto,.Exec,publish,[],0)?
+    assert sql.Db.run(.In(reader),.Query,CTE_FEED,args,0)? == old
+    assert sql.Db.run(.Auto,.Query,CTE_FEED,args,0)? == own
+    sql.Db.rollback(reader)?
+    let _ = sql.Db.run(.Auto,.Exec,"UPDATE stories SET visible=FALSE WHERE id=8",[],0)?
+    assert (try sql.Db.run(.Auto,.Query,"SELECT story FROM ranked",[],0)) is .Err(.NotFound)
+}
+
+test "P03 WITH filters ranked feeds on both stores through rollback, commit, reopen and restore" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("feed.hcx")?
+        let pages = dir.join("feed-pages")?
+        for seed in [true,false] {
+            provide { Open(file) } { cte_provider(seed)? }
+            provide { Paged(pages,217,seed) } { cte_provider(seed)? }
+        }
+        let journal_copy = dir.join("journal-copy")?
+        let image_copy = dir.join("image-copy")?
+        let journal = backup(file,"$file-archive")?
+        assert restore("$file-archive",journal_copy)? == journal
+        let sequence = backup_paged(pages,217,"$pages-archive")?
+        assert restore_paged("$pages-archive",217,image_copy)? == sequence
+        provide { Open("$journal_copy/database.hcx") } { cte_provider(false)? }
+        provide { Paged(image_copy,217,false) } { cte_provider(false)? }
+    }
+}
+
+test "P03 WITH binds a private projection, preserves one parameter stream and inspects both stages" {
+    let tx = PageCatalog.from_entries([],1,317)?
+    let _ = tx.run(.Exec,CTE_STORIES,[])?
+    let args: Vec<sql.Val> = [.Bool(true),.Int(1),.Int(10),.Int(0)]
+    let page = tx.bind(CTE_FEED,args)?
+    assert page.columns == ["story","author","score","pos","place"]
+    assert page.types == [.Integer,.Integer,.Integer,.Integer,.Integer]
+    assert tx.inspect(page)?.rows.items.is_empty()
+    let _ = tx.run(.Exec,CTE_ROWS,[])?
+    let named = "WITH stories(\"Who\") AS (SELECT author, COUNT(*) AS n FROM stories WHERE visible=?
+        GROUP BY author HAVING COUNT(*)>=? ORDER BY author NULLS LAST LIMIT ?)
+        SELECT s.* FROM stories s WHERE s.n>=? ORDER BY 1 DESC"
+    let repeated = "WITH recent AS (SELECT id FROM stories WHERE id>$$1 ORDER BY id DESC LIMIT 3 OFFSET 1)
+        SELECT id FROM recent WHERE id>$$1 AND id<$$2 ORDER BY id"
+    for path in [ReadPath.Automatic,.Reference] {
+        let result = tx.inspect(page,path)?
+        assert result.rows.items.len() == 3
+        assert result.plan.sources.len() == 2 && result.plan.rows_visited == 15
+        assert result.plan.sources[0].table == "stories" && result.plan.sources[0].visited == 8
+        assert result.plan.sources[1].table == "ranked" && result.plan.sources[1].visited == 7
+        let groups = tx.read(named,[.Bool(true),.Int(2),.Int(2),.Int(2)],path)?
+        assert groups.columns == ["Who","n"]
+        assert groups.items == [.{ vals: [.Int(20),.Int(2)] },.{ vals: [.Int(10),.Int(3)] }]
+        assert tx.read(repeated,[.Int(0),.Int(7)],path)?.items == [.{ vals: [.Int(5)] },.{ vals: [.Int(6)] }]
+    }
+    assert tx.table_count() == 1 && tx.table("stories")?.rows == 8
+    let _ = tx.run(.Exec,"CREATE TABLE friends(viewer INTEGER, author INTEGER)",[])?
+    assert (try tx.query(page)) is .Err(.Transaction)
+    let _ = tx.run(.Exec,"INSERT INTO friends VALUES (42,10),(42,10),(99,20),(42,NULL)",[])?
+    let available = "WITH available AS (
+        SELECT s.author, s.id, ROW_NUMBER() OVER (PARTITION BY s.author ORDER BY s.id) AS pos
+        FROM stories s WHERE EXISTS (SELECT 1 FROM friends f WHERE f.author=s.author AND f.viewer=?))
+        SELECT author,id FROM available WHERE pos=1 ORDER BY id"
+    assert tx.read(available,[.Int(42)])?.items == [.{ vals: [.Int(10),.Int(1)] }]
+}
+
+test "P03 WITH binds both scopes before evaluation and rejects writes, recursion and unsupported shapes" {
+    let tx = PageCatalog.from_entries([],1,318)?
+    let _ = tx.run(.Exec,CTE_STORIES,[])?
+    let q = "WITH x AS (SELECT id FROM stories) SELECT id FROM x"
+    assert tx.read(q,[])?.items.is_empty()
+    assert (try tx.read("WITH x AS (SELECT 1/0 AS n) SELECT id FROM x",[])) is .Err(.NotFound)
+    assert (try tx.read("WITH x AS (SELECT id FROM stories WHERE score=?) SELECT * FROM x LIMIT 0",
+        [.Text("bad")])) is .Err(.Constraint)
+    assert (try tx.read("WITH x AS (SELECT id FROM stories) SELECT id FROM x WHERE id=? LIMIT 0",
+        [.Text("bad")])) is .Err(.Constraint)
+    assert (try tx.read("WITH x AS (SELECT 1 AS n) SELECT a.n FROM x b",[])) is .Err(.NotFound)
+    assert (try tx.read("WITH x AS (SELECT 1 AS n,2 AS n) SELECT x.n FROM x",[])) is .Err(.Usage)
+    assert (try tx.read("WITH x AS (SELECT ? AS n) SELECT n FROM x WHERE n=$$1",[.Int(1)])) is .Err(.Usage)
+    let params: Vec<sql.Val> = [.Bool(true),.Bytes([0,255]),.Real(1.5)]
+    let typed = tx.bind("WITH x(flag,bytes,val,n) AS (SELECT ?,?,?,NULL) SELECT x.* FROM x",params)?
+    assert typed.types == [.Bool,.Bytes,.Real,.Text]
+    assert tx.inspect(typed)?.rows.items == [.{ vals: [.Bool(true),.Bytes([0,255]),.Real(1.5),.Null] }]
+    for bad in [
+        "WITH RECURSIVE x AS (SELECT 1) SELECT * FROM x", "WITH x AS (SELECT * FROM x) SELECT * FROM x",
+        "WITH x AS (WITH y AS (SELECT 1) SELECT * FROM y) SELECT * FROM x",
+        "WITH x AS (SELECT 1), y AS (SELECT 2) SELECT * FROM x",
+        "WITH x AS MATERIALIZED (SELECT 1) SELECT * FROM x", "WITH x(a,b) AS (SELECT 1) SELECT * FROM x",
+        "WITH x AS (SELECT 1 UNION ALL SELECT 2) SELECT * FROM x", "$q UNION ALL SELECT 2",
+        "WITH x AS (SELECT id FROM stories) SELECT id FROM stories", "$q JOIN stories s ON s.id=x.id",
+        "WITH x AS (SELECT 1) SELECT 2", "WITH x AS (SHOW COLUMNS) SELECT * FROM x",
+        "WITH x AS (DELETE FROM stories RETURNING id) SELECT * FROM x",
+        "WITH x AS (SELECT 1) DELETE FROM stories", "$q; DELETE FROM stories"
+    ] { assert (try tx.bind(bad,[])) is .Err(_) }
+    for kind in [sql.BatchKind.Exec,.Returning] { assert (try tx.run(kind,q,[])) is .Err(.Usage) }
+    assert (try hc_script(q)) is .Err(_)
+    assert pg_preflight("$CTE_STORIES; $q").blocked > 0
+    provide { std.sys.Clock.Fixed } {
+        let scope = DiagnosticScope { project: 2, role: 3 }
+        let meter = ReadMeter.open(scope)?
+        assert (try tx.db.explain(scope,q,[],ReadLimits {})) is .Err(_)
+        assert (try meter.measure(scope,tx.db,q,[],ReadLimits {})) is .Err(_)
+    }
+}
+
+test "P03 WITH charges the materialized rows and labels to workspace before final filtering and paging" {
+    let db = empty_catalog()
+    let _ = evaluate(mut db,.Exec,"CREATE TABLE numbers(id INTEGER)",[])?
+    let _ = evaluate(mut db,.Exec,"INSERT INTO numbers VALUES (1),(2)",[])?
+    let q = "WITH x AS (SELECT id FROM numbers) SELECT id FROM x WHERE id=1 LIMIT 1"
+    // Each row takes 128 bytes and each id label takes 66 bytes.
+    let exact = ReadLimits { rows: 2, row_bytes: 128, workspace_bytes: 322, result_bytes: 194 }
+    for path in [ReadPath.Automatic,.Reference] {
+        let result = db.inspect(q,[],path,exact)?
+        assert result.rows.items == [.{ vals: [.Int(1)] }]
+        assert result.plan.joined_bytes == 256 && result.plan.projection_bytes == 256
+        for smaller in [ReadLimits { rows: 1 },ReadLimits { row_bytes: 127 },
+            ReadLimits { workspace_bytes: 321 },ReadLimits { result_bytes: 193 }] {
+            assert (try db.inspect(q,[],path,smaller)) is .Err(.Usage)
+        }
+    }
+    for i in 2u64..16_384 { db.tables[0].rows.push(.{ vals: [.Int(i.to_i64())] }) }
+    let top = "WITH x AS (SELECT id FROM numbers LIMIT 1) SELECT * FROM x LIMIT 1"
+    assert db.inspect(top,[])?.rows.items == [.{ vals: [.Int(1)] }]
+    db.tables[0].rows.push(.{ vals: [.Int(0)] })
+    assert (try db.inspect(top,[])) is .Err(.Usage)
+}
+
+test "P03 WITH ranks only authorized rows, confines fields and rechecks shares and membership" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let store = Store.open(dir.join("app")?)?
+        defer Store.close(move store)
+        app_seed(store)?
+        let reader = store.app_session(app_user(8,2),grants_for_test())?
+        defer AppSession.close(move reader)
+        let q = "WITH notes AS (SELECT id,title,ROW_NUMBER() OVER (ORDER BY id) AS pos FROM notes)
+            SELECT * FROM notes WHERE pos=1"
+        let hit = store.query_as(reader,q,[])?
+        assert hit.columns == ["id","title","pos"] && hit.items == [.{ vals: [.Int(1),.Text("Moon"),.Int(1)] }]
+        for bad in [
+            "WITH x AS (SELECT secret FROM notes WHERE FALSE) SELECT * FROM x LIMIT 0",
+            "WITH x AS (SELECT id FROM notes WHERE owner=1) SELECT * FROM x",
+            "WITH x AS (SELECT ROW_NUMBER() OVER (PARTITION BY project ORDER BY id) FROM notes) SELECT * FROM x",
+            "WITH notes AS (SELECT id FROM notes) SELECT title FROM notes",
+            "WITH x AS (SELECT * FROM notes) SELECT * FROM x ORDER BY secret",
+            "WITH x AS (SELECT * FROM hc_role_members) SELECT * FROM x"
+        ] { assert (try store.query_as(reader,bad,[])) is .Err(.NotFound) }
+        store.exec_script("DELETE FROM hc_read_shares WHERE project=8 AND owner=1 AND reader=2")?
+        assert store.query_as(reader,q,[])?.items == [.{ vals: [.Int(2),.Text("Sun"),.Int(1)] }]
+        store.exec_script("UPDATE hc_role_members SET epoch=2 WHERE project=8 AND principal=2")?
+        assert (try store.query_as(reader,q,[])) is .Err(.NotFound)
+    }
+}

@@ -1,0 +1,254 @@
+namespace hemocortex
+
+// Checked against PostgreSQL 18.6, including bound NULL, savepoint
+// rollback and pending inserts into all three stored relations.
+priv const MIXED_BADGES: str = "CREATE TABLE badges(author INTEGER PRIMARY KEY,badge TEXT NOT NULL);
+    INSERT INTO badges VALUES (10,'Builder'),(40,'Guest')"
+priv const MIXED_FEED: str = "WITH ranked AS (
+        SELECT id AS story, author AS creator, score AS points,
+            ROW_NUMBER() OVER (PARTITION BY author ORDER BY score DESC NULLS LAST,id) AS pos
+        FROM stories WHERE visible=$$1),
+    picked AS (
+        SELECT r.story,r.creator,a.label,r.points FROM ranked r
+        JOIN authors a ON a.id=r.creator WHERE a.active=$$2 AND r.pos<=$$3)
+    SELECT p.story,p.label,p.points,b.badge FROM picked p
+    LEFT JOIN badges b ON b.author=p.creator
+    ORDER BY p.points DESC NULLS LAST,p.story LIMIT $$4 OFFSET $$5"
+priv const MIXED_GROUP: str = "WITH published AS (SELECT author,id FROM stories WHERE visible=TRUE)
+    SELECT a.label,COUNT(p.id) AS n FROM authors a LEFT JOIN published p ON p.author=a.id
+    GROUP BY a.label HAVING COUNT(p.id)>=$$1 ORDER BY n DESC,a.label"
+priv const MIXED_EXISTS: str = "WITH active AS (SELECT id FROM authors WHERE active=TRUE)
+    SELECT s.id FROM stories s WHERE EXISTS (SELECT 1 FROM active a WHERE a.id=s.author) ORDER BY s.id"
+priv const MIXED_ANTI: str = "WITH published AS (SELECT id,author FROM stories WHERE visible=TRUE)
+    SELECT p.id FROM published p WHERE NOT EXISTS
+    (SELECT 1 FROM authors a WHERE a.id=p.author AND a.active=TRUE) ORDER BY p.id"
+
+priv fn mixed_insert(writer: u64) needs { sql.Db } fails { sql.Error } {
+    for text in ["INSERT INTO authors VALUES (50,'Delta',TRUE)", "INSERT INTO stories VALUES (9,50,8,TRUE)",
+        "INSERT INTO badges VALUES (50,'Speaker')"] {
+        let _ = sql.Db.run(.In(writer),.Exec,text,[],0)?
+    }
+}
+
+priv fn mixed_provider(seed: bool) needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    if seed {
+        sql.exec_script("$CTE_STORIES; CREATE INDEX feed ON stories(author,score,id); $CTE_ROWS;
+            $NAMED_AUTHORS; $MIXED_BADGES")?
+    }
+    let args: Vec<sql.Val> = [.Bool(true),.Bool(true),.Int(1),.Int(10),.Int(0)]
+    let columns: Vec<str> = ["story","label","points","badge"]
+    let first = sql.Record { vals: [.Int(1),.Text("Aster"),.Int(7),.Text("Builder")] }
+    let second = sql.Record { vals: [.Int(4),.Text("Briar"),.Int(9),.Null] }
+    let old = sql.Db.run(.Auto,.Query,MIXED_FEED,args,0)?
+    assert old == (.Rows { rows: .{ columns: columns.clone(), items: [first.clone()] } })
+    let inactive = sql.Db.run(.Auto,.Query,MIXED_FEED,[.Bool(true),.Bool(false),.Int(2),.Int(10),.Int(0)],0)?
+    assert inactive == (.Rows { rows: .{ columns: columns.clone(), items: [
+        second.clone(),.{ vals: [.Int(5),.Text("Briar"),.Null,.Null] }] } })
+    let page = sql.Db.run(.Auto,.Query,MIXED_FEED,[.Bool(true),.Bool(true),.Int(2),.Int(1),.Int(1)],0)?
+    assert page == (.Rows { rows: .{ columns: columns.clone(), items: [
+        .{ vals: [.Int(2),.Text("Aster"),.Int(7),.Text("Builder")] }] } })
+    let empty = sql.Db.run(.Auto,.Query,MIXED_FEED,[.Bool(true),.Null,.Int(1),.Int(10),.Int(0)],0)?
+    assert empty == (.Rows { rows: .{ columns: columns.clone(), items: [] } })
+    assert sql.Db.run(.Auto,.Query,MIXED_GROUP,[.Int(0)],0)? == (.Rows { rows: .{ columns: ["label","n"], items: [
+        .{ vals: [.Text("Aster"),.Int(3)] },.{ vals: [.Text("Briar"),.Int(2)] },.{ vals: [.Text("Cedar"),.Int(0)] }] } })
+    assert sql.Db.run(.Auto,.Query,MIXED_GROUP,[.Int(2)],0)? == (.Rows { rows: .{ columns: ["label","n"], items: [
+        .{ vals: [.Text("Aster"),.Int(3)] },.{ vals: [.Text("Briar"),.Int(2)] }] } })
+    assert sql.Db.run(.Auto,.Query,MIXED_EXISTS,[],0)? == (.Rows { rows: .{ columns: ["id"], items: [
+        .{ vals: [.Int(1)] },.{ vals: [.Int(2)] },.{ vals: [.Int(3)] },.{ vals: [.Int(8)] }] } })
+    assert sql.Db.run(.Auto,.Query,MIXED_ANTI,[],0)? == (.Rows { rows: .{ columns: ["id"], items: [
+        .{ vals: [.Int(4)] },.{ vals: [.Int(5)] },.{ vals: [.Int(6)] },.{ vals: [.Int(7)] }] } })
+
+    let reader = sql.Db.begin(.ReadOnly)?
+    let writer = sql.Db.begin(.Immediate)?
+    mixed_insert(writer)?
+    let fresh = sql.Record { vals: [.Int(9),.Text("Delta"),.Int(8),.Text("Speaker")] }
+    let own = sql.Db.run(.In(writer),.Query,MIXED_FEED,args,0)?
+    assert own == (.Rows { rows: .{ columns: columns.clone(), items: [fresh.clone(),first.clone()] } })
+    assert sql.Db.run(.In(reader),.Query,MIXED_FEED,args,0)? == old
+    sql.Db.run_savepoint(writer,.Save,1)?
+    let _ = sql.Db.run(.In(writer),.Exec,"UPDATE authors SET active=TRUE WHERE id=20",[],0)?
+    let activated = sql.Db.run(.In(writer),.Query,MIXED_FEED,args,0)?
+    assert activated == (.Rows { rows: .{ columns, items: [second,fresh,first] } })
+    sql.Db.run_savepoint(writer,.Rollback,1)?
+    sql.Db.run_savepoint(writer,.Release,1)?
+    let bad = MIXED_FEED.replace("a.label","a.absent")
+    assert (try sql.Db.run(.In(writer),.Query,bad,args,0)) is .Err(.NotFound)
+    assert sql.Db.run(.In(writer),.Query,MIXED_FEED,args,0)? == own
+    sql.Db.rollback(writer)?
+    assert sql.Db.run(.Auto,.Query,MIXED_FEED,args,0)? == old
+    let next = sql.Db.begin(.Immediate)?
+    mixed_insert(next)?
+    sql.Db.commit(next)?
+    assert sql.Db.run(.In(reader),.Query,MIXED_FEED,args,0)? == old
+    assert sql.Db.run(.Auto,.Query,MIXED_FEED,args,0)? == own
+    sql.Db.rollback(reader)?
+    sql.exec_script("DELETE FROM badges WHERE author=50; DELETE FROM stories WHERE id=9; DELETE FROM authors WHERE id=50")?
+    assert sql.Db.run(.Auto,.Query,MIXED_FEED,args,0)? == old
+
+    // A retained append prefix must hide the new indexed right-hand row.
+    let lookup = "WITH x AS (SELECT 99 AS id) SELECT a.label FROM x LEFT JOIN authors a ON a.id=x.id"
+    let pinned = sql.Db.begin(.ReadOnly)?
+    let append = sql.Db.begin(.Immediate)?
+    let _ = sql.Db.run(.In(append),.Exec,"INSERT INTO authors VALUES (99,'Future',TRUE)",[],0)?
+    let current = sql.Db.run(.In(append),.Query,lookup,[],0)?
+    assert current == (.Rows { rows: .{ columns: ["label"], items: [.{ vals: [.Text("Future")] }] } })
+    sql.Db.commit(append)?
+    let previous = sql.Db.run(.In(pinned),.Query,lookup,[],0)?
+    assert previous == (.Rows { rows: .{ columns: ["label"], items: [.{ vals: [.Null] }] } })
+    assert sql.Db.run(.Auto,.Query,lookup,[],0)? == current
+    sql.Db.rollback(pinned)?
+    sql.exec_script("DELETE FROM authors WHERE id=99")?
+}
+
+test "P03 mixed CTE joins see pending writes and respect savepoints, pinned readers and restore on both stores" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("feed.hcx")?
+        let pages = dir.join("pages")?
+        for seed in [true,false] {
+            provide { Open(file) } { mixed_provider(seed)? }
+            provide { Paged(pages,246,seed) } { mixed_provider(seed)? }
+        }
+        let journal_copy = dir.join("journal-copy")?
+        let image_copy = dir.join("image-copy")?
+        let journal = backup(file,"$file-archive")?
+        assert restore("$file-archive",journal_copy)? == journal
+        let sequence = backup_paged(pages,246,"$pages-archive")?
+        assert restore_paged("$pages-archive",246,image_copy)? == sequence
+        provide { Open("$journal_copy/database.hcx") } { mixed_provider(false)? }
+        provide { Paged(image_copy,246,false) } { mixed_provider(false)? }
+    }
+}
+
+test "P03 bind mixed schemas once, inspect actual stored seeks and re-read current rows" {
+    let tx = PageCatalog.from_entries([],1,346)?
+    let _ = tx.run(.Exec,CTE_STORIES,[])?
+    let _ = tx.run(.Exec,"CREATE TABLE authors(id INTEGER PRIMARY KEY,label TEXT,active BOOLEAN)",[])?
+    let _ = tx.run(.Exec,"CREATE TABLE badges(author INTEGER PRIMARY KEY,badge TEXT NOT NULL)",[])?
+    let args: Vec<sql.Val> = [.Bool(true),.Bool(true),.Int(1),.Int(10),.Int(0)]
+    let q = tx.bind(MIXED_FEED,args)?
+    assert q.types == [.Integer,.Text,.Integer,.Text] && q.columns == ["story","label","points","badge"]
+    assert tx.inspect(q)?.rows.items.is_empty()
+    let _ = tx.run(.Exec,CTE_ROWS,[])?
+    let _ = tx.run(.Exec,"INSERT INTO authors VALUES (10,'Aster',TRUE),(20,'Briar',FALSE),(30,'Cedar',TRUE)",[])?
+    let _ = tx.run(.Exec,"INSERT INTO badges VALUES (10,'Builder'),(40,'Guest')",[])?
+    let expected = tx.inspect(q,.Reference)?.rows
+    assert expected.items == [.{ vals: [.Int(1),.Text("Aster"),.Int(7),.Text("Builder")] }]
+    for path in [ReadPath.Automatic,.Reference] {
+        let result = tx.inspect(q,path)?
+        let names: Vec<str> = ["stories","ranked","authors","picked","badges"]
+        let visits: Vec<u64> = if path == .Automatic { [8,7,5,1,1] } else { [8,7,21,1,2] }
+        assert result.rows == expected && result.plan.sources.len() == names.len()
+        assert result.plan.rows_visited == if path == .Automatic { 22 } else { 39 }
+        for i in 0u64..names.len() {
+            let item = result.plan.sources[i]
+            assert item.table == names[i] && item.visited == visits[i]
+            if path == .Automatic && (i == 2 || i == 4) { assert item.access == .PrimaryPoint }
+            else { assert item.access == .Scan }
+        }
+        let quoted = "WITH \"Authors\" AS (SELECT id FROM authors WHERE active=TRUE)
+            SELECT s.label FROM authors s JOIN \"Authors\" a ON a.id=s.id ORDER BY s.id"
+        assert tx.read(quoted,[],path)?.items == [.{ vals: [.Text("Aster")] },.{ vals: [.Text("Cedar")] }]
+    }
+    let _ = tx.run(.Exec,"UPDATE badges SET badge='Editor' WHERE author=10",[])?
+    assert tx.inspect(q)?.rows.items == [.{ vals: [.Int(1),.Text("Aster"),.Int(7),.Text("Editor")] }]
+    let _ = tx.run(.Exec,"CREATE TABLE changes(id INTEGER)",[])?
+    assert (try tx.query(q)) is .Err(.Transaction)
+}
+
+test "P03 mixed names shadow whole tables and reject ambiguous, hidden, ill-typed and unused references" {
+    let tx = PageCatalog.from_entries([],1,347)?
+    let _ = tx.run(.Exec,CTE_STORIES,[])?
+    let _ = tx.run(.Exec,"CREATE TABLE authors(id INTEGER PRIMARY KEY,label TEXT,active BOOLEAN)",[])?
+    let head = "WITH authors AS (SELECT id FROM authors)"
+    let from = "FROM authors a JOIN stories s ON s.author=a.id"
+    assert tx.read("$head SELECT a.id $from",[])?.items.is_empty()
+    assert (try tx.bind("$head SELECT id $from",[])) is .Err(.Usage)
+    assert (try tx.read("$head SELECT a.label $from LIMIT 0",[])) is .Err(.NotFound)
+    assert (try tx.bind("$head SELECT authors.id $from",[])) is .Err(.NotFound)
+    assert (try tx.bind("$head SELECT a.id FROM authors a JOIN stories a ON a.id=a.id",[])) is .Err(.Usage)
+    assert (try tx.bind("$head SELECT a.id FROM authors a JOIN stories s ON a.id='bad' LIMIT 0",[])) is .Err(.Constraint)
+    // Both the stored stories table and the temporary x have slot zero.
+    assert (try tx.bind("WITH x AS (SELECT 1 AS id) SELECT id FROM stories",[])) is .Err(.Usage)
+    let wrong = "WITH x AS (SELECT 1/0 AS id) SELECT s.missing FROM stories s JOIN x ON s.id=x.id"
+    assert (try tx.read(wrong,[])) is .Err(.NotFound)
+    provide { std.sys.Clock.Fixed } {
+        let scope = DiagnosticScope { project: 2,role: 3 }
+        let meter = ReadMeter.open(scope)?
+        let text = "WITH x AS (SELECT id,ROW_NUMBER() OVER (ORDER BY id) AS pos FROM authors)
+            SELECT a.pos FROM x a JOIN stories s ON s.author=a.id"
+        assert tx.read(text,[])?.items.is_empty()
+        let estimate = tx.db.explain(scope,text,[],ReadLimits {})?
+        let (empty,trace) = meter.measure(scope,tx.db,text,[],ReadLimits {})?
+        assert estimate.source_rows == 0 && trace.visited == 0 && empty.items.is_empty()
+        assert trace.access == ["scan","scan","scan"] && trace.shape == estimate.shape
+    }
+}
+
+test "P03 a stored index cannot reduce the logical probe or intermediate charges of a mixed join" {
+    let db = empty_catalog()
+    let _ = evaluate(mut db,.Exec,"CREATE TABLE numbers(id INTEGER PRIMARY KEY)",[])?
+    let _ = evaluate(mut db,.Exec,"INSERT INTO numbers VALUES (1),(2)",[])?
+    let head = "WITH x AS (SELECT id FROM numbers)"
+    let joined = "$head SELECT x.id FROM x JOIN numbers n ON n.id=x.id WHERE x.id=1 LIMIT 1"
+    for path in [ReadPath.Automatic,.Reference] {
+        let exact = ReadLimits { rows: 2,row_bytes: 192,workspace_bytes: 384,result_bytes: 194 }
+        let result = db.inspect(joined,[],path,exact)?
+        assert result.rows.items == [.{ vals: [.Int(1)] }]
+        assert result.plan.materialized_bytes == 322 && result.plan.joined_bytes == 384
+        assert result.plan.rows_visited == if path == .Automatic { 6 } else { 8 }
+        for smaller in [ReadLimits { rows: 1 },ReadLimits { row_bytes: 191 },
+            ReadLimits { workspace_bytes: 383 },ReadLimits { result_bytes: 193 }] {
+            assert (try db.inspect(joined,[],path,smaller)) is .Err(.Usage)
+        }
+        let product = "$head SELECT x.id FROM numbers n CROSS JOIN x LIMIT 1"
+        assert (try db.inspect(product,[],path,ReadLimits { rows: 3 })) is .Err(.Usage)
+        let .With(tree) = hc_parse(.Query,joined,[],true)? else { fail sql.Error.Internal }
+        let q = bind_cte(db,move tree)?
+        let work = HcReadWork { probes: 3_999_992 }
+        let stage = exact
+        stage.result_bytes = stage.workspace_bytes
+        let body = execute_read_work(db,q.stages[0].clone(),path,stage,mut work,q.scope)?
+        q.scope[0].rows = move body.rows.items
+        q.scope[0].max_row_bytes = 128
+        let hit = execute_read_work(db,q.outer.clone(),path,exact,mut work,q.scope)?
+        assert hit.rows == result.rows && work.probes == 4_000_000
+        work.probes = 3_999_995
+        assert (try execute_read_work(db,move q.outer,path,exact,mut work,q.scope)) is .Err(.Usage)
+    }
+}
+
+test "P03 app grants scope stored rows and CTE outputs independently and recheck share and epoch changes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let store = Store.open(dir.join("app")?)?
+        defer Store.close(move store)
+        app_seed(store)?
+        let grants = grants_for_test()
+        let session = store.app_session(app_user(8,2),grants)?
+        defer AppSession.close(move session)
+        let limited = store.app_session(app_user(8,2),[grants[0].clone()])?
+        defer AppSession.close(move limited)
+        let text = "WITH notes AS (SELECT id,title FROM notes)
+            SELECT n.title,t.title AS tag FROM notes n LEFT JOIN tags t ON n.id=t.id ORDER BY n.id"
+        let reverse = "WITH labels AS (SELECT id,title FROM tags)
+            SELECT n.title,t.title AS tag FROM notes n LEFT JOIN labels t ON n.id=t.id ORDER BY n.id"
+        let initial = store.query_as(session,text,[])?
+        assert initial.items == [.{ vals: [.Text("Moon"),.Text("Lunar")] },.{ vals: [.Text("Sun"),.Null] }]
+        assert store.query_as(session,reverse,[])? == initial
+        for valid in [text.clone(),reverse.clone()] { assert (try store.query_as(limited,valid,[])) is .Err(.NotFound) }
+        for bad in [text.replace("n.title","n.revision"),text.replace("id,title FROM notes","id,secret FROM notes"),
+            text.replace("n.id=t.id","n.id=t.owner"),text.replace("JOIN tags","JOIN hc_role_members"),
+            reverse.replace("t.title","t.project"),reverse.replace("n.title","n.secret")] {
+            assert (try store.query_as(session,bad,[])) is .Err(.NotFound)
+        }
+        store.exec_script("DELETE FROM hc_read_shares WHERE project=8 AND owner=1 AND reader=2")?
+        for valid in [text.clone(),reverse.clone()] {
+            assert store.query_as(session,valid,[])?.items == [.{ vals: [.Text("Sun"),.Null] }]
+        }
+        store.exec_script("UPDATE hc_role_members SET epoch=2 WHERE project=8 AND principal=2")?
+        for valid in [text,reverse] { assert (try store.query_as(session,valid,[])) is .Err(.NotFound) }
+    }
+}

@@ -1,0 +1,135 @@
+namespace hemocortex
+
+/// Host-only key material. The public report uses a one-based position
+/// instead of printing a low-entropy key, column name or key digest.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct DiscoveredKey {
+    pub table: str
+    pub source: Vec<GraphKeyPart>
+}
+
+priv fn discovery_keyed(t: HcTable) -> bool {
+    for column in t.columns { if column.name == "id" { return column.kind != .Integer } }
+    true
+}
+
+priv fn discovery_layout(db: Catalog, grant: TableGrant, role: i64, version: i64) -> GraphLayout fails { sql.Error } {
+    if grant.role != role || !grant.visible.contains("revision") { fail .Usage }
+    if version == 2 && discovery_keyed(db.tables[grant_table(db,grant)?]) {
+        return graph_layout(db,natural_grant(db,grant,role)?,grant,false,true)?
+    }
+    graph_layout(db,related_table(db,grant,role)?,grant,false,false)?
+}
+
+// Validate membership and all grants before looking up a row. The first
+// width describes the selected table, the rest follow the grant order.
+priv fn discovery_grants(db: Database, who: AppPrincipal, version: i64, row: i64,
+    key: Option<Vec<GraphKeyPart>>, selected: TableGrant, grants: [TableGrant]) -> Vec<GraphLayout> fails { sql.Error } {
+    if (version != 1 && version != 2) || who.project <= 0 || who.principal <= 0 || who.role <= 0 ||
+        who.epoch <= 0 || grants.is_empty() || grants.len() > 15 { fail .Usage }
+    if key.is_some() {
+        if version != 2 || row != 0 { fail .Usage }
+    } else if row <= 0 { fail .Usage }
+    require_member(db,who)?
+    let layouts: Vec<GraphLayout> = [discovery_layout(db.visible,selected,who.role,version)?]
+    let root = db.visible.tables[hc_table(db.visible,selected.table)?]
+    if discovery_keyed(root) != key.is_some() { fail .Usage }
+    if key is .Some(parts) { natural_fields(root,selected,parts)? }
+    let seen: Vec<str> = [selected.table.clone()]
+    let natural = key.is_some()
+    for grant in grants {
+        if seen.contains(grant.table) { fail .Usage }
+        seen.push(grant.table.clone())
+        layouts.push(discovery_layout(db.visible,grant,who.role,version)?)
+        if discovery_keyed(db.visible.tables[hc_table(db.visible,grant.table)?]) { natural = true }
+    }
+    if version == 2 && !natural { fail .Usage }
+    move layouts
+}
+
+priv fn discovery_widths(layouts: [GraphLayout], version: i64) -> Vec<u64> {
+    let widths = Vec.new<u64>()
+    if version == 2 {
+        for layout in layouts {
+            let width = if layout.columns.any(|col: RelatedColumn| col.name == "id" && col.kind == .Integer) {
+                0u64
+            } else { layout.primary.len()-2 }
+            widths.push(width)
+        }
+    }
+    move widths
+}
+
+priv fn discovery_slot(t: HcTable, project: i64, owner: i64, row: i64, key: Option<Vec<GraphKeyPart>>)
+    -> u64 fails { sql.Error } {
+    if key is .Some(parts) { return natural_slot(t,project,owner,parts)? ?? fail sql.Error.NotFound }
+    scoped_row_slot(t,project,owner,row)? ?? fail sql.Error.NotFound
+}
+
+// Derive entries from authorized primary keys, never the entire matched
+// record. Repeated links share a single entry, including text IDs.
+priv fn discovery_identity(t: HcTable, row: sql.Record, mut keys: Vec<DiscoveredKey>)
+    -> (i64,Option<u64>) fails { sql.Error } {
+    if !discovery_keyed(t) { return (related_integer(t,row,"id")?,.None) }
+    let parts = Vec.new<GraphKeyPart>()
+    for field in t.primary {
+        if scope_field(field) { continue }
+        let part = GraphKeyPart { field: field.clone() }
+        match row.vals[hc_column(t,field)?] {
+            .Int(n) => part.integer = .Some(n),
+            .Bool(flag) => part.boolean = .Some(flag),
+            .Bytes(bytes) => {
+                if bytes.is_empty() || bytes.len() > 256 { fail sql.Error.Usage }
+                part.bytes_hex = .Some(std.enc.hex_str(bytes.view_of()))
+            },
+            .Text(text) => {
+                if text.is_empty() || text.len() > 256 || text.contains("\0") { fail sql.Error.Usage }
+                part.text = .Some(text.clone())
+            },
+            _ => fail sql.Error.Decode,
+        }
+        parts.push(move part)
+    }
+    for i in 0u64..keys.len() {
+        if keys[i].table == t.name && keys[i].source == parts { return (0,.Some(i+1)) }
+    }
+    keys.push(DiscoveredKey { table: t.name.clone(), source: move parts })
+    (0,.Some(keys.len()))
+}
+
+priv fn discovery_revision(t: HcTable, project: i64, owner: i64, id: i64, entry: Option<u64>, keys: [DiscoveredKey])
+    -> i64 fails { sql.Error } {
+    let at = if entry is .Some(n) {
+        if n == 0 || n > keys.len() || keys[n-1].table != t.name { fail sql.Error.Decode }
+        natural_slot(t,project,owner,keys[n-1].source)?
+    } else { scoped_row_slot(t,project,owner,id)? }
+    let slot = at ?? return 0
+    related_integer(t,t.rows[slot],"revision")?
+}
+
+// Search a scoped prefix when available. An interleaved primary key
+// can have a shorter or empty prefix. Always check both scope fields
+// before comparing references, reading revisions or materializing a key.
+priv fn discovery_range(t: HcTable, project: i64, owner: i64) -> (u64,u64,u64) fails { sql.Error } {
+    if !discovery_keyed(t) {
+        let (index,key) = recovery_order(t,project,owner)?
+        let (lo,hi) = hc_span(t.rows,t.orders[index],key)?
+        return (index,lo,hi)
+    }
+    let slots = hc_slots(t,t.primary)?
+    let prefix = Vec.new<sql.Val>()
+    for field in t.primary {
+        if field == "project" { prefix.push(.Int(project)) }
+        else if field == "owner" { prefix.push(.Int(owner)) }
+        else { break }
+    }
+    for i in 0u64..t.orders.len() {
+        let order = t.orders[i]
+        if !order.unique || order.slots != slots { continue }
+        if prefix.is_empty() { return (i,0,order.rows.len()) }
+        let (lo,hi) = hc_span(t.rows,order,prefix)?
+        return (i,lo,hi)
+    }
+    fail .Internal
+}

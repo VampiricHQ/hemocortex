@@ -1,0 +1,119 @@
+namespace studio
+
+// The adapters resolve one active project and grant inside the same
+// transaction. Only a reader gets the full (including hidden) definition.
+priv fn access_pull_locked(req: http.Request, target: Project) -> http.Response
+    needs { sql.Db } fails { sql.Error } {
+    if req.head.method != .Get || !req.query().is_empty() || !req.body_bytes().is_empty() ||
+       req.header("X-Access-Approval") is .Some || req.header("X-Access-Confirm") is .Some ||
+       req.header("X-Schema-Approval") is .Some { fail .Usage }
+    let raw = access_file_encode(project_schema(target.id, target.actor)?)?
+    http.Response { status: 200, content_type: "application/json", headers: "", body: .Text(raw) }
+        .with_header("X-Access-Project", "${target.id}").with_header("Cache-Control", "private, no-store")
+}
+
+@derive(std.Json)
+priv struct DeployFieldChange { name: str, before: bool, after: bool }
+
+@derive(std.Json)
+priv struct DeployTableChange {
+    table: str
+    before: str
+    after: str
+    rows: i64
+    user_rows: i64
+    wider: bool
+    dependencies: bool
+    fields: Vec<DeployFieldChange>
+}
+
+@derive(std.Json)
+priv struct AccessDeployment {
+    project: i64
+    name: str
+    state: str
+    clients: i64
+    approval: str = ""
+    confirmation: str = ""
+    changes: Vec<DeployTableChange> = []
+}
+
+// Do not serialize an internal review. The grant can see counts, changed
+// settings and a dependency warning, never row data or host objects.
+priv fn access_deployment(target: Project, group: AccessGroup, state: str, approval: str = "") -> AccessDeployment {
+    let report = AccessDeployment { project: target.id, name: target.name.clone(), state: state.clone(),
+        clients: group.clients, approval: approval.clone(),
+        confirmation: if state == "review" { group.confirmation.clone() } else { "" } }
+    for review in group.reviews {
+        let diff = review.diff
+        if !diff.changed { continue }
+        let fields: Vec<DeployFieldChange> = []
+        for change in diff.fields {
+            if change.proposed == change.field.exposed { continue }
+            fields.push(.{ name: change.field.name.clone(), before: change.field.exposed == 1, after: change.proposed == 1 })
+        }
+        report.changes.push(.{ table: diff.table.name.clone(), before: diff.table.policy.clone(),
+            after: diff.proposed.clone(), rows: review.rows, user_rows: review.user_rows, wider: diff.wider,
+            dependencies: review.impact is .Some(_), fields })
+    }
+    report
+}
+
+priv struct AccessConsent { code: str, phrase: str }
+
+priv fn access_deploy_receipt(scope: str, consent: AccessConsent, after: AccessGroup) -> str {
+    let digest = backend_digest("access-deploy-receipt/v1/$scope/${consent.code}/${consent.phrase}/${after.approval}")
+    "Applied API access · $digest"
+}
+
+// A review is for these exact bytes, this grant and the live audience.
+// Recompute under the write reservation even when the request is a retry.
+priv fn deploy_access(target: Project, binding: str, actor: i64, raw: str, consent: Option<AccessConsent>)
+    -> AccessDeployment needs { sql.Db } fails { sql.Error } {
+    let file = hc_schema.parse_access(raw) ?? fail sql.Error.Usage
+    if file.tables.is_empty() { fail .Usage }
+    let group = match try access_file_review(target, file) {
+        .Ok(value) => value,
+        .Err(.Transaction) => {
+            if consent is .Some { fail .Transaction }
+            fail .Usage
+        },
+        .Err(error) => fail error,
+    }
+    let scope = backend_digest("access-deploy/v1/${target.id}/${target.actor}/$actor/$binding/${backend_digest(target.name)}/${backend_digest(raw)}")
+    let code = backend_digest("$scope/${group.approval}")
+    if consent is .Some(submitted) {
+        if group.changed == 0 {
+            let event = access_deploy_receipt(scope, submitted, group)
+            let id = target.id
+            if sql"SELECT COUNT(*) FROM activity WHERE project_id=$id AND actor=$actor AND action=$event".scalar<i64>()? == 1 {
+                return access_deployment(target, group, "replayed")
+            }
+            fail .Transaction
+        }
+        if code != submitted.code { fail .Transaction }
+        if group.confirmation != submitted.phrase { fail .Usage }
+        let after = apply_access_file_changes(target, file, group, actor)?
+        audit(target.id, access_deploy_receipt(scope, submitted, after), group.changed, actor)?
+        return access_deployment(target, group, "applied")
+    }
+    if group.changed == 0 { return access_deployment(target, group, "current") }
+    access_deployment(target, group, "review", code)
+}
+
+priv fn access_deploy_locked(req: http.Request, target: Project, binding: str, actor: i64) -> http.Response
+    needs { sql.Db } fails { sql.Error } {
+    if req.head.method != .Post || !req.query().is_empty() || req.header("X-Schema-Approval") is .Some ||
+       backend_write_header(req, "Content-Type")?.split(";")[0].trim() != "application/json" { fail .Usage }
+    let consent: Option<AccessConsent> = .None
+    if req.header("X-Access-Approval") is .Some || req.header("X-Access-Confirm") is .Some {
+        let code = backend_write_header(req, "X-Access-Approval")?
+        let phrase = backend_write_header(req, "X-Access-Confirm")?
+        if !file_digest_valid(code) || phrase.is_empty() || phrase.len() > 32 { fail .Usage }
+        consent = .Some(AccessConsent { code, phrase })
+    }
+    let raw = std.bytes.to_str(req.body_bytes()) ?? fail sql.Error.Usage
+    let report = deploy_access(target, binding, actor, raw, consent)?
+    http.Response.json(200, report).with_header("X-Access-Project", "${target.id}")
+        .with_header("Cache-Control", "private, no-store")
+}

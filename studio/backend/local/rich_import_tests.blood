@@ -1,0 +1,178 @@
+namespace studio
+
+priv const IMPORT_STORY: str = r#"[
+    {"_type":"block","_key":"intro","children":[
+        {"_type":"span","_key":"label","text":"Visit Harbor","marks":["story","strong"]}],
+     "markDefs":[{"_type":"hcRow","_key":"story","target":{"project":8,"table":"stories","row":4}}]},
+    {"_type":"hcImage","_key":"detail","placement":{"key":"detail",
+        "asset":{"project":8,"id":1,"version":1},"alt":"Moon detail","caption":"At dusk",
+        "crop":{"x":500,"y":400,"width":9000,"height":7000},"focal":{"x":500,"y":7400}}}
+]"#
+
+// This host permits a second destination for a row link. On revision 3
+// the host can withdraw either the original or the selected destination.
+priv layer ImportStories(withdraw: i64): RichEditorHost needs { sql.Db, RichEditorHost } {
+    fn choices(tx: u64, who: hc_assets.Subject, target: hc_assets.Target) -> RichChoices fails { sql.Error } {
+        let menu = RichEditorHost.choices(tx, who, target)?
+        menu.rows.push(RichRowChoice { label: "Island",
+            target: hc_schema.RichTarget { project: who.project, table: "stories", row: 5 } })
+        if withdraw > 0 {
+            let revision = provide { sql.InTx(tx) } {
+                sql"SELECT revision FROM stories WHERE project=${who.project} AND id=${target.row}".scalar<i64>()?
+            }
+            if revision == 3 {
+                for i in 0u64..menu.rows.len() {
+                    if menu.rows[i].target.row == withdraw {
+                        let _ = menu.rows.remove(i) ?? fail sql.Error.Decode
+                        break
+                    }
+                }
+            }
+        }
+        move menu
+    }
+}
+
+priv layer ImportReader: hc_story_reader.EditorHost needs { hc_story_reader.EditorHost } {
+    fn choices(tx: u64, target: hc_assets.Target, opening: hc_assets.RichOpening)
+        -> hc_story_reader.Choices fails { sql.Error } {
+        let menu = hc_story_reader.EditorHost.choices(tx, target, opening)?
+        for i in 0u64..menu.rows.len() {
+            if menu.rows[i].target.row == 5 { menu.rows[i].name = "island" }
+        }
+        move menu
+    }
+    ..
+}
+
+test "C04 Studio import checks the old and new choices at both revisions and refuses uneditable input" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let target = field_target()
+        let other = IMPORT_STORY.replace("\"row\":4", "\"row\":5")
+        provide { hemocortex.Open(dir.join("restricted")?) } {
+            provide { StorySession(12,true,true) } {
+                field_seed()?
+                // The actor owns both the second story and the newer PNG,
+                // but the editor grants neither in its normal menu.
+                assert (try import_rich_portable_text(target, 1, other)) is .Err(.NotFound)
+                let missing = IMPORT_STORY.replace("\"row\":4", "\"row\":404")
+                assert (try import_rich_portable_text(target, 1, missing)) is .Err(.NotFound)
+                let latest = IMPORT_STORY.replace("\"version\":1", "\"version\":2")
+                assert (try import_rich_portable_text(target, 1, latest)) is .Err(.NotFound)
+                assert sql"UPDATE stories SET editable=2 WHERE id=3".exec()? == 1
+                assert (try import_rich_portable_text(target, 1, IMPORT_STORY)) is .Err(.NotFound)
+                assert sql"UPDATE stories SET editable=1 WHERE id=3".exec()? == 1
+                let words = std.text.repeat("x", 4096)
+                let big = "[{\"_type\":\"block\",\"_key\":\"intro\",\"children\":[
+                    {\"_type\":\"span\",\"_key\":\"one\",\"text\":\"$words\"},
+                    {\"_type\":\"span\",\"_key\":\"two\",\"text\":\"$words\"}]}]"
+                assert hc_schema.import_portable_text(big, 8, hc_schema.RichField {})?.canonical.len() > 8192
+                assert (try import_rich_portable_text(target, 1, big)) is .Err(.Constraint)
+            }
+            for i in 0u64..2 {
+                provide { StorySession(12,i!=0,i!=1) } {
+                    assert (try import_rich_portable_text(target, 1, IMPORT_STORY)) is .Err(.NotFound)
+                }
+            }
+            provide { StorySession(19,true,true) } {
+                assert (try import_rich_portable_text(target, 1, IMPORT_STORY)) is .Err(.NotFound)
+            }
+            let original = provide { StorySession(12,true,true) } {
+                assert sql"SELECT revision FROM stories WHERE id=3".scalar<i64>()? == 1
+                assert sql"SELECT COUNT(*) FROM hc_rich_fields".scalar<i64>()? == 0
+                assert sql"SELECT COUNT(*) FROM hc_rich_links".scalar<i64>()? == 0
+                assert sql"SELECT COUNT(*) FROM hc_asset_placements".scalar<i64>()? == 0
+                assert import_rich_portable_text(target, 1, IMPORT_STORY)? == 2
+                assert (try import_rich_portable_text(target, 1, IMPORT_STORY)) is .Err(.Transaction)
+                let dangling = IMPORT_STORY.replace("\"story\",\"strong\"", "\"gone\",\"strong\"")
+                assert (try import_rich_portable_text(target, 2, dangling)) is .Err(.Usage)
+                let unsafe = r#"[{"_type":"block","_key":"b",
+                    "children":[{"_type":"span","_key":"s","text":"Go","marks":["url"]}],
+                    "markDefs":[{"_type":"link","_key":"url","href":"javascript:alert(1)"}]}]"#
+                assert (try import_rich_portable_text(target, 2, unsafe)) is .Err(.Usage)
+                hc_assets.read_rich(target)?.review
+            }
+            let plain = r#"[{"_type":"block","_key":"intro","children":[{"_type":"span","_key":"s","text":"New"}]}]"#
+            for i in 0u64..2 {
+                provide { StorySession(12,i!=0,i!=1) } {
+                    assert (try import_rich_portable_text(target, 2, plain)) is .Err(.NotFound)
+                }
+            }
+            for withdrawn in [4i64, 5] {
+                provide { StorySession(12,true,true), ImportStories(withdrawn) } {
+                    assert (try import_rich_portable_text(target, 2, other)) is .Err(.NotFound)
+                    let unchanged = hc_assets.read_rich(target)?
+                    assert unchanged.revision == 2 && unchanged.review == original
+                }
+            }
+            provide { StorySession(12,true,true), ImportStories(0) } {
+                assert import_rich_portable_text(target, 2, other)? == 3
+                assert hc_assets.follow_rich_row(target, 3, "story")?.row == 5
+            }
+        }
+    }
+}
+
+test "C04 after Portable Text import Studio and terminal reorder a pinned image and retarget the same marked span" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let db = "$root/source"
+        let target = field_target()
+        provide { hemocortex.Open(db), StorySession(12,true,true), ImportStories(0) } {
+            field_seed()?
+            assert import_rich_portable_text(target, 1, IMPORT_STORY)? == 2
+            assert hc_assets.follow_rich_row(target, 2, "story")?.row == 4
+        }
+        let copy = hemocortex.backup(db, "$root/before")?
+        assert hemocortex.restore("$root/before", "$root/terminal")? == copy
+        let (raw, review, view) = provide { hemocortex.Open(db), StorySession(12,true,true),
+            ImportStories(0), PortableEditor } {
+            let page = listener_text(FIELD_URL, "Host: $FIELD_HOST")
+            let moved = field_submit(field_controls(page, "up:detail")?)
+            assert moved.status == 200 && edit_response(moved).contains("1 · detail")
+            let saved = field_submit(field_controls(edit_response(moved), "save")?,
+                [("row_label", "stories:5"), ("text_label", "Visit Island")])
+            assert saved.status == 200 && edit_response(saved).contains("stories:5\" selected")
+            let exported = field_submit(export_controls(edit_response(saved))?)
+            assert exported.status == 200
+            let raw = edit_response(exported).clone()
+            let body = hc_assets.read_rich(target)?
+            assert body.revision == 3 && body.review.text == "Visit Island"
+            assert hc_schema.import_portable_text(raw, 8, hc_schema.RichField {})? == body.review
+            assert body.review.rows[0].key == "story" && body.review.rows[0].row == 5
+            assert body.review.images[0].asset.version == 1 && body.review.images[0].key == "detail"
+            let view = hc_assets.render_native_rich(target)?
+            assert view.blocks[0].key == "detail" && view.blocks[1].key == "intro"
+            assert view.blocks[1].spans[0].key == "label" && view.blocks[1].spans[0].marks == ["story", "strong"]
+            assert view.pngs[0].base64 == FIELD_MOON
+            (move raw, body.review, move view)
+        }
+        let second = "$root/terminal/database.hcx"
+        provide { hemocortex.Open(second), StorySession(12,true,true), ImportStories(0), NativeEditing, ImportReader } {
+            let draft = hc_story_reader.begin_edit(target, 2)?
+            for command in ["up detail", "row label island", "text label Visit Island"] {
+                hc_story_reader.change(mut draft, command)?
+            }
+            assert hc_story_reader.save(draft)? == 3
+            assert hc_assets.read_rich(target)?.review == review
+            assert hc_story_reader.export_saved(target)? == raw
+            assert hc_assets.render_native_rich(target)? == view
+        }
+        let edited = hemocortex.backup(second, "$root/edited")?
+        assert hemocortex.restore("$root/edited", "$root/verify")? == edited
+        provide { hemocortex.Open("$root/verify/database.hcx"), StorySession(12,true,true),
+            ImportStories(0), NativeEditing, ImportReader, PortableEditor } {
+            let page = listener_text(FIELD_URL, "Host: $FIELD_HOST")
+            assert edit_response(field_submit(export_controls(page)?)) == raw
+            assert hc_story_reader.export_saved(target)? == raw
+            assert hc_assets.follow_rich_row(target, 3, "story")?.row == 5
+            assert sql"SELECT COUNT(*) FROM hc_rich_links WHERE target_row=4".scalar<i64>()? == 0
+            assert sql"SELECT latest FROM hc_assets WHERE asset_id=1".scalar<i64>()? == 2
+            assert hc_assets.render_native_rich(target)? == view
+        }
+    }
+}

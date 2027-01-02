@@ -1,0 +1,41 @@
+namespace hc_group_server
+
+priv fn trial_executable(entry: str, path: str, slot: str = "ack")
+    needs { std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError } {
+    let build = std.sys.command("blood")
+    build.args = ["build", "--frozen", "--dev", "--opt", "0", "--slot", "$slot-$entry", "$entry.main", "-o", path.clone()]
+    build.timeout_ns = 420_000_000_000
+    let result = std.sys.Process.run_status(build)?
+    std.r#test.assert_eq(result.stderr, result.status, .Code(0))
+}
+
+@timeout(ms: 900_000)
+test "K02 an old replica trails actual client replies and the recovered retry matches every acknowledged row" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let trial = ReplicaTrial { server: dir.join("hc_server")?, maint: dir.join("hc_maintain")?, root: dir.join("trial")? }
+        trial_executable("hc_server", trial.server)?
+        trial_executable("hc_maintain", trial.maint)?
+        prepare_trial(trial)?
+        let root = trial.root
+        let key = std.sys.Fs.read("$root/key")?
+        assert key.len() == 32 && std.sys.Fs.lstat("$root/key")?.mode & 511 == 384
+        let reused: Option<()> = try prepare_trial(trial)
+        assert reused.is_none() && std.sys.Fs.read("$root/key")? == key
+        let report = replica_run(trial, false)?
+        assert !report.waited_for_slot && report.windows == 3
+        let first = report.outage
+        let last = report.caught_up
+        assert first.sequence == 3 && first.recovered == 2 && first.acknowledged == 19
+        assert last.sequence == 20 && last.recovered == 19 && last.acknowledged == 19
+        assert first.generation != last.generation && first.restore_ns > 0 && last.restore_ns > 0
+        let trace = std.json.decode<Vec<Ack>>(std.sys.Fs.read_text("$root/observer/acks.json")?)?
+        assert trace.len() == 19 && trace[18].ack_ns <= first.sample_ns
+        assert first.lag_ns == first.sample_ns - trace[2].ack_ns && first.lag_ns > 0
+        assert last.lag_ns == 0 && last.sample_ns > first.sample_ns && report.retry_ns > 0
+        assert !std.sys.Fs.exists("$root/primary")? && std.sys.Fs.list("$root/refused")?.is_empty()
+        assert std.sys.Fs.exists("$root/offline/journal")?
+    }
+}

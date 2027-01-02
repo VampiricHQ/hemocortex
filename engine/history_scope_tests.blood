@@ -1,0 +1,121 @@
+namespace hemocortex
+
+// Match the optional search package without introducing a reverse dependency.
+// Extra columns, column order and unrelated unique keys are application choices.
+priv fn seed_search_scope() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE stories(
+        project INTEGER NOT NULL, owner INTEGER NOT NULL, id INTEGER NOT NULL, revision INTEGER NOT NULL,
+        title TEXT NOT NULL UNIQUE, body TEXT NOT NULL, published BOOLEAN NOT NULL, PRIMARY KEY(project,owner,id));
+        CREATE TABLE story_vectors(
+        project INTEGER NOT NULL, owner INTEGER NOT NULL, id INTEGER NOT NULL, revision INTEGER NOT NULL,
+        model TEXT NOT NULL, dimensions INTEGER NOT NULL, embedding BYTEA NOT NULL,
+        PRIMARY KEY(project,owner,id,model,dimensions));
+        CREATE TABLE venues(
+        project INTEGER NOT NULL, owner INTEGER NOT NULL, id INTEGER NOT NULL, revision INTEGER NOT NULL,
+        srid INTEGER NOT NULL, latitude_e6 INTEGER NOT NULL, longitude_e6 INTEGER NOT NULL,
+        published BOOLEAN NOT NULL, note TEXT, PRIMARY KEY(project,owner,id));
+        INSERT INTO stories VALUES (9,1,1,1,'Draft','',FALSE);
+        INSERT INTO venues VALUES (11,1,1,1,4326,0,0,FALSE,NULL)")?
+    let _ = sql.Db.run(.Auto,.Exec,"INSERT INTO story_vectors VALUES (10,1,1,1,'local-v1',1,?)",
+        [.Bytes([1])],0)?
+}
+
+test "K01 staged search imports, drafts, orphan vectors and private venues guard journal and page captures" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let journal = d.join("journal")?
+        let pages = d.join("pages")?
+        provide { Open(journal) } { seed_search_scope()? }
+        provide { Paged(pages, 27, true) } { seed_search_scope()? }
+        let ids = [9i64,10,11]
+        assert backup_scope(journal,0)?.projects == ids
+        assert backup_scope(pages,27)?.projects == ids
+        let out = d.join("archive")?
+        assert (try backup_scoped(journal,out,[9,11])) is .Err(.Usage)
+        assert (try backup_paged_scoped(pages,27,out,[9,10])) is .Err(.Usage)
+        assert !std.sys.Fs.exists(out)?
+        provide { Paged(pages,27,false) } { sql.exec_script("DELETE FROM venues")? }
+        assert backup_scope(pages,27)?.projects == [9i64,10]
+    }
+}
+
+test "K02 search scope retains projects removed by update, delete and upsert within a publication" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, PublicationClock(200) } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let journal = d.join("journal")?
+        let root = d.join("history")?
+        provide { Open(journal) } {
+            sql.exec_script(ACCESS_SCHEMA)?
+            sql.exec_script("INSERT INTO hc_role_members VALUES (8,1,3,1)")?
+            seed_search_scope()?
+        }
+        let initial = backup_scope(journal,0)?
+        assert initial.projects == [8i64,9,10,11]
+        let ids = [8i64,9,10,11,12,13,14,15,16]
+        {
+            let owner = HistoryOwner.start(Store.open(journal)?,root,1_048_576,10_000_000_000)?
+            defer HistoryOwner.close(move owner)
+            let start = owner.status()
+            let _ = owner.run(.Exec,"INSERT INTO story_vectors VALUES (14,1,1,1,'local-v1',1,?)",[.Bytes([2])])?
+            owner.exec_script("DELETE FROM story_vectors;
+                INSERT INTO stories VALUES (12,1,2,1,'Temp','',FALSE);
+                INSERT INTO stories VALUES (13,1,2,1,'Temp','',FALSE)
+                    ON CONFLICT(title) DO UPDATE SET project=excluded.project;
+                DELETE FROM stories;
+                INSERT INTO venues VALUES (15,1,1,1,4326,0,0,FALSE,NULL);
+                UPDATE venues SET project=16 WHERE project=15;
+                DELETE FROM venues")?
+            let tip = owner.status()
+            assert tip.gap.is_empty()
+            let (_, before) = history_scope(root,start.receipt,start.receipt,false)?
+            assert before == initial.projects
+            let (_, after) = history_scope(root,tip.receipt,start.receipt,false)?
+            assert after == ids
+        }
+        assert backup_scope(journal,0)?.projects == ids
+        assert (try backup_scoped(journal,d.join("stale")?,initial.projects)) is .Err(.Usage)
+    }
+}
+
+test "K01 ordinary app tables with search names cannot introduce unrelated project IDs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let journal = d.join("plain")?
+        provide { Open(journal) } {
+            sql.exec_script(ACCESS_SCHEMA)?
+            sql.exec_script("INSERT INTO hc_role_members VALUES (8,1,3,1);
+                CREATE TABLE stories(id INTEGER PRIMARY KEY, title TEXT);
+                INSERT INTO stories VALUES (1,'Draft');
+                UPDATE stories SET title='Release';
+                CREATE TABLE story_vectors(project TEXT NOT NULL, id INTEGER PRIMARY KEY, embedding BYTEA);
+                INSERT INTO story_vectors VALUES ('local',1,NULL);
+                DELETE FROM story_vectors;
+                CREATE TABLE venues(project INTEGER NOT NULL, owner INTEGER NOT NULL, id INTEGER NOT NULL,
+                    revision INTEGER NOT NULL, published BOOL NOT NULL, name TEXT);
+                INSERT INTO venues VALUES (99,1,1,1,TRUE,'Square')")?
+        }
+        let plan = backup_scope(journal,0)?
+        assert plan.projects == [8i64]
+        assert backup_scoped(journal,d.join("copy")?,plan.projects)?.sequence == plan.sequence
+    }
+}
+
+test "K01 an installed access catalog recognizes app-readable search columns with a custom primary key" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let journal = d.join("custom")?
+        provide { Open(journal) } {
+            sql.exec_script("CREATE TABLE stories(
+                id INTEGER NOT NULL, title TEXT, body TEXT, published BOOL, revision INTEGER NOT NULL,
+                project INTEGER NOT NULL, owner INTEGER NOT NULL, PRIMARY KEY(owner,id));
+                INSERT INTO stories VALUES (1,'Hidden','',FALSE,1,18,2)")?
+        }
+        assert backup_scope(journal,0)?.projects.is_empty()
+        provide { Open(journal) } { sql.exec_script(ACCESS_SCHEMA)? }
+        assert backup_scope(journal,0)?.projects == [18i64]
+    }
+}

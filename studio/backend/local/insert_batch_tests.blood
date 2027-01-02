@@ -1,0 +1,86 @@
+namespace studio
+
+priv fn insert_batch_contract(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.r#test.Asserts } fails { sql.Error } {
+    provide { hc_client.Open(port), ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        prepare()?
+        let client = backend_register(2, "Notebook", "http://localhost:4711")?
+        let author = listener_auth(2, client, "one@garden.test")?
+        let other = listener_auth(2, client, "two@garden.test")?
+        let notes = backend_create_table(2, "notes", "text", "owner")?
+        let scores = backend_create_table(2, "scores", "number", "public")?
+        let flag = field_add(2, scores, "done", "boolean")?
+        field_expose(2, scores, flag, true)?
+        let _ = field_add(2, scores, "hidden", "boolean")?
+        let path = "/api/v1/2/batch"
+        let headers = "$author\r\nIdempotency-Key: trip"
+        let host = "Host: 127.0.0.1:4121"
+        let spec = std.json.Value.parse(listener_text("/api/v1/2/openapi.json", host)) ?? fail sql.Error.Decode
+        let paths = spec.get("paths") ?? fail sql.Error.Decode
+        assert (try paths.get("/batch")) is .Ok
+        let first = r#"{"table":"notes","title":"Sky","body":"blue"}"#
+        let last = r#"{"table":"scores","title":"Altitude","body":18,"fields":{"done":true}}"#
+        let data = "{\"rows\":[$first,$last]}"
+        assert http.call(.Options, path, "$host\r\nOrigin: http://localhost:4711").status == 204
+        assert http.call(.Post, path, "$host\r\nX-Client-Id: $client", data).status == 404
+        assert http.call(.Post, path, author, data).status == 422
+        assert http.call(.Post, path, "$headers\r\nIdempotency-Key: trip", data).status == 422
+        for bad in ["{}", "{\"rows\":[]}", data.replace("done","hidden"), data.replace("true", "7"),
+                    data.replace("18", "false"), data.replace("\"done\"", "\"done\":true,\"done\""),
+                    data.replace("\"table\"", "\"owner\":1,\"table\""),
+                    data.replace("\"table\"", "\"table\":\"notes\",\"table\"")] {
+            assert http.call(.Post, path, headers, bad).status == 422
+        }
+        assert http.call(.Post, path, headers, data.replace("scores","absent")).status == 404
+        assert backend_rows(2, notes)?.is_empty() && backend_rows(2, scores)?.is_empty()
+        assert sql"SELECT count(*) FROM api_changes".scalar<i64>()? == 0
+        assert sql"SELECT count(*) FROM api_receipts".scalar<i64>()? == 0
+        let created = http.call(.Post, path, headers, data)
+        assert created.status == 201
+        let rows = std.json.decode<Vec<BackendVisibleRow>>(edit_response(created)) ?? fail sql.Error.Decode
+        assert rows.len() == 2 && rows[0].title == "Sky" && rows[1].title == "Altitude"
+        assert edit_response(created).contains("\"done\":true") && !edit_response(created).contains("hidden")
+        let again = http.call(.Post, path, headers, data)
+        assert again.status == 200 && edit_response(again) == edit_response(created)
+        assert http.call(.Post, path, headers, "$data ").status == 409
+        assert sql"SELECT count(*) FROM api_changes".scalar<i64>()? == 2
+        assert sql"SELECT count(*) FROM api_receipts".scalar<i64>()? == 2
+        assert listener_text("/api/v1/2/tables/notes", other) == "[]"
+        assert http.call(.Post, path, "$other\r\nIdempotency-Key: trip", data).status == 201
+        backend_policy(2, scores, "closed")?
+        assert http.call(.Post, path, headers, data).status == 404
+        backend_policy(2, scores, "public")?
+        let _ = backend_save(2, notes, rows[0].id, 1, "Changed", "new")?
+        assert http.call(.Post, path, headers, data).status == 409
+        let large = "{\"rows\":[${std.text.repeat("$first,", 15)}$first]}"
+        let many = "$author\r\nIdempotency-Key: many"
+        assert http.call(.Post, path, many, large.replace("]}",",$first]}")).status == 422
+        assert http.call(.Post, path, many, large).status == 201
+        assert backend_rows(2, notes)?.len() == 18
+    }
+}
+
+test "atomic app inserts roll back rows, events and receipts across tables and recheck replay access" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("insert-batch.hcx")?
+        let ready = std.sync.Channel.new<u16>(1)
+        defer ready.release()
+        let stop = std.sync.Atomic.new<bool>(false)
+        scope {
+            let owner = fork {
+                let served: Option<()> = try hc_server.serve_managed(path, ready, stop)
+                served is .Some(_)
+            }
+            let result: Result<(), sql.Error> = match ready.recv_timeout(5_000_000_000) {
+                .Ok(port) => try insert_batch_contract(port),
+                .Err(_) => .Err(sql.Error.Timeout),
+            }
+            stop.store(true, .SeqCst)
+            assert std.tasks.Task.join_ok(move owner)
+            result?
+        }
+    }
+}

@@ -1,0 +1,138 @@
+namespace hc_schema
+
+test "P02 one-based arrays preserve SQL null, empty arrays, missing positions and null elements" {
+    let no_array = PgArray.from_sql(.None, .Integer)?
+    let empty = PgArray.parse("{}", .Integer)?
+    let values = PgArray.parse("{1,NULL,2,1}", .Integer)?
+    assert no_array.cardinality() is .None && no_array.at(1) == .SqlNull
+    assert empty.cardinality() == .Some(0) && empty.at(1) == .Missing
+    assert values.cardinality() == .Some(4) && values.at(2) == .Null
+    assert values.at(1) == .Value(.Integer(1)) && values.at(3) == .Value(.Integer(2))
+    assert values.at(0) == .Missing && values.at(-1) == .Missing && values.at(std.i64.MAX) == .Missing
+    assert no_array.positions(.None)? is .None && empty.positions(.None)? == .Some([])
+    assert values.positions(.None)? == .Some([2i64]) && values.positions(.Some(.Integer(1)))? == .Some([1i64,4])
+    assert no_array.any_eq(.Some(.Integer(1)))? is .None && empty.any_eq(.None)? == .Some(false)
+    assert values.any_eq(.None)? is .None && values.any_eq(.Some(.Integer(9)))? is .None
+    assert values.any_eq(.Some(.Integer(1)))? == .Some(true)
+    assert values.contains(PgArray.parse("{2,1,1,1}", .Integer)?)? == .Some(true)
+    assert values.contains(PgArray.parse("{NULL}", .Integer)?)? == .Some(false)
+    assert values.contains(empty)? == .Some(true) && empty.contains(values)? == .Some(false)
+    assert no_array.contains(empty)? is .None && values.contains(no_array)? is .None
+}
+
+test "P02 text arrays round-trip quoted commas, braces, Unicode, escapes and the null spelling" {
+    let wire = r#"{NULL,"","NULL","null","nuLL","a,b","{field}","two words","\"quoted\"","a\\b",eu€,9}"#
+    let input: Vec<Option<PgElement>> = [
+        .None, .Some(.Text("")), .Some(.Text("NULL")), .Some(.Text("null")), .Some(.Text("nuLL")),
+        .Some(.Text("a,b")), .Some(.Text("{field}")), .Some(.Text("two words")), .Some(.Text("\"quoted\"")),
+        .Some(.Text("a\\b")), .Some(.Text("eu€")), .Some(.Text("9"))
+    ]
+    let constructed = PgArray.from_values(input, .Text)?
+    assert constructed.sql_value() == .Some(wire.clone())
+    let read = PgArray.from_sql(.Some(wire), .Text)?
+    assert read.cardinality() == .Some(input.len())
+    for i in 0u64..input.len() {
+        if input[i] is .Some(value) { assert read.at(i.to_i64()+1) == .Value(value.clone()) }
+        else { assert read.at(i.to_i64()+1) == .Null }
+    }
+    let raw = r#"{ null, \NULL, N\ULL, "", a\,b, a\ , " null ", "x\\y", "a\"b"}"#
+    let decoded = PgArray.parse(raw, .Text)?
+    assert decoded.sql_value() == .Some(r#"{NULL,"NULL","NULL","","a,b","a "," null ","x\\y","a\"b"}"#)
+    assert decoded.positions(.Some(.Text("NULL")))? == .Some([2i64,3])
+    assert decoded.positions(.None)? == .Some([1i64])
+    let lines = PgArray.from_values([.Some(.Text("a\nb")), .Some(.Text("\t"))], .Text)?
+    assert PgArray.from_sql(lines.sql_value(), .Text)?.at(1) == .Value(.Text("a\nb"))
+    assert (try PgArray.from_sql(.Some(" {one, two} "), .Text)) is .Err(.Noncanonical)
+}
+
+test "P02 typed arrays keep exact scalar bindings and reject incompatible elements" {
+    let numbers = PgArray.parse("{+001,-0,-9223372036854775808,9223372036854775807}", .Integer)?
+    assert numbers.sql_value() == .Some("{1,0,-9223372036854775808,9223372036854775807}")
+    assert numbers.at(3) == .Value(.Integer(std.i64.MIN)) && numbers.at(4) == .Value(.Integer(std.i64.MAX))
+    let flags = PgArray.parse("{TRUE,false,t,f,NULL}", .Boolean)?
+    assert flags.sql_value() == .Some("{t,f,t,f,NULL}") && flags.at(1) == .Value(.Boolean(true))
+    let ids = PgArray.parse("{A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11}", .Uuid)?
+    assert ids.sql_value() == .Some("{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}")
+    let dates = PgArray.parse("{2000-02-29,NULL,1969-12-31}", .Date)?
+    assert dates.at(3) == .Value(.Date(PgDate.from_sql(-1) ?? fail std.NotFound {}))
+    let moments = PgArray.parse(r#"{"2000-03-01 00:15:00.000001+05:45",2000-02-29T18:30:00.000001Z}"#, .Timestamptz)?
+    assert moments.at(1) == moments.at(2)
+    assert moments.sql_value() == .Some("{2000-02-29T18:30:00.000001Z,2000-02-29T18:30:00.000001Z}")
+    let money = PgArrayType.Numeric { precision: 5, scale: 2 }
+    let amounts = PgArray.parse("{null,1.2,-3.40}", money)?
+    assert amounts.sql_value() == .Some("{NULL,1.20,-3.40}")
+    let x = PgNumeric.parse("1.200", 4, 3) ?? fail std.NotFound {}
+    assert amounts.positions(.Some(.Numeric(x)))? == .Some([2i64])
+    assert PgArray.from_values([.Some(.Numeric(x))], money)?.sql_value() == .Some("{1.20}")
+    let lossy = PgNumeric.parse("1.205", 4, 3) ?? fail std.NotFound {}
+    assert (try PgArray.from_values([.Some(.Numeric(lossy))], money)) is .Err(.Element)
+    assert (try PgArray.parse("{999.995}", money)) is .Err(.Element)
+    assert (try PgArray.parse("{}", .Numeric { precision: 0, scale: 0 })) is .Err(.Type)
+    assert (try PgArray.parse("{2021-02-29}", .Date)) is .Err(.Element)
+    assert (try PgArray.parse("{1e4}", .Integer)) is .Err(.Element)
+    assert (try PgArray.parse("{9223372036854775808}", .Integer)) is .Err(.Element)
+    assert (try PgArray.from_values([.Some(.Integer(1)), .Some(.Text("2"))], .Integer)) is .Err(.Type)
+    assert (try flags.contains(amounts)) is .Err(.Type)
+    assert (try amounts.any_eq(.Some(.Text("1.20")))) is .Err(.Type)
+}
+
+priv fn pg_bool_text(value: Option<bool>) -> str {
+    let .Some(b) = value else { return "NULL" }
+    if b { "true" } else { "false" }
+}
+
+priv fn pg_positions_text(values: Option<Vec<i64>>) -> str {
+    let .Some(list) = values else { return "NULL" }
+    let parts: Vec<str> = []
+    for n in list { parts.push("$n") }
+    let body = std.text.join(parts, ",")
+    "{$body}"
+}
+
+test "P02 array positions, three-valued membership and containment agree with PostgreSQL 18.6" {
+    let corpus = ["{}", "{NULL}", "{0}", "{1}", "{-1}", "{2}", "{1,2}", "{2,1}", "{1,1,1}",
+        "{1,NULL,2,1}", "{NULL,NULL}", "{0,NULL,-1}", "{9007199254740992,9007199254740993}",
+        "{-9223372036854775808}", "{9223372036854775807}"]
+    let docs: Vec<PgArray> = [PgArray.from_sql(.None, .Integer)?]
+    for raw in corpus { docs.push(PgArray.parse(raw, .Integer)?) }
+    let needles: Vec<Option<PgElement>> = [.None]
+    for n in [0i64, 1, 2, -1, 3, 9007199254740992, 9007199254740993, std.i64.MIN, std.i64.MAX] {
+        needles.push(.Some(.Integer(n)))
+    }
+    let positions = std.crypto.Sha256.new()
+    let containment = std.crypto.Sha256.new()
+    for doc in docs {
+        for needle in needles {
+            let found = pg_positions_text(doc.positions(needle)?)
+            let member = pg_bool_text(doc.any_eq(needle)?)
+            positions.update("$found:$member\n")
+        }
+        for other in docs {
+            let answer = pg_bool_text(doc.contains(other)?)
+            containment.update("$answer\n")
+        }
+    }
+    assert std.enc.hex_32(positions.finish()) == "f34c10337d55065febab77fa0468be814ee17c400bf112d4b6734fe0286c8f5e"
+    assert std.enc.hex_32(containment.finish()) == "f06c38dae5e56f1e8662320022622098c0fb553ab0a35a743d5d8ce7ea4dfbc6"
+}
+
+test "P02 array imports refuse dimensions, malformed escapes, mixed shapes and oversized encodings" {
+    for invalid in ["", "NULL", "{", "}", "{a,}", "{,b}", "{a,,b}", "{a, ,b}", "{a}x",
+        "{a} {}", "{{1,2},{3,4}}", "[0:1]={a,b}", "[1:2]={a,b}", r#"{"open}"#,
+        r#"{"v"x}"#, r#"{a"b}"#, r#"{a\}"#, "{a\0b}"] {
+        assert (try PgArray.parse(invalid, .Text)) is .Err(.Invalid)
+    }
+    let prefix = std.text.repeat("0,", 255)
+    let padded = std.text.repeat(" ", PG_ARRAY_BYTES - 2)
+    assert PgArray.parse("$padded{}", .Text)?.cardinality() == .Some(0)
+    assert (try PgArray.parse(" $padded{}", .Text)) is .Err(.Bounds)
+    assert PgArray.parse("{${prefix}0}", .Integer)?.cardinality() == .Some(256)
+    assert (try PgArray.parse("{${prefix}0,1}", .Integer)) is .Err(.Bounds)
+    let limit = std.text.repeat("a", PG_ARRAY_ITEM_BYTES)
+    assert PgArray.parse("{$limit}", .Text)?.at(1) == .Value(.Text(limit.clone()))
+    assert (try PgArray.parse("{${limit}b}", .Text)) is .Err(.Bounds)
+    assert (try PgArray.from_values(Vec.filled<Option<PgElement>>(16, .Some(.Text(limit))), .Text)) is .Err(.Bounds)
+    assert (try PgArray.from_values([.Some(.Text("a\0b"))], .Text)) is .Err(.Invalid)
+    let wide = std.text.repeat("z", PG_ARRAY_ITEM_BYTES + 1)
+    assert (try PgArray.from_values([.Some(.Text(wide))], .Text)) is .Err(.Bounds)
+}

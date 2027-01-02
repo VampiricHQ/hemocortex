@@ -1,0 +1,75 @@
+namespace hc_schema
+
+test "C04 authorized native components retain keys and references while HTML only emits escaped text and slots" {
+    let field = RichField {}
+    let doc = parse_rich_text(RICH_ARTICLE, 8, field) ?? fail std.NotFound {}
+    doc.blocks[0].spans[0].text = r#"<script>run("Hello")</script> & 'quote' "#
+    let placement = doc.blocks[1].image.clone() ?? fail std.NotFound {}
+    placement.alt = r#"" onerror="unsafe <bay>&"#
+    placement.caption = "</figure><img src=x>"
+    doc.blocks[1].image = .Some(placement.clone())
+    let href = "https://docs.example.test/a?one=1&two=2"
+    doc.marks.push(RichMark { key: "manual", kind: "link", href: href.clone() })
+    doc.blocks[0].spans.push(RichSpan { key: "guide", text: " guide", marks: ["manual"] })
+    let before = encode_rich_text(8, field, doc) ?? fail std.NotFound {}
+    let view = render_rich(8, field, doc) ?? fail std.NotFound {}
+    assert view.components.len() == 2
+    let .Text { key, style, spans } = view.components[0] else { fail std.NotFound {} }
+    assert key == "intro" && style == .Paragraph && spans[0].key == "first"
+    assert spans[0].text == doc.blocks[0].spans[0].text && spans[0].marks[0] == .Bold { key: "emphasis" }
+    assert spans[1].marks[0] == .Row { key: "next_story", slot: 0,
+        target: RichTarget { project: 8, table: "stories", row: 4 } }
+    assert spans[2].marks[0] == .Link { key: "manual", href: href.clone() }
+    assert view.components[1] == .Image { slot: 0, placement: placement.clone() }
+    assert view.html.contains("<strong>&lt;script&gt;run(&quot;Hello&quot;)&lt;/script&gt; &amp; &#39;quote&#39; ")
+    assert view.html.contains("<span data-hc-row=\"0\"><strong>next</strong></span>")
+    assert view.html.contains("<figure data-hc-image=\"0\">")
+    assert view.html.contains("aria-label=\"&quot; onerror=&quot;unsafe &lt;bay&gt;&amp;\"")
+    assert view.html.contains("<figcaption>&lt;/figure&gt;&lt;img src=x&gt;</figcaption>")
+    assert view.html.contains("href=\"https://docs.example.test/a?one=1&amp;two=2\"")
+    assert !view.html.contains("stories") && !view.html.contains("next_story")
+    assert !view.html.contains("<script") && !view.html.contains("<img") && !view.html.contains("onerror=\"")
+    assert view.text.contains("<script>") && !view.text.contains("bay") && !view.text.contains("https://")
+    assert encode_rich_text(8, field, doc) == .Some(before.clone())
+    let portable = export_portable_text(8, field, doc)?
+    let copy = import_portable_text(portable, 8, field)?
+    assert copy.canonical == before
+    let roundtrip = parse_rich_text(copy.canonical, 8, field) ?? fail std.NotFound {}
+    assert render_rich(8, field, roundtrip) == .Some(view.clone())
+    doc.marks[2].href = "javascript:alert(1)"
+    assert render_rich(8, field, doc) is .None
+}
+
+test "C04 rich rendering balances nested lists and truncates plain snippets before escaping at UTF-8 boundaries" {
+    let field = RichField {}
+    let doc = RichText { blocks: [
+        rich_line("heading", "heading", 3, "A🌒<"),
+        rich_line("pack", "list_item", 1, "Bag"),
+        rich_line("gear", "list_item", 2, "Map"),
+        rich_line("water", "list_item", 2, "Water"),
+        rich_line("hat", "list_item", 1, "Hat"),
+        rich_line("note", "quote", 0, "Light")] }
+    doc.marks = [RichMark { key: "em", kind: "italic" }, RichMark { key: "code", kind: "code" }]
+    doc.blocks[5].spans[0].marks = ["em", "code"]
+    let view = render_rich(8, field, doc) ?? fail std.NotFound {}
+    let lists = "<ul><li>Bag<ul><li>Map</li><li>Water</li></ul></li><li>Hat</li></ul>"
+    assert view.html == "<h3>A🌒&lt;</h3>$lists<blockquote><em><code>Light</code></em></blockquote>"
+    let value = project_rich_text(8, field, doc) ?? fail std.NotFound {}
+    assert value.snippet(4) == .Some(RichSnippet { text: "A", html: "A", truncated: true })
+    assert value.snippet(6) == .Some(RichSnippet { text: "A🌒<", html: "A🌒&lt;", truncated: true })
+    assert value.snippet(0) is .None && value.snippet(MAX_SNIPPET_BYTES+1) is .None
+    assert value.snippet(512) is .Some(full) && !full.truncated && full.text == view.text
+    doc.blocks[2].level = 4
+    assert render_rich(8, field, doc) is .None
+}
+
+test "C04 rich HTML refuses expanded output beyond the renderer budget without losing the source" {
+    let path = std.text.repeat("&amp;", 350)
+    let doc = RichText { blocks: [RichBlock { key: "p", kind: "paragraph" }],
+        marks: [RichMark { key: "guide", kind: "link", href: "https://docs.example.test/$path" }] }
+    for i in 0u64..100 {
+        doc.blocks[0].spans.push(RichSpan { key: "s$i", text: "a", marks: ["guide"] })
+    }
+    assert render_rich(8, RichField {}, doc) is .None
+    assert encode_rich_text(8, RichField {}, doc) is .Some
+}

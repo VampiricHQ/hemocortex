@@ -1,0 +1,156 @@
+namespace hc_maintain
+
+priv layer PreviewClock(elapsed: std.sync.Atomic<bool>): std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp {
+        let second = if elapsed.load(.SeqCst) { 120i64 } else { 105i64 }
+        std.time.Timestamp { ns: second*1_000_000_000 }
+    }
+    ..
+}
+
+priv layer EndOfJob(active: std.sync.Atomic<bool>, elapsed: std.sync.Atomic<bool>): std.sys.Fs needs { std.sys.Fs } {
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        std.sys.Fs.remove_tree(path)?
+        if active.load(.SeqCst) { elapsed.store(true,.SeqCst) }
+    }
+    ..
+}
+
+priv fn preview_case(root: str, id: str, mode: str, active: std.sync.Atomic<bool>) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, hc_objects.Host } fails { sql.Error } {
+    inspect_branch(root,"story",id,|preview: BranchPreview| -> Vec<u8> {
+        let photo = hc_objects.ObjectRef { project: 7,id: 1,version: 1 }
+        let data = preview.segment(photo,0,7)?
+        if data.bytes != b"morning" { fail sql.Error.Decode }
+        if mode == "fail" { fail sql.Error.Transaction }
+        if mode == "swap" {
+            let path = "${preview.work}/point/database.hcx"
+            let bytes = std.sys.Fs.read(path) ?? fail sql.Error.Connection
+            std.sys.Fs.rename(path,"${preview.work}/old") ?? fail sql.Error.Connection
+            std.sys.Fs.write(path,bytes) ?? fail sql.Error.Connection
+            let _ = preview.segment(photo,0,7)?
+        }
+        if mode == "deadline" { active.store(true,.SeqCst) }
+        move data.bytes
+    })?
+}
+
+priv fn scoped_preview_cases(root: str, base: str, term: BranchTerm,
+    active: std.sync.Atomic<bool>, elapsed: std.sync.Atomic<bool>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.r#test.Asserts }
+    fails { sql.Error, std.sys.IoError } {
+    provide { EndOfJob(active,elapsed), PreviewClock(elapsed), hc_objects.Local("$base/media",7,23,1000) } {
+        assert preview_case(root,term.id,"read",active)? == b"morning"
+        assert (try preview_case(root,term.id,"fail",active)) is .Err(.Transaction)
+        assert (try preview_case(root,term.id,"swap",active)) is .Err(.Constraint)
+        provide { hc_objects.Local("$base/media",7,24,1000) } {
+            assert (try preview_case(root,term.id,"read",active)) is .Err(.NotFound)
+        }
+        let object = "$base/media/p7-u1.blob"
+        std.sys.Fs.write(object,b"damaged".to_vec())?
+        assert (try preview_case(root,term.id,"read",active)) is .Err(_)
+        std.sys.Fs.write(object,b"morning".to_vec())?
+        assert (try preview_case(root,term.id,"deadline",active)) is .Err(.Timeout)
+        assert elapsed.load(.SeqCst)
+    }
+}
+
+test "K03 a scoped preview opens only the approved snapshot and drains after cleanup on success, failure and expiry" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        provide { PolicyEnv(base) } {
+            collection_fixture(base)?
+            let plan = lease_for(root,"story",120)?
+            let _ = lease_for(root,"story",120,plan.approval)?
+            let term = plan.lease ?? fail sql.Error.Decode
+            let active = std.sync.Atomic.new<bool>(false)
+            let elapsed = std.sync.Atomic.new<bool>(false)
+            let ledger = std.sys.Fs.read(protection_file(root))?
+            let initial = std.sys.Fs.list(root)?.len()
+            let db = std.sys.Fs.read("$base/db")?
+            scoped_preview_cases(root,base,term,active,elapsed)?
+            assert std.sys.Fs.list(root)?.len() == initial
+            assert std.sys.Fs.read(protection_file(root))? == ledger && std.sys.Fs.read("$base/db")? == db
+            assert expire_leases(root,120)?.expired.len() == 1
+            assert std.sys.Fs.read("$base/media/p7-u1.blob")? == b"morning"
+        }
+    }
+}
+
+test "K03 interruptions before and after expiration preserve one atomic group and the release retry resyncs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        provide { PolicyEnv(base) } {
+            collection_fixture(base)?
+            for cut in ["before","saved","sync"] {
+                for name in ["one","two"] {
+                    let plan = lease_for(root,name,121)?
+                    let _ = lease_for(root,name,121,plan.approval)?
+                }
+                let prior = held_branches(root)?
+                provide { BranchCut(root,cut) } {
+                    assert (try expire_leases(root,121)) is .Err(.Connection)
+                }
+                if cut == "before" {
+                    assert held_branches(root)? == prior
+                    assert expire_leases(root,121)?.expired.len() == 2
+                } else {
+                    assert held_branches(root)? == r#"{"branches":[]}"#
+                    provide { BranchCut(root,"sync") } {
+                        assert (try expire_leases(root,121)) is .Err(.Connection)
+                    }
+                }
+                assert expire_leases(root,121)?.expired.is_empty()
+                assert held_branches(root)? == r#"{"branches":[]}"#
+                assert std.sys.Fs.read("$base/media/p7-u1.blob")? == b"morning"
+            }
+        }
+    }
+}
+
+test "K03 an expired review, time reversal and an alternate owner on the same upload cannot authorize access" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let root = "$base/state"
+        provide { PolicyEnv(base) } {
+            collection_fixture(base)?
+            let plan = lease_for(root,"job",122)?
+            let term = plan.lease ?? fail sql.Error.Decode
+            let args: Vec<str> = ["branch-lease",root.clone(),"job","20000000000","122",plan.approval.clone()]
+            provide { WindowClock(122_000_000_000) } {
+                assert (try protection_command(args,100)) is .Err(.Timeout)
+            }
+            assert held_branches(root)? == r#"{"branches":[]}"#
+            let _ = lease_for(root,"job",122,plan.approval)?
+            provide { WindowClock(110_000_000_000) } {
+                let reader = open_branch_reader(root,"job",term.id)?
+                defer BranchReader.close(move reader)
+                // Model a different catalog mapping exactly the same bytes
+                // to a different owner on the same project and upload ID.
+                provide { hemocortex.Open("$base/alternate"), hc_objects.Local("$base/media",7,24,1000) } {
+                    sql.exec_script(hc_objects.SCHEMA)?
+                    let digest = std.enc.hex_32(std.crypto.sha256(b"morning"))
+                    let blocks = std.enc.base64_str(std.crypto.sha256(b"morning"),.Standard)
+                    let _ = sql"INSERT INTO hc_object_uploads VALUES (7,1,24,1,1,7,$digest,'application/octet-stream',7,600,1)".exec()?
+                    let _ = sql"INSERT INTO hc_object_versions VALUES (7,1,24,1,1,7,$digest,'application/octet-stream',$blocks)".exec()?
+                    let source = hc_objects.ObjectRef { project: 7,id: 1,version: 1 }
+                    assert hc_objects.read_range(source,0,7)? == b"morning"
+                    assert (try reader.segment(source,0,7)) is .Err(.NotFound)
+                }
+                let _ = test_tick(root,200)?
+                assert read_protection(root)?.last_attempt == 200
+                assert (try admit_job(root,"job",term.id,110)) is .Err(.Timeout)
+                assert (try lease_for(root,"job",122,plan.approval,110)) is .Err(.Constraint)
+            }
+            assert expire_leases(root,200)?.expired.len() == 1
+        }
+    }
+}

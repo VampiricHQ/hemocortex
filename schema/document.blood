@@ -59,3 +59,177 @@ pub fn encode(file: Document) -> Option<str> {
     if raw.len() > MAX_BYTES { return .None }
     .Some(move raw)
 }
+
+// Keep visibility decisions separate from additive schema imports. Every
+// policy and exposure is explicit, including a closed table or hidden column.
+pub const MAX_ACCESS_BYTES: u64 = 57_344
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct AccessDocument { pub format: str, pub version: i64, pub tables: Vec<AccessTable> }
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct AccessTable { pub name: str, pub kind: str, pub policy: str, pub columns: Vec<AccessColumn> }
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct AccessColumn { pub name: str, pub kind: str, pub exposed: bool }
+
+priv fn valid_access(file: AccessDocument) -> bool {
+    if file.format != "hemocortex-access" || file.version != 1 || file.tables.len() > 32 { return false }
+    // Reuse all v1 name, type and uniqueness checks, including reserved names.
+    let shape = Document { format: "hemocortex-schema", version: 1, tables: [] }
+    for table in file.tables {
+        if table.columns.len() > 12 ||
+            (table.policy != "closed" && table.policy != "owner" && table.policy != "public") { return false }
+        let columns: Vec<Column> = []
+        for field in table.columns {
+            columns.push(Column { name: field.name.clone(), kind: field.kind.clone() })
+        }
+        shape.tables.push(Table { name: table.name.clone(), kind: table.kind.clone(), columns })
+    }
+    valid(shape)
+}
+
+/// An export may be empty or select only the tables to apply.
+pub fn parse_access(raw: str) -> Option<AccessDocument> {
+    if raw.len() > MAX_ACCESS_BYTES { return .None }
+    let file = std.json.decode<AccessDocument>(raw) ?? return .None
+    if !valid_access(file) { return .None }
+    .Some(move file)
+}
+
+pub fn encode_access(file: AccessDocument) -> Option<str> {
+    if !valid_access(file) { return .None }
+    let raw = std.json.encode(file)
+    if raw.len() > MAX_ACCESS_BYTES { return .None }
+    .Some(move raw)
+}
+
+priv fn column_exposure(column: Column, rules: [AccessColumn]) -> Option<bool> {
+    for rule in rules {
+        if rule.name == column.name && rule.kind == column.kind { return .Some(rule.exposed) }
+    }
+    .None
+}
+
+/// Project only a complete, matching access export. Check even the definitions
+/// that will be omitted. Schema order determines the generated app types.
+pub fn app_projection(schema: Document, access: AccessDocument) -> Option<Document> {
+    if !valid(schema) || !valid_access(access) || schema.tables.len() != access.tables.len() { return .None }
+    let result = Document { format: schema.format.clone(), version: schema.version, tables: [] }
+    for table in schema.tables {
+        let index = for i in 0..access.tables.len() {
+            if access.tables[i].name == table.name { break i }
+        } else { return .None }
+        let rule = access.tables[index]
+        if rule.kind != table.kind || rule.columns.len() != table.columns.len() { return .None }
+        let columns: Vec<Column> = []
+        for column in table.columns {
+            let exposed = column_exposure(column, rule.columns) ?? return .None
+            if exposed { columns.push(column.clone()) }
+        }
+        if rule.policy != "closed" {
+            result.tables.push(Table { name: table.name.clone(), kind: table.kind.clone(), columns })
+        }
+    }
+    .Some(move result)
+}
+
+// A blank column denotes a table body. A blank kind denotes an absent
+// definition. Keep ordered names separate from type and capacity changes.
+@derive(std.Json, Eq)
+pub struct Definition {
+    pub table: str
+    pub column: str = ""
+    pub source: str = ""
+    pub target: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct Ordering {
+    pub table: str
+    pub expected: Vec<str>
+    pub projected: Vec<str>
+}
+
+@derive(std.Json, Eq)
+pub struct Comparison {
+    pub additions: Vec<Definition> = []
+    pub retained: Vec<Definition> = []
+    pub conflicts: Vec<Definition> = []
+    pub limits: Vec<str> = []
+    pub ordering: Vec<Ordering> = []
+}
+
+priv fn compare_order(table: str, expected: Vec<str>, current: Vec<str>) -> Option<Ordering> {
+    // An additive import leaves existing positions intact. Compare only
+    // source definitions so retained extras never cause a second warning.
+    let projected: Vec<str> = []
+    for name in current { if expected.contains(name) { projected.push(name.clone()) } }
+    for name in expected { if !current.contains(name) { projected.push(name.clone()) } }
+    if projected == expected { return .None }
+    .Some(Ordering { table: table.clone(), expected: expected.clone(), projected })
+}
+
+/// Compare validated v1 exports in the direction source -> target. The host
+/// still authorizes, rechecks and commits the actual import.
+pub fn compare(source: Document, target: Document) -> Comparison {
+    let report = Comparison {}
+    let incoming: Vec<str> = []
+    let existing: Vec<str> = []
+    for table in target.tables { existing.push(table.name.clone()) }
+    let total = target.tables.len()
+    for table in source.tables {
+        let name = table.name
+        incoming.push(name.clone())
+        let current: Vec<Column> = []
+        if !existing.contains(name) {
+            report.additions.push(Definition { table: name.clone(), source: table.kind.clone() })
+            total += 1
+        } else {
+            for prior in target.tables {
+                if prior.name != name { continue }
+                current = prior.columns.clone()
+                if table.kind != prior.kind {
+                    report.conflicts.push(Definition { table: name.clone(), source: table.kind.clone(), target: prior.kind.clone() })
+                }
+                break
+            }
+        }
+        let expected: Vec<str> = []
+        let present: Vec<str> = []
+        for field in current { present.push(field.name.clone()) }
+        let count = current.len()
+        for field in table.columns {
+            expected.push(field.name.clone())
+            let change = Definition { table: name.clone(), column: field.name.clone(), source: field.kind.clone() }
+            for prior in current {
+                if prior.name == field.name { change.target = prior.kind.clone(); break }
+            }
+            if change.target.is_empty() {
+                report.additions.push(change)
+                count += 1
+            } else if change.source != change.target {
+                report.conflicts.push(change)
+            }
+        }
+        if count > 12 { report.limits.push("$name would exceed the 12-field limit") }
+        for field in current {
+            if !expected.contains(field.name) {
+                report.retained.push(Definition { table: name.clone(), column: field.name.clone(), target: field.kind.clone() })
+            }
+        }
+        if compare_order(name, expected, present) is .Some(order) { report.ordering.push(order) }
+    }
+    if total > 32 { report.limits.push("The target would exceed the 32-table limit") }
+    for table in target.tables {
+        if !incoming.contains(table.name) {
+            // A retained table includes all its fields.
+            report.retained.push(Definition { table: table.name.clone(), target: table.kind.clone() })
+        }
+    }
+    if compare_order("", incoming, existing) is .Some(order) { report.ordering.push(order) }
+    report
+}

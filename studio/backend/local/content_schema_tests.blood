@@ -1,0 +1,99 @@
+namespace studio
+
+priv fn content_post(source: str, intent: str = "review") -> http.Response needs { http.App } {
+    import_post("/local/content", [("source", source.clone()), ("intent", intent.clone())])
+}
+
+test "Content review renders the example and the submitted field rules without catalog access" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let host = "Host: 127.0.0.1:4121"
+        let draft = listener_text("/local/rich-text", host)
+        assert draft.contains("href=\"/local/content\">Review content schema</a>")
+        let home = listener_text("/local/content", host)
+        assert import_header(home, "token")? == "fixture"
+        assert home.contains("Content schema JSON") && home.contains("Download canonical JSON")
+        assert home.contains("id=\"content-source\"") && home.contains("id=\"content-preview\"")
+        assert home.contains("16 KiB") && home.contains("1 table")
+        assert home.contains("<h3>stories</h3>") && home.contains("<dt>body</dt>")
+        assert home.contains("<code>rich_text</code>") && home.contains("Blocks · paragraph, image")
+        assert home.contains("Marks · bold, row") && home.contains("Alt text required")
+        assert home.contains("<dt>cover</dt>") && home.contains("<code>image</code>")
+        assert home.contains("Single item") && home.contains("Accept · image/png, image/jpeg")
+        assert home.contains("<dt>attachments</dt>") && home.contains("<code>file</code>")
+        assert home.contains("Up to 3 items") && home.contains("Accept · text/plain")
+        assert home.contains("rich_text, row_links, image, file, file_list")
+
+        let source = r#"{"format":"hemocortex-schema","version":2,"tables":[
+          {"name":"essays","kind":"rich_text","blocks":["list_item"],"marks":[],"columns":[
+            {"name":"photos","kind":"image","many":true,"max":4}]},
+          {"name":"orders","kind":"number","columns":[{"name":"ready","kind":"boolean"}]}
+        ]}"#
+        let answer = content_post(source)
+        assert answer.status == 200 && answer.header("Cache-Control") == .Some("private, no-store")
+        let body = edit_response(answer)
+        assert body.contains("2 tables") && !body.contains("<h3>stories</h3>")
+        assert body.contains("<h3>essays</h3>") && body.contains("<h3>orders</h3>")
+        assert body.contains("Marks · None") && body.contains("Up to 4 list levels")
+        assert body.contains("Up to 4 items") && body.contains("Alt text optional")
+        assert body.contains("Accept · Host defaults") && body.contains("rich_text, image, gallery")
+        assert body.contains("<code>number</code>") && body.contains("<code>boolean</code>")
+        assert !body.contains("Alt text required")
+        let download = content_post(source, "download")
+        assert download.status == 200 && download.content_type == "application/json"
+        assert download.header("Content-Disposition") == .Some("attachment; filename=hemocortex-content.json")
+        assert download.header("Cache-Control") == .Some("private, no-store")
+        let raw = edit_response(download)
+        let expected = hc_schema.parse_content(source) ?? fail sql.Error.Decode
+        assert hc_schema.encode_content(expected) == .Some(raw.clone())
+        assert hc_schema.parse_content(raw) == .Some(expected) && !raw.contains("fixture")
+        assert listener_text("/local/content", host) == home
+    }
+}
+
+test "Content review keeps rejected JSON inert and never downloads invalid declarations" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let invalid = CONTENT_EXAMPLE.replace("stories", "</textarea><img src=x onerror=alert(1)>")
+        let answer = content_post(invalid)
+        assert answer.status == 422 && answer.header("Cache-Control") == .Some("private, no-store")
+        let body = edit_response(answer)
+        assert body.contains("role=\"alert\"") && !body.contains("id=\"content-preview\"")
+        assert body.contains("&lt;/textarea&gt;") && !body.contains("<img src=x")
+        let scalar = r#"{"format":"hemocortex-schema","version":2,"tables":[{"name":"notes","kind":"text","columns":[]}]}"#
+        for bad in [scalar.replace(":2", ":1"), CONTENT_EXAMPLE.replace("marks", "styles"),
+                    CONTENT_EXAMPLE.replace("text/plain", "text/*"), invalid.clone()] {
+            let rejected = content_post(bad, "download")
+            assert rejected.status == 422 && rejected.header("Content-Disposition") == .None
+        }
+        let padding = std.text.repeat(" ", CONTENT_FORM_BYTES - scalar.len())
+        assert edit_response(content_post("$scalar$padding")).contains("Scalar fields only")
+        let oversized = content_post("$scalar$padding ", "download")
+        assert oversized.status == 413 && oversized.header("Content-Disposition") == .None
+        assert !edit_response(oversized).contains("notes")
+    }
+}
+
+test "Content review and canonical downloads require the standalone owner and a single form action" {
+    let path = "/local/content"
+    let host = "127.0.0.1:4121"
+    for route in app_routes(false).routes { assert route.info.pattern != path }
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase } {
+        provide { ListenerTest(LocalEditor { host: host.clone(), token: "" }) } {
+            assert http.call(.Get, path, "Host: $host").status == 303
+            assert content_post(CONTENT_EXAMPLE).status == 403
+            assert content_post(CONTENT_EXAMPLE, "download").status == 403
+        }
+        provide { ListenerTest(LocalEditor { host: host.clone(), token: "fixture" }) } {
+            let form = "Host: $host\r\nContent-Type: application/x-www-form-urlencoded"
+            let fields = "token=fixture&intent=download&source=%7B%7D"
+            assert http.call(.Post, path, "$form\r\nOrigin: https://other.test", fields).status == 403
+            assert http.call(.Post, path, "$form\r\nOrigin: http://$host", fields.replace("fixture", "wrong")).status == 403
+            assert http.call(.Get, "$path?source=private", "Host: $host").status == 422
+            assert content_post(CONTENT_EXAMPLE, "apply").status == 422
+            assert import_post(path, [("source", "{}"), ("intent", "download"), ("intent", "review")]).status == 422
+            assert import_post(path, [("source", "{}"), ("intent", "review"), ("source", "{}")]).status == 422
+            assert import_post(path, [("source", "{}"), ("intent", "review"), ("apply", "1")]).status == 422
+        }
+    }
+}

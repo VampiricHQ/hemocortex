@@ -1,0 +1,173 @@
+namespace hc_maintain
+
+priv const FREQUENT: str = r#"{"version":1,"destination":"offsite","keyRef":"backup-key","intervalSeconds":60,"retainCopies":1}"#
+
+priv fn review_live(base: str, now: i64) -> ProtectionPlan needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    let raw = review_protection(["plan","$base/policy","$base/archive","$base/status.json","$base/state"], now)?
+    std.json.decode<ProtectionPlan>(raw) ?? fail .Decode
+}
+
+priv fn apply_live(base: str, plan: ProtectionPlan, now: i64) needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    let _ = review_protection(["apply","$base/policy","$base/archive","$base/status.json",
+        "$base/state", plan.approval.clone()], now)?
+}
+
+priv fn live_tick(base: str, now: i64) -> PolicyResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    test_tick("$base/state",now)?
+}
+
+priv fn test_tick(root: str, now: i64) -> PolicyResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    provide { WindowClock(now * 1_000_000_000) } {
+        std.json.decode<PolicyResult>(protection_command(["tick",root.clone()],now)?) ?? fail .Decode
+    }
+}
+
+test "K02 protection requires a bounded whole-copy cadence with no implied time guarantee" {
+    assert hc_schema.parse_history_policy(FREQUENT) is .Some(_)
+    for raw in [DAILY, FREQUENT.replace(":60,",":59,"), FREQUENT.replace(":60,",":86401,"),
+        FREQUENT.replace("}",",\"originals\":\"\"}"), FREQUENT.replace("}",",\"originals\":null}"),
+        FREQUENT.replace(":1}",":0}"), FREQUENT.replace(":1}",":65}"), FREQUENT.replace("offsite","../remote"),
+        FREQUENT.replace("}",",\"pointInTime\":\"7d\"}"), FREQUENT.replace("}",",\"keyRef\":\"key\"}")] {
+        assert hc_schema.parse_history_policy(raw) is .None
+    }
+}
+
+test "K02 newly introduced and then removed projects block scheduled export until a fresh review" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        policy_fixture(base)?
+        std.sys.write_text("$base/policy", FREQUENT)?
+        let owner = provide { WindowClock(100) } {
+            hemocortex.HistoryOwner.start(hemocortex.Store.open("$base/db")?, "$base/archive", 1_048_576, 10_000_000_000)?
+        }
+        defer hemocortex.HistoryOwner.close(move owner)
+        provide { WindowClock(200), PolicyEnv(base) } {
+            owner.exec_script("CREATE TABLE hc_studio_backend(id INTEGER PRIMARY KEY);
+                CREATE TABLE projects(id INTEGER PRIMARY KEY); INSERT INTO projects VALUES (5)")?
+            std.sys.write_text("$base/status.json", std.json.encode(owner.status()))?
+            let initial = review_live(base, 100)?
+            assert initial.projects == [5i64]
+            apply_live(base, initial, 100)?
+            let old = live_tick(base, 100)?
+            owner.exec_script("INSERT INTO projects VALUES (9); DELETE FROM projects WHERE id=9")?
+            std.sys.write_text("$base/status.json", std.json.encode(owner.status()))?
+            assert (try live_tick(base, 160)) is .Err(.Constraint)
+            let update = review_live(base, 160)?
+            assert update.projects == [5i64,9] && update.expires_after_export == [old.id.clone()]
+            assert update.expires_bytes == history_anchor("$base/state", old.id)?.bytes
+            apply_live(base, update, 160)?
+            assert live_tick(base, 160)?.status == "verified"
+        }
+    }
+}
+
+test "K02 successive live publications require fresh approval and retain prior coverage in the new copy" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        policy_fixture(base)?
+        std.sys.write_text("$base/policy", FREQUENT)?
+        let owner = provide { WindowClock(100) } {
+            hemocortex.HistoryOwner.start(hemocortex.Store.open("$base/events")?, "$base/archive", 1_048_576, 10_000_000_000)?
+        }
+        defer hemocortex.HistoryOwner.close(move owner)
+        let state = "$base/state"
+        let file = "$base/status.json"
+        std.sys.write_text(file, std.json.encode(owner.status()))?
+        provide { PolicyEnv(base) } {
+            let stale = review_live(base, 100)?
+            assert std.sys.Fs.list(state)?.is_empty()
+            provide { WindowClock(200) } {
+                owner.exec_script("CREATE TABLE notes (id INTEGER PRIMARY KEY); INSERT INTO notes VALUES (7)")?
+            }
+            let early = owner.status()
+            std.sys.write_text(file, std.json.encode(early))?
+            assert (try apply_live(base, stale, 100)) is .Err(.Constraint)
+            apply_live(base, review_live(base, 100)?, 100)?
+            let first = live_tick(base, 100)?
+            assert first.status == "verified" && first.sequence == 1
+            assert live_tick(base, 100)?.status == "not_due" && live_tick(base, 160)?.status == "rechecked"
+            assert std.sys.Fs.list("$base/vault")?.len() == 1
+            let manual = save_window(base)?
+            provide { WindowClock(300) } { owner.exec_script("DELETE FROM notes WHERE id=7")? }
+            let latest = owner.status()
+            std.sys.write_text(file, std.json.encode(latest))?
+            let fake = early.receipt.clone()
+            fake.digest = latest.receipt.digest.clone()
+            assert (try hemocortex.history_times("$base/archive", latest.receipt, .Some(fake))) is .Err(.Constraint)
+            let second = live_tick(base, 340)?
+            let saved = read_protection(state)?
+            assert second.sequence == 2 && saved.missed == 2 && saved.next_run == 400
+            assert saved.copies.len() == 1 && saved.copies[0].id == second.id
+            assert !std.sys.Fs.exists(history_copy_path("$base/vault", first.id))?
+            assert !std.sys.Fs.exists(history_anchor_path(state, first.id))?
+            assert std.sys.Fs.list("$base/vault")?.len() == 2 && history_anchor(state, manual.id)?.id == manual.id
+            std.sys.write_text(file, std.json.encode(early))?
+            assert (try live_tick(base, 400)) is .Err(.Constraint)
+            let frozen = latest.clone()
+            frozen.gap = "capacity"
+            std.sys.write_text(file, std.json.encode(frozen))?
+            assert (try live_tick(base, 400)) is .Err(.Constraint)
+            assert (try live_tick(base, 390)) is .Err(.Constraint)
+            let health = std.json.decode<ProtectionReport>(protection_command(["status",state.clone()], 460)?)?
+            assert health.overdue && health.last_verified == 340 && health.copies[0].id == second.id
+            let _ = sealed_history_command(["recover",state.clone(),second.id.clone(),"200","$base/previous"])?
+            provide { hemocortex.Open("$base/previous/database.hcx") } {
+                assert sql"SELECT id FROM notes".scalar<i64>()? == 7
+            }
+        }
+    }
+}
+
+test "K02 key rotation, interrupted expiry and a damaged replacement never discard an unverified predecessor" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        policy_fixture(base)?
+        history_fixture(base)?
+        std.sys.write_text("$base/policy", FREQUENT)?
+        let root = "$base/state"
+        provide { PolicyEnv(base) } {
+            apply_live(base, review_live(base, 100)?, 100)?
+            let first = live_tick(base, 100)?
+            let file = history_copy_path("$base/vault", first.id)
+            {
+                let lock = policy_lock(root)?
+                defer std.sys.Fs.close_quiet(move lock)
+                assert (try live_tick(base, 160)) is .Err(.Busy)
+                assert (try sealed_history_command(["inspect", root.clone(), first.id.clone()])) is .Err(.Busy)
+            }
+            let key = std.sys.Fs.read("$base/key")?
+            std.sys.Fs.write("$base/key", std.sys.Fs.read("$base/new")?)?
+            assert (try live_tick(base, 160)) is .Err(.Constraint)
+            assert (try review_live(base, 160)) is .Err(.Constraint)
+            std.sys.Fs.write("$base/key", key)?
+            std.sys.write_text("$base/policy", FREQUENT.replace("backup-key","rotated"))?
+            let rotation = review_live(base, 160)?
+            assert rotation.expires_after_export == [first.id.clone()]
+            apply_live(base, rotation, 160)?
+            let original = std.sys.Fs.read(file)?
+            std.sys.Fs.write(file, b"changed")?
+            assert (try live_tick(base, 160)) is .Err(.Decode)
+            let saved = read_protection(root)?
+            assert saved.retiring.len() == 1 && saved.copies.len() == 1 && saved.copies[0].key_ref == "rotated"
+            std.sys.Fs.write(file, original)?
+            let newer = history_copy_path("$base/vault", saved.copies[0].id)
+            let replacement = std.sys.Fs.read(newer)?
+            std.sys.Fs.write(newer, b"broken")?
+            assert (try live_tick(base, 161)) is .Err(.Decode)
+            assert std.sys.Fs.exists(file)? && history_anchor(root, first.id)?.id == first.id
+            std.sys.Fs.write(newer, replacement)?
+            assert live_tick(base, 162)?.status == "cleanup_complete"
+            assert !std.sys.Fs.exists(file)? && read_protection(root)?.retiring.is_empty()
+            let _ = protection_command(["cancel", root.clone()], 163)?
+            assert live_tick(base, 300)?.status == "cancelled" && std.sys.Fs.exists(newer)?
+        }
+    }
+}

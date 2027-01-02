@@ -1,0 +1,81 @@
+namespace hc_storage_host
+
+// Only the trace and the fields needed to verify the restore cross the
+// trust channel. No source path, primary vault alias or key material.
+@derive(std.Json)
+priv struct ExportTiming {
+    first_due: i64
+    final_due: i64
+    pace_start_ns: u64
+    spawned_ns: u64
+    last_running_ns: u64
+    observed_ns: u64
+    overlap_acks: u64
+    observed_acks: u64
+    stopped_ns: u64
+    final_done_ns: u64
+}
+
+@derive(std.Json)
+priv struct ExportPoint {
+    window: u64
+    through_ns: i64
+    timing: ExportTiming
+    restored: Sample
+    missing_at_exit: u64
+    lag_at_exit_ns: u64
+}
+
+@derive(std.Json)
+priv struct ActiveRun {
+    clients: u64
+    bursts: u64
+    windows: u64
+    elapsed_ns: u64
+    captures: Vec<ExportPoint>
+    acknowledged_by_cutoff: u64
+    cutoff: Sample
+    final: Sample
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ActiveEvidence {
+    version: u64 = 2
+    run: ActiveRun
+    trace: Vec<Ack>
+    hashes: Vec<str>
+    latest_hash: str
+    retained_hash: str
+}
+
+priv fn check_export_times(run: ActiveRun, text: str) fails { sql.Error } {
+    let clocks = Vec.new<ExportTiming>()
+    for point in run.captures { clocks.push(point.timing.clone()) }
+    if text != "${std.json.encode(clocks)}\n" { fail .Decode }
+}
+
+// The last burst may commit in socket-independent order. Recompute the
+// exact oldest missing reply using the actual IDs returned by SQL.
+priv fn oldest_missing(rows: [Row], trace: [Ack], restored: Sample) -> u64 fails { sql.Error } {
+    if rows.len() != restored.recovered || rows.len() >= trace.len() { fail .Decode }
+    let earliest = restored.sample_ns
+    let found = 0u64
+    for i in 0u64..trace.len() {
+        if found < rows.len() && rows[found].id == trace[i].id { found += 1 }
+        else { earliest = std.num.min(earliest,trace[i].ack_ns) }
+    }
+    if found != rows.len() || restored.sample_ns-earliest != restored.lag_ns { fail .Decode }
+    earliest
+}
+
+priv fn check_missing(rows: [Row], trace: [Ack], point: ExportPoint) fails { sql.Error } {
+    let seen = point.timing.observed_acks
+    if seen > trace.len() || seen < rows.len() || point.missing_at_exit != seen-rows.len() { fail .Decode }
+    let earliest = oldest_missing(rows,trace,point.restored)?
+    if seen == rows.len() {
+        if earliest < point.timing.observed_ns || point.lag_at_exit_ns != 0 { fail .Decode }
+    } else if earliest > point.timing.observed_ns || point.timing.observed_ns-earliest != point.lag_at_exit_ns {
+        fail .Decode
+    }
+}

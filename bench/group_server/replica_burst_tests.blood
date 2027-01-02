@@ -1,0 +1,99 @@
+namespace hc_group_server
+
+priv fn observed_inserts(first: u64, start: u64) -> Vec<Request> fails { sql.Error } {
+    let batch = burst_inserts(first)?
+    for slot in 0u64..WIDTH {
+        batch[slot].sent = start + slot
+        // Later sockets answered first. The slowest reply belongs to ID first.
+        batch[slot].done = start + 3 * WIDTH - slot
+    }
+    move batch
+}
+
+test "K02 burst inserts use fresh connection request IDs and independent bound values" {
+    for first in [0u64, WIDTH, ACK_ROWS - WIDTH] {
+        let batch = burst_inserts(first)?
+        assert batch.len() == WIDTH
+        for slot in 0u64..WIDTH {
+            let id = (first + slot).to_i64()
+            let item = batch[slot]
+            assert item.number == 2 && item.sent == 0 && item.done == 0
+            let .Run { tx: .Auto, kind: .Exec, statement, params } =
+                hc_client.wire.decode_request(item.bytes, 2)? else { fail sql.Error.Decode }
+            assert statement == "INSERT INTO stories VALUES ($$1,$$2)"
+            assert params == [.Int(id), .Int(17 + 1009 * id)]
+        }
+    }
+    for first in [1u64, WIDTH-1, ACK_ROWS, std.u64.MAX] {
+        assert (try burst_inserts(first)) is .Err(.Usage)
+    }
+}
+
+test "K02 burst clocks permit reversed replies but reject partial responses and time regression" {
+    let batch = observed_inserts(0, 100)?
+    let times = (100u64, 108u64, 124u64)
+    burst_exchange_times(batch, times, 100)?
+    assert (try burst_exchange_times(batch, times, 101)) is .Err(.Decode)
+    assert (try burst_exchange_times(batch, (100,106,124), 90)) is .Err(.Decode)
+    assert (try burst_exchange_times(batch, (100,108,123), 90)) is .Err(.Decode)
+    assert (try burst_exchange_times(batch, (100,108,125), 90)) is .Err(.Decode)
+    assert (try burst_exchange_times(batch[0..7], times, 90)) is .Err(.Decode)
+    batch[3].sent = 101
+    assert (try burst_exchange_times(batch, times, 90)) is .Err(.Decode)
+    batch[3].sent = 103
+    for done in [0u64, 107, 125] {
+        batch[5].done = done
+        assert (try burst_exchange_times(batch, times, 90)) is .Err(.Decode)
+    }
+}
+
+// Only one complete publication should reach the filesystem. Simulate a
+// failed write or damaged read-back without involving the server.
+priv layer BurstTraceWrite(expected: u64, fault: str): std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        let raw = std.bytes.to_str(bytes) ?? fail std.sys.io(.Invalid, "trace text")
+        let trace = std.json.decode<Vec<Ack>>(raw) ?? fail std.sys.io(.Invalid, "trace JSON")
+        if trace.len() != expected || fault == "before" { fail std.sys.io(.Invalid, "partial trace") }
+        if fault == "damage" { return std.sys.Fs.write(path, b"[]\n".to_vec())? }
+        std.sys.Fs.write(path, bytes)?
+    }
+    ..
+}
+
+test "K02 a burst publishes all client observations in ID order or leaves the caller trace unchanged" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("trace.json")?
+        let first = observed_inserts(0, 100)?
+        let next = observed_inserts(WIDTH, 200)?
+        let trace = Vec.new<Ack>()
+        let partial: Option<()> = try publish_burst(path, mut trace, first[0..7], 124, 1000)
+        assert partial.is_none() && trace.is_empty() && !std.sys.Fs.exists(path)?
+        provide { BurstTraceWrite(WIDTH, "") } { publish_burst(path, mut trace, first, 124, 1000)? }
+        assert trace.len() == WIDTH && std.sys.Fs.lstat(path)?.mode & 511 == 384
+        check_ack_path(path, trace)?
+        for i in 0u64..WIDTH {
+            assert trace[i].id == i.to_i64() && trace[i].score == 17 + 1009 * i.to_i64()
+            assert trace[i].start_ns == 100 + i && trace[i].ack_ns == 124 - i && trace[i].utc_ns == 1000
+        }
+        let saved = std.sys.Fs.read_text(path)?
+        let rewind: Option<()> = try publish_burst(path, mut trace, next, 224, 999)
+        assert rewind.is_none() && trace.len() == WIDTH && std.sys.Fs.read_text(path)? == saved
+        provide { BurstTraceWrite(2 * WIDTH, "before") } {
+            let failed: Option<()> = try publish_burst(path, mut trace, next, 224, 2000)
+            assert failed.is_none() && trace.len() == WIDTH && std.sys.Fs.read_text(path)? == saved
+        }
+        provide { BurstTraceWrite(2 * WIDTH, "damage") } {
+            let corrupt: Option<()> = try publish_burst(path, mut trace, next, 224, 2000)
+            assert corrupt.is_none() && trace.len() == WIDTH && std.sys.Fs.read_text(path)? == "[]\n"
+        }
+        let changed: Option<()> = try publish_burst(path, mut trace, next, 224, 2000)
+        assert changed.is_none() && trace.len() == WIDTH && std.sys.Fs.read_text(path)? == "[]\n"
+        std.sys.write_text(path, saved)?
+        provide { BurstTraceWrite(2 * WIDTH, "") } { publish_burst(path, mut trace, next, 224, 2000)? }
+        check_ack_path(path, trace)?
+        assert trace.len() == 2 * WIDTH && trace[8].ack_ns == 224 && trace[15].ack_ns == 217
+        assert trace[7].utc_ns == 1000 && trace[8].utc_ns == 2000
+    }
+}

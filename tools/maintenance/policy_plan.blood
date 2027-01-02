@@ -1,0 +1,119 @@
+namespace hc_maintain
+
+priv const DAY: i64 = 86_400
+priv const WINDOW: i64 = 3_600
+
+priv fn parse_policy(raw: str) -> hc_schema.DailyPolicy fails { sql.Error } {
+    hc_schema.parse_daily(raw) ?? fail .Usage
+}
+
+priv fn next_slot(p: hc_schema.DailyPolicy, now: i64) -> i64 fails { sql.Error } {
+    let offset = hc_schema.daily_offset(p.dailyUTC) ?? fail sql.Error.Usage
+    let today = now - now % DAY + offset
+    if now > today { today + DAY } else { today }
+}
+
+@derive(std.Json)
+priv struct BackupPlan {
+    status: str = "review"
+    policy: hc_schema.DailyPolicy
+    source_id: str
+    destination: str
+    destination_id: str
+    identity: u64
+    projects: Vec<i64>
+    sequence: u64
+    source_bytes: u64
+    estimated_scratch_bytes: u64
+    estimated_archive_bytes: u64
+    next_run: i64
+    window_seconds: i64 = WINDOW
+    downtime: str = "Close the database before capture. The operator supplies a UTC scheduler."
+    expires: Vec<str>
+    retention: Vec<hc_schema.DailyRetention>
+    approval: str
+}
+
+priv fn prepare_policy(root: str, file: str, source: str, identity: u64, now: i64)
+    -> (BackupPlan, PolicyState) needs { std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    let _ = hemocortex.backup_parent(file)?
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, 4096) ?? fail sql.Error.Usage
+    let text = bytes.to_str() ?? fail sql.Error.Usage
+    let policy = parse_policy(text)?
+    let destination = private_directory(resolve_alias("DEST", policy.destination)?)?
+    let scope = hemocortex.backup_scope(source, identity)?
+    let path = std.sys.Fs.resolve(source) ?? fail sql.Error.Connection
+    if in_tree(root, destination) || in_tree(destination, root) || in_tree(path, root) ||
+        in_tree(path, destination) || in_tree(root, path) || in_tree(destination, path) { fail .Usage }
+    let key = std.crypto.Secret.new(policy_key(policy.keyRef, root, destination)?)
+    defer std.crypto.Secret.wipe(move key)
+    let next = next_slot(policy, now)?
+    let state = PolicyState {
+        policy: policy.clone(), source: path.clone(), source_id: fingerprint(path)?, identity,
+        destination: destination.clone(), destination_id: fingerprint(destination)?,
+        key_id: std.enc.hex_str(std.crypto.sha256(key.expose_bytes())),
+        projects: scope.projects.clone(), next_run: next
+    }
+    let previous = ""
+    if std.sys.Fs.exists(state_file(root)) ?? fail sql.Error.Connection {
+        let old = read_state(root)?
+        if now < old.last_attempt || old.source_id != state.source_id || old.identity != identity ||
+            old.destination_id != state.destination_id || !old.retiring.is_empty() { fail .Constraint }
+        // Rotating a key uses a fresh alias. Earlier copies must remain readable.
+        if old.policy.keyRef != policy.keyRef {
+            for r in old.receipts { if r.key_ref == policy.keyRef { fail .Constraint } }
+        } else if old.key_id != state.key_id { fail .Constraint }
+        previous = std.enc.hex_32(std.crypto.sha256(std.json.encode(old)))
+        state.receipts = old.receipts.clone()
+        // A re-approval in the exact second a capture succeeded must
+        // not schedule that same slot again or count it as missed.
+        if !state.receipts.is_empty() && state.receipts[state.receipts.len()-1].time == next {
+            state.next_run += DAY
+        }
+        state.last_drill = old.last_drill.clone()
+        state.last_attempt = old.last_attempt
+        state.missed = old.missed
+    } else {
+        let listing = std.sys.Fs.list_lossless(root) ?? fail sql.Error.Connection
+        if !listing.entries.is_empty() || !listing.invalid.is_empty() { fail .Usage }
+    }
+    // The approval also changes when the plan crosses the scheduled slot,
+    // the source advances, or another call changes the ledger.
+    let inputs: Vec<str> = [
+        "hc-policy-v1", fingerprint(root)?, previous, text.clone(), std.json.encode(scope), std.json.encode(state)
+    ]
+    let approval = std.enc.hex_32(std.crypto.sha256(std.json.encode(inputs)))
+    // Allow for a WAL, checkpoint, authenticated copy and restored image.
+    // Estimates are for planning, never a storage admission guarantee.
+    if scope.bytes > 1_000_000_000_000_000_000 { fail .Usage }
+    let estimate = scope.bytes * (if identity == 0 { 2u64 } else { 1u64 }) + 8192
+    let plan = BackupPlan {
+        policy: policy.clone(), source_id: state.source_id.clone(), destination: policy.destination.clone(),
+        destination_id: state.destination_id.clone(), identity, projects: scope.projects.clone(),
+        sequence: scope.sequence, source_bytes: scope.bytes, estimated_scratch_bytes: 3 * estimate,
+        estimated_archive_bytes: estimate + estimate / 1024, next_run: state.next_run,
+        expires: expires(state), retention: daily_retention(state,now), approval
+    }
+    (move plan, move state)
+}
+
+priv fn review_policy(args: [str], now: i64) -> str needs { std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    let apply = args[0] == "apply"
+    let count = if apply { 5u64 } else { 4u64 }
+    if args.len() != count && args.len() != count + 1 { fail .Usage }
+    let identity = 0u64
+    if args.len() > count {
+        identity = std.num.parse_u64(args[count]) ?? fail sql.Error.Usage
+        if identity == 0 { fail .Usage }
+    }
+    let root = private_directory(args[3])?
+    let lock = policy_lock(root)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let (plan, state) = prepare_policy(root, args[1], args[2], identity, now)?
+    if apply {
+        if args[4] != plan.approval { fail .Constraint }
+        save_state(root, state)?
+        plan.status = "applied"
+    }
+    std.json.encode(plan)
+}

@@ -1,0 +1,223 @@
+namespace hemocortex
+
+// Opt-in read diagnostics. Never store SQL text, result rows, literals,
+// parameter values, identifiers or errors carrying application messages.
+@derive(Copy, Eq)
+pub struct DiagnosticScope { pub project: i64, pub role: i64 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ReadTrace {
+    pub request: u64
+    pub shape: str
+    pub access: Vec<str>
+    pub elapsed_ns: u64
+    pub visited: u64
+    pub returned: u64
+    pub probes: u64
+    pub index_steps: u64
+    pub peak_stage_bytes: u64
+}
+
+@derive(std.Json)
+pub struct ReadGroup {
+    pub shape: str
+    pub calls: u64 = 0
+    pub errors: u64 = 0
+    pub elapsed_ns: u64 = 0
+    pub slowest_ns: u64 = 0
+    pub visited: u64 = 0
+    pub returned: u64 = 0
+    pub probes: u64 = 0
+    pub index_steps: u64 = 0
+    pub peak_stage_bytes: u64 = 0
+    pub last_success: Option<ReadTrace> = .None
+}
+
+@derive(std.Json)
+pub struct ReadSummary {
+    pub groups: Vec<ReadGroup> = []
+    pub dropped: u64 = 0
+    pub unclassified: u64 = 0
+}
+
+/// Caller-owned counters. The host chooses a fresh meter for each trusted
+/// scope and serializes access. Scope checks do not authorize the SQL itself.
+pub struct ReadMeter {
+    owner: DiagnosticScope
+    capacity: u64
+    next: u64 = 1
+    summary: ReadSummary = ReadSummary {}
+}
+
+pub fn ReadMeter.open(owner: DiagnosticScope, capacity: u64 = 64) -> ReadMeter fails { sql.Error } {
+    if owner.project <= 0 || owner.role <= 0 || capacity == 0 || capacity > 256 { fail .Usage }
+    ReadMeter { owner, capacity }
+}
+
+pub fn ReadMeter.snapshot(meter: ReadMeter, scope: DiagnosticScope) -> ReadSummary fails { sql.Error } {
+    if meter.owner != scope { fail .Usage }
+    meter.summary.clone()
+}
+
+pub fn ReadMeter.reset(mut meter: ReadMeter, scope: DiagnosticScope) fails { sql.Error } {
+    if meter.owner != scope { fail .Usage }
+    meter.summary = ReadSummary {}
+}
+
+priv fn read_shape(scope: DiagnosticScope, statement: str, arity: u64) -> (str,HcParser) fails { sql.Error } {
+    if statement.len() > 16_384 || arity > 64 { fail .Usage }
+    let parser = hc_lex(statement, arity)?
+    let sha = std.crypto.Sha256.new()
+    sha.update("hc-shape-1/${scope.project}/${scope.role}/")
+    for token in parser.tokens {
+        match token.kind {
+            .String | .Number | .Bind => sha.update("?"),
+            .Word if token.text == "true" || token.text == "false" || token.text == "null" => sha.update("?"),
+            .Word => sha.update("w${token.text.len()}:${token.text}"),
+            .Quoted => sha.update("q${token.text.len()}:${token.text}"),
+            .Symbol if token.text != ";" => sha.update("s${token.text.len()}:${token.text}"),
+            _ => {},
+        }
+    }
+    (std.enc.hex_str(sha.finish()), move parser)
+}
+
+priv fn access_label(access: ReadAccess) -> str {
+    match access {
+        .Scan => "scan",
+        .PrimaryPoint => "primary_point",
+        .UniquePoint => "unique_point",
+        .Prefix => "prefix",
+        .Range => "range",
+        .MultiSeek => "multi_seek",
+    }
+}
+
+priv fn add_stat(n: u64, extra: u64) -> u64 {
+    if extra > std.u64.MAX - n { std.u64.MAX } else { n + extra }
+}
+
+priv fn read_bucket(mut meter: ReadMeter, shape: str, elapsed: u64) -> Option<u64> {
+    let groups = meter.summary.groups.len()
+    let i = for k in 0u64..groups {
+        if meter.summary.groups[k].shape == shape { break k }
+    } else { groups }
+    if i == groups {
+        if groups >= meter.capacity {
+            meter.summary.dropped = add_stat(meter.summary.dropped, 1)
+            return .None
+        }
+        meter.summary.groups.push(ReadGroup { shape: shape.clone() })
+    }
+    meter.summary.groups[i].calls += 1
+    meter.summary.groups[i].elapsed_ns = add_stat(meter.summary.groups[i].elapsed_ns, elapsed)
+    meter.summary.groups[i].slowest_ns = std.num.max(meter.summary.groups[i].slowest_ns, elapsed)
+    .Some(i)
+}
+
+priv fn apply_trace(mut group: ReadGroup, trace: ReadTrace) {
+    group.visited = add_stat(group.visited, trace.visited)
+    group.returned = add_stat(group.returned, trace.returned)
+    group.probes = add_stat(group.probes, trace.probes)
+    group.index_steps = add_stat(group.index_steps, trace.index_steps)
+    group.peak_stage_bytes = std.num.max(group.peak_stage_bytes, trace.peak_stage_bytes)
+    group.last_success = .Some(trace.clone())
+}
+
+priv enum DiagnosticQuery { Simple(HcQuery), With(HcBoundCte) }
+
+// One trace slot per source, including repeated reads of the same CTE.
+// A diagnostic report has a single shared allowance across all stages.
+priv const DIAGNOSTIC_SOURCES: u64 = 8
+
+priv fn diagnostic_sources(sources: [HcSource], mut count: u64) fails { sql.Error } {
+    if sources.is_empty() { fail .Usage }
+    read_reserve(mut count,sources.len(),DIAGNOSTIC_SOURCES)?
+    for source in sources {
+        if source.kind is .Semi | .Anti { fail .Usage }
+    }
+}
+
+// Extend only WITH. The estimate describes the first stored access.
+// Bind the whole query for both modes before evaluating any expression.
+priv fn diagnostic_query(db: Catalog, move parser: HcParser, params: [sql.Val])
+    -> DiagnosticQuery fails { sql.Error } {
+    let extended = hc_at(parser,"with")
+    let tree = hc_parse_tokens(.Query,move parser,params,extended)?
+    match move tree {
+        .Select(raw) => {
+            if raw.sources.len() > DIAGNOSTIC_SOURCES { fail .Usage }
+            .Simple(hc_bind_select(db,move raw)?)
+        },
+        .With(raw) => {
+            // The first definition must have an independent access path.
+            // Later joins can depend on rows and widths known only at runtime.
+            if raw.definitions.is_empty() || raw.definitions[0].body.sources.len() != 1 { fail .Usage }
+            let count = 0u64
+            let ranked = false
+            for d in raw.definitions {
+                diagnostic_sources(d.body.sources,mut count)?
+                if !d.body.sorts.is_empty() || d.body.distinct { fail .Usage }
+                if d.body.items.any(|item: HcItem| item.window.kind != .Plain) { ranked = true }
+            }
+            diagnostic_sources(raw.outer.sources,mut count)?
+            if raw.outer.distinct || raw.outer.items.any(|item: HcItem| item.window.kind != .Plain) { fail .Usage }
+            let cte = bind_cte(db,move raw)?
+            if !ranked && !cte.outer.grouped && !cte.stages.any(|stage: HcQuery| stage.grouped) { fail .Usage }
+            .With(move cte)
+        },
+        _ => fail .Usage,
+    }
+}
+
+priv fn diagnostic_read(db: Catalog, move parser: HcParser, params: [sql.Val], limits: ReadLimits)
+    -> InspectedRead fails { sql.Error } {
+    let query = diagnostic_query(db,move parser,params)?
+    match move query {
+        .Simple(q) => execute_read(db,move q,.Automatic,limits)?,
+        .With(cte) => execute_cte(db,move cte,.Automatic,limits,4_000_000)?,
+    }
+}
+
+/// Execute one explicitly requested read, measuring parse, bind and execution.
+/// The scope never comes from SQL. Invalid tokenization has no fingerprint.
+pub fn ReadMeter.measure(mut meter: ReadMeter, scope: DiagnosticScope, db: Catalog, statement: str,
+    params: [sql.Val], limits: ReadLimits) -> (sql.Rows, ReadTrace) needs { std.sys.Clock } fails { sql.Error } {
+    if meter.owner != scope || meter.next == std.u64.MAX { fail .Usage }
+    let (shape,parser) = match try read_shape(scope, statement, params.len()) {
+        .Ok(id) => move id,
+        .Err(reason) => {
+            meter.summary.unclassified = add_stat(meter.summary.unclassified, 1)
+            fail reason
+        },
+    }
+    let request = meter.next
+    meter.next += 1
+    let start = std.sys.Clock.now()
+    let result = try diagnostic_read(db, move parser, params, limits)
+    let elapsed = std.sys.Clock.now() - start
+    let bucket = read_bucket(mut meter, shape, elapsed)
+    let inspected = match move result {
+        .Ok(read) => move read,
+        .Err(reason) => {
+            if bucket is .Some(i) { meter.summary.groups[i].errors += 1 }
+            fail reason
+        },
+    }
+    let InspectedRead { rows, plan } = move inspected
+    let access = Vec.new<str>()
+    let probes = 0u64
+    let steps = 0u64
+    for source in plan.sources {
+        access.push(access_label(source.access))
+        probes += source.probes
+        steps += source.index_steps
+    }
+    let peak = std.num.max(plan.materialized_bytes, std.num.max(std.num.max(plan.candidate_bytes, plan.joined_bytes),
+        std.num.max(plan.group_bytes, plan.projection_bytes)))
+    let trace = ReadTrace { request, shape, access, elapsed_ns: elapsed,
+        visited: plan.rows_visited, returned: rows.items.len(), probes, index_steps: steps, peak_stage_bytes: peak }
+    if bucket is .Some(i) { apply_trace(mut meter.summary.groups[i], trace) }
+    (move rows, move trace)
+}

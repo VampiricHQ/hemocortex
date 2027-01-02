@@ -1,0 +1,88 @@
+namespace hc_group_server
+
+@timeout(ms: 900_000)
+test "K02 three replica outages keep the last verified generation and catch up all 616 writes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let trial = ReplicaTrial { server: dir.join("hc_server")?, maint: dir.join("hc_maintain")?, root: dir.join("trial")? }
+        trial_executable("hc_server",trial.server,"repeat")?
+        trial_executable("hc_maintain",trial.maint,"repeat")?
+        prepare_trial(trial)?
+        let report = repeat_run(trial,false)?
+        let root = trial.root
+        let trace = std.json.decode<Vec<Ack>>(std.sys.Fs.read_text("$root/observer/acks.json")?)?
+        assert !report.waited_for_slots && report.clients == 8 && report.bursts == 77 && trace.len() == 616
+        assert report.outages.len() == 3 && report.windows >= 1 && report.windows <= 8
+        assert burst_latency(trace)? == (report.write_p95_ns,report.write_max_ns)
+        assert report.write_p95_ns > 0 && report.write_max_ns >= report.write_p95_ns
+
+        // The last client by ID need not have the last reply in a burst.
+        let finish = 0u64
+        let pause = 0u64
+        for burst in 0u64..77 {
+            let start = burst * 8
+            if burst > 0 { pause = std.num.max(pause,trace[start].start_ns - finish) }
+            for j in start..(start+8) { finish = std.num.max(finish,trace[j].ack_ns) }
+        }
+        assert report.elapsed_ns == finish - trace[0].start_ns && report.largest_pause_ns == pause
+
+        // A refused tick must leave the same oldest unprotected reply.
+        let oldest = trace[8].ack_ns
+        for j in 9u64..16 { oldest = std.num.min(oldest,trace[j].ack_ns) }
+        for i in 0u64..3 {
+            let cycle = report.outages[i]
+            let lost = cycle.outage
+            let retry = cycle.resumed
+            let count = (1 + 20*i + 18) * 8
+            assert cycle.retry_ns > 0 && cycle.next_run == cycle.due + 60
+            assert lost.acknowledged == count && lost.sequence == lost.recovered + 1
+            assert lost.sample_ns <= trace[count].start_ns && lost.lag_ns == lost.sample_ns - oldest
+            if i == 0 {
+                assert lost.recovered == 8
+            } else {
+                let prior = report.outages[i-1].resumed
+                assert lost.generation == prior.generation && lost.recovered == prior.recovered
+                assert lost.sample_ns > prior.sample_ns && lost.lag_ns > prior.lag_ns
+            }
+            assert retry.generation != lost.generation && retry.acknowledged == count + 16
+            assert retry.sample_ns > lost.sample_ns && retry.sample_ns <= trace[count+16].start_ns
+            assert retry.recovered >= count && retry.recovered <= count + 8 && retry.sequence == retry.recovered + 1
+            assert retry.lag_ns > 0 && retry.lag_ns <= retry.sample_ns
+
+            // Any subset of the concurrent burst can make the snapshot.
+            // Every reply strictly older than the first missing one must fit.
+            oldest = retry.sample_ns - retry.lag_ns
+            let start = retry.recovered / 8 * 8
+            let earlier = 0u64
+            let seen = false
+            for j in start..(start+8) {
+                if trace[j].ack_ns < oldest { earlier += 1 }
+                if trace[j].ack_ns == oldest { seen = true }
+            }
+            assert seen && earlier <= retry.recovered - start
+            assert std.sys.Fs.list("$root/refused-$i")?.is_empty()
+            assert std.sys.Fs.exists("$root/before-$i/database.hcx")?
+            assert std.sys.Fs.exists("$root/resumed-$i/database.hcx")?
+        }
+
+        let final = report.caught_up
+        assert final.generation != report.outages[2].resumed.generation && final.sample_ns >= finish
+        assert final.acknowledged == 616 && final.recovered == 616 && final.sequence == 617 && final.lag_ns == 0
+        assert !std.sys.Fs.exists("$root/primary")? && std.sys.Fs.exists("$root/after/database.hcx")?
+        let bytes = 0u64
+        let count = 0u64
+        let entries = std.sys.Fs.list_lossless("$root/mirror")?
+        assert entries.invalid.is_empty()
+        for file in entries.entries {
+            if file.name == "hc-replica-owner" { continue }
+            assert file.name.starts_with("hc-history-") && file.name.ends_with(".hcb")
+            let info = std.sys.Fs.lstat("$root/mirror/${file.name}")?
+            assert info.kind == .File && info.len > 0
+            count += 1
+            bytes += info.len
+        }
+        assert count == report.replica_files && bytes == report.replica_bytes
+    }
+}

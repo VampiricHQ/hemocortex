@@ -1,0 +1,88 @@
+namespace hc_story_reader
+
+// Validate the same bounds, crop and focus as the image worker. A terminal
+// fits the entire selection instead of reframing it to a square. Rounding
+// both edges inward prevents a partially excluded source pixel leaking in.
+priv fn terminal_window(width: u64, height: u64, placement: hc_assets.NativeImage)
+    -> hc_schema.PixelWindow fails { sql.Error } {
+    let _ = hc_schema.image_transform(width,height,placement.crop,placement.focal,.Thumbnail) ?? fail sql.Error.Constraint
+    let .Some(box) = placement.crop else {
+        return hc_schema.PixelWindow { x: 0, y: 0, width, height }
+    }
+    let unit = hc_schema.IMAGE_UNITS
+    let x = (box.x*width + unit-1)/unit
+    let y = (box.y*height + unit-1)/unit
+    let right = (box.x+box.width)*width/unit
+    let bottom = (box.y+box.height)*height/unit
+    if right <= x || bottom <= y { fail .Constraint }
+    hc_schema.PixelWindow { x, y, width: right-x, height: bottom-y }
+}
+
+// Each upper half block spans two square samples in a normal terminal
+// cell. Fit into 36 x 24 samples, keeping small originals at native size.
+priv fn terminal_size(w: u64, h: u64) -> (u64,u64) {
+    if w <= 36 && h <= 24 { return (w,h) }
+    if w*24 >= h*36 { return (36,std.num.max(1u64,(h*36+w/2)/w)) }
+    (std.num.max(1u64,(w*24+h/2)/h),24)
+}
+
+priv fn terminal_raster(source: view image.Image, area: hc_schema.PixelWindow) -> image.Image fails { sql.Error } {
+    let pixels = Vec.with_capacity_u8(area.width*area.height*4)
+    for y in area.y..area.y+area.height {
+        for x in area.x..area.x+area.width {
+            let at = (y*source.w.to_u64()+x)*4
+            let alpha = source.pixels[at+3].to_u64()
+            // Composite on neutral gray before filtering. No hidden RGB
+            // from a transparent pixel reaches the resizer or the output.
+            for channel in 0u64..3 {
+                let component = source.pixels[at+channel].to_u64()
+                pixels.push(((alpha*component + (255-alpha)*224 + 127)/255).to_u8())
+            }
+            pixels.push(255)
+        }
+    }
+    let cut = image.Image { w: area.width.to_u32(), h: area.height.to_u32(), pixels }
+    let (width,height) = terminal_size(area.width,area.height)
+    if width == area.width && height == area.height { return move cut }
+    image.resize_with_cap(cut,width.to_u32(),height.to_u32(),hc_assets.MAX_PIXELS) ?? fail sql.Error.Decode
+}
+
+priv fn terminal_pixels(frame: view image.Image) -> str {
+    let output = ""
+    let width = frame.w.to_u64()
+    let height = frame.h.to_u64()
+    let y = 0u64
+    while y < height {
+        for x in 0u64..width {
+            let top = (y*width+x)*4
+            let bottom = top+width*4
+            output.push("\x1b[38;2;${frame.pixels[top]};${frame.pixels[top+1]};${frame.pixels[top+2]}")
+            if y+1 < height {
+                output.push(";48;2;${frame.pixels[bottom]};${frame.pixels[bottom+1]};${frame.pixels[bottom+2]}m▀")
+            } else {
+                output.push(";49m▀")
+            }
+        }
+        output.push("\x1b[0m\n")
+        y += 2
+    }
+    move output
+}
+
+priv fn terminal_image(png: hc_assets.NativePng, placement: hc_assets.NativeImage) -> str fails { sql.Error } {
+    if png.width <= 0 || png.height <= 0 || png.width > 4096 || png.height > 4096 ||
+        png.base64.len() > ((hc_assets.MAX_INLINE+2)/3)*4 || placement.slot >= hc_schema.MAX_PLACEMENTS { fail .Decode }
+    let width = png.width.to_u64()
+    let height = png.height.to_u64()
+    let window = terminal_window(width,height,placement)?
+    let data = std.enc.base64_decode_vec(png.base64,.Standard) ?? fail sql.Error.Decode
+    if data.len() < 57 || data.len() > hc_assets.MAX_INLINE || std.enc.base64_str(data,.Standard) != png.base64 ||
+        std.bytes.load_u32_be(data,0) != 0x89504e47 || std.bytes.load_u32_be(data,4) != 0x0d0a1a0a ||
+        std.bytes.load_u32_be(data,16).to_u64() != width || std.bytes.load_u32_be(data,20).to_u64() != height ||
+        data[24] != 8 || data[25] == 3 || data[28] != 0 { fail .Decode }
+    let frame = image.png_decode(data,image.Caps { max_pixels: hc_assets.MAX_PIXELS, max_chunks: 4096 },
+        .Libpng) ?? fail sql.Error.Decode
+    if frame.w.to_u64() != width || frame.h.to_u64() != height || frame.pixels.len() != width*height*4 { fail .Decode }
+    let thumbnail = terminal_raster(frame,window)?
+    terminal_pixels(thumbnail)
+}

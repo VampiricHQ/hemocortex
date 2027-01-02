@@ -1,0 +1,48 @@
+namespace studio
+
+priv fn report_post(raw: str) -> http.Response needs { http.App } {
+    import_post("/local/backup/drill", [("intent","review"),("report", raw.clone())])
+}
+
+test "K02 Studio reports a missing source and exact recovery results without opening SQL or executing a drill" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        let path = "/local/backup/drill"
+        let host = "Host: 127.0.0.1:4121"
+        assert listener_text("/local/backup/history", host).contains("href=\"$path\"")
+        let form = listener_text(path, host)
+        assert import_header(form, "token")? == "fixture" && form.contains("hc_maintain protection drill")
+        let report = hc_schema.RecoveryReport {
+            version: 1, id: "0123456789abcdef0123456789abcdef", sampled_ns: 1798790059546861171,
+            protected_ns: 1798789580912621683, sequence: 46, bytes: 32112, original_bytes: 2229349,
+            checks: ["sql_reopen","show_columns","external_originals","asset_versions","rich_fields"],
+            observed: .None, duration_ns: 81065099, lag_goal_seconds: 300, restore_goal_seconds: 1800,
+            recorded_lag: "unmeasured", restore_time: "within_goal"
+        }
+        let response = report_post(std.json.encode(report))
+        assert response.status == 200 && response.header("Cache-Control") == .Some("private, no-store")
+        let result = edit_response(response)
+        assert result.contains("sequence 46") && result.contains("2229349 bytes") && result.contains("82 ms")
+        assert result.contains("Unmeasured") && result.contains("Within goal") && result.contains("external originals")
+        assert result.contains("1798789580912621683") && result.contains("live history could not be verified")
+        report.observed = .Some(hc_schema.RecoveryObservation { latest_sequence: 49, latest_ns: 1798789580912621684,
+            first_pending_ns: .Some(1798789580912621684) })
+        report.recorded_lag = "missed"
+        let text = std.json.encode(report)
+        let active = edit_response(report_post(text))
+        assert active.contains("Missed goal") && active.contains("sequence 49") && active.contains("<strong>3</strong>")
+        assert !active.contains("Unmeasured")
+        for bad in [text.replace("missed","within_goal"), text.replace("show_columns","private-key"),
+            text.replace("2229349","0"), text.replace("}",",\"path\":\"private-key\"}")] {
+            let answer = report_post(bad)
+            assert answer.status == 422 && !edit_response(answer).contains("private-key")
+        }
+        assert report_post(std.text.repeat("x",4097)).status == 413
+        assert import_post(path, [("intent","recover"),("report",text)]).status == 422
+        assert http.call(.Post, path, "$host\r\nOrigin: https://other.test", "token=fixture").status == 403
+    }
+    provide { std.sys.Clock.Live, std.sys.Random.Live, PolicyNoDatabase,
+              ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "" }) } {
+        assert report_post("{}").status == 403
+    }
+}

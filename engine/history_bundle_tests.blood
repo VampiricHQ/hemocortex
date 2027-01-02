@@ -1,0 +1,180 @@
+namespace hemocortex
+
+// Save a three-frame publication, then two distinct publications at the
+// same instant. A final unexported write must never enter the bundle.
+priv fn bundle_trace(path: str, root: str, version: JournalVersion)
+    -> Vec<HistoryReceipt> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    close_file(acquire(path, version)?)
+    let owner = start_trace(path, root, LIVE_BYTES)?
+    defer HistoryOwner.close(move owner)
+    let receipts: Vec<HistoryReceipt> = [owner.status().receipt.clone()]
+    archive_updates(mut owner)?
+    receipts.push(owner.status().receipt.clone())
+    provide { PublicationClock(300) } {
+        let note = std.text.repeat("archived", 10_000)
+        owner.exec_script("DELETE FROM stories WHERE id=2; CREATE TABLE notes(body TEXT);
+            INSERT INTO notes VALUES ('$note')")?
+        receipts.push(owner.status().receipt.clone())
+        owner.exec_script("CREATE TABLE saved (id INTEGER)")?
+        receipts.push(owner.status().receipt.clone())
+    }
+    provide { PublicationClock(400) } { owner.exec_script("DELETE FROM stories")? }
+    if !owner.status().gap.is_empty() || owner.status().receipt.sequence != 7 { fail .Decode }
+    move receipts
+}
+
+test "K02 transport preserves complete groups, tied timestamps and original receipts without a live source" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        for version in [JournalVersion.Legacy, JournalVersion.Marker] {
+            let d = std.r#test.TempDir.new()?
+            defer d.close_quiet()
+            let live = d.join("live")?
+            let root = d.join("original")?
+            let bundle = d.join("plain")?
+            let expanded = d.join("expanded")?
+            let receipts = bundle_trace(live, root, version)?
+            let trusted = receipts[3]
+            std.sys.Fs.remove(live)?
+            let (before, times) = history_times(root, trusted)?
+            assert before.segments == 3 && times.len() == 3 && times[1].sequence == 4 && times[2].sequence == 6
+            pack_history(root, trusted, bundle)?
+            assert std.sys.Fs.list(bundle)?.len() == 3 && std.sys.Fs.lstat(bundle)?.mode & 511 == 448
+            for name in ["base.bin", "journal.wal", "timeline.json"] {
+                let stat = std.sys.Fs.lstat("$bundle/$name")?
+                assert stat.kind == .File && stat.len > 0 && stat.mode & 511 == 384
+            }
+            assert std.sys.Fs.lstat("$bundle/journal.wal")?.len == before.journal_bytes
+            assert (try pack_history(root, receipts[0], bundle)) is .Err(.Usage)
+            let records: Vec<Vec<u8>> = []
+            for receipt in receipts { records.push(std.sys.Fs.read(history_record(root, receipt.sequence))?) }
+            std.sys.Fs.remove_tree(root)?
+            unpack_history(bundle, trusted, expanded)?
+            assert (try unpack_history(bundle, trusted, expanded)) is .Err(.Usage)
+            assert std.sys.Fs.lstat(expanded)?.mode & 511 == 448
+            let (after, options) = history_times(expanded, trusted)?
+            assert std.json.encode(before) == std.json.encode(after)
+            assert std.json.encode(times) == std.json.encode(options)
+            assert !std.sys.Fs.exists(history_segment(expanded, 7))?
+            for i in 0u64..receipts.len() {
+                let r = receipts[i]
+                assert std.sys.Fs.read(history_record(expanded, r.sequence))? == records[i]
+                assert plan_history(expanded, r, r.utc_ns)?.sequence == r.sequence
+            }
+            for at in [100i64, 299] {
+                let target = d.join("earlier-$at")?
+                let info = restore_history(expanded, trusted, at, target)?
+                assert info.sequence == (if at == 100 { 1u64 } else { 4u64 })
+                assert restored_prefix_state("$target/database.hcx")? == info.sequence
+            }
+            let tied = d.join("first-tie")?
+            assert restore_history(expanded, receipts[2], 300, tied)?.sequence == 5
+            assert restored_prefix_state("$tied/database.hcx")? == 5
+            let latest = d.join("latest")?
+            assert restore_history(expanded, trusted, 300, latest)?.sequence == 6
+            provide { Open("$latest/database.hcx") } {
+                assert sql"SELECT COUNT(*) FROM stories".scalar<i64>()? == 1
+                assert sql"SELECT COUNT(*) FROM saved".scalar<i64>()? == 0
+                assert sql"SELECT body FROM notes".scalar<str>()? == std.text.repeat("archived", 10_000)
+            }
+            assert !std.sys.Fs.exists(live)? && !std.sys.Fs.exists(root)?
+        }
+    }
+}
+
+test "K02 a base-only receipt exports no later segments, even when those segments are unavailable" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let root = d.join("source")?
+        let bundle = d.join("plain")?
+        let out = d.join("copy")?
+        let receipts = bundle_trace(d.join("live")?, root, .Legacy)?
+        std.sys.Fs.remove(history_segment(root, 4))?
+        assert (try pack_history(root, receipts[1], bundle)) is .Err(_)
+        assert !std.sys.Fs.exists(bundle)?
+        pack_history(root, receipts[0], bundle)?
+        let original = verify_backup("$root/base")?
+        assert std.sys.Fs.lstat("$bundle/journal.wal")?.len == original.journal_bytes
+        unpack_history(bundle, receipts[0], out)?
+        let (plan, times) = history_times(out, receipts[0])?
+        assert times.len() == 1 && plan.segments == 0 && times[0].sequence == 1
+        assert restore_history(out, receipts[0], 100, d.join("restore")?)? == original
+        assert (try history_times(out, receipts[1])) is .Err(_)
+    }
+}
+
+test "K02 corrupted, noncanonical and foreign history bundles are refused before creating the destination" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let root = d.join("source")?
+        let bundle = d.join("plain")?
+        let out = d.join("copy")?
+        let receipts = bundle_trace(d.join("live")?, root, .Marker)?
+        let trusted = receipts[3]
+        assert (try pack_history(root, trusted, "$root/child")) is .Err(.Usage)
+        pack_history(root, trusted, bundle)?
+        assert (try unpack_history(bundle, trusted, "$bundle/child")) is .Err(.Usage)
+        assert (try unpack_history(bundle, receipts[2], out)) is .Err(.Decode)
+        for name in ["base.bin", "journal.wal", "timeline.json"] {
+            let file = "$bundle/$name"
+            let raw = std.sys.Fs.read(file)?
+            std.sys.Fs.write(file, raw[0..raw.len()-1].to_vec())?
+            assert (try unpack_history(bundle, trusted, out)) is .Err(_)
+            let corrupt = raw.clone()
+            let at = raw.len()/2
+            corrupt[at] = corrupt[at] ^ 1u8
+            std.sys.Fs.write(file, corrupt)?
+            assert (try unpack_history(bundle, trusted, out)) is .Err(_)
+            std.sys.Fs.write(file, raw)?
+            let held = d.join("held")?
+            std.sys.Fs.rename(file, held)?
+            std.sys.Fs.symlink(held, file)?
+            assert (try unpack_history(bundle, trusted, out)) is .Err(_)
+            std.sys.Fs.remove(file)?
+            std.sys.Fs.rename(held, file)?
+        }
+        let file = "$bundle/timeline.json"
+        let original = std.sys.Fs.read(file)?
+        let altered = read_timeline(bundle, trusted)?
+        altered.points[1].utc_ns += 1
+        let text = "${std.json.encode(altered)}\n"
+        std.sys.Fs.write(file, std.bytes.of_str(text))?
+        assert (try unpack_history(bundle, trusted, out)) is .Err(.Decode)
+        std.sys.Fs.write(file, std.bytes.of_str(std.text.repeat(" ", TIMELINE_LIMIT+1)))?
+        assert (try unpack_history(bundle, trusted, out)) is .Err(_)
+        std.sys.Fs.write(file, original)?
+        std.sys.Fs.write("$bundle/extra", [1u8])?
+        assert (try unpack_history(bundle, trusted, out)) is .Err(.Decode)
+        assert !std.sys.Fs.exists(out)?
+        std.sys.Fs.remove("$bundle/extra")?
+        unpack_history(bundle, trusted, out)?
+        assert plan_history(out, trusted, 300)?.sequence == 6
+    }
+}
+
+test "K02 interrupted packing and expansion leave no advertised receipt and support a fresh retry" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let root = d.join("source")?
+        let bad = d.join("partial")?
+        let bundle = d.join("plain")?
+        let out = d.join("incomplete")?
+        let receipts = bundle_trace(d.join("live")?, root, .Marker)?
+        let trusted = receipts[3]
+        provide { ObserveCommit(std.sync.Atomic.new<u64>(0), 3) } {
+            assert (try pack_history(root, trusted, bad)) is .Err(.Connection)
+        }
+        assert !std.sys.Fs.exists("$bad/timeline.json")?
+        assert (try pack_history(root, trusted, bad)) is .Err(.Usage)
+        pack_history(root, trusted, bundle)?
+        provide { ObserveCommit(std.sync.Atomic.new<u64>(0), 1) } {
+            assert (try unpack_history(bundle, trusted, out)) is .Err(.Connection)
+        }
+        assert !std.sys.Fs.exists(history_record(out, trusted.sequence))?
+        assert (try unpack_history(bundle, trusted, out)) is .Err(.Usage)
+        unpack_history(bundle, trusted, d.join("retry")?)?
+        assert plan_history(root, trusted, 300)?.sequence == 6
+    }
+}

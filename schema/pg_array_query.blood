@@ -1,0 +1,87 @@
+namespace hc_schema
+
+@derive(Eq)
+pub enum PgArrayCell { SqlNull, Missing, Null, Value(PgElement) }
+
+priv fn pg_array_check(cell: Option<PgElement>, kind: PgArrayType) fails { PgArrayError } {
+    let .Some(value) = cell else { return }
+    let matches = match value {
+        .Text(s) => {
+            if s.len() > PG_ARRAY_ITEM_BYTES { fail PgArrayError.Bounds }
+            if s.contains("\0") { fail PgArrayError.Invalid }
+            kind == .Text
+        },
+        .Integer(_) => kind == .Integer,
+        .Boolean(_) => kind == .Boolean,
+        .Uuid(_) => kind == .Uuid,
+        .Date(_) => kind == .Date,
+        .Timestamptz(_) => kind == .Timestamptz,
+        .Numeric(_) => kind is .Numeric,
+    }
+    if !matches { fail .Type }
+}
+
+/// Build a homogeneous array from application values. Decimal values must
+/// fit the requested column exactly, even when their original scale differs.
+pub fn PgArray.from_values(values: [Option<PgElement>], kind: PgArrayType) -> PgArray fails { PgArrayError } {
+    pg_array_type(kind)?
+    if values.len() > PG_ARRAY_ITEMS { fail .Bounds }
+    let cells: Vec<Option<PgElement>> = []
+    for cell in values {
+        pg_array_check(cell, kind)?
+        if cell is .Some(.Numeric(n)) {
+            cells.push(.Some(pg_array_scalar(n.text(), kind)?))
+        } else { cells.push(cell.clone()) }
+    }
+    pg_array_finish(move cells, kind)?
+}
+
+pub fn PgArray.cardinality(doc: PgArray) -> Option<u64> {
+    if doc.stored is .None { return .None }
+    .Some(doc.cells.len())
+}
+
+/// One-based. Preserve the difference between out of bounds, a null SQL
+/// column and a null element before the SQL projection would collapse them.
+pub fn PgArray.at(doc: PgArray, index: i64) -> PgArrayCell {
+    if doc.stored is .None { return .SqlNull }
+    if index <= 0 || index > doc.cells.len().to_i64() { return .Missing }
+    let .Some(value) = doc.cells[index.to_u64()-1] else { return .Null }
+    .Value(value.clone())
+}
+
+/// array_positions treats two nulls as equal. Preserve repeated matches
+/// and return the empty list for a present array without a match.
+pub fn PgArray.positions(doc: PgArray, needle: Option<PgElement>) -> Option<Vec<i64>> fails { PgArrayError } {
+    pg_array_check(needle, doc.kind)?
+    if doc.stored is .None { return .None }
+    let matches: Vec<i64> = []
+    for i in 0u64..doc.cells.len() {
+        if doc.cells[i] == needle { matches.push(i.to_i64() + 1) }
+    }
+    .Some(move matches)
+}
+
+/// SQL needle = ANY(array). An unmatched comparison involving NULL is
+/// unknown unless a different element matched. Empty arrays return false.
+pub fn PgArray.any_eq(doc: PgArray, needle: Option<PgElement>) -> Option<bool> fails { PgArrayError } {
+    pg_array_check(needle, doc.kind)?
+    if doc.stored is .None { return .None }
+    let unknown = false
+    for cell in doc.cells {
+        if cell is .None || needle is .None { unknown = true }
+        else if cell == needle { return .Some(true) }
+    }
+    if unknown { .None } else { .Some(false) }
+}
+
+/// SQL @> ignores order and duplicate counts. A requested NULL element
+/// never matches, even if both arrays contain NULL.
+pub fn PgArray.contains(doc: PgArray, other: PgArray) -> Option<bool> fails { PgArrayError } {
+    if doc.kind != other.kind { fail .Type }
+    if doc.stored is .None || other.stored is .None { return .None }
+    for wanted in other.cells {
+        if wanted is .None || !doc.cells.contains(wanted) { return .Some(false) }
+    }
+    .Some(true)
+}

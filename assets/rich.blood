@@ -1,0 +1,177 @@
+namespace hc_assets
+
+/// Install after SCHEMA only on an application that uses structured fields.
+/// A document and its ordered links share the application's row revision.
+/// Pinned inline images use the existing restricted placement catalog.
+pub const RICH_SCHEMA: str = "
+    CREATE TABLE hc_rich_fields (
+        project INTEGER NOT NULL, table_name TEXT NOT NULL, row_id INTEGER NOT NULL, field_name TEXT NOT NULL,
+        owner INTEGER NOT NULL, revision INTEGER NOT NULL, document TEXT NOT NULL, plain_text TEXT NOT NULL,
+        PRIMARY KEY(project,table_name,row_id,field_name),
+        CHECK(project>0 AND row_id>0 AND owner>0 AND revision>0));
+    CREATE TABLE hc_rich_links (
+        project INTEGER NOT NULL, table_name TEXT NOT NULL, row_id INTEGER NOT NULL, field_name TEXT NOT NULL,
+        ordinal INTEGER NOT NULL, mark_key TEXT NOT NULL, target_table TEXT NOT NULL, target_row INTEGER NOT NULL,
+        PRIMARY KEY(project,table_name,row_id,field_name,ordinal),
+        UNIQUE(project,table_name,row_id,field_name,mark_key),
+        FOREIGN KEY(project,table_name,row_id,field_name)
+            REFERENCES hc_rich_fields(project,table_name,row_id,field_name) ON DELETE CASCADE,
+        CHECK(target_row>0 AND ordinal>=0 AND ordinal<32));
+    CREATE INDEX hc_link_uses ON hc_rich_links(project,target_table,target_row)"
+
+pub struct RichAccess { pub field: hc_schema.RichField, pub revision: i64 }
+pub struct RichValue { pub revision: i64, pub review: hc_schema.RichReview }
+
+/// Bind to the same trusted session as Host. authorize must check access
+/// to the row and advance its revision on edit. follow must reject missing
+/// or inaccessible rows. Run both checks in the provided transaction.
+pub service RichHost {
+    fn authorize(tx: u64, who: Subject, target: Target, expected: Option<i64>) -> RichAccess fails { sql.Error }
+    fn follow(tx: u64, who: Subject, link: hc_schema.RichRow) fails { sql.Error }
+}
+
+@derive(sql.Row)
+priv struct StoredRich { owner: i64, revision: i64, document: str, plain_text: str }
+
+@derive(sql.Row)
+priv struct StoredLink { ordinal: i64, mark_key: str, target_table: str, target_row: i64 }
+
+priv fn rich_authorize(tx: u64, target: Target, expected: Option<i64>) -> (Authorized, hc_schema.RichField)
+    needs { Host, RichHost } fails { sql.Error } {
+    if !hc_schema.identifier(target.table) || target.row <= 0 || !hc_schema.identifier(target.field) { fail .Usage }
+    if expected is .Some(v) && (v <= 0 || v == std.i64.MAX) { fail .Usage }
+    let who = subject()?
+    let access = RichHost.authorize(tx, who, target, expected)?
+    if access.revision <= 0 || (expected is .Some(v) && access.revision != v + 1) { fail .Transaction }
+    let scope = Authorized { who, target: target.clone(), field: hc_schema.rich_image_field(access.field),
+        revision: access.revision }
+    (move scope, move access.field)
+}
+
+priv fn rich_follow(tx: u64, who: Subject, review: hc_schema.RichReview) needs { RichHost } fails { sql.Error } {
+    for link in review.rows {
+        if link.project != who.project { fail .NotFound }
+        RichHost.follow(tx, who, link)?
+    }
+}
+
+// Never return the projection separately on a denied read. Check both
+// reference indexes against the canonical document before editing a field.
+priv fn stored_rich(a: Authorized, field: hc_schema.RichField) -> Option<hc_schema.RichReview>
+    needs { sql.Db } fails { sql.Error } {
+    let project = a.who.project
+    let table_name = a.target.table
+    let row_id = a.target.row
+    let field_name = a.target.field
+    let records = sql"SELECT owner,revision,document,plain_text FROM hc_rich_fields
+        WHERE project=$project AND table_name=$table_name AND row_id=$row_id AND field_name=$field_name".query_as<StoredRich>()?
+    let images = links(a)?
+    if records.is_empty() {
+        if !images.is_empty() { fail .Constraint }
+        return .None
+    }
+    let old = records[0]
+    if old.owner != a.who.owner { fail .NotFound }
+    let review = hc_schema.review_rich_text(old.document, project, field) ?? fail sql.Error.Decode
+    if old.revision > a.revision || review.canonical != old.document || review.text != old.plain_text ||
+        review.images != images { fail .Decode }
+    let found = sql"SELECT ordinal,mark_key,target_table,target_row FROM hc_rich_links
+        WHERE project=$project AND table_name=$table_name AND row_id=$row_id AND field_name=$field_name
+        ORDER BY ordinal LIMIT 33".query_as<StoredLink>()?
+    if review.rows.len() != found.len() { fail .Decode }
+    for i in 0u64..found.len() {
+        let link = review.rows[i]
+        if found[i].ordinal != i.to_i64() || found[i].mark_key != link.key ||
+            found[i].target_table != link.table || found[i].target_row != link.row { fail .Decode }
+    }
+    .Some(move review)
+}
+
+priv fn persist_rich(a: Authorized, review: hc_schema.RichReview) needs { sql.Db } fails { sql.Error } {
+    let project = a.who.project
+    let table_name = a.target.table
+    let row_id = a.target.row
+    let field_name = a.target.field
+    write_field(a, review.images)?
+    let _ = sql"DELETE FROM hc_rich_fields WHERE project=$project AND table_name=$table_name
+        AND row_id=$row_id AND field_name=$field_name AND owner=${a.who.owner}".exec()?
+    let _ = sql"INSERT INTO hc_rich_fields VALUES ($project,$table_name,$row_id,$field_name,
+        ${a.who.owner},${a.revision},${review.canonical},${review.text})".exec()?
+    for i in 0u64..review.rows.len() {
+        let link = review.rows[i]
+        let n = i.to_i64()
+        let _ = sql"INSERT INTO hc_rich_links VALUES ($project,$table_name,$row_id,$field_name,
+            $n,${link.key},${link.table},${link.row})".exec()?
+    }
+}
+
+pub fn edit_rich(target: Target, expected: i64, raw: str) -> i64
+    needs { sql.Db, Host, RichHost } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> i64 { edit_rich_in(tx, target, expected, raw)? })?
+}
+
+/// Compose the edit with application checks on the same active write
+/// transaction. Propagate every failure to the owner of the transaction.
+pub fn edit_rich_in(tx: sql.Tx, target: Target, expected: i64, raw: str) -> i64
+    needs { sql.Db, Host, RichHost } fails { sql.Error } {
+    let (a, field) = rich_authorize(tx.id(), target, .Some(expected))?
+    let review = hc_schema.review_rich_text(raw, a.who.project, field) ?? fail sql.Error.Usage
+    rich_follow(tx.id(), a.who, review)?
+    provide { sql.InTx(tx.id()) } {
+        let _ = stored_rich(a, field)?
+        persist_rich(a, review)?
+    }
+    a.revision
+}
+
+/// An authorized field can be empty before its first edit. Missing source
+/// rows and denied references still fail the entire read.
+pub struct RichOpening {
+    pub subject: Subject
+    pub revision: i64
+    pub field: hc_schema.RichField
+    pub review: Option<hc_schema.RichReview>
+}
+
+pub fn open_rich(target: Target) -> RichOpening needs { sql.Db, Host, RichHost } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> RichOpening { open_rich_in(tx, target)? })?
+}
+
+/// Open a field using the application's current transaction and host.
+pub fn open_rich_in(tx: sql.Tx, target: Target) -> RichOpening needs { sql.Db, Host, RichHost } fails { sql.Error } {
+    let (a, field) = rich_authorize(tx.id(), target, .None)?
+    if !hc_schema.valid_rich_field(field) { fail sql.Error.Usage }
+    let review = provide { sql.InTx(tx.id()) } {
+        let data = stored_rich(a, field)?
+        if data is .Some(doc) {
+            for image in doc.images { let _ = permitted(a, image)? }
+        }
+        move data
+    }
+    if review is .Some(doc) { rich_follow(tx.id(), a.who, doc)? }
+    RichOpening { subject: a.who, revision: a.revision, field: move field, review: move review }
+}
+
+pub fn read_rich(target: Target) -> RichValue needs { sql.Db, Host, RichHost } fails { sql.Error } {
+    let opening = open_rich(target)?
+    let review = opening.review ?? fail sql.Error.NotFound
+    RichValue { revision: opening.revision, review: move review }
+}
+
+/// Detach a whole document with its ordered image uses and outgoing row
+/// links. Call inside the host's delete transaction before deleting the row.
+/// Authorization is on the source field. No linked content is returned.
+pub fn detach_rich(target: Target, expected: i64) -> i64 needs { sql.Db, Host, RichHost } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> i64 {
+        let (a, field) = rich_authorize(tx.id(), target, .Some(expected))?
+        provide { sql.InTx(tx.id()) } {
+            let _ = stored_rich(a, field)? ?? fail sql.Error.NotFound
+            write_field(a, [])?
+            if sql"DELETE FROM hc_rich_fields WHERE project=${a.who.project} AND table_name=${a.target.table}
+                AND row_id=${a.target.row} AND field_name=${a.target.field} AND owner=${a.who.owner}".exec()? != 1 {
+                fail sql.Error.Transaction
+            }
+        }
+        a.revision
+    })?
+}

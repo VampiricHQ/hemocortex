@@ -1,0 +1,41 @@
+namespace hemocortex
+
+priv fn record_batch(db: HistoryDb) needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } {
+    provide { Recording(db), PublicationClock(200) } {
+        let ops = Vec.new<sql.BatchOp>()
+        for id in 1i64..12 {
+            ops.push(.{ kind: .Exec, sql: "INSERT INTO notes VALUES (?)", params: [.Int(id)] })
+            ops.push(.{ kind: .Query, sql: "SELECT id FROM notes WHERE id=?", params: [.Int(id)] })
+        }
+        ops.push(.{ kind: .Exec, sql: "INSERT INTO notes VALUES (7)", params: [] })
+        ops.push(.{ kind: .Exec, sql: "INSERT INTO notes VALUES (12)", params: [] })
+        assert (try sql.Db.run_batch(.Auto, ops)) is .Err(.UniqueViolation)
+    }
+}
+
+test "K02 the embedded batch recorder keeps every successful autocommit before the first failed statement" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, PublicationClock(100) } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let a = d.join("first")?
+        let b = d.join("next")?
+        let owner = HistoryOwner.start(Store.open(d.join("db")?)?, a, 1_048_576, 10_000_000_000)?
+        owner.exec_script("CREATE TABLE notes(id INTEGER PRIMARY KEY)") ?? {
+            HistoryOwner.close(move owner)
+            fail sql.Error.Internal
+        }
+        let db = HistoryDb.attach(move owner)
+        defer HistoryDb.close(move db)
+        record_batch(db)
+        let state = db.status()
+        assert state.gap.is_empty() && state.points == 13 && state.receipt.sequence == 12
+        let rotated = provide { PublicationClock(300) } { db.rotate(b, 1_048_576, 10_000_000_000)? }
+        assert plan_rotated_history(a, rotated.previous, b, rotated.current, 199)?.sequence == 1
+        let out = d.join("restored")?
+        let _ = restore_history(b, rotated.current.receipt, 200, out)?
+        provide { Open("$out/database.hcx") } {
+            assert sql"SELECT COUNT(*) FROM notes".scalar<i64>()? == 11
+            assert sql"SELECT MAX(id) FROM notes".scalar<i64>()? == 11
+        }
+    }
+}

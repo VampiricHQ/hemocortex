@@ -1,0 +1,159 @@
+namespace hc_assets
+
+test "C04 native runs address UTF-16 text, preserve authored characters and share the pinned PNG" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("native")?
+        let target = field("body")
+        provide { hemocortex.Open(path), Stories(1,11,false), StoryBody(true) } {
+            let body = seed_body(target)?
+            let field_rules = hc_schema.RichField {}
+            let doc = hc_schema.parse_rich_text(body, 1, field_rules) ?? fail sql.Error.Decode
+            let old = doc.blocks[0].image.clone() ?? fail sql.Error.Decode
+            let newer = save(pixel(85), .Some(old.asset))?
+            assert newer.metadata.asset.version == 2
+            doc.blocks[1].kind = "heading"
+            doc.blocks[1].level = 2
+            doc.blocks[1].spans[0].text = "A🌒é"
+            doc.blocks[1].spans[1].text = "次"
+            let close = image_use(old.asset, "close")
+            close.crop = .Some(hc_schema.ImageCrop { x: 200, y: 300, width: 5000, height: 6000 })
+            close.focal = .Some(hc_schema.ImageFocal { x: 1000, y: 1200 })
+            doc.blocks.push(hc_schema.RichBlock { key: "close", kind: "image", image: .Some(close.clone()) })
+            doc.marks.push(hc_schema.RichMark { key: "guide", kind: "link", href: "https://docs.example.test/read" })
+            doc.blocks.push(hc_schema.RichBlock { key: "end", kind: "quote", spans: [
+                hc_schema.RichSpan { key: "title", text: "<i>￼", marks: ["guide"] }] })
+            let raw = hc_schema.encode_rich_text(1, field_rules, doc) ?? fail sql.Error.Decode
+            assert edit_rich(target, 3, raw)? == 4
+            let bytes = pixel(130).bytes
+            let view = render_native_rich(target, bytes.len())?
+            assert view.revision == 4 && view.version == 1 && view.blocks.len() == 4
+            assert view.text == "￼\nA🌒é次\n￼\n<i>￼" && view.pngs.len() == 1
+            assert view.pngs[0].width == 1 && view.pngs[0].height == 1
+            assert std.enc.base64_decode_vec(view.pngs[0].base64, .Standard)? == bytes
+            let first = view.blocks[0].image.clone() ?? fail sql.Error.Decode
+            assert first.slot == 0 && first.alt == "Bay" && first.crop.is_none()
+            assert view.blocks[0].start_utf16 == 0 && view.blocks[0].length_utf16 == 1
+            let heading = view.blocks[1]
+            assert heading.kind == "heading" && heading.level == 2 && heading.key == "intro"
+            assert heading.start_utf16 == 2 && heading.length_utf16 == 6 && heading.spans.len() == 2
+            assert heading.spans[0].start_utf16 == 2 && heading.spans[0].length_utf16 == 5
+            assert heading.spans[1] == NativeSpan { key: "second", start_utf16: 7,
+                length_utf16: 1, marks: ["next_story","emphasis"] }
+            let detail = view.blocks[2].image.clone() ?? fail sql.Error.Decode
+            assert view.blocks[2].start_utf16 == 9 && detail.slot == 0 && detail.caption == close.caption
+            assert detail.alt == close.alt && detail.crop == close.crop && detail.focal == close.focal
+            assert view.blocks[3].start_utf16 == 11 && view.blocks[3].length_utf16 == 4 && view.blocks[3].image.is_none()
+            assert view.marks[0].kind == "bold" && view.marks[1].kind == "row" && view.marks[1].href.is_empty()
+            assert view.marks[2].href == "https://docs.example.test/read"
+            let payload = std.json.encode(view)
+            for private in ["stories","lantern-130.png","\"asset\"","\"owner\"","\"project\"","\"target\"","\"digest\""] {
+                assert !payload.contains(private)
+            }
+            assert std.json.decode<NativeRich>(payload)? == view
+            assert follow_rich_row(target, view.revision, "next_story")?.row == 10
+            assert (try follow_rich_row(target, 4, "guide")) is .Err(.NotFound)
+            assert (try follow_rich_row(target, 4, "unknown")) is .Err(.NotFound)
+            assert (try follow_rich_row(target, 4, "bad-key")) is .Err(.Usage)
+            assert (try follow_rich_row(target, 0, "next_story")) is .Err(.Usage)
+            assert (try render_native_rich(target, bytes.len()-1)) is .Err(.Constraint)
+            assert (try render_native_rich(target, MAX_NATIVE_PNG_BYTES+1)) is .Err(.Usage)
+            assert read_rich(target)?.review.canonical == raw
+            assert edit_rich(target, 4, story_body(false, 9))? == 5
+            assert (try follow_rich_row(target, view.revision, "next_story")) is .Err(.Transaction)
+            assert follow_rich_row(target, 5, "next_story")?.row == 9
+            doc.marks.push(hc_schema.RichMark { key: "nearby", kind: "row",
+                target: .Some(hc_schema.RichTarget { project: 1, table: "stories", row: 9 }) })
+            doc.blocks[1].spans[0].marks.push("nearby")
+            let linked = hc_schema.encode_rich_text(1, field_rules, doc) ?? fail sql.Error.Decode
+            assert edit_rich(target, 5, linked)? == 6
+            assert follow_rich_row(target, 6, "next_story")?.row == 10
+            assert sql"UPDATE stories SET owner=22 WHERE project=1 AND id=9".exec()? == 1
+            assert (try follow_rich_row(target, 6, "next_story")) is .Err(.NotFound)
+            assert (try render_native_rich(target)) is .Err(.NotFound)
+        }
+    }
+}
+
+test "C04 native display and tap require current source and linked permissions in one snapshot" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("access")?
+        let target = field("body")
+        provide { hemocortex.Open(path) } {
+            provide { Stories(1,11,false), StoryBody(true) } {
+                let _ = seed_body(target)?
+                provide { RevokeWhileFollowing } {
+                    let view = render_native_rich(target)?
+                    assert view.revision == 3 && view.pngs.len() == 1
+                }
+                assert (try render_native_rich(target)) is .Err(.NotFound)
+                assert (try follow_rich_row(target, 3, "next_story")) is .Err(.NotFound)
+                assert sql"UPDATE stories SET owner=11 WHERE project=1 AND id=10".exec()? == 1
+            }
+            provide { Stories(1,22,true), StoryBody(true) } {
+                assert (try render_native_rich(target)) is .Err(.NotFound)
+                assert (try follow_rich_row(target, 3, "next_story")) is .Err(.NotFound)
+            }
+            provide { Stories(1,11,false), StoryBody(false) } {
+                assert (try render_native_rich(target)) is .Err(.NotFound)
+                assert (try follow_rich_row(target, 3, "next_story")) is .Err(.NotFound)
+            }
+            provide { Stories(1,11,false), StoryBody(true) } {
+                assert sql"UPDATE hc_rich_links SET target_row=9 WHERE target_row=10".exec()? == 1
+                assert (try render_native_rich(target)) is .Err(.Decode)
+                assert (try follow_rich_row(target, 3, "next_story")) is .Err(.Decode)
+                assert sql"UPDATE hc_rich_links SET target_row=10 WHERE target_row=9".exec()? == 1
+                assert sql"UPDATE hc_asset_versions SET media_type='text/plain' WHERE project=1".exec()? == 1
+                assert (try render_native_rich(target)) is .Err(.Usage)
+                assert (try follow_rich_row(target, 3, "next_story")) is .Err(.Usage)
+                assert sql"UPDATE hc_asset_versions SET media_type='image/png' WHERE project=1".exec()? == 1
+                assert sql.exec("UPDATE hc_asset_versions SET content=? WHERE project=1", [.Bytes(pixel(27).bytes)])? == 1
+                assert (try render_native_rich(target)) is .Err(.Decode)
+            }
+        }
+    }
+}
+
+test "C04 native output keeps one link definition across 512 spans and budgets distinct image versions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("large")?
+        let target = field("body")
+        provide { hemocortex.Open(path), Stories(1,11,false), StoryBody(true) } {
+            let _ = seed_body(target)?
+            let query = std.text.repeat("&amp;", 350)
+            let doc = hc_schema.RichText { blocks: [hc_schema.RichBlock { key: "paragraph", kind: "paragraph" }],
+                marks: [hc_schema.RichMark { key: "guide", kind: "link", href: "https://docs.example.test/$query" }] }
+            for i in 0u64..hc_schema.MAX_RICH_SPANS {
+                doc.blocks[0].spans.push(hc_schema.RichSpan { key: "s$i", text: "a", marks: ["guide"] })
+            }
+            let text = hc_schema.encode_rich_text(1, hc_schema.RichField {}, doc) ?? fail sql.Error.Decode
+            assert edit_rich(target, 3, text)? == 4
+            let view = render_native_rich(target, 0)?
+            assert view.marks.len() == 1 && view.blocks[0].spans.len() == 512 && view.pngs.is_empty()
+            assert view.blocks[0].spans[511].start_utf16 == 511 && std.json.encode(view).len() < 65_536
+            let old = hc_schema.AssetRef { project: 1, id: 1, version: 1 }
+            let next = save(pixel(85), .Some(old))?
+            for i in 0u64..hc_schema.MAX_PLACEMENTS {
+                let asset = if i % 2 == 0 { old } else { next.metadata.asset }
+                let item = image_use(asset, "use$i")
+                doc.blocks.push(hc_schema.RichBlock { key: item.key.clone(), kind: "image", image: .Some(move item) })
+            }
+            let raw = hc_schema.encode_rich_text(1, hc_schema.RichField {}, doc) ?? fail sql.Error.Decode
+            assert edit_rich(target, 4, raw)? == 5
+            let total = pixel(130).bytes.len() + pixel(85).bytes.len()
+            assert (try render_native_rich(target, total-1)) is .Err(.Constraint)
+            let complete = render_native_rich(target, total)?
+            assert complete.blocks.len() == 33 && complete.pngs.len() == 2
+            for i in 0u64..32 {
+                let image = complete.blocks[i+1].image.clone() ?? fail sql.Error.Decode
+                assert image.slot == i % 2 && complete.blocks[i+1].start_utf16 == 513 + i * 2
+            }
+            assert std.enc.base64_decode_vec(complete.pngs[1].base64, .Standard)? == pixel(85).bytes
+        }
+    }
+}

@@ -1,0 +1,231 @@
+namespace hemocortex
+
+/// A trusted host installs these tables explicitly. Only its administrator
+/// writes membership and sharing decisions. A new epoch invalidates old
+/// grants even if the same role is re-assigned.
+pub const ACCESS_SCHEMA: str = "
+    CREATE TABLE hc_role_members(
+        project INTEGER NOT NULL, principal INTEGER NOT NULL, role_id INTEGER NOT NULL, epoch INTEGER NOT NULL,
+        PRIMARY KEY(project,principal), CHECK(project>0 AND principal>0 AND role_id>0 AND epoch>0));
+    CREATE TABLE hc_read_shares(
+        project INTEGER NOT NULL, owner INTEGER NOT NULL, reader INTEGER NOT NULL,
+        PRIMARY KEY(project,owner,reader), CHECK(project>0 AND owner>0 AND reader>0 AND owner<>reader))"
+
+@derive(Copy, Eq)
+pub struct AppPrincipal {
+    pub project: i64
+    pub principal: i64
+    pub role: i64
+    pub epoch: i64
+}
+
+/// Trusted application configuration. Editable fields must also be visible.
+/// Sharing is opt-in per table, read-only and scoped to the same project.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TableGrant {
+    pub role: i64
+    pub table: str
+    pub visible: Vec<str>
+    pub editable: Vec<str> = []
+    pub shared_read: bool = false
+    pub create: bool = false
+    pub remove: bool = false
+}
+
+/// An app session belongs to a single physical journal and cannot be
+/// serialized into a backup. The journal descriptor is held until close.
+pub linear struct AppSession {
+    who: AppPrincipal
+    grants: Vec<TableGrant>
+    pin: std.os.Fd
+    key_reader: bool
+}
+
+pub fn AppSession.close(move session: AppSession) needs { std.sys.Fs } {
+    let AppSession { pin, .. } = move session
+    std.sys.Fs.close_quiet(move pin)
+}
+
+priv fn app_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 63 || !std.text.is_ascii_lower(name.byte(0)) { return false }
+    for i in 0u64..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_lower(c) && !std.text.is_ascii_digit(c) && c != '_' { return false }
+    }
+    true
+}
+
+priv fn app_table(db: Catalog, grant: TableGrant) -> u64 fails { sql.Error } {
+    scoped_grant(db,grant,false)?
+}
+
+priv fn grant_table(db: Catalog, grant: TableGrant) -> u64 fails { sql.Error } {
+    if !app_name(grant.table) || grant.table.starts_with("hc_") || grant.visible.is_empty() ||
+        grant.visible.len() > 64 || grant.editable.len() > grant.visible.len() { fail .Usage }
+    hc_table(db,grant.table)?
+}
+
+// Only isolated repair and explicitly read-only sessions may use another
+// primary key. App mutations always require the integer ID.
+priv fn scoped_grant(db: Catalog, grant: TableGrant, natural: bool) -> u64 fails { sql.Error } {
+    let at = grant_table(db,grant)?
+    let table = db.tables[at]
+    for key in ["project","owner","id","revision"] {
+        if natural && key == "id" { continue }
+        let col = table.columns[hc_column(table, key)?]
+        if col.kind != .Integer || !col.required || col.identity || col.bit { fail .Usage }
+    }
+    let seen = Vec.new<str>()
+    for name in grant.visible {
+        if !app_name(name) || seen.contains(name) { fail .Usage }
+        let _ = hc_column(table, name)?
+        seen.push(name.clone())
+    }
+    seen.clear()
+    for name in grant.editable {
+        if name == "owner" || name == "project" || (!natural && name == "id") || name == "revision" ||
+            seen.contains(name) || !grant.visible.contains(name) { fail .Usage }
+        seen.push(name.clone())
+    }
+    at
+}
+
+priv fn require_member(db: Database, who: AppPrincipal) fails { sql.Error } {
+    if db.poisoned { fail .Connection }
+    for tx in db.active { if tx.mode == .Exclusive { fail .Busy } }
+    let members = db.visible.tables[hc_table(db.visible, "hc_role_members")?]
+    let project = hc_column(members, "project")?
+    let user = hc_column(members, "principal")?
+    let role = hc_column(members, "role_id")?
+    let epoch = hc_column(members, "epoch")?
+    for row in read_rows(members) {
+        if row.vals[project] == .Int(who.project) && row.vals[user] == .Int(who.principal) &&
+            row.vals[role] == .Int(who.role) && row.vals[epoch] == .Int(who.epoch) { return }
+    }
+    fail .NotFound
+}
+
+priv fn app_origin(fd: std.os.Fd) -> std.sys.FileId needs { std.sys.Fs } fails { sql.Error } {
+    let info = std.sys.Fs.stat_fd(fd) ?? fail sql.Error.Connection
+    if info.nlink != 1 || info.kind != .File { fail .Usage }
+    info.file_id() ?? fail sql.Error.Connection
+}
+
+/// Call after authentication, never with grants or identity from a request.
+/// No matching table grant means no session. A policy change must advance
+/// the membership epoch before the host starts using the new grant set.
+pub fn Store.app_session(store: Store, who: AppPrincipal, grants: [TableGrant])
+    -> AppSession needs { std.sys.Fs } fails { sql.Error } {
+    new_session(store,who,grants,false)?
+}
+
+/// Read-only access to primary keys containing project, owner and one
+/// through four text, integer, Boolean or binary columns. Grant only
+/// fields safe to read.
+pub fn Store.key_reader(store: Store, who: AppPrincipal, grants: [TableGrant])
+    -> AppSession needs { std.sys.Fs } fails { sql.Error } {
+    new_session(store,who,grants,true)?
+}
+
+priv fn new_session(store: Store, who: AppPrincipal, grants: [TableGrant], key_reader: bool)
+    -> AppSession needs { std.sys.Fs } fails { sql.Error } {
+    if who.project <= 0 || who.principal <= 0 || who.role <= 0 || who.epoch <= 0 || grants.len() > 64 { fail .Usage }
+    let path = std.sync.Mutex.with<Database, Result<str, sql.Error>>(store.state,
+        |mut db: Database| -> Result<str, sql.Error> {
+            if (try require_member(db, who)) is .Err(reason) { return .Err(reason) }
+            .Ok(db.path.clone())
+        })?
+    let pin = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail sql.Error.Connection
+    errdefer std.sys.Fs.close_quiet(move pin)
+    if app_origin(pin)? != app_origin(store.fd)? { fail .Constraint }
+    let allowed = Vec.new<TableGrant>()
+    for grant in grants {
+        if grant.role != who.role { continue }
+        if key_reader && (grant.create || grant.remove || !grant.editable.is_empty()) { fail .Usage }
+        for old in allowed { if old.table == grant.table { fail .Usage } }
+        if allowed.len() >= 16 { fail .Usage }
+        allowed.push(grant.clone())
+    }
+    if allowed.is_empty() { fail .NotFound }
+    AppSession { who, grants: move allowed, pin: move pin, key_reader }
+}
+
+priv fn reader_table(db: Catalog, grant: TableGrant) -> u64 fails { sql.Error } {
+    let at = scoped_grant(db,grant,true)?
+    let t = db.tables[at]
+    if t.primary.len() < 3 || t.primary.len() > 6 || !t.primary.contains("project") ||
+        !t.primary.contains("owner") || t.primary.contains("revision") { fail .Usage }
+    for name in t.primary {
+        let col = t.columns[hc_column(t,name)?]
+        if !col.required || col.bit || col.identity || !key_kind(col.kind) { fail .Usage }
+    }
+    at
+}
+
+priv fn shared_owners(db: Catalog, who: AppPrincipal) -> Map<i64, bool> fails { sql.Error } {
+    let table = db.tables[hc_table(db, "hc_read_shares")?]
+    let project = hc_column(table, "project")?
+    let reader = hc_column(table, "reader")?
+    let owner = hc_column(table, "owner")?
+    let owners = Map.new<i64, bool>()
+    for row in read_rows(table) {
+        if row.vals[project] != .Int(who.project) || row.vals[reader] != .Int(who.principal) { continue }
+        let .Int(id) = row.vals[owner] else { fail sql.Error.Decode }
+        if owners.len() >= 4096 { fail .Usage }
+        owners.insert(id, true)
+    }
+    move owners
+}
+
+// Build an authorized relational input before binding any user expression.
+// No original index, hidden field or hidden row can be consulted by the
+// SELECT, including aliases, SELECT *, joined predicates and UNION branches.
+priv fn allowed_input(db: Database, session: AppSession) -> Catalog fails { sql.Error } {
+    let who = session.who
+    require_member(db, who)?
+    let owners = shared_owners(db.visible, who)?
+    let input = empty_catalog()
+    let bytes = 0u64
+    for grant in session.grants {
+        let at = if session.key_reader { reader_table(db.visible,grant)? } else { app_table(db.visible,grant)? }
+        let table = db.visible.tables[at]
+        let project = hc_column(table, "project")?
+        let owner = hc_column(table, "owner")?
+        let slots = hc_slots(table, grant.visible)?
+        let visible = HcTable { name: table.name.clone() }
+        for slot in slots {
+            let col = table.columns[slot]
+            visible.columns.push(HcColumn { name: col.name.clone(), kind: col.kind, required: col.required, bit: col.bit })
+        }
+        for row in read_rows(table) {
+            if row.vals[project] != .Int(who.project) { continue }
+            let .Int(id) = row.vals[owner] else { fail sql.Error.Decode }
+            if id != who.principal && (!grant.shared_read || !(owners.get(id) ?? false)) { continue }
+            let record = sql.Record { vals: [] }
+            let before = bytes
+            read_reserve(mut bytes, 64, READ_STAGE_BYTES)?
+            for slot in slots {
+                hc_charge(mut bytes, row.vals[slot])?
+                record.vals.push(row.vals[slot].clone())
+            }
+            visible.max_row_bytes = std.num.max(visible.max_row_bytes, bytes - before)
+            visible.rows.push(move record)
+        }
+        input.tables.push(move visible)
+    }
+    move input
+}
+
+/// One fresh committed snapshot per request. No raw query cache or session
+/// transaction is shared. Application code never receives the owner handle.
+pub fn Store.query_as(store: Store, session: AppSession, statement: str, params: [sql.Val])
+    -> sql.Rows needs { std.sys.Fs } fails { sql.Error } {
+    if app_origin(store.fd)? != app_origin(session.pin)? { fail .Constraint }
+    let input = std.sync.Mutex.with<Database, Result<Catalog, sql.Error>>(store.state,
+        |mut db: Database| -> Result<Catalog, sql.Error> { try allowed_input(db, session) })?
+    let tree = hc_parse(.Query, statement, params, true)?
+    let bound = hc_bind_read(input, move tree)?
+    let .Rows { rows } = hc_bound_query(input, move bound, .Reference)? else { fail sql.Error.Internal }
+    move rows
+}

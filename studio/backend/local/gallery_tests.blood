@@ -1,0 +1,521 @@
+namespace studio
+
+priv const GALLERY_PATH: str = "/stories/3/gallery"
+priv const COVER_PATH: str = "/stories/3/cover"
+
+priv fn gallery_target(field: str = "gallery") -> hc_assets.Target {
+    hc_assets.Target { table: "stories", row: 3, field: field.clone() }
+}
+
+priv fn gallery_rules(name: str) -> hc_schema.AssetField fails { sql.Error } {
+    match name {
+        "cover" => hc_schema.AssetField { name: "cover", kind: .Image, alt_required: true },
+        "gallery" => hc_schema.AssetField { name: "gallery", kind: .Image, many: true, max: 3, accept: ["image/png"] },
+        "wide" => hc_schema.AssetField { name: "wide", kind: .Image, many: true, max: 32 },
+        "download" => hc_schema.AssetField { name: "download", kind: .File },
+        _ => fail .NotFound,
+    }
+}
+
+priv fn gallery_grant(project: i64 = 8, originals: bool = true) -> GalleryChoices {
+    GalleryChoices { originals, images: [
+        hc_schema.AssetRef { project, id: 1, version: 1 },
+        hc_schema.AssetRef { project, id: 1, version: 2 },
+    ] }
+}
+
+@derive(sql.Row, Copy)
+priv struct GalleryOwned { asset_id: i64, revision: i64 }
+
+// The source row is publicly readable. Even so, an authenticated app
+// must check the edit permission before showing any image choices.
+priv layer PhotoSession(project: i64, actor: i64, grant: GalleryChoices):
+    hc_assets.Host, GalleryHost needs { sql.Db } {
+    fn subject() -> hc_assets.Subject { hc_assets.Subject { project, owner: actor } }
+
+    fn access(tx: u64, who: hc_assets.Subject, target: hc_assets.Target, expected: Option<i64>)
+        -> hc_assets.Access fails { sql.Error } {
+        if target.table != "stories" || who.project != project || who.owner != actor { fail .NotFound }
+        let rules = gallery_rules(target.field)?
+        provide { sql.InTx(tx) } {
+            let id = target.row
+            // Only the source row is public. An app can revoke read access
+            // to a candidate even if the picker still lists that field.
+            if id != 3 && sql"SELECT COUNT(*) FROM stories WHERE project=$project AND id=$id
+                AND owner=$actor AND editable>0".scalar<i64>()? != 1 { fail .NotFound }
+            if expected is .Some(v) {
+                if sql"UPDATE stories SET revision=revision+1 WHERE project=$project AND id=$id
+                    AND owner=$actor AND editable>0 AND revision=$v".exec()? != 1 { fail .Transaction }
+            }
+            let revision = sql"SELECT revision FROM stories WHERE project=$project AND id=$id".scalar_opt<i64>()?
+                ?? fail sql.Error.NotFound
+            hc_assets.Access { field: rules.clone(), revision }
+        }
+    }
+
+    fn gallery(tx: u64, who: hc_assets.Subject, target: hc_assets.Target) -> GalleryChoices fails { sql.Error } {
+        provide { sql.InTx(tx) } {
+            if sql"SELECT COUNT(*) FROM stories WHERE project=${who.project} AND id=${target.row}
+                AND owner=${who.owner} AND (editable=1 OR (editable=2 AND revision=1))".scalar<i64>()? != 1 {
+                fail .NotFound
+            }
+            // This fixture explicitly permits all of the actor's private PNG
+            // versions when it grants creation, including one just inserted.
+            let choices = grant.clone()
+            if grant.upload_quota_bytes > 0 {
+                choices.images = []
+                let rows = sql"SELECT asset_id,revision FROM hc_asset_versions
+                    WHERE project=${who.project} AND owner=${who.owner} AND media_type='image/png'
+                    ORDER BY asset_id,revision LIMIT 33".query_as<GalleryOwned>()?
+                for item in rows {
+                    choices.images.push(hc_schema.AssetRef {
+                        project: who.project, id: item.asset_id, version: item.revision })
+                }
+            }
+            move choices
+        }
+    }
+}
+
+priv layer PhotoEditor(host: str): http.App needs { sql.Db, hc_assets.Host, GalleryHost } {
+    fn routes(mut router: http.RouterBuilder) fails { http.RouteConflict } {
+        let policy = http.RoutePolicy { max_body: .Some(GALLERY_UPLOAD_BODY) }
+        router.add(.Get, "/stories/3/{field}", 1, policy)?
+        router.add(.Post, "/stories/3/{field}", 2, policy)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let field = req.param(0) ?? return http.Response.status(404)
+        let rules = gallery_rules(field) ?? return http.Response.status(404)
+        gallery_editor(req, GalleryEditor {
+            host: host.clone(), secure: false, secret: FIELD_SESSION, target: gallery_target(rules.name)
+        })
+    }
+}
+
+priv fn gallery_form(page: str, action: str, field: str = "gallery") -> Vec<(str,str)> fails { sql.Error } {
+    let state = import_header(page, "draft")?
+    let bytes = std.enc.base64_decode_vec(state, .UrlNoPad) ?? fail sql.Error.Decode
+    let raw = std.bytes.to_str(bytes) ?? fail sql.Error.Decode
+    let schema = gallery_rules(field)?
+    let items = hc_schema.parse_placements(raw, 8, schema) ?? fail sql.Error.Decode
+    let fields: Vec<(str,str)> = [("token", import_header(page, "token")?), ("draft", state.clone()),
+        ("revision", import_header(page, "revision")?), ("intent", action.clone()),
+        ("baseline", import_header(page, "baseline")?), ("search", import_header(page, "search")?)]
+    for p in items {
+        fields.push(("version_${p.key}", image_option(p.asset)))
+        fields.push(("alt_${p.key}", p.alt.clone()))
+        fields.push(("caption_${p.key}", p.caption.clone()))
+        fields.push(("meaning_${p.key}", if p.decorative { "decorative" } else { "described" }))
+        for name in ["left","top","width","height"] {
+            fields.push(("${name}_${p.key}", import_header(page, "${name}_${p.key}")?))
+        }
+        for name in ["focus_x","focus_y"] {
+            fields.push(("${name}_${p.key}", import_header(page, "${name}_${p.key}")?))
+        }
+    }
+    if items.len() < schema.max {
+        fields.push(("new_image", ""))
+        fields.push(("new_alt", ""))
+        fields.push(("new_caption", ""))
+        fields.push(("new_meaning", "described"))
+        if page.contains("name=\"png\"") { fields.push(("png","")) }
+    }
+    move fields
+}
+
+priv fn gallery_post(page: str, action: str, changes: [(str,str)] = []) -> http.Response
+    needs { http.App } fails { sql.Error } {
+    field_submit(gallery_form(page, action)?, changes, GALLERY_PATH)
+}
+
+priv fn gallery_preview_path(page: str) -> str fails { sql.Error } {
+    let source = page.split_once("src=\"?preview=") ?? fail sql.Error.Decode
+    "$GALLERY_PATH?preview=${source.after.split("\"")[0]}"
+}
+
+test "C01 Studio orders repeated uses, repins just one and recovers the private gallery from an earlier backup" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("gallery.hcx")?
+        let host = "Host: $FIELD_HOST"
+        provide { hemocortex.Open(path), PhotoSession(8,12,gallery_grant()), PhotoEditor(FIELD_HOST) } {
+            field_seed()?
+            let get = http.call(.Get,GALLERY_PATH,host)
+            assert get.status == 200 && get.header("Cache-Control") == .Some("private, no-store")
+            assert get.header("Referrer-Policy") == .Some("same-origin")
+            let home = edit_response(get)
+            assert home.contains("Edit gallery") && home.contains("moon.png") && home.contains("Version 2")
+            assert !home.contains("Local · Owner") && !home.contains(FIELD_MOON) && !home.contains(FIELD_SESSION)
+            let preview = gallery_preview_path(home)?
+            let file = http.call(.Get,preview,host)
+            assert file.status == 200 && file.header("Content-Type") == .Some("image/png")
+            assert file.header("Cache-Control") == .Some("private, no-store")
+            assert file.header("Cross-Origin-Resource-Policy") == .Some("same-origin")
+            assert std.enc.base64_str(file.body.as_bytes(), .Standard) == FIELD_MOON
+            let add = gallery_post(home,"add",[("new_image","1:1"),("new_alt","Moon")])?
+            assert add.status == 200
+            let again = gallery_post(edit_response(add),"add",[("new_image","1:1"),
+                ("new_alt","Moon detail"),("new_caption","Through <glass>")])?
+            assert again.status == 200
+            let moved = gallery_post(edit_response(again),"up:image_2",[("left_image_2","500"),("top_image_2","600"),
+                ("width_image_2","4000"),("height_image_2","5000"),("focus_x_image_2","850"),("focus_y_image_2","900")])?
+            assert moved.status == 200
+            let page = edit_response(moved)
+            assert page.contains("1 · image_2") && page.contains("2 · image_1") && page.contains("Through &lt;glass&gt;")
+            assert page.contains("Custom crop") && page.contains("Focal point set")
+            assert hc_assets.expand(gallery_target())?.items.is_empty()
+            let form = gallery_form(page,"save")?
+            let saved = field_submit(form,[("version_image_1","1:2")],GALLERY_PATH)
+            assert saved.status == 200 && edit_response(saved).contains("Saved revision 2.")
+            assert field_submit(form,[],GALLERY_PATH).status == 409
+            assert http.call(.Get,preview,host).status == 404
+            let value = hc_assets.expand(gallery_target())?
+            assert value.revision == 2 && value.items.len() == 2
+            assert value.items[0].placement.key == "image_2" && value.items[0].placement.asset.version == 1
+            assert value.items[1].placement.key == "image_1" && value.items[1].placement.asset.version == 2
+            assert value.items[0].placement.focal == .Some(hc_schema.ImageFocal { x: 850, y: 900 })
+            assert value.items[0].placement.crop == .Some(hc_schema.ImageCrop { x: 500, y: 600, width: 4000, height: 5000 })
+            let cover = gallery_form(listener_text(COVER_PATH,host),"save","cover")?
+            assert field_submit(cover,[("new_image","1:1")],COVER_PATH).status == 422
+            let attached = field_submit(cover,[("new_image","1:1"),("new_alt","Moon cover")],COVER_PATH)
+            assert attached.status == 200 && !edit_response(attached).contains("name=\"new_image\"")
+            assert !edit_response(attached).contains("value=\"up:image_1\"")
+            assert hc_assets.expand(gallery_target("cover"))?.items[0].placement.asset == value.items[0].placement.asset
+        }
+        let archive = dir.join("before-detach")?
+        let manifest = hemocortex.backup(path,archive)?
+        provide { hemocortex.Open(path), PhotoSession(8,12,gallery_grant()), PhotoEditor(FIELD_HOST) } {
+            let before = listener_text(GALLERY_PATH,host)
+            let detached = gallery_post(before,"remove:image_2")?
+            assert detached.status == 200 && gallery_post(edit_response(detached),"save")?.status == 200
+            assert hc_assets.expand(gallery_target())?.items.len() == 1
+            assert hc_assets.expand(gallery_target("cover"))?.items[0].placement.asset.version == 1
+        }
+        let copy = dir.join("restored")?
+        assert hemocortex.restore(archive,copy)? == manifest
+        provide { hemocortex.Open("$copy/database.hcx"), PhotoSession(8,12,gallery_grant()), PhotoEditor(FIELD_HOST) } {
+            let restored = listener_text(GALLERY_PATH,host)
+            assert restored.contains("1 · image_2") && restored.contains("2 · image_1")
+            assert restored.contains("Through &lt;glass&gt;") && import_header(restored,"focus_x_image_2")? == "850"
+            let items = hc_assets.expand(gallery_target())?.items
+            let old = hc_assets.download(items[0].placement.asset)?
+            assert std.enc.base64_str(old,.Standard) == FIELD_MOON
+            assert hc_assets.download(items[1].placement.asset)? != old
+            let image = gallery_preview_path(restored)?
+            assert http.call(.Get,image,host).body.as_bytes() == old
+            assert sql"UPDATE stories SET editable=0 WHERE project=8 AND id=3".exec()? == 1
+            assert http.call(.Get,image,host).status == 404
+            assert http.call(.Get,GALLERY_PATH,host).status == 404
+            assert gallery_post(restored,"save")?.status == 404
+        }
+    }
+}
+
+test "C01 Studio rechecks project, edit grant, pins and preview rights without disclosing hidden metadata" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("access.hcx")?
+        let host = "Host: $FIELD_HOST"
+        provide { hemocortex.Open(path) } {
+            let (page,preview) = provide { PhotoSession(8,12,gallery_grant()), PhotoEditor(FIELD_HOST) } {
+                field_seed()?
+                let _ = sql"INSERT INTO stories VALUES(9,3,12,1,1)".exec()?
+                let bytes = std.enc.base64_decode_vec(FIELD_MOON,.Standard)?
+                let hidden = hc_assets.save(hc_assets.Upload { name: "secret.png", media_type: "image/png", bytes })?
+                assert hidden.metadata.asset.id == 2
+                assert http.call(.Get,GALLERY_PATH,"Host: other.test").status == 403
+                assert http.call(.Get,"/stories/3/download",host).status == 404
+                let home = listener_text(GALLERY_PATH,host)
+                assert !home.contains("secret.png")
+                let form = gallery_form(home,"save")?
+                assert field_submit(form,[],COVER_PATH).status == 403
+                assert field_submit(form,[],GALLERY_PATH,"https://other.test").status == 403
+                assert gallery_post(home,"save",[("token","wrong")])?.status == 403
+                assert gallery_post(home,"save",[("draft","W3tdXQ")])?.status == 403
+                assert gallery_post(home,"save",[("revision","5")])?.status == 403
+                let bad = gallery_post(home,"save",[("new_image","2:1"),("new_alt","<script>private</script>")])?
+                assert bad.status == 422 && !edit_response(bad).contains("secret.png")
+                assert !edit_response(bad).contains("private</script>")
+                let extra = form.clone()
+                extra.push(("owner","12"))
+                assert field_submit(extra,[],GALLERY_PATH).status == 422
+                let current = gallery_post(home,"add",[("new_image","1:1"),("new_meaning","decorative")])?
+                assert current.status == 200
+                let pending = edit_response(current)
+                for invalid in [[("focus_y_image_1","3500")],[("top_image_1","0")],
+                    [("meaning_image_1","other")],[("alt_image_1","Not decorative")],[("version_image_1","2:1")]] {
+                    let denied = gallery_post(pending,"save",invalid)?
+                    assert denied.status == 422 && edit_response(denied).contains("role=\"alert\"")
+                }
+                let outside = gallery_post(pending,"save",[("top_image_1","0"),("left_image_1","200"),
+                    ("width_image_1","5000"),("height_image_1","5000"),("focus_x_image_1","100"),("focus_y_image_1","200")])?
+                assert outside.status == 422
+                assert sql"SELECT revision FROM stories WHERE id=3 AND project=8".scalar<i64>()? == 1
+                (gallery_form(pending,"save")?,gallery_preview_path(home)?)
+            }
+            provide { PhotoSession(8,19,gallery_grant()), PhotoEditor(FIELD_HOST) } {
+                assert hc_assets.expand(gallery_target())?.items.is_empty()
+                let denied = http.call(.Get,GALLERY_PATH,host)
+                assert denied.status == 404 && !edit_response(denied).contains("moon.png")
+                assert http.call(.Get,preview,host).status == 404
+                assert field_submit(page,[],GALLERY_PATH).status == 404
+            }
+            provide { PhotoSession(9,12,gallery_grant(9)), PhotoEditor(FIELD_HOST) } {
+                let bytes = std.enc.base64_decode_vec(FIELD_MOON,.Standard)?
+                let p = hc_assets.Upload { name: "different-project.png", media_type: "image/png", bytes }
+                let one = hc_assets.save(p)?
+                let two = hc_assets.save(p,.Some(one.metadata.asset))?
+                assert two.metadata.asset.id == 1 && two.metadata.asset.version == 2
+                let home = listener_text(GALLERY_PATH,host)
+                assert home.contains("different-project.png") && !home.contains("moon.png")
+                assert http.call(.Get,preview,host).status == 404
+                assert field_submit(page,[],GALLERY_PATH).status == 403
+            }
+            provide { PhotoSession(8,12,gallery_grant(9)), PhotoEditor(FIELD_HOST) } {
+                assert http.call(.Get,GALLERY_PATH,host).status == 404
+            }
+            provide { PhotoSession(8,12,gallery_grant(8,false)), PhotoEditor(FIELD_HOST) } {
+                let metadata = listener_text(GALLERY_PATH,host)
+                assert !metadata.contains("<img ") && metadata.contains("moon.png")
+                assert http.call(.Get,preview,host).status == 404
+            }
+            let limited = gallery_grant()
+            let _ = limited.images.remove(0)?
+            provide { PhotoSession(8,12,limited.clone()), PhotoEditor(FIELD_HOST) } {
+                assert field_submit(page,[],GALLERY_PATH).status == 404
+                assert http.call(.Get,preview,host).status == 404
+            }
+            provide { PhotoSession(8,12,gallery_grant()), PhotoEditor(FIELD_HOST) } {
+                // This host would revoke its edit grant on the new revision.
+                // Refuse the response and roll back the row and placements.
+                assert sql"UPDATE stories SET editable=2 WHERE project=8 AND id=3".exec()? == 1
+                assert field_submit(page,[],GALLERY_PATH).status == 404
+                let old = hc_assets.expand(gallery_target())?
+                assert old.revision == 1 && old.items.is_empty()
+                assert sql"UPDATE stories SET editable=1 WHERE project=8 AND id=3".exec()? == 1
+                assert field_submit(page,[],GALLERY_PATH).status == 200
+                assert hc_assets.expand(gallery_target())?.items[0].placement.decorative
+            }
+            provide { PhotoSession(8,12,limited), PhotoEditor(FIELD_HOST) } {
+                let denied = http.call(.Get,GALLERY_PATH,host)
+                assert denied.status == 404 && !edit_response(denied).contains("moon.png")
+                assert field_submit(page,[],GALLERY_PATH).status == 404
+            }
+        }
+    }
+}
+
+test "C01 Studio preserves all 32 gallery keys and fails closed on oversized saved content" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("wide.hcx")?
+        let url = "/stories/3/wide"
+        let host = "Host: $FIELD_HOST"
+        provide { hemocortex.Open(path), PhotoSession(8,12,gallery_grant()), PhotoEditor(FIELD_HOST) } {
+            field_seed()?
+            let items = Vec.new<hc_schema.AssetPlacement>()
+            for i in 1u64..33 {
+                items.push(hc_schema.AssetPlacement { key: "moon_$i", alt: "Moon $i",
+                    asset: hc_schema.AssetRef { project: 8, id: 1, version: 1 } })
+            }
+            let wide = gallery_target("wide")
+            assert hc_assets.edit(wide,1,items)? == 2
+            let first = listener_text(url,host)
+            assert first.contains("32 of 32 positions used") && !first.contains("name=\"new_image\"")
+            let change = gallery_form(first,"up:moon_32","wide")?
+            let moved = field_submit(change,[],url)
+            assert moved.status == 200
+            let save = gallery_form(edit_response(moved),"save","wide")?
+            assert field_submit(save,[],url).status == 200
+            let read = hc_assets.expand(wide)?
+            assert read.revision == 3 && read.items.len() == 32
+            assert read.items[30].placement.key == "moon_32" && read.items[31].placement.key == "moon_31"
+            for i in 0u64..32 { items[i].caption = std.text.repeat("a",250) }
+            assert hc_assets.edit(wide,3,items)? == 4
+            let refused = http.call(.Get,url,host)
+            assert refused.status == 422 && !edit_response(refused).contains("moon.png")
+            assert hc_assets.expand(wide)?.items[31].placement == items[31]
+        }
+    }
+}
+
+test "C01 a restored history with the same row revision cannot inherit an earlier order or changed image bytes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("live")?
+        let before = dir.join("before")?
+        let copy = dir.join("restored")?
+        let host = "Host: $FIELD_HOST"
+        let allowed = gallery_grant()
+        let one = allowed.images[0]
+        let two = allowed.images[1]
+        let third = GalleryChoices { images: [hc_schema.AssetRef { project: 8, id: 1, version: 3 }], originals: true }
+        let a = hc_schema.AssetPlacement { key: "moon", asset: one, alt: "Moon" }
+        let b = hc_schema.AssetPlacement { key: "pier", asset: two, alt: "Pier" }
+        provide { hemocortex.Open(path), PhotoSession(8,12,allowed.clone()) } { field_seed()? }
+        let archive = hemocortex.backup(path,before)?
+        let (old,preview,ordered) = provide { hemocortex.Open(path) } {
+            let (form,url) = provide { PhotoSession(8,12,third.clone()), PhotoEditor(FIELD_HOST) } {
+                let image = hc_assets.Upload { name: "same.png", media_type: "image/png", bytes: hc_assets.download(one)? }
+                let _ = hc_assets.save(image,.Some(two))?
+                let home = listener_text(GALLERY_PATH,host)
+                let add = gallery_post(home,"add",[("new_image","1:3"),("new_alt","Moon")])?
+                assert add.status == 200
+                (gallery_form(edit_response(add),"save")?,gallery_preview_path(home)?)
+            }
+            let list = provide { PhotoSession(8,12,allowed.clone()), PhotoEditor(FIELD_HOST) } {
+                assert hc_assets.edit(gallery_target(),1,[a.clone(),b.clone()])? == 2
+                let form = gallery_form(listener_text(GALLERY_PATH,host),"save")?
+                form.push(("placement_order","2,1"))
+                move form
+            }
+            (move form,move url,move list)
+        }
+        assert hemocortex.restore(before,copy)? == archive
+        provide { hemocortex.Open("$copy/database.hcx") } {
+            provide { PhotoSession(8,12,third), PhotoEditor(FIELD_HOST) } {
+                let image = hc_assets.Upload { name: "same.png", media_type: "image/png", bytes: hc_assets.download(two)? }
+                let _ = hc_assets.save(image,.Some(two))?
+                assert http.call(.Get,preview,host).status == 404
+                assert field_submit(old,[],GALLERY_PATH).status == 409
+                assert hc_assets.expand(gallery_target())?.items.is_empty()
+            }
+            let fresh = provide { PhotoSession(8,12,allowed.clone()), PhotoEditor(FIELD_HOST) } {
+                assert hc_assets.edit(gallery_target(),1,[b.clone(),a.clone()])? == 2
+                let page = listener_text(GALLERY_PATH,host)
+                assert field_submit(ordered,[],GALLERY_PATH).status == 409
+                assert field_submit(ordered,[("baseline",import_header(page,"baseline")?)],GALLERY_PATH).status == 403
+                let stored = hc_assets.expand(gallery_target())?
+                assert stored.revision == 2 && stored.items[0].placement == b && stored.items[1].placement == a
+                gallery_form(page,"save")?
+            }
+            // A host that merely returns its picker choices in another order
+            // has changed neither the approved versions nor the saved list.
+            allowed.images.swap(0,1)
+            provide { PhotoSession(8,12,allowed), PhotoEditor(FIELD_HOST) } {
+                assert field_submit(fresh,[("caption_moon","Moonrise")],GALLERY_PATH).status == 200
+            }
+        }
+    }
+}
+
+test "C01 Studio searches only authorized names and versions and keeps pins outside the filtered results" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("search.hcx")?
+        provide { hemocortex.Open(path), PhotoSession(8,12,gallery_grant()), PhotoEditor(FIELD_HOST) } {
+            field_seed()?
+            let bytes = std.enc.base64_decode_vec(FIELD_MOON,.Standard)?
+            let _ = hc_assets.save(hc_assets.Upload { name: "off-limits.png", media_type: "image/png", bytes })?
+            let home = listener_text(GALLERY_PATH,"Host: $FIELD_HOST")
+            let first = gallery_post(home,"add",[("new_image","1:1"),("new_alt","First")])?
+            assert first.status == 200
+            let page = edit_response(first)
+            for name in ["  MOON  ","#1","on.PnG"] {
+                let result = gallery_post(page,"search",[("search",name.clone())])?
+                assert result.status == 200 && edit_response(result).contains("2 of 2 versions shown")
+            }
+            for name in ["off-limits","#2","1:3","\"><img src=x>"] {
+                let result = gallery_post(page,"search",[("search",name.clone())])?
+                let html = edit_response(result)
+                assert result.status == 200 && html.contains("No matching images") && !html.contains("off-limits.png")
+                assert !html.contains("<img src=") && html.contains("value=\"1:1\" selected")
+            }
+            let long = std.text.repeat("a",97)
+            let denied = gallery_post(page,"search",[("search",long.clone())])?
+            assert denied.status == 422 && !edit_response(denied).contains(long)
+            let filtered = gallery_post(page,"search",[("search","1:2"),("caption_image_1","Typed before filtering")])?
+            assert filtered.status == 200
+            let visible = edit_response(filtered)
+            assert visible.contains("1 of 2 versions shown") && visible.contains("value=\"1:1\" selected")
+            assert visible.contains("Typed before filtering") && visible.contains("name=\"search\" value=\"1:2\"")
+            assert hc_assets.expand(gallery_target())?.items.is_empty()
+            let clear = gallery_post(visible,"clear_search")?
+            assert clear.status == 200 && edit_response(clear).contains("2 of 2 versions shown")
+            assert !edit_response(clear).contains("Clear search")
+            assert gallery_post(visible,"save")?.status == 200
+            let saved = hc_assets.expand(gallery_target())?
+            assert saved.items.len() == 1 && saved.items[0].placement.asset.version == 1
+            assert saved.items[0].placement.caption == "Typed before filtering"
+        }
+    }
+}
+
+test "C01 Used by reads visible saved placements for a current image grant without changing the draft or row" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("uses.hcx")?
+        let host = "Host: $FIELD_HOST"
+        let cover = gallery_target("cover")
+        let sibling = hc_assets.Target { table: "stories", row: 5, field: "cover" }
+        let allowed = gallery_grant(8,false)
+        allowed.usage_fields = [cover.clone(), gallery_target(), sibling.clone(), cover.clone()]
+        let asset = allowed.images[0]
+        provide { hemocortex.Open(path) } {
+            provide { PhotoSession(8,12,allowed.clone()) } {
+                field_seed()?
+                let _ = sql"INSERT INTO stories VALUES(9,3,12,1,1)".exec()?
+                assert hc_assets.edit(cover,1,[hc_schema.AssetPlacement { key: "lead", asset, alt: "Cover copy" }])? == 2
+                assert hc_assets.edit(gallery_target(),2,[
+                    hc_schema.AssetPlacement { key: "start", asset, alt: "Moon" },
+                    hc_schema.AssetPlacement { key: "end", asset, alt: "Again" }
+                ])? == 3
+                assert hc_assets.edit(sibling,1,[hc_schema.AssetPlacement { key: "other", asset, alt: "Other" }])? == 2
+            }
+            provide { PhotoSession(9,12,gallery_grant(9)) } {
+                let bytes = std.enc.base64_decode_vec(FIELD_MOON,.Standard)?
+                let image = hc_assets.save(hc_assets.Upload { name: "outside.png", media_type: "image/png", bytes })?
+                assert image.metadata.asset.id == 1 && image.metadata.asset.version == 1
+                assert hc_assets.edit(cover,1,[hc_schema.AssetPlacement {
+                    key: "outside", asset: image.metadata.asset, alt: "Other project"
+                }])? == 2
+            }
+            let page = provide { PhotoSession(8,12,allowed.clone()), PhotoEditor(FIELD_HOST) } {
+                let home = listener_text(GALLERY_PATH,host)
+                assert home.contains("value=\"uses:1:1\"") && !home.contains("stories #5")
+                let result = gallery_post(home,"uses:1:1",[("caption_end","Unpublished"),("version_end","1:2")])?
+                let body = edit_response(result)
+                assert result.status == 200 && body.contains("Unpublished") && !body.contains("<img ")
+                assert body.split("stories #3 · cover").len() == 2 && !body.contains("Cover copy")
+                assert body.contains("Position 1 · start") && body.contains("Position 2 · end")
+                assert body.contains("stories #5 · cover") && !body.contains("outside")
+                let second = gallery_post(body,"uses:1:2")?
+                assert second.status == 200 && edit_response(second).contains("No visible saved uses")
+                assert !edit_response(second).contains("Position 2 · end")
+                let saved = hc_assets.expand(gallery_target())?
+                assert saved.revision == 3 && saved.items[1].placement.asset == asset
+                assert saved.items[1].placement.caption.is_empty()
+                assert gallery_post(home,"uses:2:1")?.status == 404
+                let _ = sql"UPDATE stories SET editable=0 WHERE project=8 AND id=5".exec()?
+                let revoked = gallery_post(home,"uses:1:1")?
+                assert revoked.status == 200 && !edit_response(revoked).contains("stories #5")
+                assert edit_response(revoked).contains("Position 1 · lead")
+                move home
+            }
+            let narrow = allowed.clone()
+            narrow.usage_fields = [sibling.clone()]
+            provide { PhotoSession(8,12,narrow), PhotoEditor(FIELD_HOST) } {
+                let result = gallery_post(page,"uses:1:1")?
+                assert result.status == 200 && edit_response(result).contains("No visible saved uses")
+            }
+            provide { PhotoSession(8,12,gallery_grant()), PhotoEditor(FIELD_HOST) } {
+                assert !listener_text(GALLERY_PATH,host).contains("Used by")
+                assert gallery_post(page,"uses:1:1")?.status == 404
+            }
+            let _ = allowed.images.remove(1)?
+            provide { PhotoSession(8,12,allowed.clone()), PhotoEditor(FIELD_HOST) } {
+                assert gallery_post(page,"uses:1:2")?.status == 409
+            }
+            while allowed.usage_fields.len() <= hc_assets.MAX_USAGE_FIELDS { allowed.usage_fields.push(cover.clone()) }
+            provide { PhotoSession(8,12,allowed), PhotoEditor(FIELD_HOST) } {
+                assert http.call(.Get,GALLERY_PATH,host).status == 422
+            }
+        }
+    }
+}

@@ -1,0 +1,117 @@
+namespace hc_schema
+
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GraphKeyPreview {
+    pub columns: u64
+    pub restore: bool
+}
+
+/// Tables are numbered by first appearance. Parent slots start at one
+/// and refer to rows in request order, including repeated references.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GraphRowPreview {
+    pub table: u64
+    pub row: i64
+    pub source_revision: i64
+    pub replacement: i64
+    pub revision: i64
+    pub fields: u64
+    pub parents: Vec<u64>
+    @std.Json(omit_empty) pub key: Option<GraphKeyPreview> = .None
+}
+
+pub fn GraphRowPreview.restoring(row: GraphRowPreview) -> bool {
+    if row.key is .Some(key) { return key.restore }
+    row.replacement != 0
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GraphPreview {
+    pub project: i64
+    pub rows: Vec<GraphRowPreview>
+    pub receipt_table_created: bool
+    @std.Json(omit_empty) pub key_receipt_table_created: Option<bool> = .None
+}
+
+pub const GRAPH_PREVIEW_BYTES: u64 = 8192
+
+// Follow links both ways to check that all rows belong to one selection.
+// Separately, a row is ready only after all its parents are ready. A
+// directed cycle leaves at least one row unready after n passes.
+priv fn graph_preview_links(rows: [GraphRowPreview]) -> bool {
+    let connected = Vec.filled(rows.len(),false)
+    let ready = Vec.filled(rows.len(),false)
+    connected[0] = true
+    for _ in 0u64..rows.len() {
+        for i in 0u64..rows.len() {
+            let parents_ready = true
+            for slot in rows[i].parents {
+                let parent = slot-1
+                if connected[i] || connected[parent] {
+                    connected[i] = true
+                    connected[parent] = true
+                }
+                if !ready[parent] { parents_ready = false }
+            }
+            if parents_ready { ready[i] = true }
+        }
+    }
+    !connected.contains(false) && !ready.contains(false)
+}
+
+priv fn valid_graph_preview(graph: GraphPreview) -> bool {
+    let rows = graph.rows
+    let keyed = rows.any(|r: GraphRowPreview| r.key.is_some())
+    if graph.project <= 0 || keyed != graph.key_receipt_table_created.is_some() || rows.is_empty() ||
+        (!keyed && rows.len() < 2) || rows.len() > 16 || !rows[0].restoring() { return false }
+    let id_write = false
+    let key_write = false
+    let tables = 0u64
+    let edges = 0u64
+    for i in 0u64..rows.len() {
+        let row = rows[i]
+        if row.table == 0 || row.table > tables+1 || row.source_revision <= 0 || row.parents.len() > 16 { return false }
+        if row.key is .Some(key) {
+            if row.row != 0 || row.replacement != 0 || key.columns < 1 || key.columns > 4 ||
+                (key.restore && row.fields < key.columns) ||
+                (!key.restore && row.revision != row.source_revision) { return false }
+            if key.restore { key_write = true }
+        } else {
+            if row.row <= 0 || row.replacement < 0 || row.replacement == row.row || row.fields > 62 { return false }
+            if row.restoring() { id_write = true }
+        }
+        if row.table > tables { tables += 1 }
+        if !row.restoring() {
+            if row.fields != 0 || row.revision < row.source_revision { return false }
+        } else if row.revision != 1 || row.fields < row.parents.len() || row.fields > 63 { return false }
+        edges += row.parents.len()
+        if edges > 64 { return false }
+        for slot in row.parents {
+            if slot == 0 || slot > rows.len() || slot == i+1 ||
+                (!row.restoring() && rows[slot-1].restoring()) { return false }
+        }
+        for j in 0u64..i {
+            let prior = rows[j]
+            if row.table != prior.table { continue }
+            if row.key is .Some(key) {
+                let old = prior.key ?? return false
+                if key.columns != old.columns { return false }
+            } else if prior.key.is_some() || row.row == prior.row || row.row == prior.replacement || row.replacement == prior.row ||
+                (row.replacement != 0 && row.replacement == prior.replacement) { return false }
+            // A table has one ordered list of foreign keys. Different
+            // rows can name different entries for a given parent table.
+            if row.parents.len() != prior.parents.len() ||
+                (row.restoring() && prior.restoring() && row.fields != prior.fields) { return false }
+            for k in 0u64..row.parents.len() {
+                if rows[row.parents[k]-1].table != rows[prior.parents[k]-1].table { return false }
+            }
+        }
+    }
+    if (!id_write && graph.receipt_table_created) || (!key_write && graph.key_receipt_table_created == .Some(true)) {
+        return false
+    }
+    graph_preview_links(rows)
+}

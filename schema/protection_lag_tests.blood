@@ -1,0 +1,118 @@
+namespace hc_schema
+
+priv fn measured_lag() -> ProtectionLag {
+    ProtectionLag { version: 1, status: "within_goal", alert: false, reason: "none", target: "primary",
+        active: true, replica_pending: false, sampled_ns: 6_000_000_003, goal_seconds: 5,
+        observation: .Some(LagSample { protected_sequence: 11, protected_ns: 1_000_000_003,
+            latest_sequence: 13, latest_ns: 2_000_000_007, windows: 2, pending_sequences: 2,
+            first_pending_ns: .Some(1_000_000_003), lag_ns: 5_000_000_000 }) }
+}
+
+test "K02 recorded lag respects nanosecond goals, equal timestamps and window handoffs" {
+    let r = measured_lag()
+    assert parse_protection_lag(std.json.encode(r)) == .Some(r.clone())
+    let s = r.observation.clone() ?? fail std.NotFound {}
+    r.sampled_ns += 1
+    s.lag_ns += 1
+    r.observation = .Some(s.clone())
+    assert parse_protection_lag(std.json.encode(r)) is .None
+    r.status = "missed"
+    r.alert = true
+    assert parse_protection_lag(std.json.encode(r)) == .Some(r.clone())
+
+    s.windows = 64
+    s.latest_ns = s.protected_ns
+    s.latest_sequence = 12
+    s.pending_sequences = 1
+    s.lag_ns = 0
+    r.sampled_ns = s.latest_ns
+    r.observation = .Some(s.clone())
+    r.status = "within_goal"
+    r.alert = false
+    assert parse_protection_lag(std.json.encode(r)) == .Some(r.clone())
+    s.pending_sequences = 0
+    s.latest_sequence = 11
+    s.first_pending_ns = .None
+    r.observation = .Some(s.clone())
+    r.sampled_ns = std.i64.MAX
+    assert parse_protection_lag(std.json.encode(r)) == .Some(r.clone())
+    s.latest_ns += 1
+    r.observation = .Some(s)
+    assert parse_protection_lag(std.json.encode(r)) is .None
+}
+
+test "K02 inactive schedules, unfinished replicas and unavailable observations always alert" {
+    let r = measured_lag()
+    r.active = false
+    assert parse_protection_lag(std.json.encode(r)) is .None
+    r.alert = true
+    assert parse_protection_lag(std.json.encode(r)) == .Some(r.clone())
+    r.active = true
+    r.replica_pending = true
+    assert parse_protection_lag(std.json.encode(r)) is .None
+    r.target = "replica"
+    assert parse_protection_lag(std.json.encode(r)) == .Some(r.clone())
+    r.alert = false
+    assert parse_protection_lag(std.json.encode(r)) is .None
+
+    r.replica_pending = false
+    r.status = "unmeasured"
+    r.alert = true
+    r.reason = "no_copy"
+    assert parse_protection_lag(std.json.encode(r)) is .None
+    r.observation = .None
+    for reason in ["no_copy","receipt_unavailable","source_unavailable","clock_regression"] {
+        r.reason = reason.clone()
+        assert parse_protection_lag(std.json.encode(r)) == .Some(r.clone())
+    }
+    r.reason = "none"
+    assert parse_protection_lag(std.json.encode(r)) is .None
+    r.reason = "untrusted"
+    assert parse_protection_lag(std.json.encode(r)) is .None
+    r.status = "within_goal"
+    r.reason = "none"
+    r.alert = false
+    assert parse_protection_lag(std.json.encode(r)) is .None
+}
+
+test "K02 imported lag reports reject invented measurements, extra fields and overflow" {
+    let raw = std.json.encode(measured_lag())
+    let full = "$raw${std.text.repeat(" ",4096-raw.len())}"
+    assert parse_protection_lag(full).is_some()
+    assert parse_protection_lag("$full ") is .None
+    for fault in 0u64..21 {
+        let r = measured_lag()
+        let s = r.observation.clone() ?? fail std.NotFound {}
+        match fault {
+            0 => r.version = 2,
+            1 => r.sampled_ns = -1,
+            2 => r.goal_seconds = 0,
+            3 => r.goal_seconds = 31_536_001,
+            4 => r.target = "external",
+            5 => r.alert = true,
+            6 => r.reason = "no_copy",
+            7 => s.protected_sequence = 14,
+            8 => s.latest_sequence = 11,
+            9 => s.protected_ns = -1,
+            10 => s.latest_ns = s.protected_ns-1,
+            11 => s.latest_ns = r.sampled_ns+1,
+            12 => s.windows = 0,
+            13 => s.windows = 65,
+            14 => s.pending_sequences = 1,
+            15 => s.first_pending_ns = .None,
+            16 => s.first_pending_ns = .Some(s.protected_ns-1),
+            17 => s.first_pending_ns = .Some(s.latest_ns+1),
+            18 => s.lag_ns = std.u64.MAX,
+            19 => { s.pending_sequences = 1; s.latest_sequence = 12 },
+            _ => { s.pending_sequences = 0; s.latest_sequence = 11; s.latest_ns = s.protected_ns },
+        }
+        r.observation = .Some(s)
+        std.r#test.assert_eq("lag field $fault",parse_protection_lag(std.json.encode(r)).is_none(),true)
+    }
+    for bad in [raw.replace("\"windows\":2", "\"windows\":2,\"file\":\"private\""),
+        raw.replace("\"windows\":2", "\"windows\":2,\"windows\":2"),
+        raw.replace("\"version\":1", "\"version\":1,\"version\":1"),
+        raw.replace("\"version\":1", "\"version\":1,\"file\":\"private\"")] {
+        assert parse_protection_lag(bad) is .None
+    }
+}

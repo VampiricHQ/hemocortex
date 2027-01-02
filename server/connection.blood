@@ -35,24 +35,31 @@ priv fn queue(mut peer: Peer, mut poll: std.sys.Poller, id: u64, result: hc_clie
     std.sys.Poll.modify_fd(mut poll, peer.fd.borrow(), peer.token, std.sys.Interest.of(.Writable)) ?? fail sql.Error.Connection
 }
 
-priv fn read_frame(mut peer: Peer, mut poll: std.sys.Poller) -> Option<hc_client.wire.Command>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+priv fn fill_frame(mut peer: Peer) -> bool
+    needs { std.sys.Net, std.sys.Clock } fails { sql.Error } {
     let left = peer.goal - peer.buffer.len()
     match try std.sys.Net.recv_upto(peer.fd, mut peer.buffer, left) {
         .Ok(0) => fail .Connection,
         .Ok(n) => {
             if n == peer.buffer.len() { peer.deadline = std.sys.Clock.now() + IO_NS }
         },
-        .Err(e) if e.kind is .WouldBlock => return .None,
+        .Err(e) if e.kind is .WouldBlock => return false,
         .Err(_) => fail .Connection
     }
-    if peer.buffer.len() < peer.goal { return .None }
+    peer.buffer.len() == peer.goal
+}
+
+priv fn read_frame(mut peer: Peer, mut poll: std.sys.Poller, read_body: bool) -> Option<hc_client.wire.Command>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    if !fill_frame(mut peer)? { return .None }
     if peer.goal == hc_client.wire.HEADER {
         match try hc_client.wire.frame_size(peer.buffer) {
             .Ok(n) => peer.goal = n,
-            .Err(e) => { peer.closing = true; queue(mut peer, mut poll, 0, .Error(e))? }
+            .Err(e) => { peer.closing = true; queue(mut peer, mut poll, 0, .Error(e))?; return .None }
         }
-        return .None
+        // The optional sweep gets one nonblocking body read. A fragment
+        // retains the deadline set by the very first byte of the header.
+        if !read_body || !fill_frame(mut peer)? { return .None }
     }
     let id = peer.next
     let cmd = try hc_client.wire.decode_request(peer.buffer, id)

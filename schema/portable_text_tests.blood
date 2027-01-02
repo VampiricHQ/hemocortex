@@ -1,0 +1,153 @@
+namespace hc_schema
+
+priv const PT_STORY: str = r#"[
+    {"_type":"block","_key":"intro","style":"normal",
+     "children":[{"_type":"span","_key":"first","text":"Read ","marks":["emphasis"]},
+                 {"_type":"span","_key":"second","text":"next","marks":["next_story","emphasis"]}],
+     "markDefs":[{"_type":"hcDecorator","_key":"emphasis","decorator":"strong"},
+                 {"_type":"hcRow","_key":"next_story","target":{"project":8,"table":"stories","row":4}}]},
+    {"_type":"hcImage","_key":"photo","placement":{"key":"photo","asset":{"project":8,"id":2,"version":1},"alt":"Bay"}}
+]"#
+
+priv const PT_QUOTE: str = r#"{"_type":"block","_key":"9A-B","style":"blockquote",
+    "markDefs":[{"_type":"link","_key":"4-url","href":"https://docs.example.test/read"}],
+    "children":[{"_type":"span","_key":"0","text":"Guide","marks":["strong","em","code","4-url"]}]}"#
+
+test "C04 Portable Text story import, typed edit and export keep keys, rows and versioned image uses" {
+    let field = RichField {}
+    let imported = import_portable_text(PT_STORY, 8, field)?
+    assert imported.canonical == RICH_ARTICLE && imported.text == "Read next"
+    assert imported.images[0].asset == AssetRef { project: 8, id: 2, version: 1 }
+    assert imported.rows == [RichRow { key: "next_story", project: 8, table: "stories", row: 4 }]
+    let doc = parse_rich_text(imported.canonical, 8, field) ?? fail std.NotFound {}
+    doc.blocks[0].spans[1].text = "the guide"
+    let placement = doc.blocks[1].image.clone() ?? fail std.NotFound {}
+    placement.asset.version = 2
+    placement.caption = "Low tide"
+    placement.crop = .Some(ImageCrop { x: 1000, y: 0, width: 8000, height: 9000 })
+    placement.focal = .Some(ImageFocal { x: 3000, y: 4000 })
+    doc.blocks[1].image = .Some(move placement)
+    let edited = project_rich_text(8, field, doc) ?? fail std.NotFound {}
+    let text = export_portable_text(8, field, doc)?
+    assert text.contains("hcRow") && text.contains("hcDecorator") && text.contains("hcImage")
+    let stored = import_portable_text(text, 8, field)?
+    assert stored == edited && stored.text == "Read the guide" && stored.rows == imported.rows
+    assert stored.images[0].asset.version == 2 && stored.images[0].key == "photo"
+    assert (try export_portable_text(9, field, doc)) is .Err
+    doc.blocks[0].spans[0].marks.push("unknown")
+    assert (try export_portable_text(8, field, doc)) is .Err
+}
+
+test "C04 Portable Text opaque keys, ordinary decorators, HTTPS, heading and bullet levels round-trip" {
+    let field = RichField {}
+    let tail = r#"{"_type":"block","_key":"heading","style":"h2","children":[{"_type":"span","_key":"title","text":"Plan"}]},
+      {"_type":"block","_key":"first","listItem":"bullet","children":[{"_type":"span","_key":"one","text":"Gear"}]},
+      {"_type":"block","_key":"second","listItem":"bullet","level":2,"children":[{"_type":"span","_key":"two","text":"Map"}]}"#
+    let copy = import_portable_text("[$PT_QUOTE,$tail]", 8, field)?
+    assert copy.text == "Guide\nPlan\nGear\nMap"
+    let doc = parse_rich_text(copy.canonical, 8, field) ?? fail std.NotFound {}
+    assert doc.blocks[0].kind == "quote" && doc.blocks[0].key.starts_with("ptkey_")
+    assert doc.marks[0].kind == "link" && doc.marks[1].kind == "bold"
+    assert doc.marks[2].kind == "italic" && doc.marks[3].kind == "code"
+    assert doc.blocks[1].level == 2 && doc.blocks[2].level == 1 && doc.blocks[3].level == 2
+    let raw = export_portable_text(8, field, doc)?
+    assert raw.contains("\"_key\":\"9A-B\"") && raw.contains("\"_key\":\"0\"")
+    assert raw.contains(r#""marks":["strong","em","code","4-url"]"#) && !raw.contains("hcDecorator")
+    assert import_portable_text(raw, 8, field)? == copy
+    assert (try import_portable_text(raw, 8, RichField { max_depth: 1 })) is .Err
+    assert (try import_portable_text(raw, 8, RichField { blocks: ["heading"] })) is .Err
+    assert (try import_portable_text(raw, 8, RichField { marks: ["link"] })) is .Err
+    assert (try import_portable_text(raw.replace("bullet", "number"), 8, field)) is .Err
+    assert (try import_portable_text(raw.replace("h2", "h7"), 8, field)) is .Err
+    assert (try import_portable_text(raw.replace("\"level\":2", "\"level\":4"), 8, field)) is .Err
+}
+
+test "C04 Portable Text never drops unknown blocks, fields, unsupported children or invalid references" {
+    let field = RichField {}
+    let unknown = PT_STORY.replace("hcImage", "privateVideo")
+    let .Err(issue) = try import_portable_text(unknown, 8, field) else { fail std.NotFound {} }
+    assert issue == PortableProblem { code: "unsupported_block", block: 2 }
+    assert !std.json.encode(issue).contains("privateVideo")
+    let child = PT_STORY.replace("\"span\",\"_key\":\"second\"", "\"mention\",\"_key\":\"second\"")
+    let .Err(inner) = try import_portable_text(child, 8, field) else { fail std.NotFound {} }
+    assert inner == PortableProblem { code: "unsupported_child", block: 1, child: 2 }
+    for invalid in [
+        "null", "{}", "[null]", "[[]]", PT_STORY.replace("\"style\":\"normal\"", "\"style\":null"),
+        PT_STORY.replace("\"_type\":\"block\"", "\"_type\":\"unknown\",\"_type\":\"block\""),
+        PT_STORY.replace("\"_key\":\"first\"", "\"_key\":\"extra\",\"_key\":\"first\""),
+        PT_STORY.replace("\"row\":4", "\"row\":3,\"row\":4"),
+        PT_STORY.replace("\"row\":4", "\"row\":4.5"), PT_STORY.replace("\"row\":4", "\"row\":0"),
+        PT_STORY.replace("\"row\":4", "\"row\":4,\"missing\":true"),
+        PT_STORY.replace("\"project\":8,\"table\"", "\"project\":7,\"table\""),
+        PT_STORY.replace("\"project\":8,\"id\"", "\"project\":7,\"id\""),
+        PT_STORY.replace("\"version\":1", "\"version\":0"),
+        PT_STORY.replace("\"key\":\"photo\"", "\"key\":\"other\""),
+        PT_STORY.replace("\"alt\":\"Bay\"", "\"bytes\":\"private\""),
+        PT_STORY.replace("hcRow", "reference"), PT_STORY.replace("strong", "underline"),
+        PT_STORY.replace("first", "second"), PT_STORY.replace("first", "emphasis"),
+        PT_STORY.replace("next_story", "strong"), PT_STORY.replace("intro", "bad/id"),
+        PT_STORY.replace("photo", "0123456789012345678901"),
+        PT_STORY.replace("\"style\":\"normal\"", "\"custom\":\"unmapped\""),
+        PT_STORY.replace("\"text\":\"next\"", "\"text\":\"next\",\"html\":\"<p>\""),
+        PT_STORY.replace("\"text\":\"next\"", "\"text\":\"\""),
+        PT_STORY.replace("\"text\":\"next\"", "\"text\":\"x\\n\""),
+        PT_STORY.replace("\"next_story\",\"emphasis\"", "\"emphasis\""),
+        PT_STORY.replace("\"next_story\",\"emphasis\"", "\"next_story\",\"strong\",\"emphasis\"")
+    ] { assert (try import_portable_text(invalid, 8, field)) is .Err }
+    let large = PT_STORY.replace("\"row\":4", "\"row\":9007199254740993")
+    let copy = import_portable_text(large, 8, field)?
+    assert copy.rows[0].row == 9007199254740993
+    let opaque = PT_STORY.replace("photo", "ptkey_99")
+    let photo = import_portable_text(opaque, 8, field)?
+    let doc = parse_rich_text(photo.canonical, 8, field) ?? fail std.NotFound {}
+    let raw = export_portable_text(8, field, doc)?
+    assert raw.contains("\"_key\":\"ptkey_99\"") && import_portable_text(raw, 8, field)? == photo
+}
+
+test "C04 Portable Text requires locally resolved consistent annotations and rejects unsafe links" {
+    let field = RichField {}
+    let second = PT_QUOTE.replace("9A-B", "next").replace("\"0\"", "\"word\"")
+    let both = import_portable_text("[$PT_QUOTE,$second]", 8, field)?
+    let doc = parse_rich_text(both.canonical, 8, field) ?? fail std.NotFound {}
+    assert doc.marks.len() == 4
+    assert import_portable_text(export_portable_text(8, field, doc)?, 8, field)? == both
+    let other = second.replace("/read", "/write")
+    let .Err(conflict) = try import_portable_text("[$PT_QUOTE,$other]", 8, field) else { fail std.NotFound {} }
+    assert conflict == PortableProblem { code: "conflicting_annotation", block: 2, mark: 1 }
+    let missing = second.replace(r#""markDefs":[{"_type":"link","_key":"4-url","href":"https://docs.example.test/read"}],"#, "")
+    let .Err(unknown) = try import_portable_text("[$PT_QUOTE,$missing]", 8, field) else { fail std.NotFound {} }
+    assert unknown == PortableProblem { code: "unresolved_mark", block: 2, child: 1, mark: 4 }
+    for unsafe in ["javascript:alert(1)", "data:text/html,hi", "file:///tmp/post", "http://docs.example.test",
+                   "https://name:secret@docs.example.test/", "https://docs.example.test/%0a"] {
+        let raw = PT_QUOTE.replace("https://docs.example.test/read", unsafe)
+        let .Err(issue) = try import_portable_text("[$raw]", 8, field) else { fail std.NotFound {} }
+        assert issue == PortableProblem { code: "invalid_link", block: 1, mark: 1 }
+        assert !std.json.encode(issue).contains(unsafe)
+        doc.marks[0].href = unsafe.clone()
+        assert (try export_portable_text(8, field, doc)) is .Err
+    }
+}
+
+test "C04 Portable Text budgets input, native representation and repeated annotations on output" {
+    let field = RichField {}
+    let padding = std.text.repeat(" ", MAX_PORTABLE_BYTES - PT_STORY.len())
+    assert import_portable_text("$padding$PT_STORY", 8, field)?.canonical == RICH_ARTICLE
+    let .Err(too_big) = try import_portable_text(" $padding$PT_STORY", 8, field) else { fail std.NotFound {} }
+    assert too_big == PortableProblem { code: "input_limit" }
+    assert (try import_portable_text(PT_STORY, 8, RichField { max_bytes: 100 })) is .Err
+    assert (try import_portable_text(PT_STORY, 0, field)) is .Err
+    assert (try import_portable_text(PT_STORY, 8, RichField { max_bytes: MAX_BYTES+1 })) is .Err
+    let path = std.text.repeat("x", 1024)
+    let doc = RichText { blocks: [], marks: [RichMark { key: "target", kind: "link",
+        href: "https://docs.example.test/$path" }] }
+    for i in 0u64..70 {
+        doc.blocks.push(RichBlock { key: "b$i", kind: "paragraph",
+            spans: [RichSpan { key: "s$i", text: "item", marks: ["target"] }] })
+    }
+    assert project_rich_text(8, field, doc) is .Some
+    let .Err(limit) = try export_portable_text(8, field, doc) else { fail std.NotFound {} }
+    assert limit.code == "output_limit" && limit.block > 1
+    doc.blocks[0].key = "ptkey_6162"
+    let .Err(key) = try export_portable_text(8, field, doc) else { fail std.NotFound {} }
+    assert key == PortableProblem { code: "lossy_key", block: 1 }
+}

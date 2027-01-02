@@ -1,0 +1,318 @@
+namespace hc_assets
+
+priv fn capture_cover_versions()
+    -> RecoveryAssets needs { sql.Db, Host } fails { sql.Error } {
+    let doc = save(notes())?.metadata.asset
+    let first = save(pixel(21))?.metadata.asset
+    let second = save(pixel(22), .Some(first))?.metadata.asset
+    sql.tx_with(.Deferred, |mut tx: sql.Tx| -> RecoveryAssets {
+        provide { sql.InTx(tx.id()) } {
+            capture_assets([second, doc, first, second, first])?
+        }
+    })?
+}
+
+priv fn remove_cover_versions(saved: RecoveryAssets) needs { sql.Db, Host } fails { sql.Error } {
+    remove(saved.versions[1].metadata.asset)?
+    remove(saved.versions[2].metadata.asset)?
+}
+
+priv fn abort_recovered_story(saved: RecoveryAssets, refs: [hc_schema.AssetRef])
+    needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()), Stories(1, 11, false) } {
+            restore_assets(saved, refs)?
+            let _ = edit(field("cover"), 1, [image_use(refs[1], "restored")])?
+            fail sql.Error.Constraint
+        }
+    })?
+}
+
+test "K04 restore exact inline versions under fresh IDs and commit or roll back story uses together" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("point")?
+        let saved = provide { hemocortex.Open(path), Stories(1, 11, false) } {
+            sql.exec_script(STORIES)?
+            sql.exec_script(SCHEMA)?
+            capture_cover_versions()?
+        }
+        assert saved.versions.len() == 3
+        assert saved.versions[0].metadata.asset == hc_schema.AssetRef { project: 1, id: 2, version: 1 }
+        assert saved.versions[1].metadata.asset == hc_schema.AssetRef { project: 1, id: 2, version: 2 }
+        assert saved.versions[2].metadata.asset == hc_schema.AssetRef { project: 1, id: 1, version: 1 }
+        let archive = dir.join("backup")?
+        let target = dir.join("target")?
+        let point = hemocortex.backup(path, archive)?
+        assert hemocortex.restore(archive, target)? == point
+        let restored = "$target/database.hcx"
+        let plan = provide { hemocortex.Open(restored), Stories(1, 11, false) } {
+            assert (try plan_assets(saved)) is .Err(.Constraint)
+            remove_cover_versions(saved)?
+            // Other owners share this project's allocation sequence.
+            provide { Stories(1, 22, false) } { assert save(notes())?.metadata.asset.id == 3 }
+            sql.tx_with(.Deferred, |mut tx: sql.Tx| -> Vec<hc_schema.AssetRef> {
+                provide { sql.InTx(tx.id()) } { plan_assets(saved)? }
+            })?
+        }
+        assert plan.len() == 3 && plan[0] == hc_schema.AssetRef { project: 1, id: 4, version: 1 }
+        assert plan[1] == hc_schema.AssetRef { project: 1, id: 4, version: 2 }
+        assert plan[2] == hc_schema.AssetRef { project: 1, id: 5, version: 1 }
+        provide { hemocortex.Open(restored) } {
+            assert (try abort_recovered_story(saved, plan)) is .Err(.Constraint)
+            assert sql"SELECT COUNT(*) FROM hc_assets".scalar<i64>()? == 3
+            assert sql"SELECT COUNT(*) FROM hc_asset_placements".scalar<i64>()? == 0
+            sql.tx_with(.Immediate, |mut tx: sql.Tx| -> () {
+                provide { sql.InTx(tx.id()), Stories(1, 11, false) } {
+                    restore_assets(saved, plan)?
+                    let _ = edit(field("cover"), 1, [image_use(plan[1], "restored")])?
+                }
+            })?
+        }
+        provide { hemocortex.Open(restored), Stories(1, 11, false) } {
+            verify_originals()?
+            assert download(plan[0])? == pixel(21).bytes && download(plan[1])? == pixel(22).bytes
+            assert download(plan[2])? == notes().bytes
+            assert expand(field("cover"))?.items[0].placement.asset == plan[1]
+            assert (try download(saved.versions[0].metadata.asset)) is .Err(.NotFound)
+            assert (try restore_assets(saved, plan)) is .Err(.Transaction)
+            assert sql"SELECT COUNT(*) FROM hc_assets WHERE latest=0".scalar<i64>()? == 2
+        }
+    }
+}
+
+test "K04 capture bounds inputs and refuses gaps, invisible versions and corrupt source metadata" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { hemocortex.Open(dir.join("source")?), Stories(1, 11, false) } {
+            sql.exec_script(SCHEMA)?
+            let one = save(pixel(1))?.metadata.asset
+            let two = save(pixel(2), .Some(one))?.metadata.asset
+            let three = save(pixel(3), .Some(two))?.metadata.asset
+            assert (try capture_assets([])) is .Err(.Usage)
+            assert (try capture_assets([three, one])) is .Err(.Usage)
+            assert (try capture_assets([two])) is .Err(.Usage)
+            let enormous = hc_schema.AssetRef { project: 1, id: 1, version: std.i64.MAX }
+            assert (try capture_assets([enormous])) is .Err(.Usage)
+            assert capture_assets(Vec.filled<hc_schema.AssetRef>(34, one))?.versions.len() == 1
+            assert (try capture_assets(Vec.filled<hc_schema.AssetRef>(35, one))) is .Err(.Usage)
+            provide { Stories(1, 22, true) } { assert (try capture_assets([one])) is .Err(.NotFound) }
+            provide { Stories(2, 11, false) } { assert (try capture_assets([one])) is .Err(.NotFound) }
+            let _ = sql"UPDATE hc_asset_versions SET digest='damaged' WHERE revision=2".exec()?
+            assert (try capture_assets([one, two, three])) is .Err(.Decode)
+            // A request for the original alone never includes later revisions.
+            assert capture_assets([one])?.versions.len() == 1
+            let _ = sql"DELETE FROM hc_asset_versions WHERE revision=2".exec()?
+            assert (try capture_assets([one, two, three])) is .Err(.NotFound)
+        }
+    }
+}
+
+test "K04 both recovery phases reject altered reviews, wrong owners, stale IDs and surviving versions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { hemocortex.Open(dir.join("target")?), Stories(1, 11, false) } {
+            sql.exec_script(SCHEMA)?
+            let saved = capture_cover_versions()?
+            let _ = sql"UPDATE hc_assets SET latest=0 WHERE asset_id=2".exec()?
+            assert (try plan_assets(saved)) is .Err(.Decode)
+            let _ = sql"UPDATE hc_assets SET latest=2 WHERE asset_id=2".exec()?
+            remove_cover_versions(saved)?
+            let planned = plan_assets(saved)?
+            provide { Stories(1, 22, false) } {
+                assert (try plan_assets(saved)) is .Err(.NotFound)
+                assert (try restore_assets(saved, planned)) is .Err(.NotFound)
+            }
+            provide { Stories(2, 11, false) } { assert (try restore_assets(saved, planned)) is .Err(.NotFound) }
+            let changed = saved.clone()
+            changed.versions[0].name = "other.png"
+            assert (try plan_assets(changed)) is .Err(.Decode)
+            assert (try restore_assets(changed, planned)) is .Err(.Decode)
+            let trimmed = saved.clone()
+            trimmed.versions.truncate(1)
+            assert (try restore_assets(trimmed, planned)) is .Err(.Decode)
+            let wrong = planned.clone()
+            wrong[1].version = 1
+            assert (try restore_assets(saved, wrong)) is .Err(.Transaction)
+            assert (try restore_assets(saved, planned[0..2])) is .Err(.Transaction)
+            assert sql"SELECT COUNT(*) FROM hc_asset_versions".scalar<i64>()? == 0
+            assert save(notes())?.metadata.asset.id == 3
+            assert (try restore_assets(saved, planned)) is .Err(.Transaction)
+            assert sql"SELECT COUNT(*) FROM hc_asset_versions".scalar<i64>()? == 1
+            let _ = sql"UPDATE hc_assets SET owner=22 WHERE asset_id=2".exec()?
+            assert (try plan_assets(saved)) is .Err(.NotFound)
+        }
+    }
+}
+
+test "K04 a nested recovery failure rolls back earlier inserts and never wraps project IDs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { hemocortex.Open(dir.join("target")?), Stories(1, 11, false) } {
+            sql.exec_script(SCHEMA)?
+            let saved = capture_cover_versions()?
+            remove_cover_versions(saved)?
+            let planned = plan_assets(saved)?
+            // A host constraint rejects the second revision, after the first insert.
+            sql.exec_script("CREATE UNIQUE INDEX one_version ON hc_asset_versions(project,asset_id)")?
+            sql.tx_with(.Immediate, |mut tx: sql.Tx| -> () {
+                provide { sql.InTx(tx.id()) } {
+                    assert (try restore_assets(saved, planned)) is .Err(.UniqueViolation)
+                    assert sql"SELECT COUNT(*) FROM hc_assets".scalar<i64>()? == 2
+                    assert sql"SELECT COUNT(*) FROM hc_asset_versions".scalar<i64>()? == 0
+                    let prior = std.i64.MAX - 1
+                    let _ = sql"INSERT INTO hc_assets VALUES(1,$prior,22,0)".exec()?
+                }
+            })?
+            assert (try plan_assets(saved)) is .Err(.Constraint)
+            assert (try restore_assets(saved, planned)) is .Err(.Constraint)
+            assert sql"SELECT COUNT(*) FROM hc_assets".scalar<i64>()? == 3
+        }
+    }
+}
+
+test "K04 all 34 distinct references round-trip through a reopened page catalog" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let pages = dir.join("pages")?
+        let saved = provide { hemocortex.Paged(pages, 74, true), Stories(1, 11, false) } {
+            sql.exec_script(SCHEMA)?
+            let refs: Vec<hc_schema.AssetRef> = []
+            for i in 0u64..34 { refs.push(save(pixel(i.to_u8()))?.metadata.asset) }
+            let selection = capture_assets(refs)?
+            for asset in refs { remove(asset)? }
+            move selection
+        }
+        let plan = provide { hemocortex.Paged(pages, 74, false), Stories(1, 11, false) } {
+            let refs = plan_assets(saved)?
+            assert refs.len() == 34 && refs[0].id == 35 && refs[33].id == 68
+            restore_assets(saved, refs)?
+            move refs
+        }
+        provide { hemocortex.Paged(pages, 74, false), Stories(1, 11, false) } {
+            for i in 0..plan.len() { assert download(plan[i])? == pixel(i.to_u8()).bytes }
+            verify_originals()?
+        }
+    }
+}
+
+priv fn rollback_shared(saved: RecoveryAssets, plan: [hc_schema.AssetRef], head: hc_schema.AssetRef)
+    needs { sql.Db, Host } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            restore_assets(saved, plan, [head])?
+            if sql"SELECT COUNT(*) FROM hc_assets".scalar<i64>()? != 5 { fail sql.Error.Internal }
+            fail sql.Error.Constraint
+        }
+    })?
+}
+
+test "K04 explicitly shared originals preserve their later head, existing uses and fresh ID order" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { hemocortex.Open(dir.join("mixed")?), Stories(1, 11, false) } {
+            sql.exec_script(STORIES)?
+            sql.exec_script(SCHEMA)?
+            let left = save(notes())?.metadata.asset
+            let first = save(pixel(21))?.metadata.asset
+            let second = save(pixel(22), .Some(first))?.metadata.asset
+            let right = save(pixel(31))?.metadata.asset
+            let saved = capture_assets([left, second, right, first, first])?
+            let head = save(pixel(23), .Some(second))?.metadata.asset
+            assert edit(field("cover"), 1, [image_use(head, "latest")])? == 2
+            remove(left)?
+            remove(right)?
+            assert (try plan_assets(saved)) is .Err(.Constraint)
+            let plan = plan_assets(saved, [head])?
+            assert plan.len() == 4 && plan[0].id == 4 && plan[1] == first && plan[2] == second && plan[3].id == 5
+            assert (try restore_assets(saved, plan)) is .Err(.Constraint)
+            assert (try rollback_shared(saved, plan, head)) is .Err(.Constraint)
+            assert sql"SELECT COUNT(*) FROM hc_assets".scalar<i64>()? == 3
+            restore_assets(saved, plan, [head])?
+            assert download(plan[0])? == notes().bytes && download(plan[3])? == pixel(31).bytes
+            assert download(first)? == pixel(21).bytes && download(second)? == pixel(22).bytes
+            assert download(head)? == pixel(23).bytes && asset_head(subject()?, head.id)? == 3
+            assert sql"SELECT COUNT(*) FROM hc_asset_versions".scalar<i64>()? == 5
+            assert expand(field("cover"))?.items[0].placement.asset == head
+            verify_originals()?
+        }
+    }
+}
+
+test "K04 all-live recovery requires explicit unique scoped heads and never allocates or advances a version" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { hemocortex.Open(dir.join("shared")?), Stories(1, 11, false) } {
+            sql.exec_script(SCHEMA)?
+            let saved = capture_cover_versions()?
+            let first = saved.versions[0].metadata.asset
+            let second = saved.versions[1].metadata.asset
+            let doc = saved.versions[2].metadata.asset
+            let extra = save(notes())?.metadata.asset
+            let wrong = hc_schema.AssetRef { project: 2, id: doc.id, version: doc.version }
+            assert (try plan_assets(saved, [doc, second, extra])) is .Err(.Usage)
+            assert (try plan_assets(saved, [second, second, doc])) is .Err(.Usage)
+            assert (try plan_assets(saved, [second, wrong])) is .Err(.NotFound)
+            assert (try plan_assets(saved, [doc, first])) is .Err(.Transaction)
+            assert (try plan_assets(saved, [second])) is .Err(.Constraint)
+            let last = std.i64.MAX
+            let _ = sql"INSERT INTO hc_assets VALUES(1,$last,22,0)".exec()?
+            let plan = plan_assets(saved, [doc, second])?
+            assert plan.len() == 3 && plan[0] == first && plan[1] == second && plan[2] == doc
+            restore_assets(saved, plan, [doc, second])?
+            assert sql"SELECT COUNT(*) FROM hc_asset_versions".scalar<i64>()? == 4
+            let newer = save(pixel(23), .Some(second))?.metadata.asset
+            assert (try restore_assets(saved, plan, [doc, second])) is .Err(.Transaction)
+            assert plan_assets(saved, [newer, doc])? == plan
+            assert (try capture_assets([second])) is .Err(.Usage)
+            let _ = sql"DELETE FROM hc_asset_versions WHERE revision=3".exec()?
+            assert (try plan_assets(saved, [newer, doc])) is .Err(.NotFound)
+        }
+    }
+}
+
+test "K04 live reuse verifies the selected prefix under the target owner and detects drift before writing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let saved = provide { hemocortex.Open(dir.join("from")?), Stories(1, 11, false) } {
+            sql.exec_script(SCHEMA)?
+            capture_cover_versions()?
+        }
+        let doc = saved.versions[2].metadata.asset
+        let first = saved.versions[0].metadata.asset
+        let second = saved.versions[1].metadata.asset
+        provide { hemocortex.Open(dir.join("wrong-owner")?) } {
+            sql.exec_script(SCHEMA)?
+            provide { Stories(1, 22, false) } { let _ = capture_cover_versions()? }
+            provide { Stories(1, 11, false) } {
+                assert (try plan_assets(saved, [second, doc])) is .Err(.NotFound)
+            }
+        }
+        provide { hemocortex.Open(dir.join("to")?), Stories(1, 11, false) } {
+            sql.exec_script(SCHEMA)?
+            assert save(notes())?.metadata.asset == doc
+            remove(doc)?
+            assert save(pixel(21))?.metadata.asset == first
+            assert (try plan_assets(saved, [first])) is .Err(.Constraint)
+            assert save(pixel(22), .Some(first))?.metadata.asset == second
+            let plan = plan_assets(saved, [second])?
+            let _ = sql"UPDATE hc_asset_versions SET name='changed.png' WHERE revision=1".exec()?
+            assert (try restore_assets(saved, plan, [second])) is .Err(.Decode)
+            let name = saved.versions[0].name
+            let _ = sql"UPDATE hc_asset_versions SET name=$name WHERE revision=1".exec()?
+            let _ = sql.exec("UPDATE hc_asset_versions SET content=? WHERE revision=1", [.Bytes(pixel(99).bytes)])?
+            assert (try plan_assets(saved, [second])) is .Err(.Decode)
+            assert (try restore_assets(saved, plan, [second])) is .Err(.Decode)
+            assert sql"SELECT COUNT(*) FROM hc_assets".scalar<i64>()? == 2
+            assert download(second)? == pixel(22).bytes
+        }
+    }
+}

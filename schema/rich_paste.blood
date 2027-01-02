@@ -1,0 +1,88 @@
+namespace hc_schema
+
+pub const RICH_PASTE_BYTES: u64 = 4096
+pub const RICH_EDITOR_BYTES: u64 = 8192
+
+/// Shared editor limits for a validated document. Count repeated links
+/// once per control, reserving room for form encoding and both snapshots.
+pub fn rich_editor_spans(doc: RichText) -> Option<u64> {
+    if doc.blocks.len() > 24 { return .None }
+    let size = 0u64
+    let count = 0u64
+    for block in doc.blocks {
+        if block.image is .Some(p) { size += p.alt.len() + p.caption.len() }
+        for span in block.spans {
+            count += 1
+            size += span.text.len()
+            for mark in doc.marks {
+                if mark.kind == "link" && span.marks.contains(mark.key) { size += mark.href.len() }
+            }
+            if count > 48 || size > 10_000 { return .None }
+        }
+    }
+    if size > 10_000 { return .None }
+    .Some(count)
+}
+
+// Reject control codes, directional formatting and embedded object placeholders.
+// UTF-8 lead bytes have complete continuation bytes in a Blood string.
+priv fn paste_printable(value: str) -> bool {
+    for i in 0u64..value.len() {
+        let a = value.byte(i)
+        if (a < 32 && a != 10) || a == 127 || (a == 194 && value.byte(i+1) <= 159) { return false }
+        if a == 216 && value.byte(i+1) == 156 { return false }
+        if a == 226 {
+            let b = value.byte(i+1)
+            let c = value.byte(i+2)
+            if (b == 128 && ((c >= 142 && c <= 143) || (c >= 170 && c <= 174))) ||
+                (b == 129 && c >= 166 && c <= 169) { return false }
+        }
+        if a == 239 && ((value.byte(i+1) == 187 && value.byte(i+2) == 191) ||
+            (value.byte(i+1) == 191 && value.byte(i+2) == 188)) { return false }
+    }
+    true
+}
+
+priv fn paste_key(mut keys: Set<str>, prefix: str) -> str {
+    let i = 1u64
+    while !keys.insert("${prefix}_$i") { i += 1 }
+    "${prefix}_$i"
+}
+
+/// Append unmarked paragraphs to an already valid document. Leave the input
+/// untouched on any error. Text cannot create marks, controls or references.
+pub fn paste_paragraphs(project: i64, field: RichField, doc: RichText, text: str) -> Option<RichText> {
+    // Browsers expand every textarea newline to CRLF. Bound that wire form
+    // before allocating, then count each CRLF as one byte in both clients.
+    if !field.blocks.contains("paragraph") || text.is_empty() || text.len() > 2*RICH_PASTE_BYTES { return .None }
+    let lines = text.replace("\r\n","\n")
+    if lines.len() > RICH_PASTE_BYTES { return .None }
+    let _ = project_rich_text(project,field,doc) ?? return .None
+    let raw = lines.replace("\r","\n").replace("\u{2028}","\n")
+        .replace("\u{2029}","\n").replace("\t"," ").replace("\u{a0}"," ")
+    if !paste_printable(raw) { return .None }
+    let keys = Set.new<str>()
+    for block in doc.blocks {
+        let _ = keys.insert(block.key.clone())
+        for span in block.spans { let _ = keys.insert(span.key.clone()) }
+    }
+    for mark in doc.marks { let _ = keys.insert(mark.key.clone()) }
+    let next = doc.clone()
+    for line in raw.split("\n") {
+        let words = ""
+        for part in line.split(" ") {
+            if part.is_empty() { continue }
+            if !words.is_empty() { words.push(" ") }
+            words.push(part)
+        }
+        if words.is_empty() { continue }
+        if next.blocks.len() >= 24 { return .None }
+        let span = RichSpan { key: paste_key(mut keys,"span"), text: move words }
+        next.blocks.push(RichBlock { key: paste_key(mut keys,"block"), kind: "paragraph", spans: [move span] })
+    }
+    if next.blocks.len() == doc.blocks.len() { return .None }
+    let _ = rich_editor_spans(next) ?? return .None
+    let result = project_rich_text(project,field,next) ?? return .None
+    if result.canonical.len() > RICH_EDITOR_BYTES { return .None }
+    .Some(move next)
+}

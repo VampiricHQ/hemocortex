@@ -38,8 +38,17 @@ priv fn browser_backend_explorer(session: str, login: str)
     let _ = wait_control(session, "pre", "db.live(:stations, limit: 20, stream: true)")?
     browser_click(session, "a", "Explore")?
     let _ = wait_control(session, "input[readonly][value='$endpoint/tables/stations?limit=20&order=asc']")?
+    browser_fill(session, "input[name=limit]", "1")?
     browser_click(session, "button", "Send GET")?
     let _ = wait_control(session, "strong", "HTTP 200")?
+    let _ = wait_control(session, "textarea[aria-label='Vamp query command']")?
+    browser_click(session, "a[rel=next]", "Next page")?
+    let _ = wait_control(session, "input[readonly][value^='$endpoint/tables/stations?limit=1&order=asc&after=']")?
+    browser_click(session, "summary", "Use in JavaScript or Rails")?
+    let _ = wait_control(session, "textarea[aria-label='JavaScript example']")?
+    let _ = wait_control(session, "textarea[aria-label='Ruby example']")?
+    browser_click(session, "a", "First page")?
+    let _ = wait_control(session, "input[readonly][value='$endpoint/tables/stations?limit=1&order=asc']")?
 }
 
 priv fn browser_backend_import(session: str)
@@ -356,7 +365,7 @@ priv fn browser_group_access(session: str, login: str)
 
 // Exercise the browser's real multipart boundary and hidden confirmation
 // fields, then verify a second review offers no duplicate changes.
-priv fn browser_schema_file(session: str, file: str)
+priv fn browser_schema_file(session: str, file: str, origin: str)
     needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { http.ClientError, std.sys.IoError } {
     let schema = r#"{"format":"hemocortex-schema","version":1,"tables":[{"name":"depots","kind":"text","columns":[{"name":"capacity","kind":"number"}]}]}"#
     std.sys.write_text(file, schema)?
@@ -381,6 +390,60 @@ priv fn browser_schema_file(session: str, file: str)
         browser_click(session, ".schema-file-apply button")?
         let _ = wait_control(session, ".cms-grid h2 a", "depots ↗")?
         let _ = wait_control(session, ".cms-grid td", "capacity")?
+        let _ = webdriver("POST", "$session/window/rect", r#"{"width":1440,"height":960}"#)?
+    }
+    let rules = r#"{"format":"hemocortex-access","version":1,"tables":[{"name":"depots","kind":"text","policy":"owner","columns":[{"name":"capacity","kind":"number","exposed":true}]}]}"#
+    std.sys.write_text("$file.access.json", rules)?
+    browser_click(session, "a[href='/backends/2/schema']")?
+    let _ = wait_control(session, "#access-file a[href='/backends/2/export/access']")?
+    let _ = webdriver("POST", "$session/window/rect", r#"{"width":390,"height":844}"#)?
+    browser_click(session, "#sandbox-guide summary", "Test this schema in a local sandbox")?
+    let _ = wait_control(session, "#sandbox-guide textarea[readonly]",
+        "vamp db studio --sandbox --app-origin http://localhost:3000 --port 45218 --schema hemocortex-schema-2.json --access hemocortex-access.json")?
+    let _ = wait_control(session, "#sandbox-guide textarea[readonly]",
+        "vamp db connect --origin http://127.0.0.1:45218 --project 2 --client 1 --app-origin http://localhost:3000")?
+    let scroll = r#"{"script":"document.querySelector('#sandbox-guide').scrollIntoView()","args":[]}"#
+    let _ = webdriver("POST", "$session/execute/sync", scroll)?
+    for selector in ["html", "#sandbox-guide textarea[aria-label='Start a local sandbox']",
+                     "#sandbox-guide textarea[aria-label='Verify the sandbox client']"] {
+        let item = wait_control(session, selector)?
+        if webdriver("GET", "$item/property/scrollWidth")? != webdriver("GET", "$item/property/clientWidth")? {
+            fail std.sys.io(.Invalid, "Sandbox instructions overflow $selector")
+        }
+    }
+    browser_capture(session, "backend-sandbox-guide")?
+    browser_click(session, "#sandbox-guide summary")?
+    browser_click(session, "#access-cli-guide summary", "Review API access with Vamp CLI")?
+    let save = wait_control(session, "#access-cli-guide textarea[readonly]",
+        "vamp db access pull --origin $origin --project 2 --output access-before-2.json")?
+    let review = wait_control(session, "#access-cli-guide textarea[readonly]",
+        "vamp db access push --origin $origin --project 2")?
+    for item in [wait_control(session, "html")?, save, review] {
+        if webdriver("GET", "$item/property/scrollWidth")? != webdriver("GET", "$item/property/clientWidth")? {
+            fail std.sys.io(.Invalid, "Access instructions overflow the phone layout")
+        }
+    }
+    browser_capture(session, "backend-access-guide")?
+    browser_click(session, "#access-cli-guide summary")?
+    for first in [true, false] {
+        let input = wait_control(session, ".access-file-upload input[type=file]")?
+        let path = std.json.encode("$file.access.json")
+        let _ = webdriver("POST", "$input/value", "{\"text\":$path}")?
+        browser_click(session, ".access-file-upload button", "Review access file")?
+        if !first {
+            let _ = wait_control(session, ".access-file-review:not(:has(form)) .cms-state", "Access matches")?
+            break
+        }
+        let _ = wait_control(session, ".access-file-apply code", "WIDEN 1 TABLE")?
+        let _ = webdriver("POST", "$session/window/rect", r#"{"width":390,"height":844}"#)?
+        let doc = wait_control(session, "html")?
+        if webdriver("GET", "$doc/property/scrollWidth")? != webdriver("GET", "$doc/property/clientWidth")? {
+            fail std.sys.io(.Invalid, "Access file review exceeds the viewport")
+        }
+        browser_capture(session, "backend-access-file")?
+        browser_fill(session, ".access-file-apply input[name=confirm]", "WIDEN 1 TABLE")?
+        browser_click(session, ".access-file-apply button", "Apply access")?
+        let _ = wait_control(session, ".cms-grid h2 a", "depots ↗")?
         let _ = webdriver("POST", "$session/window/rect", r#"{"width":1440,"height":960}"#)?
     }
 }
@@ -439,7 +502,11 @@ priv fn browser_backend(session: str, executable: str, path: str)
     browser_worksheet(session)?
     browser_backend_explorer(session, url)?
     browser_group_access(session, url)?
-    browser_schema_file(session, "$path.json")?
+    let origin = url.strip_suffix("/auth") ?? fail std.sys.io(.Invalid, "Studio login path")
+    browser_schema_file(session, "$path.json", origin)?
+    browser_recovery(session)?
+    browser_content_schema(session)?
+    browser_query_reports(session)?
     std.sys.Process.kill(child.pid().to_u64(), std.os.SIGTERM) ?? fail std.sys.io(.Invalid, "Backend shutdown")
     assert child.wait_within(5_000_000_000)? == .Some(.Code(0))
 }

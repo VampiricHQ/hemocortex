@@ -1,0 +1,73 @@
+namespace hc_example
+
+test "K03 download retirement preserves the earlier publication and releases quota only after collection" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = std.sys.Fs.resolve(dir.path())?
+        let root = "$base/download"
+        let times = retire_download(root)?
+        assert times.project == 7 && times.upload == 1 && !std.json.encode(times).contains(root)
+        assert times.morning_ns < times.retirement_ns && times.retirement_ns < times.now_ns
+        let previous = std.json.decode<hemocortex.HistoryStatus>(std.sys.Fs.read_text("$root/status.json")?)?
+        let current = std.json.decode<hemocortex.HistoryStatus>(std.sys.Fs.read_text("$root/now.json")?)?
+        assert previous.receipt.utc_ns == times.retirement_ns && current.receipt.utc_ns == times.now_ns
+        let first = hemocortex.plan_rotated_history("$root/archive", previous, "$root/next", current, times.morning_ns)?
+        let second = hemocortex.plan_rotated_history("$root/archive", previous, "$root/next", current, times.now_ns)?
+        assert first.lineage == previous.lineage && second.lineage == current.lineage && first.lineage != second.lineage
+        let retired = hemocortex.history_retired("$root/archive", previous.receipt)?
+        assert retired.len() == 1 && retired[0].project == 7 && retired[0].owner == 23 && retired[0].upload_id == 1
+        assert hemocortex.history_retired("$root/next", current.receipt)?.is_empty()
+        let _ = hemocortex.restore_history("$root/archive", previous.receipt, times.morning_ns, "$base/morning")?
+        provide { hemocortex.Open("$base/morning/database.hcx"), hc_objects.Local("$root/media",7,23,4096) } {
+            assert sql"SELECT version FROM stories WHERE project=7 AND owner=23 AND id=3".scalar<i64>()? == 1
+            let original = hc_objects.ObjectRef { project: 7, id: 1, version: 1 }
+            assert hc_objects.read_range(original,0,14)? == b"harbor\0morning"
+            assert sql"SELECT COUNT(*) FROM hc_object_retirements".scalar<i64>()? == 0
+        }
+        let snapshot = hemocortex.backup_scope("$root/db",0)?
+        assert snapshot.sequence == current.receipt.sequence && snapshot.projects == [7]
+        assert (try release_download(root)) is .Err(.Constraint)
+        assert hemocortex.backup_scope("$root/db",0)? == snapshot
+        // Simulate offline collection in this private fixture only.
+        std.sys.Fs.rename("$root/media/p7-u1.blob", "$base/collected")?
+        std.sys.Fs.rename("$root/media/p7-u2.blob", "$base/away")?
+        assert (try release_download(root)) is .Err(_)
+        assert hemocortex.backup_scope("$root/db",0)? == snapshot
+        std.sys.Fs.rename("$base/away", "$root/media/p7-u2.blob")?
+        assert release_download(root)?
+        assert !release_download(root)?
+        provide { hemocortex.Open("$root/db"), hc_objects.Local("$root/media",7,23,4096) } {
+            let replacement = hc_objects.ObjectRef { project: 7, id: 1, version: 2 }
+            assert hc_objects.read_range(replacement,0,14)? == b"harbor\0evening"
+            assert sql"SELECT phase FROM hc_object_uploads WHERE project=7 AND upload_id=1".scalar<i64>()? == 2
+            assert sql"SELECT COUNT(*) FROM hc_object_retirements".scalar<i64>()? == 1
+        }
+    }
+}
+
+test "K03 download example refuses ambiguous paths, a reused root and a moved fixture or marker" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = std.sys.Fs.resolve(dir.path())?
+        let root = "$base/download"
+        for path in ["relative", "$base/../download", "$base/./download", "$base//download", "$base/db.head"] {
+            assert (try retire_download(path)) is .Err(.Usage)
+        }
+        assert !std.sys.Fs.exists(root)?
+        let _ = retire_download(root)?
+        let snapshot = hemocortex.backup_scope("$root/db",0)?
+        assert (try retire_download(root)) is .Err(.Usage)
+        std.sys.Fs.symlink(root, "$base/alias")?
+        assert (try release_download("$base/alias")) is .Err(.Usage)
+        std.sys.Fs.rename(root, "$base/moved")?
+        assert (try release_download("$base/moved")) is .Err(.Usage)
+        std.sys.Fs.rename("$base/moved", root)?
+        std.sys.Fs.rename("$root/hc-example-retire", "$base/marker")?
+        assert (try release_download(root)) is .Err(.Usage)
+        std.sys.Fs.symlink("$base/marker", "$root/hc-example-retire")?
+        assert (try release_download(root)) is .Err(.Usage)
+        assert hemocortex.backup_scope("$root/db",0)? == snapshot
+    }
+}

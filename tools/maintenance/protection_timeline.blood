@@ -1,0 +1,121 @@
+namespace hc_maintain
+
+@derive(std.Json)
+priv struct ProtectionTimeline {
+    id: str
+    plan: hemocortex.HistoryPlan
+    originals: bool
+    windows: u64
+    copies: u64
+    oldest_ns: i64
+    through_ns: i64
+    retained_seconds: i64
+    target_met: bool
+    bytes: u64
+}
+
+// Time is measured back from the newest publication, never the scheduler's
+// clock. The newest copy of a lineage includes its complete base and suffix.
+// Keep that copy until the next base covers the left edge of the interval.
+// The newest retainCopies files are an independent floor (including ties).
+priv fn retiring_ids(state: Protection, tip: hemocortex.HistoryStatus, append: bool)
+    -> Vec<str> fails { sql.Error } {
+    let count = state.copies.len()
+    let projected = if append { count + 1 } else { count }
+    let cutoff = tip.receipt.utc_ns - (state.policy.retainSeconds ?? 0) * 1_000_000_000
+    let retire = Vec.new<str>()
+    for i in 0u64..count {
+        if i + state.policy.retainCopies >= projected { continue }
+        let item = state.copies[i]
+        let terminal = if i+1 < count { item.status.lineage != state.copies[i+1].status.lineage }
+            else { item.status.lineage != tip.lineage }
+        if terminal && item.status.receipt.utc_ns > cutoff { continue }
+        retire.push(item.id.clone())
+    }
+    // A full ledger cannot evict an indispensable base to admit a 65th.
+    if projected - retire.len() > 64 { fail .Constraint }
+    move retire
+}
+
+priv fn timeline_link(previous: hemocortex.HistoryStatus, earlier: str,
+    next: hemocortex.HistoryStatus, later: str) needs { std.sys.Fs } fails { sql.Error } {
+    if previous.database != next.database || previous.receipt.utc_ns > next.receipt.utc_ns { fail .Constraint }
+    if previous.lineage == next.lineage {
+        let _ = hemocortex.history_times(later, next.receipt, .Some(previous.receipt.clone()))?
+    } else {
+        let _ = hemocortex.plan_rotated_history(earlier, previous, later, next, next.receipt.utc_ns)?
+    }
+}
+
+// Work from the ordered, independently held ledger. Reopen every encrypted
+// copy and its originals. Keep at most two adjacent drills on disk. A new
+// live tip can be supplied for a proposed handoff, but the reported range
+// and selected ID always describe the encrypted copies alone.
+priv fn verified_timeline(root: str, state: Protection, at: str,
+    proposed: Option<hemocortex.HistoryStatus> = .None) -> ProtectionTimeline
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    timeline_from_copies(root, state.copies, state.policy.retainSeconds ?? 0, at, true, state.archive, proposed)?
+}
+
+// Each entry comes from the separately trusted generation manifest or
+// from the schedule, where an independent receipt must also match.
+priv fn timeline_from_copies(root: str, copies: [SealedHistory], seconds: i64, at: str,
+    check_anchors: bool, archive: str = "", proposed: Option<hemocortex.HistoryStatus> = .None)
+    -> ProtectionTimeline needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    let count = copies.len()
+    if count == 0 { fail .NotFound }
+    let last = copies[count-1].status
+    let through = last.receipt.utc_ns
+    let target = history_at(at, last)?
+    if target < 0 || target > through { fail .Usage }
+    let originals = !copies[count-1].object_digest.is_empty()
+    let selected: Option<hemocortex.HistoryPlan> = .None
+    let id = ""
+    let oldest = 0i64
+    let bytes = 0u64
+    let windows = 1u64
+    let work = scratch_directory(root)?
+    errdefer discard_scratch(work)
+    for i in 0u64..count {
+        let item = copies[i]
+        if check_anchors && std.json.encode(history_anchor(root, item.id)?) != std.json.encode(item) { fail .Decode }
+        let path = "$work/$i"
+        std.sys.Fs.create_dir_mode(path, 448) ?? fail .Connection
+        checked_window(root, item, path)?
+        let receipt = item.status.receipt
+        let (window, _) = hemocortex.history_scope("$path/history", receipt, receipt, originals)?
+        if i == 0 {
+            oldest = window.oldest_ns
+            if target < oldest { fail .Usage }
+        } else {
+            let prev = copies[i-1].status
+            let from = "$work/${i-1}"
+            timeline_link(prev, "$from/history", item.status, "$path/history")?
+            if prev.lineage != item.status.lineage { windows += 1 }
+            std.sys.Fs.remove_tree(from) ?? fail .Connection
+        }
+        let length = sealed_length(item)?
+        if length > std.u64.MAX - bytes { fail .Decode }
+        bytes += length
+        // Later exports win at a tied rotation or publication time.
+        if window.oldest_ns <= target && target <= window.newest_ns {
+            selected = .Some(hemocortex.plan_history("$path/history", receipt, target)?)
+            id = item.id.clone()
+        }
+    }
+    if proposed is .Some(next) {
+        timeline_link(last, "$work/${count-1}/history", next, archive)?
+    }
+    let plan = selected ?? fail sql.Error.Constraint
+    std.sys.Fs.remove_tree(work) ?? fail .Connection
+    ProtectionTimeline { id, plan, originals, windows, copies: count, oldest_ns: oldest,
+        through_ns: through, retained_seconds: seconds,
+        target_met: seconds > 0 && through - oldest >= seconds * 1_000_000_000, bytes }
+}
+
+priv fn verify_handoff(root: str, state: Protection, tip: hemocortex.HistoryStatus)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    if state.policy.retainSeconds is .Some(_) && !state.copies.is_empty() {
+        let _ = verified_timeline(root, state, "latest", .Some(tip.clone()))?
+    }
+}

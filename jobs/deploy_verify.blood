@@ -1,0 +1,52 @@
+namespace hc_jobs
+
+@derive(sql.Row)
+priv struct DeployedScope { project: i64, handler: str, handler_version: i64 }
+
+/// Validate the full append history, including rollback links. Recovery
+/// never binds an application or constructs a delivery approval.
+pub fn verify_deployments() needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let _ = sql"SELECT COUNT(*) FROM hc_outbox".scalar<i64>()?
+            let _ = sql"SELECT COUNT(*) FROM hc_replays".scalar<i64>()?
+            let count = sql"SELECT COUNT(*) FROM hc_deployments".scalar<i64>()?
+            let seen = 0i64
+            while seen < count {
+                let item = sql"SELECT project,handler,handler_version FROM hc_deployments
+                    ORDER BY project,handler,handler_version,generation LIMIT 1 OFFSET $seen".query_one<DeployedScope>()?
+                let scope = Scope { project: item.project, handler: item.handler.clone(), version: item.handler_version }
+                if !valid_scope(scope) { fail sql.Error.Decode }
+                let history = deployments(scope)?
+                if history.is_empty() || history.len().to_i64() > count-seen { fail sql.Error.Decode }
+                seen += history.len().to_i64()
+            }
+        }
+    })?
+}
+
+@derive(sql.Row)
+priv struct JobColumn {
+    table_name: str
+    column_name: str
+    data_type: str
+    nullable: bool
+    primary_key: bool
+    identity: bool
+    has_default: bool
+    reference_table: str
+    reference_column: str
+}
+
+// Called inside the exact transaction claiming or replaying an event.
+// Legacy scopes remain available until their first explicit deployment.
+priv fn require_release(scope: Scope, approved: Option<Deployment>) needs { sql.Db } fails { sql.Error } {
+    if approved is .Some(reviewed) {
+        let history = deployments(scope)?
+        if history.is_empty() || history[history.len()-1] != reviewed { fail .Transaction }
+    } else {
+        let columns = sql"SHOW COLUMNS".query_as<JobColumn>()?
+        if columns.any(|column: JobColumn| column.table_name == "hc_deployments") &&
+            !deployments(scope)?.is_empty() { fail .Usage }
+    }
+}

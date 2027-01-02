@@ -1,0 +1,99 @@
+namespace hc_maintain
+
+// The latest export uses a new alias. Losing that key must not let the
+// reader claim success by silently selecting the still-readable old tip.
+priv layer HeadWindowKey(base: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if name == "HC_BACKUP_KEY_FOURTH" { return .Some("$base/keys/fourth") }
+        std.sys.Env.var(name)
+    }
+    ..
+}
+
+test "K02 K03 discover the newest paired replica without the primary and never fall back to older originals" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let primary = "$base/primary"
+        let state = "$primary/state"
+        let mirror = "$base/mirror"
+        let receipts = "$base/receipts"
+        let key = "$base/keys/fourth"
+        for name in ["primary","mirror","receipts","keys"] { std.sys.Fs.create_dir_mode("$base/$name",448)? }
+        std.sys.Fs.write(key,std.bytes.of_str(std.text.repeat("v",32)))?
+
+        let (known,newest,shared,latest) = provide {
+            PolicyEnv(primary), ThirdWindowKey(primary), OriginalMirror(base), HeadWindowKey(base)
+        } {
+            let (_,second,third) = paired_exports(primary)?
+            let _ = protection_command(["replica-init",state.clone(),"mirror",receipts.clone()],100)?
+            let known = replicate_originals(base,100)?
+            assert known.timeline.id == third.id && known.timeline.through_ns == 100_000_000_000
+
+            // The 80 second retention window now starts at the second
+            // base. The latest generation needs only the second and fourth keys.
+            let policy = std.sys.Fs.read_text("$primary/policy")?
+            std.sys.write_text("$primary/policy",policy.replace("third","fourth"))?
+            std.sys.Fs.write("$primary/third.json",std.sys.Fs.read("$primary/final.json")?)?
+            let latest = export_third(primary,third_originals_plan(primary,160)?,160)?
+            assert history_anchor(state,latest.id)?.key_ref == "fourth"
+            let newest = replicate_originals(base,160)?
+            assert newest.generation != known.generation && newest.uploaded == 2 && newest.reused == 2
+            for name in ["key","new","third-key"] {
+                std.sys.Fs.write("$base/keys/$name",std.sys.Fs.read("$primary/$name")?)?
+            }
+            (move known,move newest,move second,move latest)
+        }
+        std.sys.Fs.remove_tree(primary)?
+        provide { OriginalRecovery(base), HeadWindowKey(base), WindowClock(500_000_000_000) } {
+            let args = ["replica-head",receipts.clone(),"mirror",known.generation.clone()]
+            let old = "$receipts/${known.generation}"
+            let current = "$receipts/${newest.generation}"
+            let index = read_control("$receipts/$REGISTRY_FILE")?
+            let earlier_manifest = std.sys.Fs.read(replica_manifest(old))?
+            let latest_manifest = std.sys.Fs.read(replica_manifest(current))?
+            let original = original_path(mirror,latest.id)
+            let valid = std.sys.Fs.read(original)?
+            let damaged = valid.clone()
+            damaged[91] = damaged[91] ^ 1
+            std.sys.Fs.write(original,damaged)?
+            assert originals_timeline(old,"latest")?.id == known.timeline.id
+            assert (try protection_command(args,500)) is .Err(_)
+            assert std.sys.Fs.read(original)? == damaged
+            std.sys.Fs.write(original,valid)?
+            for file in [original.clone(),key.clone()] {
+                std.sys.Fs.rename(file,"$base/unavailable")?
+                assert originals_timeline(old,"latest")?.id == known.timeline.id
+                assert (try protection_command(args,500)) is .Err(_)
+                assert !std.sys.Fs.exists(file)?
+                std.sys.Fs.rename("$base/unavailable",file)?
+            }
+            let complete = protection_command(args,500)?
+            assert !complete.contains(base) && !complete.contains("fourth") && !complete.contains("third-key")
+            let head = std.json.decode<ReplicaHead>(complete)?
+            assert head.status == "verified" && head.destination == "mirror"
+            assert head.known_generation == known.generation && head.known_publication == 1
+            assert head.generation == newest.generation && head.publication == 2
+            assert head.sampled_ns == 500_000_000_000 && head.age_ns == 370_000_000_000
+            assert head.recorded_lag == "unmeasured" && head.timeline.originals
+            assert head.timeline.id == latest.id && head.timeline.plan.sequence == latest.sequence
+            assert head.timeline.through_ns == 130_000_000_000 && head.timeline.oldest_ns == 50_000_000_000
+            assert std.json.encode(head.timeline) == std.json.encode(newest.timeline)
+
+            // The earlier manifest still anchors discovery even after its
+            // exclusive keys are gone. Only the newest generation must open.
+            std.sys.Fs.remove("$base/keys/key")?
+            std.sys.Fs.remove("$base/keys/third-key")?
+            assert (try originals_timeline(old,"latest")) is .Err(_)
+            assert protection_command(args,500)? == complete
+            assert read_control("$receipts/$REGISTRY_FILE")? == index
+            assert std.sys.Fs.read(replica_manifest(old))? == earlier_manifest
+            assert std.sys.Fs.read(replica_manifest(current))? == latest_manifest
+            assert std.sys.Fs.read(original)? == valid && !std.sys.Fs.exists(primary)?
+            let selected = "$receipts/${head.generation}"
+            replica_versions(selected,shared,90_000_000_000,"$base/recovered-shared",2)?
+            replica_versions(selected,latest,head.timeline.through_ns,"$base/recovered-newest",4)?
+        }
+    }
+}

@@ -1,5 +1,49 @@
 namespace studio
 
+priv fn interrupt_metadata(project: Project, approval: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            process_pending_metadata(project, approval)?
+            fail sql.Error.Connection
+        }
+    })?
+}
+
+priv fn existing_file_metadata(project: Project) needs { sql.Db, http.App, std.r#test.Asserts } fails { sql.Error } {
+    let path = "/backends/2/functions"
+    let host = "Host: 127.0.0.1:4121"
+    // The full 32-file library below was uploaded with v1 enabled.
+    assert function_runs(2)?.len() == 32
+    function_set(project, 1, 2)?
+    let page = listener_text(path, host)
+    assert page.contains("32 files · 1048576 bytes") && page.contains("sample-32")
+    let approval = import_header(page, "backfill")?
+    let run = "$path/backfill"
+    assert import_post(run, [("backfill","bad")]).status == 422
+    assert import_post(run, [("backfill",approval.clone()),("backfill",approval.clone())]).status == 422
+    let file = backend_files(2)?[0]
+    let _ = function_invoke(2, file.owner, file.id)?
+    assert import_post(run, [("backfill",approval)]).status == 409
+    assert function_runs(2)?.len() == 33
+    let old = import_header(listener_text(path, host), "backfill")?
+    function_set(project, 2, 1)?
+    function_set(project, 3, 2)?
+    assert import_post(run, [("backfill",old)]).status == 409
+    let fresh = listener_text(path, host)
+    assert fresh.contains("31 files · 1015808 bytes")
+    let ready = import_header(fresh, "backfill")?
+    let before = sql"SELECT count(*) FROM activity".scalar<i64>()?
+    assert (try interrupt_metadata(project, ready)) is .Err(.Connection)
+    assert function_runs(2)?.len() == 33
+    assert sql"SELECT count(*) FROM activity".scalar<i64>()? == before
+    for _ in 0..2 {
+        assert import_post(run, [("backfill",ready.clone())]).status == 303
+        assert function_runs(2)?.len() == 64
+        assert sql"SELECT count(*) FROM activity".scalar<i64>()? == before + 1
+    }
+    assert listener_text(path, host).contains("All files have results for v2")
+}
+
 priv fn interrupt_file_deletion(project: Project, picks: Vec<StudioFilePick>, approval: str)
     needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> () {
@@ -19,6 +63,7 @@ priv fn studio_full_library(path: str) needs { sql.Db, http.App, std.r#test.Asse
     }
     let page = listener_text(path, "Host: 127.0.0.1:4121")
     assert page.contains("32 of 32 files") && !page.contains(max)
+    existing_file_metadata(owned_project(2, "backend")?)?
     let selection: Vec<(str, str)> = []
     for id in ids {
         selection.push(("file_$id", import_header(page, "file_$id")?))
@@ -50,6 +95,8 @@ priv fn studio_file_review_fixture(port: u16)
         let upload = http.call(.Post, api, "$auth\r\nIdempotency-Key: a", data)
         assert upload.status == 201
         let tag = upload.header("ETag") ?? fail sql.Error.Decode
+        let other = listener_auth(2, client, "other@garden.test")?
+        let shared = link_contract("$auth\r\nIf-Match: $tag", "Host: $host", "$other\r\nIf-Match: $tag")?
         assert http.call(.Post, api, "$auth\r\nIdempotency-Key: b", r#"{"name":"map.txt","content":"c2t5"}"#).status == 201
         let list = listener_text(path, "Host: $host")
         assert list.contains("&lt;draft&gt;.txt") && !list.contains("AAEC/w==")
@@ -79,6 +126,7 @@ priv fn studio_file_review_fixture(port: u16)
         assert backend_files(2)?.len() == 2
         let headers = "$auth\r\nIdempotency-Key: replace\r\nIf-Match: $tag"
         assert http.call(.Patch, "$api/1", headers, data).status == 200
+        assert http.call(.Get, shared, "Host: $host", "").status == 404
         assert import_post("$path/1", download).status == 409
         assert import_post("$path/review", selection).status == 409
         assert import_post("$path/delete", delete).status == 409
@@ -134,4 +182,43 @@ test "Studio downloads the observed bytes and a same-byte replacement invalidate
             result?
         }
     }
+}
+
+priv fn issue_link(headers: str) -> FileLink needs { http.App, std.r#test.Asserts } fails { sql.Error } {
+    let result = http.call(.Post, "/api/v1/2/files/1/link", headers, r#"{"seconds":300}"#)
+    assert result.status == 201 && result.header("Cache-Control") == .Some("private, no-store")
+    let text = std.bytes.to_str(result.body.as_bytes()) ?? fail sql.Error.Decode
+    std.json.decode<FileLink>(text) ?? fail sql.Error.Decode
+}
+
+priv fn link_contract(headers: str, host: str, other: str) -> str
+    needs { http.App, sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    let path = "/api/v1/2/files/1/link"
+    let root = "/api/v1/2/downloads"
+    assert http.call(.Post, path, headers, r#"{"seconds":0}"#).status == 422
+    assert http.call(.Post, path, headers, r#"{"seconds":901}"#).status == 422
+    assert http.call(.Post, path, other, r#"{"seconds":60}"#).status == 404
+    let first = issue_link(headers)?
+    let url = "$root/${first.ticket}"
+    let bytes = http.call(.Get, url, host, "")
+    assert bytes.status == 200 && bytes.header("Referrer-Policy") == .Some("no-referrer")
+    assert std.enc.base64_str(bytes.body.as_bytes(), .Standard) == "AAEC/w=="
+    assert (try file_attachment(2, first.ticket, first.expires)) is .Err(.NotFound)
+    assert (try file_attachment(3, first.ticket, first.expires - 1)) is .Err(.NotFound)
+    let page = listener_text("/backends/2/files", host)
+    assert !page.contains(first.ticket) && page.contains("Revoke link")
+    let proof = import_header(page, "link_1")?
+    let next = issue_link(headers)?
+    assert http.call(.Get, url, host, "").status == 404
+    let revoke = "/backends/2/files/1"
+    assert import_post(revoke, [("operation","revoke"), ("link_1",proof)]).status == 409
+    let current = import_header(listener_text("/backends/2/files", host), "link_1")?
+    assert import_post(revoke, [("operation","revoke"), ("link_1",current)]).status == 303
+    assert http.call(.Get, "$root/${next.ticket}", host, "").status == 404
+    let final = issue_link(headers)?
+    assert http.call(.Delete, path, other, "").status == 404
+    assert http.call(.Delete, path, headers, "").status == 204
+    assert http.call(.Get, "$root/${final.ticket}", host, "").status == 404
+    let replacement = issue_link(headers)?
+    "$root/${replacement.ticket}"
 }

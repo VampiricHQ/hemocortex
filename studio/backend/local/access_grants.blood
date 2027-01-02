@@ -1,0 +1,34 @@
+namespace studio
+
+// The launcher checks Host against its bound loopback address. These routes
+// have no browser session and each method accepts just its own launch key.
+pub fn deploy_access_local(req: http.Request, reader: str, publisher: str, name: str)
+    -> http.Response needs { sql.Db } {
+    if req.param(0) != .Some("2") || !req.query().is_empty() || req.header("Cookie") is .Some ||
+        req.header("Origin") is .Some || req.header("X-HTTP-Method-Override") is .Some {
+        return http.Response.status(403)
+    }
+    let host = backend_write_header(req, "Host") ?? return http.Response.status(403)
+    let key = match req.head.method {
+        .Get => reader,
+        .Post => publisher,
+        _ => return http.Response.status(403),
+    }
+    let credential = backend_write_header(req, "Authorization") ?? return http.Response.status(403)
+    if !host.starts_with("127.0.0.1:") || key.len() != 64 || reader == publisher ||
+        !std.crypto.ct_eq(credential, "Bearer $key") { return http.Response.status(403) }
+    if req.body_bytes().len() > hc_schema.MAX_ACCESS_BYTES { return http.Response.status(413) }
+    let mode: sql.TxMode = if req.head.method == .Get { .ReadOnly } else { .Immediate }
+    try {
+        sql.tx_with(mode, |mut tx: sql.Tx| -> http.Response {
+            provide { sql.InTx(tx.id()) } {
+                let target = owned_project(2, "backend")?
+                target.name = name.clone()
+                if req.head.method == .Get { access_pull_locked(req, target)? }
+                else { access_deploy_locked(req, target, backend_digest(key), LOCAL_OWNER)? }
+            }
+        })?
+    } catch {
+        reason => backend_failure(reason),
+    }
+}

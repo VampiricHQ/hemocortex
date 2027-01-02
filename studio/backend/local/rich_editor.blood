@@ -1,0 +1,84 @@
+namespace studio
+
+priv fn draft_error() -> http.Response {
+    http.Response.text(422, "The draft form is invalid. Return to Rich text and try again.")
+        .with_header("Cache-Control", "private, no-store")
+}
+
+priv fn draft_param(pairs: [(str, str)], key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for pair in pairs {
+        if pair.0 == key {
+            if found is .Some { return .None }
+            found = .Some(pair.1.clone())
+        }
+    }
+    move found
+}
+
+priv fn draft_import(project: Project, token: str, current: LocalDraft, previous: str,
+    source: str, portable: bool) -> http.Response {
+    let limit = if portable { PASTE_BYTES } else { DRAFT_BYTES }
+    if source.len() > limit {
+        return draft_page(project, token, current, previous, "The pasted document exceeds $limit bytes.", 413)
+    }
+    let raw = if portable {
+        match try hc_schema.import_portable_text(source, 2, draft_field()) {
+            .Err(problem) => {
+                let reason = problem.code.replace("_", " ")
+                let where = if problem.block > 0 { " in block ${problem.block}" } else { "" }
+                if problem.child > 0 { where.push(", child ${problem.child}") }
+                if problem.mark > 0 { where.push(", mark ${problem.mark}") }
+                return draft_page(project, token, current, previous, "Portable Text rejected$where ($reason).", 422)
+            },
+            .Ok(review) => review.canonical.clone(),
+        }
+    } else { source.clone() }
+    let failed = "Import rejected. Check the format, links and draft limits. Row and image references require a host."
+    let doc = hc_schema.parse_rich_text(raw, 2, draft_field()) ?? return draft_page(project, token, current, previous, failed, 422)
+    let loaded = draft_checked(doc) ?? return draft_page(project, token, current, previous, failed, 422)
+    draft_page(project, token, loaded, current.encoded)
+}
+
+priv fn draft_download(current: LocalDraft, portable: bool) -> Option<http.Response> {
+    let raw = if portable { hc_schema.export_portable_text(2, draft_field(), current.doc) ?? return .None }
+        else { hc_schema.encode_rich_text(2, draft_field(), current.doc) ?? return .None }
+    let name = if portable { "portable-text.json" } else { "rich-text.json" }
+    .Some(http.Response { status: 200, content_type: "application/json", headers: "", body: .Text(move raw) }
+        .with_header("Content-Disposition", "attachment; filename=$name")
+        .with_header("Cache-Control", "private, no-store"))
+}
+
+priv fn local_rich_draft(req: http.Request, name: str, token: str) -> http.Response {
+    let title = if name.is_empty() { "Local database" } else { name.clone() }
+    let project = Project { id: 2, name: move title, kind: "backend" }
+    if !req.query().is_empty() { return draft_error() }
+    if req.head.method == .Get {
+        if !req.body_bytes().is_empty() { return draft_error() }
+        let empty = draft_checked(hc_schema.RichText { blocks: [] }) ?? return draft_error()
+        return draft_page(project, token, empty, "")
+    }
+    let pairs = editor_pairs(req) ?? return draft_error()
+    let raw = draft_param(pairs, "draft") ?? return draft_error()
+    let current = draft_load(raw) ?? return draft_error()
+    let previous = draft_param(pairs, "previous") ?? return draft_error()
+    if !previous.is_empty() && draft_load(previous) is .None { return draft_error() }
+    let intent = draft_param(pairs, "intent") ?? return draft_error()
+    if intent == "load_native" || intent == "load_portable" {
+        let fields = vamp_web.checked_fields(pairs, ["draft", "previous", "intent", "source"]) ?? return draft_error()
+        return draft_import(project, token, current, previous, fields[3], intent == "load_portable")
+    }
+    let fields = vamp_web.checked_fields(pairs, draft_keys(current.doc)) ?? return draft_error()
+    if intent == "undo" {
+        let prior = draft_load(previous) ?? return draft_error()
+        return draft_page(project, token, prior, "")
+    }
+    let warning = "Kept the last preview. Check the block order, nonempty text, HTTPS links and size limits."
+    let edited = draft_edit(current, fields) ?? return draft_page(project, token, current, previous, warning, 422)
+    if intent == "native" || intent == "portable" {
+        return draft_download(edited, intent == "portable") ?? return draft_page(project, token, edited,
+            current.encoded, "The edited keys cannot be exported without loss. Download native JSON instead.", 422)
+    }
+    if current.encoded == edited.encoded { return draft_page(project, token, current, previous) }
+    draft_page(project, token, edited, current.encoded)
+}

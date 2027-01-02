@@ -15,12 +15,49 @@ priv struct BackendTicket { id: i64, ticket: str, expires: i64 }
 @derive(std.Json)
 priv struct BackendSession { user: i64, token: str, expires: i64 }
 
+@derive(std.Json)
+priv struct ActiveAppSession { client: i64, name: str, expires: i64, current: bool }
+
+@derive(std.Json)
+priv struct ActiveAppSessions { sessions: Vec<ActiveAppSession> }
+
+@derive(sql.Row)
+priv struct ProjectActiveSession { owner: i64, client: i64, name: str, expires: i64 }
+
+@derive(sql.Row)
+priv struct UserSessionRow { client: i64, name: str, expires: i64, digest: str }
+
+// Studio only needs the client label and lifetime of each live session.
+priv fn project_active_sessions(project: i64, now: i64) -> Vec<ProjectActiveSession>
+    needs { sql.Db } fails { sql.Error } {
+    sql"SELECT s.owner,s.client,c.name,s.expires FROM api_sessions s
+        JOIN api_clients c ON c.project=s.project AND c.id=s.client
+        WHERE s.project=$project AND s.expires>$now
+        ORDER BY s.owner,s.expires DESC,s.client".query_as<ProjectActiveSession>()?
+}
+
+// The app endpoint is scoped in SQL. Compare the current grant here so the
+// serializable type never holds a digest or any other session credential.
+priv fn backend_active_sessions(project: i64, owner: i64, now: i64, current_digest: str)
+    -> Vec<ActiveAppSession> needs { sql.Db } fails { sql.Error } {
+    let sessions: Vec<ActiveAppSession> = []
+    let rows = sql"SELECT s.client,c.name,s.expires,s.digest FROM api_sessions s
+        JOIN api_clients c ON c.project=s.project AND c.id=s.client
+        WHERE s.project=$project AND s.owner=$owner AND s.expires>$now
+        ORDER BY s.expires DESC,s.client".query_as<UserSessionRow>()?
+    for row in rows {
+        sessions.push(ActiveAppSession { client: row.client, name: row.name.clone(),
+            expires: row.expires, current: row.digest == current_digest })
+    }
+    sessions
+}
+
 priv fn backend_clients(project: i64) -> Vec<BackendClient> needs { sql.Db } fails { sql.Error } {
     sql"SELECT id,name,origin FROM api_clients WHERE project=$project ORDER BY id".query_as<BackendClient>()?
 }
 
-priv fn backend_register(project: i64, name: str, origin: str) -> i64 needs { sql.Db } fails { sql.Error } {
-    if name.trim().is_empty() || name.len() > 64 || !backend_origin(origin) { fail .Usage }
+priv fn backend_register(project: i64, name: str, origin: str, secure: bool = false) -> i64 needs { sql.Db } fails { sql.Error } {
+    if name.trim().is_empty() || name.len() > 64 || !backend_origin(origin, secure) { fail .Usage }
     if backend_clients(project)?.len() >= 16 { fail .Constraint }
     let id = sql"INSERT INTO api_clients(project,name,origin) VALUES ($project,$name,$origin)
         RETURNING id".returning_one<BackendId>()?.id
@@ -53,9 +90,13 @@ priv fn backend_approve(project: i64, id: i64, now: i64, recovery: bool = false)
     audit(project, if recovery { "Approved app recovery request" } else { "Approved app sign-in request" }, id)?
 }
 
-priv fn backend_end_sessions(project: i64, id: i64) needs { sql.Db } fails { sql.Error } {
+priv fn backend_end_sessions(project: i64, id: i64, keep: Option<str> = .None) needs { sql.Db } fails { sql.Error } {
     let email = sql"SELECT email FROM api_users WHERE project=$project AND id=$id".scalar<str>()?
-    let _ = sql"DELETE FROM api_sessions WHERE project=$project AND owner=$id".exec()?
+    if keep is .Some(digest) {
+        let _ = sql"DELETE FROM api_sessions WHERE project=$project AND owner=$id AND digest!=$digest".exec()?
+    } else {
+        let _ = sql"DELETE FROM api_sessions WHERE project=$project AND owner=$id".exec()?
+    }
     let _ = sql"DELETE FROM api_requests WHERE project=$project AND email=$email".exec()?
 }
 

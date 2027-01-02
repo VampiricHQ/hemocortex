@@ -1,0 +1,155 @@
+namespace hc_maintain
+
+priv fn refuse_unsafe_pair_retirement(base: str, plan: [str], expire: [str], old: str, latest: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.r#test.Asserts }
+    fails { sql.Error, std.sys.IoError } {
+    // Hold a generation open as a reader would during recovery.
+    {
+        let lock = policy_lock(old)?
+        defer std.sys.Fs.close_quiet(move lock)
+        assert (try protection_command(expire, 161)) is .Err(.Busy)
+    }
+    // Neither a prior approval nor a healthy shared file excuses a bad
+    // original in the replacement's newest, unshared pair.
+    let file = original_path("$base/mirror", latest)
+    let original = std.sys.Fs.read(file)?
+    let corrupt = original.clone()
+    corrupt[91] = corrupt[91] ^ 1
+    std.sys.Fs.write(file, corrupt)?
+    assert (try protection_command(plan, 162)) is .Err(.Decode)
+    assert (try protection_command(expire, 162)) is .Err(.Decode)
+    assert std.sys.Fs.read(file)? == corrupt
+    std.sys.Fs.write(file, original)?
+    // The first key protects only the retiring generation. The rotated
+    // second key protects the earlier window both generations reference.
+    for name in ["key", "new"] {
+        let key = "$base/primary/$name"
+        std.sys.Fs.rename(key, "$base/held")?
+        assert (try protection_command(plan, 163)) is .Err(_)
+        assert (try protection_command(expire, 163)) is .Err(_)
+        std.sys.Fs.rename("$base/held", key)?
+    }
+}
+
+test "K03 retire only exclusive encrypted pairs and recover shared originals after total primary loss" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let primary = "$base/primary"
+        let state = "$primary/state"
+        let vault = "$primary/vault"
+        let mirror = "$base/mirror"
+        let receipts = "$base/receipts"
+        for name in ["primary", "mirror", "receipts", "keys"] { std.sys.Fs.create_dir_mode("$base/$name", 448)? }
+
+        let (second, latest, retained) = provide { PolicyEnv(primary), ThirdWindowKey(primary), OriginalMirror(base) } {
+            let (first, second, third) = paired_exports(primary)?
+            let raw = protection_command(["replica-init", state.clone(), "mirror", receipts.clone()], 100)?
+            let initial = std.json.decode<ReplicaCatalog>(raw)?
+            assert initial.status == "initialized" && initial.destination == "mirror"
+            assert initial.generations.is_empty() && initial.pending.is_none()
+            assert initial.unique_files == 0 && initial.unique_bytes == 0
+            let earlier = replicate_originals(base, 100)?
+            let old = "$receipts/${earlier.generation}"
+            let audit = "$receipts/.retired-${earlier.generation}"
+            let manifest = std.sys.Fs.read(replica_manifest(old))?
+            assert earlier.uploaded == 6 && earlier.reused == 0
+
+            // At the exact 50s cutoff the primary retires the first window
+            // and supersedes its 100s export. Both still exist on the mirror.
+            std.sys.Fs.write("$primary/third.json", std.sys.Fs.read("$primary/final.json")?)?
+            let latest = live_tick(primary, 160)?
+            let saved = std.sys.Fs.read(protection_file(state))?
+            let fresh = replicate_originals(base, 160)?
+            let retained = "$receipts/${fresh.generation}"
+            assert fresh.generation != earlier.generation && fresh.uploaded == 2 && fresh.reused == 2
+            let shared = protected_size(retained, second.id)?
+            let exclusive = protected_size(old, first.id)? + protected_size(old, third.id)?
+            let exclusive_media = std.sys.Fs.lstat(original_path(mirror, first.id))?.len +
+                std.sys.Fs.lstat(original_path(mirror, third.id))?.len
+            let shared_media = std.sys.Fs.lstat(original_path(mirror, second.id))?.len
+            let newest_media = std.sys.Fs.lstat(original_path(mirror, latest.id))?.len
+            let unique = exclusive + shared + fresh.uploaded_bytes
+            let list = ["replica-list", state.clone(), "mirror", receipts.clone()]
+            let catalog = std.json.decode<ReplicaCatalog>(protection_command(list, 160)?)?
+            assert catalog.status == "listed" && catalog.destination == "mirror" && catalog.pending.is_none()
+            assert catalog.generations.len() == 2 && catalog.unique_files == 8 && catalog.unique_bytes == unique
+            assert catalog.generations[0].generation != catalog.generations[1].generation
+            for entry in catalog.generations {
+                if entry.generation == earlier.generation {
+                    assert entry.copies == 3 && entry.sequence == third.sequence && entry.through_ns == 100_000_000_000
+                    assert entry.bytes == exclusive + shared && entry.original_bytes == exclusive_media + shared_media
+                } else {
+                    assert entry.generation == fresh.generation && entry.copies == 2 && entry.sequence == latest.sequence
+                    assert entry.through_ns == 130_000_000_000 && entry.bytes == shared + fresh.uploaded_bytes
+                    assert entry.original_bytes == shared_media + newest_media
+                }
+            }
+
+            let newest = ["replica-plan", state.clone(), "mirror", receipts.clone(), fresh.generation.clone()]
+            assert (try protection_command(newest, 160)) is .Err(.Constraint)
+            let plan = ["replica-plan", state.clone(), "mirror", receipts.clone(), earlier.generation.clone()]
+            let review = std.json.decode<ReplicaRetirement>(protection_command(plan, 160)?)?
+            assert review.status == "review" && review.destination == "mirror" && hex_id(review.approval, 64)
+            assert review.generation == earlier.generation && review.replacement == fresh.generation
+            assert review.oldest_ns == 10_000_000_000 && review.through_ns == 100_000_000_000
+            assert review.replacement_oldest_ns == 50_000_000_000 && review.replacement_through_ns == 130_000_000_000
+            assert review.retained_generations == 1 && review.files == 4 && review.bytes == exclusive
+            assert review.original_bytes == exclusive_media && review.shared_files == 2 && review.shared_bytes == shared
+            let raw_preview = protection_command(["replica-preview",state.clone(),"mirror",receipts.clone(),earlier.generation.clone()],160)?
+            let preview = hc_schema.parse_replica_preview(raw_preview) ?? fail sql.Error.Decode
+            assert preview.generation == review.generation && preview.replacement == review.replacement
+            assert preview.bytes == exclusive && preview.original_bytes == exclusive_media && preview.shared_bytes == shared
+            assert !raw_preview.contains("approval") && !raw_preview.contains(review.approval) && !raw_preview.contains(base)
+            provide { std.os.Libc } {
+                let args = ["replica-space",state.clone(),"mirror",receipts.clone(),earlier.generation.clone()]
+                let raw_space = space_command(args,160)?
+                let evidence = hc_schema.parse_space_preview(raw_space) ?? fail sql.Error.Decode
+                assert evidence.original.is_none() && evidence.replica == .Some(preview.clone())
+                assert evidence.allocated_bytes == pair_allocation(mirror,first.id)? + pair_allocation(mirror,third.id)?
+                assert evidence.shared_allocated_bytes == pair_allocation(mirror,second.id)?
+                assert !raw_space.contains("approval") && !raw_space.contains(review.approval) && !raw_space.contains(base)
+            }
+            let expire = ["replica-expire", state.clone(), "mirror", receipts.clone(),
+                earlier.generation.clone(), review.approval.clone()]
+            refuse_unsafe_pair_retirement(base, plan, expire, old, latest.id)?
+            assert protection_command(list, 163)? == std.json.encode(catalog)
+            assert std.sys.Fs.read(replica_manifest(old))? == manifest && !std.sys.Fs.exists(audit)?
+            assert originals_timeline(old, "latest")?.id == third.id
+            assert originals_timeline(retained, "latest")?.id == latest.id
+            let retired = std.json.decode<ReplicaRetirement>(protection_command(expire, 164)?)?
+            assert retired.status == "retired" && retired.generation == earlier.generation
+            assert retired.approval == review.approval && retired.retained_generations == 1
+            assert retired.replacement == fresh.generation && retired.files == 4 && retired.bytes == exclusive
+            assert retired.original_bytes == exclusive_media && retired.shared_files == 2 && retired.shared_bytes == shared
+            assert !std.sys.Fs.exists(old)? && std.sys.Fs.read(replica_manifest(audit))? == manifest
+            for id in [first.id.clone(), third.id.clone()] {
+                assert !std.sys.Fs.exists(history_copy_path(mirror, id))? && !std.sys.Fs.exists(original_path(mirror, id))?
+            }
+            let after = std.json.decode<ReplicaCatalog>(protection_command(list, 165)?)?
+            assert after.generations.len() == 1 && after.generations[0].generation == fresh.generation
+            assert after.pending.is_none() && after.unique_files == 4 && after.unique_bytes == unique - exclusive
+            assert std.sys.Fs.read(protection_file(state))? == saved
+            for id in [second.id.clone(), latest.id.clone()] {
+                assert std.sys.Fs.read(history_copy_path(mirror, id))? == std.sys.Fs.read(history_copy_path(vault, id))?
+                assert std.sys.Fs.read(original_path(mirror, id))? == std.sys.Fs.read(original_path(vault, id))?
+            }
+            assert originals_timeline(state, "latest")?.id == latest.id
+            // Retain only the keys still needed by the surviving generation.
+            for name in ["new", "third-key"] {
+                std.sys.Fs.write("$base/keys/$name", std.sys.Fs.read("$primary/$name")?)?
+            }
+            (move second, move latest, move retained)
+        }
+        std.sys.Fs.remove_tree(primary)?
+        provide { OriginalRecovery(base) } {
+            let remaining = originals_timeline(retained, "latest")?
+            assert remaining.originals && remaining.oldest_ns == 50_000_000_000 && remaining.through_ns == 130_000_000_000
+            assert (try originals_timeline(retained, "49999999999")) is .Err(.Usage)
+            replica_versions(retained, second, 90_000_000_000, "$base/recovered-shared", 2)?
+            replica_versions(retained, latest, 130_000_000_000, "$base/recovered-latest", 4)?
+            assert !std.sys.Fs.exists(primary)?
+        }
+    }
+}

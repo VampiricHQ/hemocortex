@@ -1,0 +1,120 @@
+namespace hc_maintain
+
+// Check identity as well as bytes. An idempotent reply should not even
+// replace a control file with a fresh copy of its previous contents.
+priv fn churn_controls(files: [str]) -> Vec<str> needs { std.sys.Fs } fails { sql.Error } {
+    let snapshot = Vec.new<str>()
+    for file in files {
+        snapshot.push(fingerprint(file)?)
+        snapshot.push(read_control(file)?)
+    }
+    move snapshot
+}
+
+@timeout(ms: 120_000)
+test "K03 only the exact cancelled ledger can finish a second retirement after a new enrollment" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let a = "$base/state"
+        let b = "$base/second"
+        let c = "$base/third"
+        let media = "$base/media"
+        let index = original_index(media)
+        let head = original_head(media)
+        let ledger = protection_file(b)
+        provide { PolicyEnv(base), ThirdVault(base) } {
+            group_collection_fixture(base)?
+            let _ = protection_command(["cancel",a.clone()],100)?
+            let first = retire_member(base,"state")?
+            let retired = retire_member(base,"state",first.approval)?
+            assert retired.status == "retired" && retired.remaining == 1
+            let archive_a = schedule_archive_path(media,first.retiring)
+            let saved_a = read_control(archive_a)?
+
+            // Keep the original A+B group file for exact retries. B now
+            // shares the same journal and media with a new third vault.
+            std.sys.Fs.create_dir_mode("$base/third-vault",448)?
+            std.sys.write_text("$base/third-key",std.text.repeat("g",32))?
+            export_group_windows(base,c,FREQUENT.replace("offsite","third").replace("backup-key","third-key"))?
+            let group = "$base/second-group.json"
+            replica_fixture_file(group,group_file_text([b.clone(),c.clone()]))?
+            let before = original_registry(media,read_protection(c)?,false)?
+            assert before.format == 2 && before.roots.len() == 3 && registered_count(before) == 2
+            assert before.retired.len() == 1 && before.retired[0].root == first.retiring
+
+            // Save two real cancelled ledgers, one before the hold and
+            // one with it. Neither represents the reviewed release.
+            let _ = protection_command(["cancel",b.clone()],100)?
+            let earlier = read_control(ledger)?
+            std.sys.write_text("$base/policy",std.json.encode(read_protection(b)?.policy))?
+            let _ = protection_pair(base,b,true)?
+            let hold = branch_for(b,"press",20_000_000_000)?
+            let _ = branch_for(b,"press",hold.at_ns,hold.approval)?
+            let _ = protection_command(["cancel",b.clone()],100)?
+            let pinned = read_control(ledger)?
+            let release = release_for(b,"press")?
+            let _ = release_for(b,"press",release.approval)?
+            let reviewed = read_control(ledger)?
+            assert reviewed != earlier && reviewed != pinned
+
+            let review = protection_command(["schedule-plan",group.clone(),"$base/db",b.clone()],100)?
+            let second = std.json.decode<ScheduleRetirement>(review)?
+            assert second.retiring == first.successor && second.successor == fingerprint(c)?
+            let apply = ["schedule-retire",group.clone(),"$base/db",b.clone(),second.approval.clone()]
+            provide { RetirementWriteCut(index,true) } {
+                assert (try protection_command(apply,100)) is .Err(.Connection)
+            }
+            let committed = registry_data(media,read_protection(c)?)?
+            assert committed.retired.len() == 2 && registered_count(committed) == 1
+            assert committed.retired[0].digest == before.retired[0].digest && committed.retired[1].root == second.retiring
+            let prior_digest = registry_digest(before)
+            assert read_control(head)? == "$prior_digest\n"
+            let archive_b = schedule_archive_path(media,second.retiring)
+            let saved_b = read_control(archive_b)?
+            let files = [index.clone(),head.clone(),archive_a.clone(),archive_b.clone(),
+                protection_file(a),ledger.clone(),protection_file(c)]
+            let interrupted = churn_controls(files)?
+            assert (try retire_member(base,"state",first.approval)) is .Err(.Constraint)
+            assert churn_controls(files)? == interrupted
+
+            // A stale ledger must not publish the pending head, even if
+            // it has no holds and the caller has the exact B approval.
+            for stale in [pinned.clone(),earlier.clone()] {
+                std.sys.write_text(ledger,stale)?
+                let controls = churn_controls(files)?
+                assert (try protection_command(apply,100)) is .Err(.Constraint)
+                assert churn_controls(files)? == controls
+            }
+            std.sys.write_text(ledger,reviewed)?
+            // Once the new head is durable the final acknowledgement
+            // must still refuse a restored ledger with a live branch.
+            provide { RetirementWriteCut(ledger,false) } {
+                assert (try protection_command(apply,100)) is .Err(.Connection)
+            }
+            let current_digest = registry_digest(committed)
+            assert read_control(head)? == "$current_digest\n" && read_control(ledger)? == reviewed
+            std.sys.write_text(ledger,pinned)?
+            let stale = churn_controls(files)?
+            assert (try protection_command(apply,100)) is .Err(.Constraint)
+            assert churn_controls(files)? == stale
+            std.sys.write_text(ledger,reviewed)?
+            let done = protection_command(apply,100)?
+            let receipt = archived_schedule(media,committed.retired[1])?
+            assert receipt.previous == prior_digest && receipt.report.status == "retired"
+            assert done == std.json.encode(receipt.report)
+            assert read_control(head)? == "$current_digest\n"
+            assert read_protection(b)?.retirement == committed.retired[1].digest
+            assert read_control(archive_a)? == saved_a && read_control(archive_b)? == saved_b
+
+            let stable = churn_controls(files)?
+            assert std.json.encode(retire_member(base,"state",first.approval)?) == std.json.encode(retired)
+            assert protection_command(apply,100)? == done
+            assert churn_controls(files)? == stable
+            let solo = protection_command(["original-plan",c.clone(),"$base/db","7","1"],100)?
+            assert std.json.decode<OriginalCollection>(solo)?.status == "review"
+            assert std.sys.Fs.read("$media/p7-u1.blob")? == b"morning"
+        }
+    }
+}

@@ -1,0 +1,153 @@
+namespace studio
+
+// Percent-encoded SQL, its intent and the browser proof must fit the host's
+// existing form limit. Only the original decoded text reaches the analyzer.
+priv const PREFLIGHT_BYTES: u64 = 16_384
+
+priv fn preflight_form(token: str, warning: str) -> html.Html {
+    let notice = if warning.is_empty() { html.Html.empty() } else { html"<p role=\"alert\">$warning</p>" }
+    let caps = hemocortex.pg_capabilities()
+    html"""
+      <main class="vc-wrap vc-preflight">
+        <div class="vc-heading">
+          <a href="/backends/2">Back to database</a>
+          <a href="/local/explain">Inspect query reports</a>
+        </div>
+        <h1>PostgreSQL review</h1>
+        <p>Paste table and index declarations followed by sample queries. Studio checks only the objects
+          declared here. It never executes or saves the SQL.</p>
+        <form class="vc-panel" method="post" action="/local/preflight" autocomplete="off">
+          ${cms_token(token)}
+          <label for="pg-source">PostgreSQL schema and queries</label>
+          <p id="pg-help">Up to 16 KiB. Omit credentials, data rows and private values.
+            Reports include object and dependency names.</p>
+          $notice
+          <textarea id="pg-source" name="source" rows="12" maxlength="$PREFLIGHT_BYTES" spellcheck="false"
+            aria-describedby="pg-help" required></textarea>
+          <div class="vc-row">
+            <button class="primary" name="intent" value="review">Review compatibility</button>
+            <button name="intent" value="download">Download report JSON</button>
+          </div>
+        </form>
+        <h2>What this checks</h2>
+        <p>Hemocortex ${caps.engine} checks a subset of CREATE TABLE, CREATE INDEX and SELECT
+          against the ${caps.reference} reference. Use up to ${caps.max_parameters} integer parameters
+          per query and ${caps.max_statements} statements per review.</p>
+        <p>Data changes, functions, views, policies and extensions are unsupported in this review.
+          COPY data and psql commands stop analysis. Test runtime behavior separately on a disposable copy.</p>
+      </main>
+    """
+}
+
+priv fn preflight_reason(reason: str) -> str {
+    match reason {
+        "function_default" => "A column default calls an unsupported function.",
+        "blocked_view_source" => "The view depends on a blocked source.",
+        "view_function" => "The view calls an unsupported function.",
+        "unsupported_column_type" => "Choose a supported column type or plan a conversion.",
+        "review_canonical_uuid_text" => "Review PgUuid and canonical lowercase text. Generate each ID once in the app.",
+        "review_unix_days" => "Review PgDate and integer days since 1970-01-01. Check the supported calendar range.",
+        "review_utc_microseconds" => "Review PgTimestamptz and integer UTC microseconds. Require an explicit offset.",
+        "review_scaled_integer_bounds" => "Review PgNumeric for precision up to 18. Fix the scale and reject rounding loss.",
+        "noncontiguous_parameters" => "Number the parameters consecutively from 1.",
+        "expression_or_parameter_type" => "Check the expression and supply integer parameters.",
+        "invalid_token_or_quote" => "Check the token or closing quote. Analysis stopped here.",
+        "partial_index" => "The index has an unsupported filter.",
+        "translate_sequence_as_identity" => "Translate the sequence to an identity column.",
+        "translate_boolean_domain" => "Review how the boolean domain is represented.",
+        "preserve_int4_bounds" => "Preserve PostgreSQL’s 32-bit integer range.",
+        "review_float_precision" => "Check the required floating-point precision.",
+        "supply_explicit_primary_key" => "Supply the primary key explicitly.",
+        "copy_data" => "COPY is unsupported. Analysis stopped before the data.",
+        "psql_command" => "Remove psql commands. Analysis stopped here.",
+        "data_statement" => "Remove data changes from the schema review.",
+        "empty_input" => "No SQL statements found.",
+        "finding_limit" => "Analysis stopped at the finding limit. Split the input.",
+        _ => reason.replace("_", " "),
+    }
+}
+
+priv fn preflight_row(finding: hemocortex.PgFinding) -> html.Html {
+    let dependency = if finding.dependency.is_empty() { html.Html.empty() }
+        else { html"<small>Depends on <code>${finding.dependency}</code></small>" }
+    let object = if finding.object.is_empty() { "—" } else { finding.object.clone() }
+    html"""
+      <tr>
+        <td>Statement ${finding.statement}
+          <small>Line ${finding.line}, column ${finding.column}</small>
+          <small>Byte offset ${finding.offset}</small>
+        </td>
+        <td><code>$object</code>$dependency</td>
+        <td><strong data-result="${finding.status}">${finding.status}</strong>
+          <small>${finding.feature}</small>
+        </td>
+        <td title="${finding.reason}">${preflight_reason(finding.reason)}</td>
+      </tr>
+    """
+}
+
+priv fn preflight_results(report: hemocortex.PgPreflight) -> html.Html {
+    let rows: Vec<html.Html> = []
+    for finding in report.findings { rows.push(preflight_row(finding)) }
+    let statements = if report.statements == 1 { "1 statement" } else { "${report.statements} statements" }
+    let result = if report.blocked > 0 { "Blocked items need review" }
+        else if report.translations > 0 { "Translations needed" } else { "No blockers detected in the checked subset" }
+    html"""
+      <main class="vc-wrap vc-preflight">
+        <a href="/local/preflight">Review another script</a>
+        <h1>$result</h1>
+        <p>Reviewed $statements. Counts below refer to individual findings.</p>
+        <div class="vc-heading">
+          <strong>Blocked · ${report.blocked}</strong>
+          <strong>Needs translation · ${report.translations}</strong>
+          <strong>Direct · ${report.direct}</strong>
+        </div>
+        <p>Direct means the declaration or query passed static checks. No SQL ran.
+          Test translations and runtime behavior on a disposable copy before migrating.</p>
+        <div class="vc-review-table" role="region" aria-label="PostgreSQL findings" tabindex="0">
+          <table>
+            <thead><tr><th>Location</th><th>Object</th><th>Result</th><th>Reason</th></tr></thead>
+            <tbody>${html.Html.concat(rows)}</tbody>
+          </table>
+        </div>
+        <p>Statement, line and byte column start at 1. The byte offset starts at 0.</p>
+        <details>
+          <summary>Review identity</summary>
+          <p>Report v${report.version} · Hemocortex ${report.engine}</p>
+          <p>Submitted SQL SHA-256 <code>${report.source_sha256}</code></p>
+          <p>Capabilities SHA-256 <code>${report.capabilities}</code></p>
+          <p>Repeat the review after changes to SQL, line endings, engine or capabilities.</p>
+        </details>
+      </main>
+    """
+}
+
+priv fn preflight_page(project: Project, token: str, warning: str = "", status: u16 = 200) -> http.Response {
+    let response = studio_page(project, "database", preflight_form(token, warning))
+    response.status = status
+    response.with_header("Cache-Control", "private, no-store")
+}
+
+// Keep the owner proof in the input form only. The result uses just the
+// engine's static report, never the pasted SQL, a database or a saved draft.
+priv fn local_preflight(req: http.Request, name: str, token: str) -> http.Response {
+    let title = if name.is_empty() { "Local database" } else { name.clone() }
+    let project = Project { id: 2, name: move title, kind: "backend" }
+    let invalid = "Submit the review form with the SQL and a single action."
+    if !req.query().is_empty() { return preflight_page(project, token, invalid, 422) }
+    if req.head.method == .Get {
+        if !req.body_bytes().is_empty() { return preflight_page(project, token, invalid, 422) }
+        return preflight_page(project, token)
+    }
+    let fields = form_fields(req, ["source", "intent"]) ?? return preflight_page(project, token, invalid, 422)
+    if fields[1] != "review" && fields[1] != "download" { return preflight_page(project, token, invalid, 422) }
+    if fields[0].len() > PREFLIGHT_BYTES {
+        return preflight_page(project, token, "Split the input into reviews of up to 16 KiB.", 413)
+    }
+    let report = hemocortex.pg_preflight(fields[0])
+    let response = if fields[1] == "download" {
+        http.Response { status: 200, content_type: "application/json", headers: "", body: .Text(std.json.encode(report)) }
+            .with_header("Content-Disposition", "attachment; filename=hemocortex-pg-review.json")
+    } else { studio_page(project, "database", preflight_results(report)) }
+    response.with_header("Cache-Control", "private, no-store")
+}

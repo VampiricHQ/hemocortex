@@ -1,0 +1,74 @@
+namespace hc_maintain
+
+/// One trusted local reader job. A shared lock prevents physical collection
+/// and lease teardown until close or process exit. The schedule lock is
+/// held only during admission, so backups can proceed during a long job.
+pub linear struct BranchReader {
+    media: str
+    guard: std.os.Fd
+    identity: std.sys.FileId
+    selected: Vec<str>
+    started: u64
+    admitted_ns: i64
+    expires_ns: i64
+}
+
+pub fn BranchReader.close(move reader: BranchReader) needs { std.sys.Fs } {
+    let BranchReader { guard, .. } = move reader
+    std.sys.Fs.close_quiet(move guard)
+}
+
+/// Recheck the wall clock, elapsed time and physical store before sharing
+/// further output. A clock correction cannot extend a running job.
+pub fn BranchReader.check(reader: BranchReader)
+    needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    let wall = std.sys.Clock.wall().ns
+    let now = std.sys.Clock.now()
+    if wall < reader.admitted_ns || wall >= reader.expires_ns || now < reader.started ||
+        now-reader.started >= (reader.expires_ns-reader.admitted_ns).to_u64() { fail .Timeout }
+    let path = std.sys.Fs.lstat(reader.media) ?? fail sql.Error.Connection
+    if path.kind != .Dir || path.file_id() != .Some(reader.identity) ||
+        (path.mode & 63) != 0 { fail .Constraint }
+}
+
+/// The caller supplies an authenticated object host and the SQL database
+/// of its isolated branch. A lease ID identifies one generation of a pin.
+/// It confers no access to the contents of a project.
+pub fn BranchReader.segment(reader: BranchReader, object: hc_objects.ObjectRef, offset: i64, size: i64)
+    -> hc_objects.Segment needs { sql.Db, hc_objects.Host, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    reader.check()?
+    let part = hc_objects.branch_segment(reader.media,reader.selected,object,offset,size)?
+    reader.check()?
+    move part
+}
+
+pub fn open_branch_reader(directory: str, branch: str, lease_id: str) -> BranchReader
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { sql.Error } {
+    if !hc_schema.policy_alias(branch) || !hex_id(lease_id,64) { fail .Usage }
+    let root = private_directory(directory)?
+    let lock = policy_lock(root,true)?
+    defer std.sys.Fs.close_quiet(move lock)
+    if has_replica(root)? { fail .Usage }
+    let state = read_protection(root)?
+    let book = state.branch_book ?? fail sql.Error.NotFound
+    for pin in book.pins {
+        if pin.view.branch != branch { continue }
+        let term = pin.view.lease ?? fail sql.Error.NotFound
+        if term.id != lease_id { fail .NotFound }
+        let media = originals_root(root,history_vault(root,state.policy.destination)?,state)?
+        let guard = policy_lock(media,true)?
+        errdefer std.sys.Fs.close_quiet(move guard)
+        let identity = (std.sys.Fs.stat_fd(guard) ?? fail sql.Error.Connection).file_id() ?? fail sql.Error.Usage
+        let _ = branch_scope(root,media,state)?
+        let issued = pin.issued_at ?? fail sql.Error.Decode
+        let started = std.sys.Clock.now()
+        let wall = std.sys.Clock.wall().ns
+        let expires_ns = term.expires_at * 1_000_000_000
+        if wall < 0 || wall / 1_000_000_000 < issued || wall / 1_000_000_000 < state.last_attempt ||
+            wall >= expires_ns { fail .Timeout }
+        if (std.sys.Fs.lstat(media) ?? fail sql.Error.Connection).file_id() != .Some(identity) { fail .Constraint }
+        return BranchReader { media, guard: move guard, identity, selected: pin.selected.clone(), started,
+            admitted_ns: wall, expires_ns }
+    }
+    fail .NotFound
+}

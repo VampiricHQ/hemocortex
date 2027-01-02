@@ -1,0 +1,104 @@
+namespace hc_example
+
+// Compare the complete linked cover before and after repair, including its
+// own per-use fields. A matching asset ID alone would miss a version change.
+@derive(Eq)
+priv struct LinkedCover {
+    revision: i64
+    title: str
+    placement: hc_schema.AssetPlacement
+    original: hc_assets.Version
+    bytes: Vec<u8>
+}
+
+priv fn linked_cover() -> LinkedCover needs { sql.Db, hc_assets.Host } fails { sql.Error } {
+    let cover = hc_assets.expand(harbor_cover())?
+    if cover.items.len() != 1 { fail .Decode }
+    let title = sql"SELECT title FROM stories WHERE project=8 AND id=4 AND owner=12".scalar<str>()?
+    let item = cover.items[0]
+    LinkedCover { revision: cover.revision, title, placement: item.placement.clone(),
+        original: item.original.clone(), bytes: hc_assets.download(item.placement.asset)? }
+}
+
+test "K04 each shared gallery reuses the selected harbor version while the linked story keeps its newer cover" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        for (name, version, ordinal) in [("early", 1i64, 1u64), ("late", 2, 0)] {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let base = dir.path()
+            retired_copies(base, true, true)?
+            let source = "$base/$name/database.hcx"
+            let working = "$base/working"
+            let target = "$working/database.hcx"
+            assert story_shared("$base/$name")? && !story_shared(working)?
+            let frozen = hemocortex.backup_scope(source, 0)?
+            let (selected, old) = provide { hemocortex.Open(source), Editor } {
+                (read_edition()?, linked_cover()?)
+            }
+            let harbor = old.placement.asset
+            assert old.revision == 2 && old.title == "Harbor"
+            assert harbor.project == 8 && harbor.id == 2 && harbor.version == 1
+            assert selected.gallery.len() == 3 && selected.gallery[ordinal].key == "harbor"
+            assert selected.gallery[ordinal].asset == harbor
+            let fields = [story_field("gallery"), harbor_cover()]
+            let current = provide { hemocortex.Open(target), Editor } {
+                assert hc_assets.describe(harbor)? == old.original && hc_assets.download(harbor)? == old.bytes
+                assert hc_assets.used_by(harbor, fields)?.is_empty()
+                linked_cover()?
+            }
+            let newer = current.placement.asset
+            assert current.revision == 3 && current.title == "Harbor at dusk"
+            assert newer.project == 8 && newer.id == 2 && newer.version == 2
+            assert old.bytes != current.bytes && old.original.digest != current.original.digest
+
+            let before = hemocortex.backup_scope(target, 0)?
+            let plan = recovery_plan(target, source)?
+            let raw = story_recovery(target, source, .None, true)?
+            let view = hc_schema.parse_repair_preview(raw) ?? fail sql.Error.Decode
+            assert view.version == 3 && view.review_id() == plan.review_id && !raw.contains(plan.approval)
+            assert view.gallery == plan.gallery && view.gallery.len() == 3 && view.linked_revision == 3
+            assert view.original_asset == 1 && view.cover_version == version && view.new_asset == 3
+            for i in 0..view.gallery.len() {
+                let original = selected.gallery[i]
+                if i == ordinal {
+                    assert view.gallery[i] == hc_schema.repair_placement(original, 2, .Some(2))
+                } else {
+                    assert original.asset.id == 1 && view.gallery[i] == hc_schema.repair_placement(original, 3)
+                }
+            }
+            assert hemocortex.backup_scope(target, 0)? == before
+            let approval = Option<str>.Some(plan.approval.clone())
+            assert story_recovery(target, source, approval)?.contains("recovered")
+            let after = hemocortex.backup_scope(target, 0)?
+            assert after.sequence == before.sequence + 2
+            assert story_recovery(target, source, approval)?.contains("replayed")
+            assert after == hemocortex.backup_scope(target, 0)? && frozen == hemocortex.backup_scope(source, 0)?
+            assert !story_shared(working)?
+            read_object_story(working)?
+            provide { hemocortex.Open(target), Editor } {
+                assert linked_cover()? == current
+                let gallery = hc_assets.expand(story_field("gallery"))?
+                assert gallery.revision == 13 && gallery.items.len() == 3
+                for i in 0..gallery.items.len() {
+                    let expected = selected.gallery[i].clone()
+                    if i != ordinal {
+                        expected.asset = hc_schema.AssetRef { project: 8, id: 3, version: expected.asset.version }
+                    }
+                    assert gallery.items[i].placement == expected
+                }
+                assert gallery.items[ordinal].original == old.original && hc_assets.download(harbor)? == old.bytes
+                let historical = hc_assets.used_by(harbor, fields)?
+                let live = hc_assets.used_by(newer, fields)?
+                assert historical.len() == 1 && historical[0].target == fields[0]
+                assert historical[0].ordinal == ordinal && historical[0].key == "harbor"
+                assert live.len() == 1 && live[0].target == fields[1] && live[0].key == current.placement.key
+                assert sql"SELECT MAX(asset_id) FROM hc_assets WHERE project=8".scalar<i64>()? == 3
+                assert sql"SELECT latest FROM hc_assets WHERE project=8 AND asset_id=2".scalar<i64>()? == 2
+                assert sql"SELECT COUNT(*) FROM hc_asset_versions WHERE project=8".scalar<i64>()? == version + 2
+                assert sql"SELECT COUNT(*) FROM hc_outbox".scalar<i64>()? == 1
+                let event = hc_jobs.lookup(recovery_events(), event_key(plan))?
+                assert event.row_id == 3 && event.revision == 13 && event.seq == 1
+            }
+        }
+    }
+}

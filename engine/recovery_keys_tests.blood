@@ -1,0 +1,175 @@
+namespace hemocortex
+
+// One pair uses a natural primary key and a stable owner-first ID order.
+// Several owners share identical slugs and IDs. Within one owner the slug
+// is only unique together with the language, including its exact case.
+priv const KEY_PAIR: str = "
+    CREATE TABLE posts(project INT NOT NULL, owner INT NOT NULL, id INT NOT NULL, revision INT NOT NULL,
+        locale TEXT NOT NULL, slug TEXT NOT NULL, title TEXT NOT NULL,
+        PRIMARY KEY(owner,locale,project,slug), UNIQUE(owner,project,id));
+    CREATE TABLE replies(project INT NOT NULL, owner INT NOT NULL, id INT NOT NULL, revision INT NOT NULL,
+        body TEXT, language TEXT NOT NULL, topic TEXT NOT NULL, PRIMARY KEY(owner,project,id),
+        FOREIGN KEY(owner,language,project,topic) REFERENCES posts);
+    INSERT INTO posts VALUES (7,8,11,3,'fr','tide','A'),(7,8,22,6,'en','tide','B'),
+        (7,8,23,1,'fr','Tide','C'),(8,7,11,7,'fr','tide','Other project'),(7,7,11,9,'fr','tide','Other owner');
+    INSERT INTO replies VALUES (7,8,12,2,NULL,'fr','tide'),(7,8,13,1,'Private','en','tide'),
+        (7,8,14,3,'Same','fr','tide'),(7,8,9,4,'First','fr','tide'),(7,8,8,1,'Case','fr','Tide'),
+        (8,7,12,7,'Other project','fr','tide'),(7,7,12,9,'Other owner','fr','tide')"
+
+priv const DROP_KEY_ROWS: str = "DELETE FROM replies WHERE owner=8 AND id IN (9,12,14)"
+
+priv fn key_pair_pick() -> RelatedRequest {
+    let r = related_pick()
+    r.owner = 8
+    r.child.visible = ["id","revision","language","topic","body"]
+    r.child.editable = ["language","topic","body"]
+    r.parent.visible = ["id","revision","locale","slug"]
+    move r
+}
+
+priv fn key_group(p: RelatedRequest) -> GraphRequest {
+    GraphRequest { version: 1, project: p.project, owner: p.owner, role: p.role, rows: [
+        GraphPick { grant: p.child.clone(), row: p.row, replacement: p.replacement },
+        GraphPick { grant: p.parent.clone(), row: 11, replacement: 0 }
+    ] }
+}
+
+test "K04 composite primary keys support exact discovery and selective repair across two backup restores" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let (earlier,current) = incoming_fixture(dir.join("languages")?,KEY_PAIR,
+            "DELETE FROM replies WHERE owner=8 AND id=12;
+            UPDATE posts SET revision=5,title='Newer' WHERE project=7 AND owner=8 AND id=11")?
+        let r = key_pair_pick()
+        let incoming = IncomingRequest { version: 1, project: 7, owner: 8, role: 9, parent: r.parent.clone(),
+            row: 11, children: [r.child.clone()] }
+        let outgoing = OutgoingRequest { version: 1, project: 7, owner: 8, role: 9, child: r.child.clone(),
+            row: 12, parents: [r.parent.clone()] }
+        let matches = incoming_recovery_graph(earlier,current,incoming,5)?
+        assert matches.revision == 3 && matches.current_revision == 5
+        assert matches.matches == [
+            IncomingMatch { child: 1, row: 9, revision: 4, links: [1], current_revision: 4 },
+            IncomingMatch { child: 1, row: 12, revision: 2, links: [1], current_revision: 0 },
+            IncomingMatch { child: 1, row: 14, revision: 3, links: [1], current_revision: 3 }
+        ]
+        let links = outgoing_recovery_graph(earlier,current,outgoing,5)?
+        assert links.links == [OutgoingLink { parent: 1, row: 11, revision: 3, current_revision: 5 }]
+        assert (try outgoing_recovery_graph(earlier,current,outgoing,4)) is .Err(.NotFound)
+        for private in ["tide","locale","slug","Newer","language","topic"] {
+            assert !std.json.encode(matches).contains(private) && !std.json.encode(links).contains(private)
+        }
+        let selection = select_related_row(earlier,r)?
+        let done = recover_related_row(current,selection,5)?
+        assert done.parent_id == 11 && done.parent_revision == 5
+        verify_related_row(current,selection,5,done)?
+        let saved = dir.join("repaired")?
+        let copy = dir.join("again")?
+        let info = backup(current,saved)?
+        assert restore(saved,copy)? == info
+        verify_related_row("$copy/database.hcx",selection,5,done)?
+        provide { Open("$copy/database.hcx") } {
+            assert sql"SELECT COUNT(*) FROM replies WHERE project=7 AND owner=8 AND id=15 AND body IS NULL
+                AND language='fr' AND topic='tide' AND revision=1".scalar<i64>()? == 1
+            assert sql"SELECT title FROM posts WHERE project=7 AND owner=8 AND id=11".scalar<str>()? == "Newer"
+            assert sql"SELECT COUNT(*) FROM replies WHERE id=12".scalar<i64>()? == 2
+        }
+        let before = std.sys.Fs.read(current)?
+        incoming.parent.visible = ["id","revision","locale"]
+        outgoing.parents[0].visible = ["id","revision","slug"]
+        assert (try incoming_recovery_graph(earlier,current,incoming,5)) is .Err(.Usage)
+        assert (try outgoing_recovery_graph(earlier,current,outgoing,5)) is .Err(.Usage)
+        assert std.sys.Fs.read(current)? == before
+    }
+}
+
+test "K04 an old unique key pointing to a different current parent cannot redirect either repair" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let (earlier,current) = incoming_fixture(dir.join("reassigned")?,KEY_PAIR,
+            "$DROP_KEY_ROWS;
+            UPDATE posts SET revision=4,slug='moved' WHERE project=7 AND owner=8 AND id=11;
+            INSERT INTO posts VALUES (7,8,99,1,'fr','tide','Unrelated')")?
+        let r = key_pair_pick()
+        let selection = select_related_row(earlier,r)?
+        let group = select_recovery_graph(earlier,key_group(r))?
+        let before = std.sys.Fs.read(current)?
+        assert (try recover_related_row(current,selection,5)) is .Err(.Transaction)
+        assert (try recover_graph(current,group,5)) is .Err(.Transaction)
+        assert std.sys.Fs.read(current)? == before
+        provide { Open(current) } {
+            assert sql"SELECT COUNT(*) FROM replies WHERE id=15".scalar<i64>()? == 0
+            assert sql"SELECT title FROM posts WHERE id=99".scalar<str>()? == "Unrelated"
+            assert (try sql"SELECT COUNT(*) FROM hc_recovered_rows".scalar<i64>()) is .Err(_)
+        }
+    }
+}
+
+test "K04 mixed alternate and ID links restore only selected parents and remap only ID fields" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let pair = KEY_PAIR.replace("PRIMARY KEY(owner,locale,project,slug)", "PRIMARY KEY(owner,project,id)")
+            .replace("UNIQUE(owner,project,id)","UNIQUE(owner,locale,project,slug)")
+            .replace("REFERENCES posts);","REFERENCES posts(owner,locale,project,slug));")
+        let (earlier,current) = incoming_fixture(dir.join("mixed")?,
+            "$pair; CREATE TABLE details(project INT, owner INT, id INT, revision INT NOT NULL,
+                ref INT NOT NULL, language TEXT NOT NULL, topic TEXT NOT NULL, PRIMARY KEY(project,owner,id),
+                FOREIGN KEY(owner,project,ref) REFERENCES posts,
+                FOREIGN KEY(owner,language,project,topic) REFERENCES posts(owner,locale,project,slug));
+            INSERT INTO details VALUES(7,8,55,3,11,'fr','tide')",
+            "DELETE FROM details; $DROP_KEY_ROWS; DELETE FROM posts WHERE project=7 AND owner=8 AND id=11")?
+        let r = key_pair_pick()
+        r.parent.visible.push("title")
+        r.parent.create = true
+        r.parent.editable = ["title","locale","slug"]
+        let graph = key_group(r)
+        graph.rows[1].replacement = 99
+        let grant = TableGrant { table: "details", role: 9, create: true,
+            visible: ["id","revision","ref","language","topic"], editable: ["ref","language","topic"] }
+        graph.rows.push(GraphPick { grant, row: 55, replacement: 66 })
+        let select = select_recovery_graph(earlier,graph)?
+        let done = recover_graph(current,select,5)?
+        assert done.rows[2].parents == [2,2] && done.rows[0].parents == [2]
+        verify_recovery_graph(current,select,5,done)?
+        provide { Open(current) } {
+            assert sql"SELECT COUNT(*) FROM details WHERE ref=99 AND language='fr' AND topic='tide' AND id=66".scalar<i64>()? == 1
+            assert sql"SELECT title FROM posts WHERE project=7 AND owner=8 AND id=99".scalar<str>()? == "A"
+            assert sql"SELECT COUNT(*) FROM hc_recovered_rows".scalar<i64>()? == 3
+            assert sql"SELECT COUNT(*) FROM replies WHERE owner=8 AND language='fr' AND topic='tide'".scalar<i64>()? == 1
+            assert sql"SELECT COUNT(*) FROM posts WHERE id=11".scalar<i64>()? == 2
+        }
+    }
+}
+
+test "K04 alternate key grants cover every component before inspecting any selected value" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = related_fixture(dir.join("grants")?,KEY_PAIR)?
+        let r = key_pair_pick()
+        r.parent.visible = ["id","revision","slug"]
+        assert (try select_related_row(path,r)) is .Err(.Usage)
+        assert (try select_recovery_graph(path,key_group(r))) is .Err(.Usage)
+        r.row = 999
+        assert (try select_recovery_graph(path,key_group(r))) is .Err(.Usage)
+        r = key_pair_pick()
+        r.parent.visible = ["revision","locale","slug"]
+        let hidden = key_group(r)
+        for guess in [11i64,22,999] {
+            hidden.rows[1].row = guess
+            assert (try select_recovery_graph(path,hidden)) is .Err(.Usage)
+        }
+        r = key_pair_pick()
+        r.child.visible = ["id","revision","topic","body"]
+        r.child.editable = ["topic","body"]
+        assert (try select_recovery_graph(path,key_group(r))) is .Err(.Usage)
+        let unscoped = KEY_PAIR.replace("UNIQUE(owner,project,id)","UNIQUE(owner,project,id,revision)")
+        let bad = related_fixture(dir.join("id")?,unscoped)?
+        assert (try select_related_row(bad,key_pair_pick())) is .Err(.Usage)
+        let nullable = KEY_PAIR.replace("topic TEXT NOT NULL","topic TEXT")
+        let weak = related_fixture(dir.join("nullable")?,nullable)?
+        assert (try select_related_row(weak,key_pair_pick())) is .Err(.Usage)
+    }
+}

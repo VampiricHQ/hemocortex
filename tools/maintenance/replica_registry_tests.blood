@@ -1,0 +1,121 @@
+namespace hc_maintain
+
+priv fn manage(base: str, action: str, id: str = "", approval: str = "") -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    let args: Vec<str> = [action.clone(),"$base/state","mirror","$base/safe"]
+    if !id.is_empty() { args.push(id.clone()) }
+    if !approval.is_empty() { args.push(approval.clone()) }
+    protection_command(args,500)?
+}
+
+priv fn inventory(base: str) -> ReplicaCatalog
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    std.json.decode<ReplicaCatalog>(manage(base,"replica-list")?) ?? fail sql.Error.Decode
+}
+
+priv fn expiry_review(base: str, generation: str) -> ReplicaRetirement
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    std.json.decode<ReplicaRetirement>(manage(base,"replica-plan",generation)?) ?? fail sql.Error.Decode
+}
+
+priv fn expire_generation(base: str, plan: ReplicaRetirement) -> ReplicaRetirement
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } fails { sql.Error } {
+    let raw = manage(base,"replica-expire",plan.generation,plan.approval)?
+    std.json.decode<ReplicaRetirement>(raw) ?? fail sql.Error.Decode
+}
+
+priv fn managed_pair(base: str) -> (ReplicaRetirement,str,str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } fails { sql.Error, std.sys.IoError } {
+    mirror_fixture(base)?
+    apply_live(base,review_live(base,100)?,100)?
+    let _ = manage(base,"replica-init")?
+    let first = live_tick(base,100)?
+    let id = read_protection("$base/state")?.last_replica
+    std.sys.write_text("$base/policy",mirrored_policy().replace("backup-key","rotated"))?
+    apply_live(base,review_live(base,160)?,160)?
+    let second = live_tick(base,160)?
+    (expiry_review(base,id)?,first.id.clone(),second.id.clone())
+}
+
+test "K02 managed mirrors require exclusive enrollment and cannot adopt an existing transfer or a substitute mount" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        mirror_fixture(base)?
+        provide { PolicyEnv(base), MirrorEnv(base) } {
+            apply_live(base,review_live(base,100)?,100)?
+            for name in ["safe","mirror"] {
+                let path = "$base/$name/existing"
+                std.sys.write_text(path,"preserve")?
+                assert (try manage(base,"replica-init")) is .Err(.Constraint)
+                assert std.sys.Fs.read_text(path)? == "preserve"
+                std.sys.Fs.remove(path)?
+            }
+            let _ = manage(base,"replica-init")?
+            assert (try manage(base,"replica-init")) is .Err(.Constraint)
+            assert inventory(base)?.generations.is_empty()
+            let first = live_tick(base,100)?
+            let index = inventory(base)?
+            assert index.generations.len() == 1 && index.unique_files == 1
+            let id = index.generations[0].generation
+            assert (try expiry_review(base,id)) is .Err(.Constraint)
+            assert live_tick(base,160)?.status == "rechecked" && inventory(base)?.generations.len() == 1
+            assert (try protection_command(["replicate","$base/state","mirror","$base/other"],161)) is .Err(_)
+            assert (try protection_command(["replicate","$base/state","alternate","$base/safe"],161)) is .Err(_)
+            assert std.sys.Fs.list("$base/other")?.is_empty()
+            for name in ["safe","mirror"] {
+                std.sys.Fs.rename("$base/$name","$base/original")?
+                std.sys.Fs.create_dir_mode("$base/$name",448)?
+                assert (try inventory(base)) is .Err(_)
+                assert (try manage(base,"replica-init")) is .Err(.Constraint)
+                assert std.sys.Fs.list("$base/$name")?.is_empty()
+                std.sys.Fs.remove("$base/$name")?
+                std.sys.Fs.rename("$base/original","$base/$name")?
+            }
+            assert std.sys.Fs.exists(history_copy_path("$base/mirror",first.id))?
+            assert inventory(base)?.generations[0].generation == id
+        }
+    }
+}
+
+test "K02 an unregistered or withheld receipt blocks retirement and a later registration invalidates approval" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        provide { PolicyEnv(base), MirrorEnv(base) } {
+            let (plan,first,second) = managed_pair(base)?
+            let old = "$base/safe/${plan.generation}"
+            let file = history_copy_path("$base/mirror",first)
+            let latest = "$base/safe/${plan.replacement}"
+            let stray = "$base/safe/${std.text.repeat("e",64)}"
+            std.sys.Fs.create_dir_mode(stray,448)?
+            std.sys.Fs.write(replica_manifest(stray),std.sys.Fs.read(replica_manifest(old))?)?
+            assert (try expire_generation(base,plan)) is .Err(.Constraint)
+            std.sys.Fs.remove_tree(stray)?
+            std.sys.Fs.rename(latest,"$base/held")?
+            assert (try expire_generation(base,plan)) is .Err(_)
+            std.sys.Fs.rename("$base/held",latest)?
+            {
+                let reader = policy_lock("$base/mirror",true)?
+                defer std.sys.Fs.close_quiet(move reader)
+                assert (try expire_generation(base,plan)) is .Err(.Busy)
+                assert timed_sample(latest,1_000_000_000)?.id == second
+            }
+            // Change the retained interval without changing the ciphertext.
+            let fresh = mirrored_policy().replace("backup-key","rotated").replace("}",r#","retainSeconds":120}"#)
+            std.sys.write_text("$base/policy",fresh)?
+            apply_live(base,review_live(base,220)?,220)?
+            assert live_tick(base,220)?.status == "rechecked"
+            assert inventory(base)?.generations.len() == 3 && inventory(base)?.unique_files == 2
+            assert (try expire_generation(base,plan)) is .Err(.Constraint)
+            assert std.sys.Fs.exists(file)? && std.sys.Fs.exists(old)?
+            let shared = expiry_review(base,plan.replacement)?
+            assert shared.files == 0 && shared.bytes == 0 && shared.shared_files == 1 && shared.shared_bytes > 0
+            assert expire_generation(base,shared)?.status == "retired"
+            assert std.sys.Fs.exists(history_copy_path("$base/mirror",second))?
+            assert inventory(base)?.unique_files == 2
+        }
+    }
+}

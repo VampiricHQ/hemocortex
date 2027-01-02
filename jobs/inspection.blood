@@ -1,0 +1,135 @@
+namespace hc_jobs
+
+@derive(Copy)
+priv struct ReportLimits {
+    generation: i64 = 0
+    max_attempts: i64 = MAX_ATTEMPTS
+    max_replays: i64 = MAX_REPLAYS
+    max_in_flight: i64 = MAX_IN_FLIGHT
+    timeout_ms: i64 = 0
+}
+
+priv fn report_policy(scope: Scope, columns: [JobColumn]) -> ReportLimits needs { sql.Db } fails { sql.Error } {
+    if !columns.any(|c: JobColumn| c.table_name == "hc_deployments") { return ReportLimits {} }
+    let history = deployments(scope)?
+    if history.is_empty() { return ReportLimits {} }
+    let head = history[history.len()-1]
+    ReportLimits { generation: head.generation, max_attempts: head.build.max_attempts,
+        max_replays: head.build.max_replays, max_in_flight: head.build.max_in_flight, timeout_ms: head.build.timeout_ms }
+}
+
+// Check only this scope. A cancelled plan has no next tick. An unfinished
+// occurrence blocks advancement even if its next boundary is already due.
+priv fn report_schedules(scope: Scope, columns: [JobColumn]) -> (i64,Option<i64>) needs { sql.Db } fails { sql.Error } {
+    if !columns.any(|c: JobColumn| c.table_name == "hc_schedules") { return (0,.None) }
+    let keys = sql"SELECT project,handler,handler_version,schedule_id FROM hc_schedules
+        WHERE project=${scope.project} AND handler=${scope.handler} AND handler_version=${scope.version}
+        ORDER BY schedule_id LIMIT 65".query_as<ScheduleKey>()?
+    if keys.len().to_i64() > MAX_SCHEDULES { fail .Decode }
+    let active = 0i64
+    let next: Option<i64> = .None
+    let previous = ""
+    for key in keys {
+        let id = key.schedule_id
+        if !schedule_name(id) || id == previous { fail .Decode }
+        previous = id.clone()
+        let current = schedule(scope, id)?
+        verify_occurrences(scope, current)?
+        if current.cancelled_by != 0 { continue }
+        active += 1
+        if current.last_due is .Some(due) {
+            if activity(scope, "tick-$id-$due")?.phase != "done" { continue }
+        }
+        next = earlier(next, current.next_at)
+    }
+    (active,next)
+}
+
+@derive(sql.Row)
+priv struct JobRecord {
+    seq: i64, created_at: i64, scheduled_at: i64, phase: str,
+    attempts: i64, replays: i64, next_at: i64, expires_at: i64
+}
+
+priv fn job_entry(item: JobRecord, now: i64, limits: ReportLimits) -> JobEntry fails { sql.Error } {
+    if item.created_at < 0 || item.created_at > item.scheduled_at || item.scheduled_at > LAST_TIME ||
+        item.next_at < 0 || item.next_at > LAST_TIME || item.expires_at < 0 || item.expires_at > LAST_TIME {
+        fail .Decode
+    }
+    let allowed = item.attempts < limits.max_attempts && item.replays <= limits.max_replays
+    let lease: Option<i64> = .None
+    let next: Option<i64> = .None
+    let phase = match item.phase {
+        "pending" => {
+            if item.expires_at != 0 || item.next_at < item.scheduled_at ||
+                (item.attempts == 0 && item.replays == 0 && item.next_at != item.scheduled_at) { fail sql.Error.Decode }
+            if allowed { next = .Some(item.next_at) }
+            if item.next_at <= now { "pending" } else { "scheduled" }
+        },
+        "leased" => {
+            if item.expires_at < item.scheduled_at + LEASE_SECONDS ||
+                item.next_at != item.expires_at + delay(item.attempts) { fail sql.Error.Decode }
+            lease = .Some(item.expires_at)
+            if allowed { next = .Some(item.next_at) }
+            if item.expires_at > now { "leased" } else { "expired" }
+        },
+        "dead" | "done" => {
+            if item.next_at != 0 || item.expires_at != 0 { fail sql.Error.Decode }
+            item.phase.clone()
+        },
+        _ => fail sql.Error.Decode,
+    }
+    let entry = JobEntry { seq: item.seq, phase, attempts: item.attempts, replays: item.replays,
+        age_seconds: std.num.max(0i64,now-item.created_at), next_run: next, expires_at: lease }
+    if !valid_job_entry(entry,now,limits.max_attempts,limits.max_replays) { fail .Decode }
+    move entry
+}
+
+priv fn report_queue(scope: Scope, now: i64, limits: ReportLimits) -> (JobTotals,Vec<JobEntry>)
+    needs { sql.Db } fails { sql.Error } {
+    let count = sql"SELECT COUNT(*) FROM hc_outbox WHERE project=${scope.project}
+        AND handler=${scope.handler} AND handler_version=${scope.version}".scalar<i64>()?
+    if count < 0 || count > MAX_EVENTS { fail .Decode }
+    let totals = JobTotals {}
+    let entries = Vec.new<JobEntry>()
+    while totals.total < count {
+        let offset = totals.total
+        let page = sql"SELECT seq,created_at,scheduled_at,phase,attempts,replays,next_at,expires_at FROM hc_outbox
+            WHERE project=${scope.project} AND handler=${scope.handler} AND handler_version=${scope.version}
+            ORDER BY seq DESC LIMIT 64 OFFSET $offset".query_as<JobRecord>()?
+        if page.is_empty() { fail .Decode }
+        for item in page {
+            if item.seq != count-totals.total { fail .Decode }
+            let entry = job_entry(item,now,limits)?
+            add_job(mut totals,entry)
+            if totals.total <= REPORT_ENTRIES { entries.push(move entry) }
+        }
+    }
+    let logged = sql"SELECT COUNT(*) FROM hc_replays WHERE project=${scope.project}
+        AND handler=${scope.handler} AND handler_version=${scope.version}".scalar<i64>()?
+    if logged != totals.replays { fail .Decode }
+    (move totals,move entries)
+}
+
+/// One passive snapshot for the trusted local owner. This never acquires
+/// approval, claims work, advances a schedule, replays or dispatches.
+pub fn activity_report(scope: Scope, sampled_at: i64) -> JobReport needs { sql.Db } fails { sql.Error } {
+    if !valid_scope(scope) || sampled_at < 0 || sampled_at > LAST_TIME { fail .Usage }
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> JobReport {
+        provide { sql.InTx(tx.id()) } {
+            let columns = sql"SHOW COLUMNS".query_as<JobColumn>()?
+            let limits = report_policy(scope, columns)?
+            let (schedules,next_tick) = report_schedules(scope, columns)?
+            let (totals,entries) = report_queue(scope, sampled_at, limits)?
+            let report = JobReport { version: 1, project: scope.project, handler: scope.handler.clone(),
+                handler_version: scope.version, sampled_at, total: totals.total, pending: totals.pending,
+                scheduled: totals.scheduled, leased: totals.leased, expired: totals.expired, dead: totals.dead,
+                done: totals.done, attempts: totals.attempts, replays: totals.replays, oldest_age: totals.oldest_age,
+                next_run: totals.next_run, schedules, next_tick, generation: limits.generation,
+                max_attempts: limits.max_attempts, max_replays: limits.max_replays,
+                max_in_flight: limits.max_in_flight, timeout_ms: limits.timeout_ms, entries: move entries }
+            if !consistent_jobs(report) || std.json.encode(report).len() > JOB_REPORT_BYTES { fail sql.Error.Decode }
+            move report
+        }
+    })?
+}

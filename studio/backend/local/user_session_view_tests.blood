@@ -1,0 +1,63 @@
+namespace studio
+
+priv fn studio_user_sessions_contract(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.r#test.Asserts } fails { sql.Error } {
+    provide { hc_client.Open(port), ListenerTest(LocalEditor { host: "127.0.0.1:4121", token: "fixture" }) } {
+        prepare()?
+        let app = backend_register(2, "Reader", "http://localhost:4711")?
+        let phone = backend_register(2, "<Phone>", "http://localhost:4712")?
+        let old = backend_register(2, "Retired", "http://localhost:4713")?
+        let header = "Host: 127.0.0.1:4121"
+        let users = "/backends/2/users"
+        let mira = listener_auth(2, app, "mira@field.test")?
+        let iris = listener_auth(2, app, "iris@field.test")?
+        let other = local_test_staging()?
+        let preview = backend_register(other, "Preview app", "http://localhost:4711")?
+        let foreign = listener_auth(other, preview, "mira@field.test")?
+        let profile = std.json.decode<CurrentAppUser>(listener_text("/api/v1/2/auth/user", mira)) ?? fail sql.Error.Decode
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        let mobile = backend_session(2, phone, profile.user, now)?
+        let _ = backend_session(2, old, profile.user, now - 3600)?
+        let pending = backend_start(2, phone, profile.email, now, true)?
+        assert project_active_sessions(2, now)?.len() == 3
+        assert project_active_sessions(other, now)?.len() == 1
+        let first = listener_text(users, header)
+        assert first.contains("2 active sessions") && first.contains("1 active session")
+        assert first.contains("&lt;Phone&gt;") && !first.contains("<Phone>")
+        assert first.contains("Client #$phone") && first.contains("Expires ${cleanup_time(mobile.expires)}")
+        assert !first.contains("Retired") && !first.contains(mobile.token) && !first.contains(backend_digest(mobile.token))
+        assert first.contains("Recover user #${profile.user}") && !first.contains(pending.ticket)
+        assert import_post("/backends/2/signout/${profile.user}", []).status == 303
+        let next = listener_text(users, header)
+        assert next.contains("No active sessions") && next.contains("1 active session")
+        assert !next.contains("2 active sessions") && !next.contains("&lt;Phone&gt;") && !next.contains("Recover user #")
+        assert http.call(.Get, "/api/v1/2/auth/user", mira).status == 404
+        assert http.call(.Get, "/api/v1/2/auth/user", iris).status == 200
+        assert http.call(.Get, "/api/v1/$other/auth/user", foreign).status == 200
+    }
+}
+
+test "Studio lists active app sessions by user and signs out only the selected account" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("sessions.hcx")?
+        let ready = std.sync.Channel.new<u16>(1)
+        defer ready.release()
+        let stop = std.sync.Atomic.new<bool>(false)
+        scope {
+            let owner = fork {
+                let served: Option<()> = try hc_server.serve_managed(path, ready, stop)
+                served is .Some(_)
+            }
+            let result: Result<(), sql.Error> = match ready.recv_timeout(5_000_000_000) {
+                .Ok(port) => try studio_user_sessions_contract(port),
+                .Err(_) => .Err(sql.Error.Timeout),
+            }
+            stop.store(true, .SeqCst)
+            assert std.tasks.Task.join_ok(move owner)
+            result?
+        }
+    }
+}

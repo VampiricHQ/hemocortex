@@ -16,6 +16,11 @@ priv fn page_copy_paths(source: str, identity: u64, directory: str, restore: boo
     let src = std.sys.Fs.resolve(source) ?? fail sql.Error.Connection
     let dst = std.sys.Fs.resolve(parent) ?? fail sql.Error.Connection
     if src == dst || dst.starts_with("$src/") { fail .Usage }
+    page_backup_entries(source, restore)?
+    move parent
+}
+
+priv fn page_backup_entries(source: str, restore: bool) needs { std.sys.Fs } fails { sql.Error } {
     let entries = std.sys.Fs.list_lossless(source) ?? fail sql.Error.Connection
     if !entries.invalid.is_empty() || (restore && entries.entries.len() != 3) { fail .Decode }
     for item in entries.entries {
@@ -25,7 +30,6 @@ priv fn page_copy_paths(source: str, identity: u64, directory: str, restore: boo
         let stat = std.sys.Fs.lstat("$source/${item.name}") ?? fail sql.Error.Connection
         if stat.kind != .File || stat.nlink > 1 { fail .Decode }
     }
-    move parent
 }
 
 priv fn page_copy_record(path: str, data: [u8]) needs { std.sys.Fs } fails { sql.Error } {
@@ -76,19 +80,53 @@ priv fn page_copy_image(input: std.os.Fd, output: std.os.Fd, identity: u64, base
 
 // PageCatalog.begin runs the full uncached tree walk, rebuilds index orders
 // and checks each persisted index against the records and constraints.
-priv fn check_backup_catalog(mut tree: PageTree) needs { std.sys.Fs } fails { sql.Error } {
+priv fn check_backup_catalog(mut tree: PageTree, scoped: bool) -> Vec<i64>
+    needs { std.sys.Fs } fails { sql.Error } {
     let catalog = PageCatalog.begin(mut tree)?
     if catalog.prior.len() != tree.meta.count { fail .Decode }
     check_backup_indexes(catalog.db)?
+    if !scoped { return [] }
+    let ids = Map.new<i64, bool>()
+    collect_projects(catalog.db, mut ids)?
+    let projects = ids.keys()
+    projects.sort()
+    projects
+}
+
+priv fn page_backup_scope(source: str, identity: u64) -> BackupScope needs { std.sys.Fs } fails { sql.Error } {
+    let _ = copy_parent(source)?
+    if (std.sys.Fs.lstat(source) ?? fail sql.Error.Connection).kind != .Dir { fail .Usage }
+    page_backup_entries(source, false)?
+    let journal = load_page_journal(source, identity, true, |_phase: PagePhase| {})?
+    let tree = tree_from_journal(move journal, 32)?
+    defer PageTree.close(move tree)
+    let projects = check_backup_catalog(mut tree, true)?
+    let bytes = (tree.journal.image.count + 1) * PAGE_SIZE + tree.journal.tip.end
+    BackupScope { projects, bytes, sequence: tree.journal.sequence() }
 }
 
 /// Checkpoint under exclusive ownership. No transaction or sequence is added.
 pub fn backup_paged(source: str, identity: u64, directory: str) -> u64
     needs { std.sys.Fs } fails { sql.Error } {
+    capture_paged(source, identity, directory, .None)?
+}
+
+/// Compare approved projects under the page store's owner lock before
+/// recovering the suffix, advancing a checkpoint or creating an archive.
+pub fn backup_paged_scoped(source: str, identity: u64, directory: str, projects: [i64]) -> u64
+    needs { std.sys.Fs } fails { sql.Error } {
+    capture_paged(source, identity, directory, .Some(projects.to_vec()))?
+}
+
+priv fn capture_paged(source: str, identity: u64, directory: str, approved: Option<Vec<i64>>) -> u64
+    needs { std.sys.Fs } fails { sql.Error } {
     let parent = page_copy_paths(source, identity, directory, false)?
-    let tree = PageTree.open(source, identity)?
+    let journal = load_page_journal(source, identity, false, |_phase: PagePhase| {})?
+    let tree = tree_from_journal(move journal, 32)?
     defer PageTree.close(move tree)
-    check_backup_catalog(mut tree)?
+    let projects = check_backup_catalog(mut tree, approved is .Some(_))?
+    if approved is .Some(ids) && projects != ids { fail .Usage }
+    seal_page_open(tree.journal, |_phase: PagePhase| {})?
     let original = tree.journal.tip
     tree.checkpoint()?
     let (base, tip) = page_manifest(source, identity)?
@@ -141,7 +179,7 @@ pub fn restore_paged(source: str, identity: u64, directory: str) -> u64
     if record.len() != 72 || page_copy_seal(input, identity, base)?.view_of() != record.view_of() { fail .Decode }
     let tree = prepare_page_restore(directory, identity, base, input, record.view_of())?
     defer PageTree.close(move tree)
-    check_backup_catalog(mut tree)?
+    let _ = check_backup_catalog(mut tree, false)?
     copy_sync_dir(directory)?
     // The directory is freshly created and exclusively held. Reuse the
     // journal's atomic publication so a cut never exposes a partial tip.

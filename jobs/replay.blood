@@ -1,0 +1,63 @@
+namespace hc_jobs
+
+@derive(Copy, Eq)
+pub enum Reason { ReceiverFixed, DependencyReady, OperatorRetry }
+
+@derive(Eq, sql.Row)
+pub struct Replay {
+    pub generation: i64
+    pub operator_id: i64
+    pub requested_at: i64
+    pub reason: str
+    pub prior_attempts: i64
+}
+
+pub fn audit(scope: Scope, id: str) -> Vec<Replay> needs { sql.Db } fails { sql.Error } {
+    if !valid_scope(scope) || !token(id) { fail .Usage }
+    sql"SELECT generation,operator_id,requested_at,reason,prior_attempts FROM hc_replays
+        WHERE project=${scope.project} AND handler=${scope.handler} AND handler_version=${scope.version}
+        AND event_id=$id ORDER BY generation LIMIT $MAX_REPLAYS".query_as<Replay>()?
+}
+
+/// The host supplies an authorized operator ID. Bind approval to the dead
+/// generation the operator inspected. Retrying a lost reply cannot silently
+/// replay another generation, even if a new attempt already failed.
+pub fn Worker.replay(worker: Worker, id: str, generation: i64, actor: i64, reason: Reason) -> i64
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    replay_allowed(worker, id, generation, actor, reason, .None)?
+}
+
+priv fn replay_allowed(worker: Worker, id: str, generation: i64, actor: i64, reason: Reason, approved: Option<Deployment>)
+    -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if !worker.active()? || actor <= 0 || !token(id) || generation < 0 || generation >= MAX_REPLAYS { fail .Usage }
+    let scope = worker.approval.scope
+    let next = generation + 1
+    let now = clock_seconds()?
+    let note = match reason {
+        .ReceiverFixed => "receiver_fixed",
+        .DependencyReady => "dependency_ready",
+        .OperatorRetry => "operator_retry",
+    }
+    provide { Local(worker) } {
+        sql.tx_with(.Immediate, |mut tx: sql.Tx| -> i64 {
+            provide { sql.InTx(tx.id()) } {
+                require_release(scope, approved)?
+                if approved is .Some(current) {
+                    if generation >= current.build.max_replays { fail sql.Error.Usage }
+                }
+                let prior = activity(scope, id)?
+                if prior.phase != "dead" || prior.replays != generation || now < prior.created_at {
+                    fail sql.Error.Transaction
+                }
+                let _ = sql"INSERT INTO hc_replays VALUES (${scope.project},${scope.handler},${scope.version},
+                    $id,$next,$actor,$now,$note,${prior.attempts})".exec()?
+                if sql"UPDATE hc_outbox SET phase='pending',attempts=0,replays=$next,next_at=$now,expires_at=0
+                    WHERE project=${scope.project} AND handler=${scope.handler} AND handler_version=${scope.version}
+                    AND event_id=$id AND phase='dead' AND replays=$generation AND scheduled_at<=$now".exec()? != 1 {
+                    fail sql.Error.Transaction
+                }
+                next
+            }
+        })?
+    }
+}

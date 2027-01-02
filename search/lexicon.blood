@@ -1,0 +1,89 @@
+namespace hc_search
+
+priv struct Word { key: str, start: u64, end: u64 }
+
+// Opt-in Latin-1 substitutions after Unicode simple case folding. Keep
+// the original offsets, including when a two-byte scalar becomes ASCII.
+priv fn latin(c: std.text.Char) -> std.text.Char {
+    match c {
+        224 | 225 | 226 | 227 | 228 | 229 => std.text.Char(97),
+        231 => std.text.Char(99),
+        232 | 233 | 234 | 235 => std.text.Char(101),
+        236 | 237 | 238 | 239 => std.text.Char(105),
+        241 => std.text.Char(110),
+        242 | 243 | 244 | 245 | 246 => std.text.Char(111),
+        249 | 250 | 251 | 252 => std.text.Char(117),
+        253 | 255 => std.text.Char(121),
+        _ => c,
+    }
+}
+
+priv fn words(text: str, fold: bool, maximum: u64) -> Vec<Word> fails { sql.Error } {
+    let out = Vec.new<Word>()
+    let at = 0u64
+    while at < text.len() {
+        let start = at
+        let key = ""
+        let scalars = 0u64
+        while at < text.len() {
+            let next = std.text.decode_char(text, at)
+            let mark = next.c >= 768 && next.c <= 879
+            if !std.text.is_alphanumeric(next.c) && !(mark && at > start) { break }
+            if scalars >= 64 { fail .Usage }
+            let c = std.text.fold_char(next.c)
+            std.text.push_char(mut key, if fold { latin(c) } else { c })
+            at += next.len
+            scalars += 1
+        }
+        if at > start {
+            if out.len() >= maximum { fail .Usage }
+            out.push(Word { key, start, end: at })
+        }
+        if at < text.len() { at += std.text.decode_char(text, at).len }
+    }
+    out
+}
+
+// Pad each word independently. Three Unicode scalars fit into 63 bits,
+// so we can compare sets directly without hash collisions.
+priv fn trigrams(tokens: [Word]) -> Vec<u64> {
+    let keys = Vec.new<u64>()
+    for token in tokens {
+        let a = 32u64
+        let b = 32u64
+        for c: u32 in std.text.chars(token.key) {
+            keys.push((a * 2_097_152 + b) * 2_097_152 + c.to_u64())
+            a = b
+            b = c.to_u64()
+        }
+        keys.push((a * 2_097_152 + b) * 2_097_152 + 32)
+    }
+    keys.sort()
+    let unique = Vec.new<u64>()
+    for key in keys {
+        if unique.is_empty() || unique[unique.len()-1] != key { unique.push(key) }
+    }
+    unique
+}
+
+priv fn similarity_ppm(a: [u64], b: [u64]) -> u64 {
+    let i = 0u64
+    let j = 0u64
+    let common = 0u64
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] { common += 1; i += 1; j += 1 }
+        else if a[i] < b[j] { i += 1 }
+        else { j += 1 }
+    }
+    let size = a.len() + b.len() - common
+    if size == 0 { return 0 }
+    (common * 1_000_000 + size / 2) / size
+}
+
+/// Set similarity in millionths for two short texts. Empty sets score zero.
+pub fn similarity(left: str, right: str, fold_accents: bool = false) -> u64 fails { sql.Error } {
+    if left.len() > 256 || right.len() > 256 { fail .Usage }
+    let a = words(left, fold_accents, 8)?
+    let b = words(right, fold_accents, 8)?
+    similarity_ppm(trigrams(a), trigrams(b))
+}

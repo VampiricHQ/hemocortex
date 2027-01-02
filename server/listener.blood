@@ -35,11 +35,11 @@ priv fn expired(peer: Peer, now: u64) -> bool {
     timed_out(peer.state.session, peer.state.expires, peer.deadline, now)
 }
 
-priv fn pump(mut peer: Peer, mut poll: std.sys.Poller, event: std.sys.PollEvent)
+priv fn pump(mut peer: Peer, mut poll: std.sys.Poller, event: std.sys.PollEvent, read_body: bool)
     -> Option<hc_client.wire.Command> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
     if event.error || expired(peer, std.sys.Clock.now()) { fail .Connection }
     if peer.sending { write_frame(mut peer, mut poll)?; return .None }
-    read_frame(mut peer, mut poll)?
+    read_frame(mut peer, mut poll, read_body)?
 }
 
 // Custom and page providers keep the ordinary one-call-per-request path.
@@ -54,15 +54,15 @@ pub fn serve(port: u16)
     provide { SerialCommits } { serve_loop(port)? }
 }
 
-priv fn serve_loop(port: u16)
+priv fn serve_loop(port: u16, archive: bool = false)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio,
             sql.Db, hemocortex.CommitGroup } fails { std.sys.IoError } {
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { let _ = try std.sys.Signals.close(move signals) }
-    provide { Terminal(signals) } { listen(port)? }
+    provide { Terminal(signals) } { listen(port, archive)? }
 }
 
-priv fn listen(port: u16)
+priv fn listen(port: u16, archive: bool = false)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, Lifecycle,
             sql.Db, hemocortex.CommitGroup } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(hc_client.wire.loopback(port), .{})?
@@ -87,9 +87,12 @@ priv fn listen(port: u16)
                 next += 1
                 continue
             }
-            handle_peer(mut peers, mut poll, mut pending, event, events.len() > 1)
+            handle_peer(mut peers, mut poll, mut pending, event, events.len() > 1 || (archive && peers.len() > 1))
         }
-        flush_writes(mut peers, mut poll, mut pending)
+        if finish_turn(archive, mut peers, mut poll, mut events, mut pending)? {
+            flush_replies(mut peers, mut poll)
+            return
+        }
         let now = std.sys.Clock.now()
         let i = peers.len()
         while i > 0 {
@@ -99,6 +102,19 @@ priv fn listen(port: u16)
             }
         }
     }
+}
+
+// A slow publication in the first pass may have overlapped a stop request.
+// Finish accepted writes before reporting shutdown to the listener.
+priv fn finish_turn(archive: bool, mut peers: Vec<Peer>, mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>, mut pending: PendingWrites) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, Lifecycle,
+            sql.Db, hemocortex.CommitGroup } fails { std.sys.IoError } {
+    let extend = archive && !pending.ops.is_empty() && pending.tokens.len() < peers.len()
+    let stopping = extend && Lifecycle.stopping()?
+    if extend && !stopping { collect_ready(mut peers, mut poll, mut events, mut pending)? }
+    flush_writes(mut peers, mut poll, mut pending)
+    stopping
 }
 
 // On termination stop accepting and reading commands. Give already encoded

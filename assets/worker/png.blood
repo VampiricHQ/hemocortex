@@ -1,0 +1,68 @@
+namespace hc_image_worker
+
+priv fn digest(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes)) }
+
+priv fn clipped(source: view image.Image, area: hc_schema.PixelWindow) -> image.Image {
+    let pixels = Vec.with_capacity_u8(area.width * area.height * 4)
+    for y in area.y..area.y+area.height {
+        let start = (y * source.w.to_u64() + area.x) * 4
+        pixels.push_bytes(source.pixels[start..start+area.width*4])
+    }
+    image.Image { w: area.width.to_u32(), h: area.height.to_u32(), pixels }
+}
+
+// Average the final pixels in byte space, weighting RGB by opacity. Zero
+// hidden color data even on a crop which needed no resampling.
+priv fn swatch(mut pixels: [u8]) -> hc_schema.ImageSwatch {
+    let r = 0u64
+    let g = 0u64
+    let b = 0u64
+    let alpha = 0u64
+    let count = pixels.len() / 4
+    for i in 0u64..count {
+        let at = i * 4
+        let a = pixels[at+3].to_u64()
+        if a == 0 {
+            pixels[at] = 0
+            pixels[at+1] = 0
+            pixels[at+2] = 0
+        } else {
+            r += pixels[at].to_u64() * a
+            g += pixels[at+1].to_u64() * a
+            b += pixels[at+2].to_u64() * a
+            alpha += a
+        }
+    }
+    let opacity = (alpha + count/2) / count
+    if opacity == 0 { return hc_schema.ImageSwatch { r: 0, g: 0, b: 0, a: 0 } }
+    hc_schema.ImageSwatch { r: ((r + alpha/2) / alpha).to_u8(), g: ((g + alpha/2) / alpha).to_u8(),
+        b: ((b + alpha/2) / alpha).to_u8(), a: opacity.to_u8() }
+}
+
+/// For private jobs created by hc_assets. The worker has no database or
+/// filesystem capability. Recompute the recipe before allocating a raster.
+pub fn render(task: hc_schema.ImageTask, original: [u8])
+    -> hc_schema.ImageResult fails { hc_schema.ImageProblem } {
+    let t = task.transform
+    if t.format != "image/png" { fail .Unsupported }
+    if original.is_empty() || original.len() > 32_768 { fail .Bounds }
+    if task.cache_key.len() != 64 || !std.enc.is_lower_hex(task.cache_key) ||
+        digest(original) != task.source_digest { fail .Integrity }
+    if hc_schema.image_transform(t.source_width, t.source_height, t.crop, t.focal, t.recipe)? != t {
+        fail .Integrity
+    }
+    if original.len() < 29 || std.bytes.load_u32_be(original, 0) != 0x89504e47 ||
+        original[24] != 8 || original[25] == 3 || original[28] != 0 { fail .Unsupported }
+    let source = image.png_decode(original, image.Caps { max_pixels: 262_144, max_chunks: 4096 },
+        .Libpng) ?? fail hc_schema.ImageProblem.Codec
+    if source.w.to_u64() != t.source_width || source.h.to_u64() != t.source_height ||
+        source.pixels.len() != t.source_width * t.source_height * 4 { fail .Integrity }
+    // Crop first so the resampling filter cannot blend in excluded pixels.
+    let cut = clipped(source, t.window)
+    let output = image.resize_with_cap(cut, t.width.to_u32(), t.height.to_u32(), 262_144)
+        ?? fail hc_schema.ImageProblem.Codec
+    let placeholder = swatch(mut output.pixels)
+    let png = image.png_encode(output) ?? fail hc_schema.ImageProblem.Codec
+    if png.is_empty() || png.len() > 1_100_000 { fail .Bounds }
+    hc_schema.ImageResult { cache_key: task.cache_key.clone(), digest: digest(png), placeholder, png }
+}

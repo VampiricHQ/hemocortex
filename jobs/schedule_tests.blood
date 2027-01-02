@@ -1,0 +1,248 @@
+namespace hc_jobs
+
+priv fn example_plan(id: str, missed: Missed = .Coalesce, every_seconds: i64 = 10) -> Schedule {
+    Schedule { id: id.clone(), row_id: 7, revision: 3, first_at: 100, every_seconds, missed }
+}
+
+priv fn scheduled_store(journal: str) needs { std.sys.Fs } fails { sql.Error } {
+    provide { hemocortex.Open(journal) } {
+        sql.exec_script(SCHEMA)?
+        sql.exec_script(SCHEDULE_SCHEMA)?
+        verify_schedules()?
+    }
+}
+
+priv fn tick_at(operator: Scheduler, worker: Worker, id: str, second: i64) -> Tick
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { At(second) } { operator.tick(worker, id)? }
+}
+
+priv fn observed(worker: Worker, id: str) -> ScheduleStatus needs { std.sys.Fs } fails { sql.Error } {
+    provide { Local(worker) } {
+        verify_schedules()?
+        schedule(stories(), id)?
+    }
+}
+
+priv fn first_tick(journal: str, operator: Scheduler, permit: Approval)
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { sql.Error } {
+    let worker = Worker.open(journal, stories())?
+    defer Worker.close(move worker)
+    provide { At(90) } { operator.create(worker, example_plan("digest"))? }
+    assert tick_at(operator, worker, "digest", 100)? == .Disabled
+    worker.enable(permit)?
+    assert tick_at(operator, worker, "digest", 99)? == .Waiting
+    let queued = tick_at(operator, worker, "digest", 100)?
+    assert queued == Tick.Queued { due: 100, skipped: 0,
+        cursor: Cursor { scope: stories(), seq: 1, event_id: "tick-digest-100" } }
+    assert tick_at(operator, worker, "digest", 100)? == .Waiting
+    assert tick_at(operator, worker, "digest", 98)? == .Waiting
+}
+
+test "L03 duplicate ticks survive a lost reply and restart while a dead job blocks overlap until replay" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let journal = dir.join("timed.hcx")?
+        scheduled_store(journal)?
+        let permit = approve(journal, stories())?
+        defer Approval.close(move permit)
+        let operator = Scheduler.open(journal, stories(), 17)?
+        defer Scheduler.close(move operator)
+        first_tick(journal, operator, permit)?
+        let worker = Worker.open(journal, stories())?
+        defer Worker.close(move worker)
+        assert tick_at(operator, worker, "digest", 100)? == .Disabled
+        worker.enable(permit)?
+        assert tick_at(operator, worker, "digest", 100)? == .Waiting
+        let prior = Tick.Held { event_id: "tick-digest-100" }
+        assert tick_at(operator, worker, "digest", 110)? == prior
+        let lease = claim(worker, 111)? ?? fail std.NotFound {}
+        assert tick_at(operator, worker, "digest", 112)? == prior
+        assert complete(worker, lease, .Reject, 113)? == .Dead
+        assert tick_at(operator, worker, "digest", 121)? == prior
+        provide { At(122) } { assert worker.replay("tick-digest-100", 0, 37, .OperatorRetry)? == 1 }
+        assert tick_at(operator, worker, "digest", 123)? == prior
+        assert answer(worker, 124, .Accepted)? == .Delivered
+        assert answer(worker, 135, .Accepted)? == .Idle
+        assert observed(worker, "digest")?.next_at == 110
+        let queued = tick_at(operator, worker, "digest", 135)?
+        assert queued == Tick.Queued { due: 130, skipped: 2,
+            cursor: Cursor { scope: stories(), seq: 2, event_id: "tick-digest-130" } }
+        let state = observed(worker, "digest")?
+        assert state.created_by == 17 && state.created_at == 90 && state.cancelled_by == 0
+        assert state.enqueued == 2 && state.last_due == .Some(130) && state.next_at == 140 && state.skipped == 2
+    }
+}
+
+test "L03 skip grace is inclusive, cancellation persists and queued work still runs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let journal = dir.join("grace.hcx")?
+        scheduled_store(journal)?
+        let permit = approve(journal, stories())?
+        defer Approval.close(move permit)
+        let operator = Scheduler.open(journal, stories(), 17)?
+        defer Scheduler.close(move operator)
+        let worker = Worker.open(journal, stories())?
+        defer Worker.close(move worker)
+        let different = Scheduler.open(journal, Scope { project: 3, handler: "story_published", version: 1 }, 5)?
+        defer Scheduler.close(move different)
+        let plan = example_plan("skip", .Skip { grace_seconds: 2 })
+        assert (try different.create(worker, plan)) is .Err(.Usage)
+        assert (try operator.create(worker, example_plan("bad%"))) is .Err(.Usage)
+        assert (try operator.create(worker, example_plan("bad", .Skip { grace_seconds: 10 }))) is .Err(.Usage)
+        assert (try operator.create(worker, example_plan("zero", .Coalesce, 0))) is .Err(.Usage)
+        assert (try operator.create(worker, example_plan("long", .Coalesce, MAX_INTERVAL+1))) is .Err(.Usage)
+        provide { At(99) } { operator.create(worker, plan)? }
+        worker.enable(permit)?
+        assert (try tick_at(different, worker, "skip", 100)) is .Err(.Usage)
+        let skipped = tick_at(operator, worker, "skip", 135)?
+        assert skipped == Tick.Skipped { count: 4 }
+        let initial = observed(worker, "skip")?
+        assert initial.last_due is .None && initial.next_at == 140 && initial.skipped == 4 && initial.enqueued == 0
+        assert tick_at(operator, worker, "skip", 135)? == .Waiting
+        let queued = tick_at(operator, worker, "skip", 142)?
+        assert queued == Tick.Queued { due: 140, skipped: 0,
+            cursor: Cursor { scope: stories(), seq: 1, event_id: "tick-skip-140" } }
+        worker.pause()
+        provide { At(143) } { operator.cancel(worker, "skip")? }
+        assert (try operator.cancel(worker, "skip")) is .Err(.Transaction)
+        assert (try operator.create(worker, plan)) is .Err(.UniqueViolation)
+        worker.enable(permit)?
+        assert tick_at(operator, worker, "skip", 150)? == .Cancelled
+        assert answer(worker, 150, .Accepted)? == .Delivered
+        let state = observed(worker, "skip")?
+        assert state.cancelled_by == 17 && state.cancelled_at == 143
+        assert state.last_due == .Some(140) && state.skipped == 4 && state.enqueued == 1
+    }
+}
+
+priv fn inject_collision(worker: Worker) needs { std.sys.Fs } fails { sql.Error } {
+    provide { Local(worker) } {
+        let _ = sql.tx_with(.Immediate, |mut tx: sql.Tx| -> Cursor {
+            enqueue(tx, stories(), change("tick-collision-120", 42, 120))?
+        })?
+    }
+}
+
+priv fn reject_collision(journal: str) needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { sql.Error } {
+    let permit = approve(journal, stories())?
+    defer Approval.close(move permit)
+    let operator = Scheduler.open(journal, stories(), 17)?
+    defer Scheduler.close(move operator)
+    let worker = Worker.open(journal, stories())?
+    defer Worker.close(move worker)
+    assert (try operator.create(worker, example_plan("reserved"))) is .Err(.Constraint)
+    operator.create(worker, example_plan("collision"))?
+    inject_collision(worker)?
+    worker.enable(permit)?
+    assert (try tick_at(operator, worker, "collision", 126)) is .Err(.UniqueViolation)
+}
+
+test "L03 conflicting event rolls back the cursor and fails passive reconciliation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let journal = dir.join("collision.hcx")?
+        scheduled_store(journal)?
+        provide { hemocortex.Open(journal) } {
+            let _ = sql.tx_with(.Immediate, |mut tx: sql.Tx| -> Cursor {
+                enqueue(tx, stories(), change("tick-reserved-120", 42, 120))?
+            })?
+        }
+        reject_collision(journal)?
+        provide { hemocortex.Open(journal) } {
+            let state = schedule(stories(), "collision")?
+            assert state.enqueued == 0 && state.skipped == 0 && state.next_at == 100 && state.last_due is .None
+            assert (try verify_schedules()) is .Err(.Decode)
+            assert feed(stories(), .None, 2)?.items.len() == 2
+        }
+    }
+}
+
+priv fn resume_copy(journal: str, stale: Scheduler, old: Approval)
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { sql.Error } {
+    let fresh = Scheduler.open(journal, stories(), 22)?
+    defer Scheduler.close(move fresh)
+    let permit = approve(journal, stories())?
+    defer Approval.close(move permit)
+    let worker = Worker.open(journal, stories())?
+    defer Worker.close(move worker)
+    assert (try worker.enable(old)) is .Err(.Usage)
+    assert tick_at(fresh, worker, "digest", 200)? == .Disabled
+    worker.enable(permit)?
+    assert (try tick_at(stale, worker, "digest", 200)) is .Err(.Usage)
+    assert (try stale.cancel(worker, "digest")) is .Err(.Usage)
+    assert observed(worker, "digest")?.next_at == 110
+    assert answer(worker, 200, .Accepted)? == .Delivered
+    let queued = tick_at(fresh, worker, "digest", 201)?
+    assert queued == Tick.Queued { due: 200, skipped: 9,
+        cursor: Cursor { scope: stories(), seq: 2, event_id: "tick-digest-200" } }
+    assert observed(worker, "digest")?.next_at == 210
+}
+
+test "L03 same-path restoration needs new operator and worker approval and validates the occurrence history" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("current")?
+        std.sys.Fs.create_dir_mode(root, 448)?
+        let journal = "$root/database.hcx"
+        let archive = dir.join("archive")?
+        scheduled_store(journal)?
+        let permit = approve(journal, stories())?
+        defer Approval.close(move permit)
+        let operator = Scheduler.open(journal, stories(), 17)?
+        defer Scheduler.close(move operator)
+        first_tick(journal, operator, permit)?
+        let info = hemocortex.backup(journal, archive)?
+        std.sys.Fs.rename(root, dir.join("prior")?)?
+        assert hemocortex.restore(archive, root)? == info
+        provide { hemocortex.Open(journal) } {
+            verify_schedules()?
+            assert schedule(stories(), "digest")?.next_at == 110
+            assert activity(stories(), "tick-digest-100")?.phase == "pending"
+        }
+        resume_copy(journal, operator, permit)?
+        provide { hemocortex.Open(journal) } {
+            let _ = sql"UPDATE hc_outbox SET revision=999 WHERE event_id='tick-digest-100'".exec()?
+            assert (try verify_schedules()) is .Err(.Decode)
+            let _ = sql"UPDATE hc_outbox SET revision=3 WHERE event_id='tick-digest-100'".exec()?
+            verify_schedules()?
+            let _ = sql"UPDATE hc_schedules SET skipped=0".exec()?
+            assert (try verify_schedules()) is .Err(.Decode)
+        }
+    }
+}
+
+test "L03 schedule catalog caps include cancelled plans and passive verification pages a full history" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let journal = dir.join("limits.hcx")?
+        scheduled_store(journal)?
+        let permit = approve(journal, stories())?
+        defer Approval.close(move permit)
+        let operator = Scheduler.open(journal, stories(), 17)?
+        defer Scheduler.close(move operator)
+        let worker = Worker.open(journal, stories())?
+        defer Worker.close(move worker)
+        worker.enable(permit)?
+        operator.create(worker, example_plan("frequent"))?
+        for i in 0i64..65 {
+            let now = 100 + 10*i
+            let _ = tick_at(operator, worker, "frequent", now)?
+            assert answer(worker, now, .Accepted)? == .Delivered
+        }
+        assert observed(worker, "frequent")?.enqueued == 65
+        operator.cancel(worker, "frequent")?
+        for i in 1i64..MAX_SCHEDULES { operator.create(worker, example_plan("daily$i"))? }
+        assert (try operator.create(worker, example_plan("extra"))) is .Err(.Constraint)
+        let queued = tick_at(operator, worker, "daily1", LAST_TICK)?
+        assert queued == Tick.Queued { due: 9223372030, skipped: 922337193,
+            cursor: Cursor { scope: stories(), seq: 66, event_id: "tick-daily1-9223372030" } }
+        assert observed(worker, "daily1")?.next_at == 9223372040
+    }
+}

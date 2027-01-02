@@ -1,0 +1,142 @@
+namespace hc_maintain
+
+// Names come only from the approved window number and pinned parent
+// directories. Never follow a path supplied by a status document.
+priv fn follow_parents(state: Protection) -> (str, str) needs { std.sys.Fs } fails { sql.Error } {
+    let index = state.current_window ?? fail sql.Error.Usage
+    let max = state.policy.followWindows ?? fail sql.Error.Usage
+    if index < 1 || index > max { fail .Usage }
+    let archives = private_directory(std.path.parent(state.archive) ?? fail sql.Error.Usage)?
+    let receipts = private_directory(std.path.parent(state.status_file) ?? fail sql.Error.Usage)?
+    if state.archive != "$archives/$index" || state.status_file != "$receipts/$index.json" ||
+        in_tree(archives, receipts) || in_tree(receipts, archives) { fail .Usage }
+    if !state.archive_parent_id.is_empty() && (fingerprint(archives)? != state.archive_parent_id ||
+        fingerprint(receipts)? != state.status_parent_id) { fail .Constraint }
+    (move archives, move receipts)
+}
+
+priv fn bind_follow(root: str, vault: str, originals: str, mut state: Protection)
+    needs { std.sys.Fs } fails { sql.Error } {
+    if state.policy.followWindows is .None { return }
+    if state.current_window is .None { state.current_window = .Some(1) }
+    let (archives, receipts) = follow_parents(state)?
+    for path in [root.clone(),vault.clone(),originals.clone()] {
+        if path.is_empty() { continue }
+        if in_tree(archives, path) || in_tree(path, archives) ||
+            in_tree(receipts, path) || in_tree(path, receipts) { fail .Usage }
+    }
+    state.archive_parent_id = fingerprint(archives)?
+    state.status_parent_id = fingerprint(receipts)?
+}
+
+// The server publishes the previous final receipt before announcing the
+// successor's base. A caller racing a publication can retry the same slot.
+// Only capture may persist a switch, and only after sealing the predecessor.
+priv fn follow_next(mut state: Protection) -> bool needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let ready = !state.copies.is_empty() && state.pending.is_empty() && state.retiring.is_empty() &&
+        state.copies[state.copies.len()-1].status.lineage == state.lineage &&
+        state.copies[state.copies.len()-1].status.receipt == state.anchor
+    next_recording(mut state,ready)?
+}
+
+// The recorder replaces the numbered status atomically. A lookup can see
+// the retired inode with zero links. Never consume it. Check permissions
+// and link count on the same open file whose bytes supply the next tip.
+priv fn successor_status(file: str) -> hemocortex.HistoryStatus needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let _ = hemocortex.backup_parent(file)?
+    for attempt in 0u64..4 {
+        if attempt != 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+        let fd = std.sys.Fs.open(file,.ReadNonBlockNoFollow) ?? fail sql.Error.Connection
+        defer std.sys.Fs.close_quiet(move fd)
+        let info = std.sys.Fs.stat_fd(fd) ?? fail sql.Error.Connection
+        if info.kind != .File || (info.mode & 63) != 0 || info.nlink > 1 { fail .Usage }
+        if info.nlink == 0 { continue }
+        if info.len == 0 || info.len > 4096 { fail .Usage }
+        let bytes = std.sys.Fs.read_exact_at(fd,0,info.len) ?? fail sql.Error.Connection
+        if (std.sys.Fs.size(fd) ?? fail sql.Error.Connection) != info.len { fail .Constraint }
+        let raw = bytes.to_str() ?? fail sql.Error.Decode
+        return std.json.decode<hemocortex.HistoryStatus>(raw) ?? fail sql.Error.Decode
+    }
+    fail .Constraint
+}
+
+// Lag observation can walk the same pinned names without sealing a copy.
+// Both paths must still verify the rotation against the previous terminal.
+priv fn next_recording(mut state: Protection, ready: bool = true) -> bool needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let .Some(limit) = state.policy.followWindows else { return false }
+    let current = state.current_window ?? fail sql.Error.Decode
+    let (archives, receipts) = follow_parents(state)?
+    if current >= 64 { return false }
+    let number = current + 1
+    let file = "$receipts/$number.json"
+    match try std.sys.Fs.lstat(file) {
+        .Err(error) => {
+            if error.kind != .NotFound { fail .Connection }
+            // A partially created successor or a later slot without this
+            // one is observable evidence of an incomplete handoff.
+            if std.sys.Fs.exists("$archives/$number") ?? fail sql.Error.Connection { fail .Constraint }
+            for n in number+1..65u64 {
+                if (std.sys.Fs.exists("$receipts/$n.json") ?? fail sql.Error.Connection) ||
+                    (std.sys.Fs.exists("$archives/$n") ?? fail sql.Error.Connection) { fail .Constraint }
+            }
+            return false
+        },
+        .Ok(info) => if info.kind != .File || info.nlink > 1 || (info.mode & 63) != 0 { fail .Usage },
+    }
+    if !ready || number > limit { fail .Constraint }
+    let next = successor_status(file)?
+    if !next.gap.is_empty() || next.database != state.database || next.lineage == state.lineage { fail .Constraint }
+    let archive = private_directory("$archives/$number")?
+    state.archive_id = fingerprint(archive)?
+    state.archive = move archive
+    state.status_file = move file
+    state.lineage = next.lineage.clone()
+    state.anchor = next.receipt.clone()
+    state.current_window = .Some(number)
+    true
+}
+
+// A writer can finish this window while its earlier prefix is being
+// sealed or transferred. Once a successor is visible the predecessor
+// must be final. Seal that tail once, in this same due slot, before
+// verifying the successor against it. Never chase an active writer.
+priv fn capture_successor(root: str, mut state: Protection, now: i64) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let next = state.clone()
+    if !follow_next(mut next)? { return false }
+    let terminal = history_status(state.status_file)?
+    if !terminal.gap.is_empty() || terminal.database != state.database ||
+        terminal.lineage != state.lineage { fail .Constraint }
+    if terminal.receipt == state.anchor {
+        state = move next
+    } else {
+        let _ = capture_window(root,mut state,now)?
+        if state.anchor != terminal.receipt || !follow_next(mut state)? { fail .Constraint }
+    }
+    true
+}
+
+priv fn capture_due(root: str, mut state: Protection, now: i64) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let due = now >= state.next_run
+    let begin = std.sys.Clock.now()
+    // A previously sealed batch remains recoverable even when the live
+    // journal disappeared during the outage. Finish that independent copy
+    // first. Do not claim a new capture or advance the slot on source loss.
+    let resumed = state.replica_pending.is_some()
+    if resumed { finish_replica(root,mut state)? }
+    if state.current_window is .Some(_) { let _ = follow_parents(state)? }
+    let result = capture_window(root, mut state, now, resumed)?
+    if due && state.current_window is .Some(_) {
+        // Each completed window is durable, but a process exit between
+        // windows must leave this slot due, including its missed ticks.
+        while capture_successor(root,mut state,now)? {
+            result = capture_window(root, mut state, now)?
+        }
+        advance_slot(mut state, now)
+        state.duration_ms = (std.sys.Clock.now() - begin) / 1_000_000
+        state.last_result = result.status.clone()
+        save_protection(root, state)?
+    }
+    std.json.encode(result)
+}

@@ -1,0 +1,43 @@
+namespace hc_example
+
+test "K04 the retired story archive preserves both editions but its deleted tip restores no downloads" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let demo = "$base/story"
+        object_story(demo, .Retired)?
+        let history = "$demo/history"
+        let latest = std.json.decode<hemocortex.HistoryStatus>(std.sys.Fs.read_text("$demo/status.json")?)?
+        let tip = latest.receipt
+        let retired = hemocortex.history_retired(history, tip)?
+        assert retired.len() == 2 && retired[0].revision == 1 && retired[1].revision == 2
+        let bundle = "$base/bundle"
+        let all = "$base/originals"
+        let working = "$base/working"
+        let _ = hemocortex.restore_history(history, tip, tip.utc_ns, working)?
+        provide { hemocortex.Open("$working/database.hcx") } {
+            assert sql"SELECT COUNT(*) FROM stories WHERE project=8 AND id=3".scalar<i64>()? == 0
+            assert sql"SELECT title FROM stories WHERE project=8 AND id=4 AND revision=2".scalar<str>()? == "Harbor at dusk"
+            assert sql"SELECT COUNT(*) FROM hc_read_shares WHERE project=8 AND reader=23".scalar<i64>()? == 0
+            assert sql"SELECT COUNT(*) FROM hc_outbox".scalar<i64>()? == 0
+            assert hc_objects.pack_history_originals("$demo/objects", bundle, history, tip)? == 2
+            assert hc_objects.unpack_history_originals(bundle, all, history, tip)? == 2
+            assert hc_objects.copy_originals(all, "$working/objects")? == 0
+            assert std.sys.Fs.list("$working/objects")?.is_empty()
+        }
+        for (name, version) in [("morning", 1i64), ("afternoon", 2i64)] {
+            let selected = std.json.decode<hemocortex.HistoryStatus>(std.sys.Fs.read_text("$demo/$name.json")?)?
+            let target = "$base/$name"
+            let restored = hemocortex.restore_history(history, tip, selected.receipt.utc_ns, target)?
+            assert restored.sequence == selected.receipt.sequence
+            provide { hemocortex.Open("$target/database.hcx") } {
+                assert hc_objects.copy_originals(all, "$target/objects")? == version.to_u64()
+                assert sql"SELECT version FROM downloads WHERE project=8 AND story=3 AND owner=12".scalar<i64>()? == version
+                assert sql"SELECT COUNT(*) FROM hc_outbox".scalar<i64>()? == 0
+            }
+            assert story_shared(target)?
+            read_object_story(target)?
+        }
+    }
+}

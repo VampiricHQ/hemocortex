@@ -1,0 +1,190 @@
+namespace hemocortex
+
+priv const RANKED_FEED: str = "SELECT s.id AS story, s.author,
+    ROW_NUMBER() OVER (PARTITION BY s.author ORDER BY s.score DESC NULLS LAST, s.id) AS pos,
+    RANK() OVER (PARTITION BY author ORDER BY score DESC NULLS LAST) AS place,
+    DENSE_RANK() OVER (PARTITION BY author ORDER BY score DESC NULLS LAST) AS tier
+    FROM stories s WHERE s.visible=$$1 ORDER BY pos, s.author NULLS LAST, story LIMIT $$2 OFFSET $$3"
+
+priv fn ranked_provider(seed: bool) needs { sql.Db, std.r#test.Asserts } fails { sql.Error } {
+    if seed {
+        sql.exec_script("CREATE TABLE stories(id INTEGER PRIMARY KEY, author INTEGER, score INTEGER, visible BOOLEAN);
+            CREATE INDEX feed ON stories(author,score,id);
+            INSERT INTO stories VALUES (2,10,7,TRUE),(1,10,7,TRUE),(3,10,4,TRUE),(4,10,NULL,TRUE),
+                (5,20,9,TRUE),(6,20,NULL,TRUE),(7,10,100,FALSE),
+                (8,NULL,NULL,TRUE),(9,NULL,NULL,TRUE),(10,NULL,3,TRUE)")?
+    }
+    let args: Vec<sql.Val> = [.Bool(true),.Int(6),.Int(2)]
+    let .Rows { rows } = sql.Db.run(.Auto, .Query, RANKED_FEED, args, 0)? else { fail sql.Error.Internal }
+    assert rows.columns == ["story","author","pos","place","tier"]
+    assert rows.items == [
+        .{ vals: [.Int(10),.Null,.Int(1),.Int(1),.Int(1)] },
+        .{ vals: [.Int(2),.Int(10),.Int(2),.Int(1),.Int(1)] },
+        .{ vals: [.Int(6),.Int(20),.Int(2),.Int(2),.Int(2)] },
+        .{ vals: [.Int(8),.Null,.Int(2),.Int(2),.Int(2)] },
+        .{ vals: [.Int(3),.Int(10),.Int(3),.Int(3),.Int(2)] },
+        .{ vals: [.Int(9),.Null,.Int(3),.Int(2),.Int(2)] }]
+    args[0] = .Null
+    assert sql.Db.run(.Auto, .Query, RANKED_FEED, args, 0)? ==
+        (.Rows { rows: .{ columns: rows.columns.clone(), items: [] } })
+    let top = "SELECT id, ROW_NUMBER() OVER (PARTITION BY author ORDER BY score DESC NULLS LAST,id) AS pos
+        FROM stories WHERE author=10 AND visible=TRUE ORDER BY pos LIMIT 2"
+    let old = sql.Db.run(.Auto, .Query, top, [], 0)?
+    assert old == (.Rows { rows: .{ columns: ["id","pos"], items: [
+        .{ vals: [.Int(1),.Int(1)] }, .{ vals: [.Int(2),.Int(2)] }] } })
+    let reader = sql.Db.begin(.ReadOnly)?
+    let writer = sql.Db.begin(.Immediate)?
+    let publish = "UPDATE stories SET visible=TRUE WHERE id=7"
+    let _ = sql.Db.run(.In(writer), .Exec, publish, [], 0)?
+    let own = sql.Db.run(.In(writer), .Query, top, [], 0)?
+    assert own == (.Rows { rows: .{ columns: ["id","pos"], items: [
+        .{ vals: [.Int(7),.Int(1)] }, .{ vals: [.Int(1),.Int(2)] }] } })
+    assert sql.Db.run(.In(reader), .Query, top, [], 0)? == old
+    sql.Db.rollback(writer)?
+    assert sql.Db.run(.Auto, .Query, top, [], 0)? == old
+    let _ = sql.Db.run(.Auto, .Exec, publish, [], 0)?
+    assert sql.Db.run(.In(reader), .Query, top, [], 0)? == old
+    assert sql.Db.run(.Auto, .Query, top, [], 0)? == own
+    sql.Db.rollback(reader)?
+    let _ = sql.Db.run(.Auto, .Exec, "UPDATE stories SET visible=FALSE WHERE id=7", [], 0)?
+}
+
+test "P03 ranking filters first, pages last and survives both stores' rollback, commit, reopen and restore" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("feed.hcx")?
+        let pages = dir.join("feed-pages")?
+        for seed in [true, false] {
+            provide { Open(file) } { ranked_provider(seed)? }
+            provide { Paged(pages, 197, seed) } { ranked_provider(seed)? }
+        }
+        let journal_copy = dir.join("journal-copy")?
+        let image_copy = dir.join("image-copy")?
+        let journal = backup(file, "$file-archive")?
+        assert restore("$file-archive", journal_copy)? == journal
+        let sequence = backup_paged(pages, 197, "$pages-archive")?
+        assert restore_paged("$pages-archive", 197, image_copy)? == sequence
+        provide { Open("$journal_copy/database.hcx") } { ranked_provider(false)? }
+        provide { Paged(image_copy, 197, false) } { ranked_provider(false)? }
+    }
+}
+
+test "P03 ranking preserves independent orderings, peers and null extensions after joining" {
+    let tx = PageCatalog.from_entries([], 1, 310)?
+    let _ = tx.run(.Exec, "CREATE TABLE posts(id INTEGER PRIMARY KEY, author INTEGER, rank INTEGER)", [])?
+    let _ = tx.run(.Exec, "CREATE TABLE ratings(id INTEGER PRIMARY KEY, score INTEGER)", [])?
+    let _ = tx.run(.Exec, "INSERT INTO posts VALUES (4,1,8),(2,1,8),(3,1,9),(1,1,8)", [])?
+    let _ = tx.run(.Exec, "INSERT INTO ratings VALUES (1,10),(3,5)", [])?
+    let stmt = "SELECT p.id, ROW_NUMBER() OVER (PARTITION BY p.author, p.rank ORDER BY r.score ASC, p.id DESC),
+        RANK() OVER (ORDER BY r.score DESC), DENSE_RANK() OVER (ORDER BY r.score ASC NULLS FIRST)
+        FROM posts p LEFT JOIN ratings r ON p.id=r.id ORDER BY 1"
+    let binding = tx.bind(stmt, [])?
+    assert binding.columns == ["id","row_number","rank","dense_rank"]
+    assert binding.types == [.Integer,.Integer,.Integer,.Integer]
+    for path in [ReadPath.Automatic, .Reference] {
+        assert tx.inspect(binding, path)?.rows.items == [
+            .{ vals: [.Int(1),.Int(1),.Int(3),.Int(3)] },
+            .{ vals: [.Int(2),.Int(3),.Int(1),.Int(1)] },
+            .{ vals: [.Int(3),.Int(1),.Int(4),.Int(2)] },
+            .{ vals: [.Int(4),.Int(2),.Int(1),.Int(1)] }]
+        let tied = "SELECT *, ROW_NUMBER() OVER (ORDER BY author) AS n FROM posts ORDER BY n"
+        let rows = tx.read(tied, [], path)?
+        assert rows.columns == ["id","author","rank","n"]
+        assert rows.items[0].vals == [.Int(4),.Int(1),.Int(8),.Int(1)]
+        assert rows.items[3].vals == [.Int(1),.Int(1),.Int(8),.Int(4)]
+        let friends = "SELECT id, RANK() OVER (ORDER BY id DESC) AS n FROM posts p
+            WHERE EXISTS (SELECT 1 FROM ratings r WHERE r.id=p.id) ORDER BY n LIMIT ? OFFSET ?"
+        assert tx.read(friends, [.Int(1),.Int(1)], path)?.items == [.{ vals: [.Int(1),.Int(2)] }]
+    }
+}
+
+test "P03 ranking precedes DISTINCT and indexed page shortcuts" {
+    let db = sorted_people()?
+    let stmt = "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS pos FROM cards
+        WHERE id<? ORDER BY id DESC LIMIT 2 OFFSET 2"
+    let page = compare_paths(db, stmt, [.Int(598)])?
+    assert page.rows.items == [.{ vals: [.Int(595),.Int(596)] }, .{ vals: [.Int(594),.Int(595)] }]
+    let ties = "SELECT DISTINCT RANK() OVER (ORDER BY room) AS place FROM people ORDER BY place"
+    assert compare_paths(db, ties)?.rows.items == [.{ vals: [.Int(1)] }, .{ vals: [.Int(301)] }]
+}
+
+test "P03 ranking resolves keys before scanning and rejects unsupported windows and write contexts" {
+    let tx = PageCatalog.from_entries([], 1, 311)?
+    let create = "CREATE TABLE posts(id INTEGER PRIMARY KEY, author INTEGER)"
+    let _ = tx.run(.Exec, create, [])?
+    let rank = "RANK() OVER (ORDER BY id)"
+    let good = "SELECT $rank AS place FROM posts"
+    assert tx.read(good, [])? == (sql.Rows { columns: ["place"], items: [] })
+    assert (try tx.bind("SELECT id AS k, RANK() OVER (ORDER BY k) FROM posts LIMIT 0", [])) is .Err(.NotFound)
+    assert (try tx.bind("SELECT RANK() OVER (PARTITION BY missing ORDER BY id) FROM posts", [])) is .Err(.NotFound)
+    assert (try tx.bind("SELECT $rank FROM posts p JOIN posts q ON p.id=q.id", [])) is .Err(.Usage)
+    for bad in ["SELECT RANK() FROM posts", "SELECT RANK(id) OVER (ORDER BY id) FROM posts",
+        "SELECT RANK() OVER () FROM posts", "SELECT RANK() OVER (PARTITION BY id) FROM posts",
+        "SELECT ROW_NUMBER() OVER w FROM posts", "SELECT RANK() OVER (ORDER BY id+1) FROM posts",
+        "SELECT RANK() OVER (ORDER BY 1) FROM posts", "SELECT RANK() OVER (ORDER BY id ROWS CURRENT ROW) FROM posts",
+        "SELECT $rank + 1 FROM posts", "SELECT SUM(id) OVER (ORDER BY id) FROM posts",
+        "SELECT COUNT(*), $rank FROM posts", "$good GROUP BY id", "$good ORDER BY COUNT(*)",
+        "SELECT id FROM posts WHERE $rank = 1", "SELECT id FROM posts ORDER BY $rank",
+        "$good UNION ALL SELECT 1", "SELECT 1 UNION ALL $good", "$good; DELETE FROM posts"] {
+        assert (try tx.bind(bad, [])) is .Err(_)
+    }
+    assert (try tx.bind("SELECT RANK() OVER (ORDER BY ?) FROM posts", [.Int(1)])) is .Err(_)
+    assert (try tx.run(.Returning, "INSERT INTO posts VALUES (1,1) RETURNING $rank", [])) is .Err(_)
+    assert tx.read(good, [])?.items.is_empty()
+    assert pg_preflight("$create; $good").blocked > 0
+    provide { std.sys.Clock.Fixed } {
+        let scope = DiagnosticScope { project: 1, role: 5 }
+        let meter = ReadMeter.open(scope)?
+        assert (try tx.db.explain(scope, good, [], ReadLimits {})) is .Err(_)
+        assert (try meter.measure(scope, tx.db, good, [], ReadLimits {})) is .Err(_)
+    }
+}
+
+test "P03 ranking limits keys, windows, workspace and input before paging" {
+    let tx = PageCatalog.from_entries([], 1, 312)?
+    let _ = tx.run(.Exec, "CREATE TABLE posts(id INTEGER)", [])?
+    let _ = tx.run(.Exec, "INSERT INTO posts VALUES (2),(1)", [])?
+    let rank = "RANK() OVER (ORDER BY id)"
+    let four = "$rank, $rank, $rank, $rank"
+    assert tx.bind("SELECT $four FROM posts", [])?.columns.len() == 4
+    assert (try tx.bind("SELECT $four, $rank FROM posts", [])) is .Err(.Usage)
+    let eight = "RANK() OVER (PARTITION BY id,id ORDER BY id,id,id,id,id,id"
+    assert tx.bind("SELECT $eight) FROM posts", [])?.columns.len() == 1
+    assert (try tx.bind("SELECT $eight,id) FROM posts", [])) is .Err(.Usage)
+    let statement = "SELECT $rank FROM posts LIMIT 1"
+    let binding = tx.bind(statement, [])?
+    for path in [ReadPath.Automatic, .Reference] {
+        let result = tx.inspect(binding, path, ReadLimits { workspace_bytes: 320 })?
+        assert result.plan.group_bytes == 320 && result.rows.items == [.{ vals: [.Int(2)] }]
+        assert (try tx.read(statement, [], path, ReadLimits { workspace_bytes: 319 })) is .Err(.Usage)
+        assert (try tx.read(statement, [], path, ReadLimits { rows: 1 })) is .Err(.Usage)
+    }
+    let db = empty_catalog()
+    let _ = evaluate(mut db, .Exec, "CREATE TABLE posts(id INTEGER)", [])?
+    for i in 0u64..16_384 { db.tables[0].rows.push(.{ vals: [.Int(i.to_i64())] }) }
+    assert db.inspect(statement, [])?.rows.items == [.{ vals: [.Int(1)] }]
+    db.tables[0].rows.push(.{ vals: [.Int(1)] })
+    assert (try db.inspect(statement, [])) is .Err(.Usage)
+}
+
+test "P03 ranking uses visible rows and columns in the current project and rechecks shares" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let store = Store.open(d.join("app")?)?
+        defer Store.close(move store)
+        app_seed(store)?
+        let session = store.app_session(app_user(8,2), grants_for_test())?
+        defer AppSession.close(move session)
+        let page = "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS pos,
+            RANK() OVER (PARTITION BY revision ORDER BY id DESC) AS place FROM notes ORDER BY id DESC LIMIT 1"
+        assert store.query_as(session, page, [])?.items == [.{ vals: [.Int(2),.Int(2),.Int(1)] }]
+        for key in ["ORDER BY secret", "ORDER BY n.owner", "PARTITION BY project ORDER BY id"] {
+            let hidden = "SELECT DENSE_RANK() OVER ($key) FROM notes n WHERE FALSE LIMIT 0"
+            assert (try store.query_as(session, hidden, [])) is .Err(.NotFound)
+        }
+        store.exec_script("DELETE FROM hc_read_shares WHERE project=8 AND owner=1 AND reader=2")?
+        assert store.query_as(session, page, [])?.items == [.{ vals: [.Int(2),.Int(1),.Int(1)] }]
+    }
+}

@@ -1,0 +1,63 @@
+namespace hc_schema
+
+priv const HISTORY_COUNT_ONLY: str =
+    r#"{"version":1,"destination":"offsite","keyRef":"archive","intervalSeconds":900,"retainCopies":4}"#
+
+test "K02 a scheduled replica names both destinations explicitly and cannot alias the primary vault" {
+    let config = HISTORY_COUNT_ONLY.replace("}",r#","replicaDestination":"mirror","replicaReceipts":"safe"}"#)
+    let policy = parse_history_policy(config) ?? fail std.NotFound {}
+    assert policy.replicaDestination == "mirror" && policy.replicaReceipts == "safe"
+    assert std.json.encode(policy) == config
+    assert parse_history_policy(config.replace("safe","mirror")).is_some()
+    assert parse_history_policy(config.replace("mirror","offsite")).is_none()
+    for value in ["null","true","5","[]","\"\"","\"../escape\"","\"Bad\""] {
+        assert parse_history_policy(config.replace("\"mirror\"",value)).is_none()
+        assert parse_history_policy(config.replace("\"safe\"",value)).is_none()
+    }
+    for key in ["replicaDestination","replicaReceipts"] {
+        assert parse_history_policy(HISTORY_COUNT_ONLY.replace("}",",\"$key\":\"mirror\"}")).is_none()
+        assert parse_history_policy(config.replace("}",",\"$key\":\"other\"}")).is_none()
+    }
+}
+
+test "K02 retainSeconds is optional without changing count-only history JSON" {
+    for raw in [HISTORY_COUNT_ONLY.clone(), HISTORY_COUNT_ONLY.replace("}", ",\"originals\":\"media\"}")] {
+        let policy = parse_history_policy(raw) ?? fail std.NotFound {}
+        assert policy.retainSeconds.is_none()
+        assert std.json.encode(policy) == raw
+        for seconds in [60i64, 604_800i64, 31_536_000i64] {
+            let source = raw.replace("}", ",\"retainSeconds\":$seconds}")
+            let timed = parse_history_policy(source) ?? fail std.NotFound {}
+            assert timed.retainSeconds == .Some(seconds) && timed.retainCopies == 4
+            assert timed.originals == policy.originals
+            assert std.json.encode(timed) == source
+        }
+    }
+}
+
+test "K02 retainSeconds cannot be null, out of range, duplicated or ambiguous" {
+    for value in ["null", "false", "{}", "[]", "\"60\"", "-1", "0", "59", "60.5", "31536001",
+                  "9223372036854775808", "60,\"retainSeconds\":120"] {
+        assert parse_history_policy(HISTORY_COUNT_ONLY.replace("}", ",\"retainSeconds\":$value}")).is_none()
+    }
+    let policy = HISTORY_COUNT_ONLY.replace("}", ",\"retainSeconds\":604800}")
+    assert parse_history_policy(policy.replace("\"retainCopies\":4,", "")).is_none()
+    assert parse_history_policy(policy.replace("\"retainCopies\":4", "\"retainCopies\":65")).is_none()
+    assert parse_history_policy(policy.replace("retainSeconds", "retainDays")).is_none()
+    assert parse_history_policy(policy.replace("version\":1", "version\":2")).is_none()
+}
+
+test "K02 numbered handoffs require time retention and an explicit window limit" {
+    let policy = HISTORY_COUNT_ONLY.replace("}", ",\"retainSeconds\":604800}")
+    assert (parse_history_policy(policy) ?? fail std.NotFound {}).followWindows.is_none()
+    for n in [2u64, 4u64, 64u64] {
+        let suffix = ",\"followWindows\":$n}"
+        assert parse_history_policy(HISTORY_COUNT_ONLY.replace("}", suffix)).is_none()
+        let raw = policy.replace("}", suffix)
+        let parsed = parse_history_policy(raw) ?? fail std.NotFound {}
+        assert parsed.followWindows == .Some(n) && std.json.encode(parsed) == raw
+    }
+    for bad in ["null","-1","0","1","65","2.5","true","\"4\"","2,\"followWindows\":3"] {
+        assert parse_history_policy(policy.replace("}",",\"followWindows\":$bad}")).is_none()
+    }
+}

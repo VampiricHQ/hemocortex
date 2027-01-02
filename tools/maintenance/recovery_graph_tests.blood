@@ -1,0 +1,205 @@
+namespace hc_maintain
+
+priv fn graph_picks() -> hemocortex.GraphRequest {
+    let parent = hemocortex.TableGrant { role: 1, table: "stories", visible: ["id","revision","title"],
+        editable: ["title"], create: true }
+    let child = hemocortex.TableGrant { role: 1, table: "replies", visible: ["id","revision","story_id","note"],
+        editable: ["story_id","note"], create: true }
+    let link = hemocortex.TableGrant { role: 1, table: "captions", create: true,
+        visible: ["id","revision","story_id","reply_id","sample"], editable: ["story_id","reply_id","sample"] }
+    // The third selection is an incoming reference to the first one.
+    hemocortex.GraphRequest { version: 1, project: 8, owner: 12, role: 1, rows: [
+        hemocortex.GraphPick { grant: child, row: 22, replacement: 38 },
+        hemocortex.GraphPick { grant: parent, row: 7, replacement: 18 },
+        hemocortex.GraphPick { grant: link, row: 42, replacement: 73 }
+    ] }
+}
+
+priv fn graph_archives(base: str) -> Vec<str> needs { std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let live = "$base/source"
+    recovery_fixture(live)?
+    provide { hemocortex.Open(live) } {
+        sql.exec_script("
+            CREATE TABLE replies(project INTEGER NOT NULL, owner INTEGER NOT NULL, id INTEGER NOT NULL,
+                revision INTEGER NOT NULL, story_id INTEGER NOT NULL, note TEXT, PRIMARY KEY(project,owner,id),
+                FOREIGN KEY(project,owner,story_id) REFERENCES stories(project,owner,id));
+            CREATE TABLE captions(project INTEGER NOT NULL, owner INTEGER NOT NULL, id INTEGER NOT NULL,
+                revision INTEGER NOT NULL, story_id INTEGER NOT NULL, reply_id INTEGER NOT NULL, sample BYTEA,
+                PRIMARY KEY(project,owner,id),
+                FOREIGN KEY(project,owner,story_id) REFERENCES stories(project,owner,id),
+                FOREIGN KEY(project,owner,reply_id) REFERENCES replies(project,owner,id));
+            INSERT INTO replies VALUES (8,12,22,3,7,'Secret reply'),(8,12,23,4,7,'Unselected')")?
+        let _ = sql.Db.run(.Auto,.Exec,"INSERT INTO captions VALUES (8,12,42,4,7,22,?)",[.Bytes([255,0,41])],0)?
+    }
+    let _ = hemocortex.backup(live,"$base/earlier")?
+    provide { hemocortex.Open(live) } {
+        sql.exec_script("DELETE FROM captions WHERE project=8;
+            DELETE FROM replies WHERE project=8;
+            DELETE FROM stories WHERE project=8 AND owner=12 AND id=7")?
+    }
+    let _ = hemocortex.backup(live,"$base/current")?
+    replica_fixture_file("$base/access",DECISIONS)?
+    replica_fixture_file("$base/picks",std.json.encode(graph_picks()))?
+    ["graph-plan","$base/earlier","$base/current","$base/output","$base/access","$base/picks"]
+}
+
+priv fn graph_review(args: [str]) -> GraphReview needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    std.json.decode<GraphReview>(recovery_command(args)?) ?? fail sql.Error.Decode
+}
+
+test "K04 graph recovery brings back two missing dependencies and only the selected incoming link" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let args = graph_archives(base)?
+        std.sys.Fs.remove("$base/source")?
+        let count = std.sys.Fs.list(base)?.len()
+        let plan = graph_review(args)?
+        assert std.sys.Fs.list(base)?.len() == count && !std.sys.Fs.exists(args[3])?
+        assert plan.status == "review" && plan.change.rows.len() == 3 && plan.change.receipt_table_created
+        assert plan.change.rows[0].parents == [2] && plan.change.rows[1].parents.is_empty()
+        assert plan.change.rows[2].parents == [2,1] && plan.change.rows[2].fields == 3
+        assert plan.output.tables == plan.current.tables + 1 && plan.output.sequence == plan.current.sequence + 2
+        assert plan.output.records == plan.current.records + 6
+        assert plan.checks.contains("outbox_dispatch_disabled") && plan.checks.contains("related_graph")
+        for private in [base.clone(),"Private moon","Secret reply","private_event","\"owner\":","\"editable\":"] {
+            assert !std.json.encode(plan).contains(private)
+        }
+        let apply = args.clone()
+        apply[0] = "graph-apply"
+        apply.push(plan.approval.clone())
+        let done = graph_review(apply)?
+        assert done.status == "prepared" && done.approval.is_empty() && done.change == plan.change
+        let journal = "$base/output/database.hcx"
+        let raw = std.sys.Fs.read(journal)?
+        let again = graph_review(apply)?
+        assert again.status == "replayed" && again.output == plan.output && std.sys.Fs.read(journal)? == raw
+        provide { hemocortex.Open(journal) } {
+            assert sql"SELECT COUNT(*) FROM replies".scalar<i64>()? == 1
+            assert sql"SELECT title FROM stories WHERE project=8 AND id=18 AND revision=1".scalar<str>()? == "Private moon"
+            assert sql"SELECT title FROM stories WHERE project=9 AND id=7".scalar<str>()? == "Private sun"
+            assert sql"SELECT note FROM replies WHERE story_id=18 AND id=38".scalar<str>()? == "Secret reply"
+            assert sql"SELECT COUNT(*) FROM captions WHERE story_id=18 AND reply_id=38 AND id=73".scalar<i64>()? == 1
+            assert sql"SELECT COUNT(*) FROM hc_recovered_rows".scalar<i64>()? == 3
+            assert sql"SELECT reader FROM hc_read_shares".scalar<i64>()? == 34
+            assert sql"SELECT COUNT(*) FROM hc_outbox WHERE phase='pending' AND attempts=0".scalar<i64>()? == 1
+        }
+        assert hemocortex.verify_backup(args[1])? == plan.earlier && hemocortex.verify_backup(args[2])? == plan.current
+        assert hemocortex.backup(journal,"$base/repaired")? == plan.output
+        args[2] = "$base/repaired"
+        args[3] = "$base/duplicate"
+        let next = graph_picks()
+        next.rows[0].replacement = 39
+        next.rows[1].replacement = 19
+        next.rows[2].replacement = 74
+        std.sys.write_text(args[5],std.json.encode(next))?
+        std.sys.write_text(args[4],DECISIONS.replace("17","18"))?
+        assert (try recovery_command(args)) is .Err(.UniqueViolation)
+        assert !std.sys.Fs.exists(args[3])? && std.sys.Fs.read(journal)? == raw
+    }
+}
+
+test "K04 graph previews cannot approve a repair or hide a forged dependency or count" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let args = graph_archives(base)?
+        let plan = graph_review(args)?
+        let file = "$base/review"
+        replica_fixture_file(file,std.json.encode(plan))?
+        let raw = recovery_command(["graph-preview",file.clone()])?
+        let report = hc_schema.parse_access_preview(raw) ?? fail sql.Error.Decode
+        let graph = report.graph ?? fail sql.Error.Decode
+        assert report.version == 4 && report.checks == plan.checks && report.prepared_sequence == plan.output.sequence
+        assert graph.rows[0].table == 1 && graph.rows[1].table == 2 && graph.rows[2].table == 3
+        assert graph.rows[2].parents == [2,1] && graph.rows[1].replacement == 18
+        for private in [plan.binding.clone(),plan.approval.clone(),plan.access.authority_digest.clone(),
+            "stories","captions","replies","owner","principal","Secret reply"] { assert !raw.contains(private) }
+        assert (try recovery_command(["related-preview",file.clone()])) is .Err(.Usage)
+        args[0] = "graph-apply"
+        args.push(report.review_id.clone())
+        assert (try recovery_command(args)) is .Err(.Constraint)
+        assert !std.sys.Fs.exists(args[3])?
+        plan.change.rows[0].parents = [3]
+        std.sys.write_text(file,std.json.encode(plan))?
+        assert (try recovery_command(["graph-preview",file.clone()])) is .Err(.Constraint)
+        plan.approval = ""
+        plan.approval = graph_approval(plan)
+        std.sys.write_text(file,std.json.encode(plan))?
+        assert (try recovery_command(["graph-preview",file.clone()])) is .Err(.Usage)
+        plan.change.rows[0].parents = [2]
+        plan.output.records -= 1
+        plan.approval = ""
+        plan.approval = graph_approval(plan)
+        std.sys.write_text(file,std.json.encode(plan))?
+        assert (try recovery_command(["graph-preview",file.clone()])) is .Err(.Decode)
+    }
+}
+
+test "K04 graph grants, memberships, archive order and private selection are rechecked at publication" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let args = graph_archives(base)?
+        let plan = graph_review(args)?
+        args[0] = "graph-apply"
+        args.push(plan.approval.clone())
+        let original = std.json.encode(graph_picks())
+        let file = args[5].clone()
+        replica_fixture_file("$base/other",original)?
+        args[5] = "$base/other"
+        assert (try recovery_command(args)) is .Err(.Constraint)
+        std.sys.Fs.symlink(file,"$base/link")?
+        args[5] = "$base/link"
+        assert (try recovery_command(args)) is .Err(.Usage)
+        args[5] = file.clone()
+        for bad in ["", "{}", std.text.repeat(" ",65_537),original.replace("\"row\":22","\"row\":22,\"extra\":0")] {
+            std.sys.write_text(file,bad)?
+            assert (try recovery_command(args)) is .Err(.Usage)
+        }
+        let request = graph_picks()
+        request.rows[2].grant.editable = ["story_id","reply_id"]
+        std.sys.write_text(file,std.json.encode(request))?
+        assert (try recovery_command(args)) is .Err(.Usage)
+        std.sys.write_text(file,"$original\n")?
+        assert (try recovery_command(args)) is .Err(.Constraint)
+        std.sys.write_text(file,original)?
+        std.sys.write_text(args[4],DECISIONS.replace("34","35"))?
+        assert (try recovery_command(args)) is .Err(.Constraint)
+        std.sys.write_text(args[4],DECISIONS.replace("12","19"))?
+        assert (try recovery_command(args)) is .Err(.NotFound)
+        std.sys.write_text(args[4],DECISIONS)?
+        args[1] = "$base/current"
+        args[2] = "$base/earlier"
+        assert (try recovery_command(args)) is .Err(_)
+        assert !std.sys.Fs.exists(args[3])?
+    }
+}
+
+test "K04 graph retry recognizes a lost reply only after the entire publication" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let args = graph_archives(base)?
+        for cut in ["database.hcx","database.hcx.head"] {
+            let target = "$base/copy-$cut-out"
+            args[3] = target.clone()
+            let plan = graph_review(args)?
+            let apply = args.clone()
+            apply[0] = "graph-apply"
+            apply.push(plan.approval.clone())
+            provide { PublicationCut("$target/$cut") } { assert (try recovery_command(apply)) is .Err(.Connection) }
+            let captured = std.sys.Fs.read("$target/database.hcx")?
+            if cut == "database.hcx.head" {
+                assert graph_review(apply)?.status == "replayed"
+                replica_fixture_file("$target/unrelated","untouched")?
+            }
+            assert (try recovery_command(apply)) is .Err(.Constraint)
+            assert std.sys.Fs.read("$target/database.hcx")? == captured
+        }
+    }
+}

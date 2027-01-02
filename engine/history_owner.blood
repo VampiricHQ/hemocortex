@@ -1,0 +1,150 @@
+namespace hemocortex
+
+@derive(std.Json)
+pub struct HistoryStatus {
+    pub database: str
+    pub lineage: str
+    pub receipt: HistoryReceipt
+    pub points: u64
+    pub bytes: u64
+    pub gap: str = ""
+}
+
+/// Single writer for a bounded local archive. A failed archive operation
+/// cannot turn a committed SQL result into a failed write or be retried as SQL.
+/// Check status after every operation and keep the receipt independently.
+pub linear struct HistoryOwner {
+    live: LiveStore
+    root: str
+    anchor: std.sys.FileId
+    limit: u64
+    journal: u64
+    end: u64
+    report: HistoryStatus
+    gap_reported: bool = false
+    rolling: Option<ArchiveSchedule> = .None
+}
+
+priv fn history_position(store: Store) -> (str, Position) fails { sql.Error } {
+    std.sync.Mutex.with<Database, Result<(str, Position), sql.Error>>(
+        store.state, |mut db: Database| -> Result<(str, Position), sql.Error> {
+            if db.poisoned { return .Err(.Connection) }
+            .Ok((db.path.clone(), db.position))
+        })?
+}
+
+priv fn history_source(live: LiveStore) -> (str, Position) fails { sql.Error } {
+    std.sync.Mutex.with<LiveOwner, Result<(str, Position), sql.Error>>(live.owner,
+        |mut owner: LiveOwner| -> Result<(str, Position), sql.Error> { try history_position(owner.store) })?
+}
+
+/// Take over a journal owner and start a new lineage in a fresh directory.
+/// The oldest time available is the observation made while holding this owner.
+/// No timestamps are invented for earlier frames in the complete base.
+pub fn HistoryOwner.start(move store: Store, root: str, max_bytes: u64, pin_ns: u64)
+    -> HistoryOwner needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let live = LiveStore.attach(move store)
+    errdefer LiveStore.close(move live)
+    if max_bytes <= HISTORY_ENTRY_LIMIT || pin_ns == 0 { fail .Usage }
+    let (path, tip) = history_source(live)?
+    let info = std.sys.Fs.lstat(path) ?? fail sql.Error.Connection
+    let id = std.enc.hex_32(std.crypto.sha256("${info.dev}/${info.inode}/${info.inode_hi}"))
+    let parent = backup_reserve(root, "$path.head")?
+    let anchor = std.sys.Fs.lstat(root) ?? fail sql.Error.Connection
+    let location = anchor.file_id() ?? fail sql.Error.Connection
+    let now = std.sys.Clock.wall().ns
+    if now < 0 { fail .Usage }
+    let base = live.backup_live("$root/base", max_bytes - HISTORY_ENTRY_LIMIT, pin_ns)?
+    if base.sequence != tip.sequence || base.journal_bytes != tip.offset { fail .Decode }
+    let lineage = std.enc.hex_32(std.crypto.sha256("$id/$now/${anchor.dev}/${anchor.inode}/${anchor.inode_hi}/${base.journal_sha256}"))
+    let point = HistoryPoint { sequence: tip.sequence, offset: tip.offset, previous: tip.previous,
+        utc_ns: now, digest: base.journal_sha256.clone() }
+    let entry = HistoryEntry { database: id.clone(), lineage: lineage.clone(), engine: version(),
+        journal: base.journal, point, base: .Some(base.clone()) }
+    let (receipt, size) = history_publish(root, entry)?
+    copy_sync_dir(parent)?
+    let bytes = base.journal_bytes + base.checkpoint_bytes + std.json.encode(base).len() + 1 + size
+    HistoryOwner { live: move live, root: root.clone(), anchor: location, limit: max_bytes, journal: base.journal,
+        end: tip.offset, report: HistoryStatus { database: id, lineage, receipt, points: 1, bytes } }
+}
+
+pub fn HistoryOwner.close(move owner: HistoryOwner) needs { std.sys.Fs } {
+    let HistoryOwner { live, .. } = move owner
+    LiveStore.close(move live)
+}
+
+pub fn HistoryOwner.status(owner: HistoryOwner) -> HistoryStatus { owner.report.clone() }
+
+priv fn save_segment(live: LiveStore, root: str, start: u64, tip: Position)
+    -> str needs { std.sys.Fs } fails { sql.Error } {
+    let fd = backup_output(history_segment(root, tip.sequence))?
+    defer close_file(move fd)
+    let length = tip.offset - start
+    let digest = std.sync.Mutex.with<LiveOwner, Result<str, sql.Error>>(live.owner, |mut owner: LiveOwner| -> Result<str, sql.Error> {
+        try history_copy(owner.store.fd, start, fd, 0, length)
+    })?
+    std.sys.Fs.sync(fd, .Stable) ?? fail .Connection
+    if (std.sys.Fs.size(fd) ?? fail sql.Error.Connection) != length || history_digest(fd, 0, length)? != digest {
+        fail .Decode
+    }
+    copy_sync_dir(root)?
+    move digest
+}
+
+// Observe the complete marker before returning a result or accepting another
+// write. Declined groups, empty scripts and read-only queries have no segment.
+priv fn append_publication(mut owner: HistoryOwner, now: i64) needs { std.sys.Fs } fails { sql.Error } {
+    let (_, tip) = history_source(owner.live)?
+    let last = owner.report.receipt
+    if tip.sequence == last.sequence && tip.offset == owner.end { return }
+    if tip.sequence <= last.sequence || tip.sequence - last.sequence > MAX_GROUP || tip.offset <= owner.end { fail .Decode }
+    if now < last.utc_ns { fail .Constraint }
+    let _ = copy_parent(history_segment(owner.root, tip.sequence)) ?? fail sql.Error.Connection
+    let dir = std.sys.Fs.lstat(owner.root) ?? fail sql.Error.Connection
+    if dir.kind != .Dir || dir.file_id() != .Some(owner.anchor) || (dir.mode & 63) != 0 { fail .Connection }
+    let size = tip.offset - owner.end
+    let free = owner.limit - owner.report.bytes
+    if owner.rolling is .Some(schedule) && owner.report.points >= schedule.points { fail .Usage }
+    if owner.report.points >= HISTORY_LIMIT || free < HISTORY_ENTRY_LIMIT || size > free - HISTORY_ENTRY_LIMIT { fail .Usage }
+    let digest = save_segment(owner.live, owner.root, owner.end, tip)?
+    let point = HistoryPoint { sequence: tip.sequence, offset: tip.offset, previous: tip.previous, utc_ns: now, digest }
+    let entry = HistoryEntry { database: owner.report.database.clone(), lineage: owner.report.lineage.clone(),
+        journal: owner.journal, engine: version(), point, prior: .Some(last.clone()) }
+    let (receipt, length) = history_publish(owner.root, entry)?
+    owner.report.bytes += size + length
+    owner.report.points += 1
+    owner.report.receipt = move receipt
+    owner.end = tip.offset
+}
+
+priv fn observe_publication(mut owner: HistoryOwner) needs { std.sys.Fs, std.sys.Clock } {
+    if !owner.report.gap.is_empty() { return }
+    if (try append_publication(mut owner, std.sys.Clock.wall().ns)) is .Err(reason) {
+        owner.report.gap = match reason {
+            .Constraint => "clock_reversed",
+            .Usage => "archive_limit",
+            .Decode => "invalid_segment",
+            _ => "archive_unavailable",
+        }
+    }
+}
+
+pub fn HistoryOwner.exec_script(mut owner: HistoryOwner, text: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let result = try owner.live.exec_script(text)
+    observe_publication(mut owner)
+    result?
+}
+
+pub fn HistoryOwner.run(mut owner: HistoryOwner, kind: sql.BatchKind, text: str, params: [sql.Val])
+    -> sql.BatchOut needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let result = try owner.live.run(.Auto, kind, text, params)
+    observe_publication(mut owner)
+    result?
+}
+
+pub fn HistoryOwner.try_commit_group(mut owner: HistoryOwner, ops: [sql.BatchOp])
+    -> Option<Vec<sql.BatchOut>> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let result = try owner.live.try_commit_group(ops)
+    observe_publication(mut owner)
+    result?
+}

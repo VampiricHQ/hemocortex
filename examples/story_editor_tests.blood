@@ -1,0 +1,139 @@
+namespace hc_example
+
+// Feed a byte at a time to exercise split scalars, split lines and EOF.
+// Any attempt to print the linked row or a private PNG fails the test.
+priv layer TypedEdits(input: str, leaked: std.sync.Atomic<bool>): std.sys.Stdio needs { std.sys.Stdio } {
+    let cursor: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let i = cursor.fetch_add(1,.SeqCst)
+        if i >= input.len() { return 0 }
+        into.push_byte(input.byte(i))
+        1
+    }
+    fn eprintln(s: str) {
+        if s.contains("stories") || s.contains("iVBOR") || s.contains("project") || s.contains("target") {
+            leaked.store(true,.SeqCst)
+        }
+    }
+    ..
+}
+
+priv layer RevokeEditor: hc_story_reader.EditorHost {
+    fn allow(_tx: u64, _target: hc_assets.Target, opening: hc_assets.RichOpening) fails { sql.Error } {
+        if opening.revision != 4 { fail .NotFound }
+    }
+}
+
+priv fn typed_edit(path: str, input: str, leaked: std.sync.Atomic<bool>) -> Option<i64>
+    needs { std.sys.Fs, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    provide { TypedEdits(input,leaked) } { story_edit_session(path,4)? }
+}
+
+test "C04 terminal persists only explicit saves and keeps the hidden row link and older image" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("editor")?
+        provide { hemocortex.Open(path) } { create_story()?; change_cover()? }
+        let leaked = std.sync.Atomic.new<bool>(false)
+        for suffix in ["cancel\n","","save"] {
+            assert typed_edit(path,"text label Not saved\n$suffix",leaked)?.is_none()
+        }
+        for line in ["row label stories:9","image detail 2:1","style detail h1","style intro h0","up intro",
+            "text unknown hello","text label \x1b[5m","text label ","undo",std.text.repeat("x",4161)] {
+            let result: Option<Option<i64>> = try typed_edit(path,"$line\nsave\n",leaked)
+            assert result.is_none()
+        }
+        let script = "text label Return to Harbor 🌕\nstyle intro h2\ncaption detail By moonlight\nshow\nsave\n"
+        assert typed_edit(path,script,leaked)? == .Some(5)
+        let stale: Option<Option<i64>> = try typed_edit(path,script,leaked)
+        assert stale.is_none()
+        assert !leaked.load(.SeqCst)
+        provide { hemocortex.Open(path) } {
+            assert follow_story(5,"story")? == "Harbor" && (try follow_story(4,"story")) is .Err(.Transaction)
+            let view = native_story()?
+            assert view.revision == 5 && view.blocks[0].level == 2 && view.blocks[0].kind == "heading"
+            let review = hc_schema.import_portable_text(export_story()?,8,hc_schema.RichField {})?
+            assert review.text == "Return to Harbor 🌕" && review.images[0].caption == "By moonlight"
+            assert review.rows[0].row == 4 && review.images[0].asset.version == 1
+            assert std.enc.base64_decode_vec(view.pngs[0].base64,.Standard)? == moon_png()?
+        }
+    }
+}
+
+test "C04 a grant lost on the next revision rolls back the entire native save" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { hemocortex.Open(dir.join("rollback")?), Editor, RevokeEditor } {
+            create_story()?
+            change_cover()?
+            let before = export_story()?
+            let draft = hc_story_reader.begin_edit(story_field("body"),4)?
+            hc_story_reader.change(mut draft,"text label Must roll back")?
+            assert (try hc_story_reader.save(draft)) is .Err(.NotFound)
+            assert export_story()? == before && native_story()?.revision == 4
+            assert sql"SELECT COUNT(*) FROM hc_rich_links WHERE target_row=4".scalar<i64>()? == 1
+        }
+    }
+}
+
+test "C04 terminal input adds a separate linked span and a second placement of the older image" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("insert")?
+        provide { hemocortex.Open(path) } { create_story()?; change_cover()? }
+        let leaked = std.sync.Atomic.new<bool>(false)
+        let script = "add h2 Sail\nappend block_1  home 🌕\nrow span_2 harbor\nimage moon Harbor at night\ncaption photo_1 From the water\nshow\nsave\n"
+        assert typed_edit(path,script,leaked)? == .Some(5)
+        assert !leaked.load(.SeqCst)
+        provide { hemocortex.Open(path) } {
+            assert follow_story(5,"story")? == "Harbor" && follow_story(5,"row_1")? == "Harbor"
+            let view = native_story()?
+            assert view.blocks.len() == 4 && view.blocks[0].key == "intro" && view.blocks[1].key == "detail"
+            assert view.blocks[2].spans.len() == 2 && view.blocks[2].spans[1].marks == ["row_1"]
+            assert view.blocks[3].key == "photo_1" && view.pngs.len() == 1
+            let review = hc_schema.import_portable_text(export_story()?,8,hc_schema.RichField {})?
+            assert review.rows.len() == 2 && review.images.len() == 2
+            assert review.images[0].asset.version == 1 && review.images[0].asset == review.images[1].asset
+            assert review.images[0].alt == "Moon detail" && review.images[1].alt == "Harbor at night"
+            assert review.images[1].caption == "From the water"
+        }
+    }
+}
+
+// Both targets remain authorized. Reusing the same name for a different
+// target must invalidate an open edit even if its source revision is current.
+priv layer MenuVersion(row: i64, version: i64): hc_story_reader.EditorHost {
+    fn allow(_tx: u64, target: hc_assets.Target, _opening: hc_assets.RichOpening) fails { sql.Error } {
+        if target != story_field("body") { fail .NotFound }
+    }
+    fn choices(_tx: u64, _target: hc_assets.Target, _opening: hc_assets.RichOpening)
+        -> hc_story_reader.Choices fails { sql.Error } {
+        hc_story_reader.Choices {
+            rows: [hc_story_reader.RowChoice { name: "place", label: "Selected story",
+                target: hc_schema.RichTarget { project: 8, table: "stories", row } }],
+            images: [hc_story_reader.ImageChoice { name: "cover", label: "Selected cover",
+                asset: hc_schema.AssetRef { project: 8, id: 1, version } }] }
+    }
+}
+
+test "C04 a choice rebound to another authorized row or image requires a fresh edit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { hemocortex.Open(dir.join("rebound")?), Editor } {
+            create_story()?
+            change_cover()?
+            let before = export_story()?
+            let draft = provide { MenuVersion(4,1) } { hc_story_reader.begin_edit(story_field("body"),4)? }
+            hc_story_reader.change(mut draft,"add paragraph Next")?
+            hc_story_reader.change(mut draft,"row span_1 place")?
+            hc_story_reader.change(mut draft,"image cover The selected view")?
+            provide { MenuVersion(3,1) } { assert (try hc_story_reader.save(draft)) is .Err(.Transaction) }
+            provide { MenuVersion(4,2) } { assert (try hc_story_reader.save(draft)) is .Err(.Transaction) }
+            assert export_story()? == before && native_story()?.revision == 4
+        }
+    }
+}

@@ -1,0 +1,93 @@
+namespace hc_assets
+
+priv layer StoryBody(can_follow: bool): RichHost needs { sql.Db } {
+    fn authorize(tx: u64, who: Subject, target: Target, expected: Option<i64>) -> RichAccess fails { sql.Error } {
+        if target.table != "stories" || target.field != "body" { fail .NotFound }
+        provide { sql.InTx(tx) } {
+            let row = sql"SELECT owner,revision FROM stories WHERE project=${who.project} AND id=${target.row}".query_one<Story>()?
+            if row.owner != who.owner { fail .NotFound }
+            let revision = row.revision
+            if expected is .Some(v) {
+                if sql"UPDATE stories SET revision=revision+1 WHERE project=${who.project} AND id=${target.row}
+                    AND owner=${who.owner} AND revision=$v".exec()? != 1 { fail .Transaction }
+                revision += 1
+            }
+            RichAccess { field: hc_schema.RichField {}, revision }
+        }
+    }
+    fn follow(tx: u64, who: Subject, link: hc_schema.RichRow) fails { sql.Error } {
+        if !can_follow || who.project != link.project || link.table != "stories" { fail .NotFound }
+        provide { sql.InTx(tx) } {
+            if sql"SELECT COUNT(*) FROM stories WHERE project=${who.project} AND id=${link.row}
+                AND owner=${who.owner}".scalar<i64>()? != 1 { fail .NotFound }
+        }
+    }
+}
+
+priv fn story_body(first: bool, next: i64) -> str {
+    let image = r#"{"key":"photo","kind":"image","image":{"key":"photo","asset":{"project":1,"id":1,"version":1},"alt":"Bay"}}"#
+    let intro = r#"{"key":"intro","kind":"paragraph","spans":[{"key":"first","text":"Read ","marks":["emphasis"]},{"key":"second","text":"next","marks":["next_story","emphasis"]}]}"#
+    let blocks = if first { "$image,$intro" } else { "$intro,$image" }
+    "{\"version\":1,\"blocks\":[$blocks],\"marks\":[{\"key\":\"emphasis\",\"kind\":\"bold\"},
+        {\"key\":\"next_story\",\"kind\":\"row\",\"target\":{\"project\":1,\"table\":\"stories\",\"row\":$next}}]}"
+}
+
+priv fn seed_body(target: Target) -> str needs { sql.Db, Host, RichHost, std.r#test.Asserts } fails { sql.Error } {
+    sql.exec_script(STORIES)?
+    sql.exec_script("INSERT INTO stories VALUES (1,9,11,1,'Bay'), (1,10,11,1,'Moon')")?
+    sql.exec_script(SCHEMA)?
+    sql.exec_script(RICH_SCHEMA)?
+    let photo = save(pixel(130))?
+    assert edit_rich(target, 1, story_body(false, 9))? == 2
+    let original = read_rich(target)?
+    assert original.review.text == "Read next" && original.review.rows[0].row == 9
+    assert original.review.images[0].asset == photo.metadata.asset
+    assert (try remove(photo.metadata.asset)) is .Err(_)
+    assert (try edit_rich(target, 1, story_body(true, 10))) is .Err(.Transaction)
+    assert (try edit_rich(target, 2, story_body(true, 8))) is .Err(.NotFound)
+    assert (try edit_rich(target, 2, story_body(true, 404))) is .Err(.NotFound)
+    let bad_image = story_body(true, 10).replace("\"id\":1", "\"id\":99")
+    assert (try edit_rich(target, 2, bad_image)) is .Err(.NotFound)
+    let bad_mark = story_body(true, 10).replace("\"kind\":\"bold\"", "\"kind\":\"unknown\"")
+    assert (try edit_rich(target, 2, bad_mark)) is .Err(.Usage)
+    let unchanged = read_rich(target)?
+    assert unchanged.review.canonical == original.review.canonical && unchanged.revision == 2
+    assert edit_rich(target, 2, story_body(true, 10))? == 3
+    let moved = read_rich(target)?
+    assert moved.review.canonical != original.review.canonical && moved.review.images == original.review.images
+    assert moved.review.rows[0].row == 10 && moved.review.text == original.review.text
+    assert sql"SELECT COUNT(*) FROM hc_rich_links WHERE target_row=9".scalar<i64>()? == 0
+    assert sql"SELECT COUNT(*) FROM hc_rich_links WHERE target_row=10".scalar<i64>()? == 1
+    move moved.review.canonical
+}
+
+test "C04 rich text commits together with its row revision, image versions and authorized links" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let path = d.join("live")?
+        let archive = d.join("backup")?
+        let target = field("body")
+        let raw = provide { hemocortex.Open(path), Stories(1,11,false), StoryBody(true) } { seed_body(target)? }
+        let info = hemocortex.backup(path, archive)?
+        let restored = d.join("restored")?
+        assert hemocortex.restore(archive, restored)? == info
+        provide { hemocortex.Open("$restored/database.hcx") } {
+            provide { Stories(1,11,false), StoryBody(false) } {
+                assert (try read_rich(target)) is .Err(.NotFound)
+            }
+            provide { Stories(1,22,true), StoryBody(true) } {
+                assert (try read_rich(target)) is .Err(.NotFound)
+            }
+            provide { Stories(1,11,false), StoryBody(true) } {
+                let data = read_rich(target)?
+                assert data.revision == 3 && data.review.canonical == raw
+                assert download(data.review.images[0].asset)? == pixel(130).bytes
+                assert sql"UPDATE hc_rich_links SET target_row=9 WHERE target_row=10".exec()? == 1
+                assert (try read_rich(target)) is .Err(.Decode)
+                assert (try edit_rich(target, 3, story_body(true, 9))) is .Err(.Decode)
+                assert sql"SELECT revision FROM stories WHERE project=1 AND id=7".scalar<i64>()? == 3
+            }
+        }
+    }
+}

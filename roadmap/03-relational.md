@@ -6,6 +6,8 @@ All paths are in `hemocortex`. Start with the SQL that the shared examples actua
 
 ## Q01 Define the first query language and values
 
+**Verified work.** [Typed SQL trees](../engine/sql_parser.blood).
+
 **Requires** F03
 
 **Files** `spec/sql.md`, `engine/{value,lexer,parser,syntax}.blood`, `test/{lexer,parser}_tests.blood`.
@@ -19,6 +21,8 @@ All paths are in `hemocortex`. Start with the SQL that the shared examples actua
 **Stop** Publish an explicit feature table. No claim of complete PostgreSQL grammar, wire compatibility or database file compatibility.
 
 ## Q02 Persist the schema and resolve names
+
+**Verified work.** [Page catalog](../spec/catalog.md).
 
 **Requires** Q01 S05
 
@@ -34,6 +38,8 @@ All paths are in `hemocortex`. Start with the SQL that the shared examples actua
 
 ## Q03 Apply constrained writes atomically
 
+**Verified work.** [Atomic constrained edits](../spec/writes.md).
+
 **Requires** Q02 S06
 
 **Files** `engine/{write,checks,keys,returning}.blood`, `test/{constraints,mutations}_tests.blood`.
@@ -47,6 +53,8 @@ All paths are in `hemocortex`. Start with the SQL that the shared examples actua
 **Stop** Never report success for deferred work that failed to commit. A returned row within a transaction is provisional until commit.
 
 ## Q04 Execute filtered reads, joins and grouped results
+
+**Verified work.** [Read execution](../spec/reads.md).
 
 **Requires** Q02
 
@@ -62,6 +70,8 @@ All paths are in `hemocortex`. Start with the SQL that the shared examples actua
 
 ## Q05 Choose indexes and expose execution costs
 
+**Verified work.** [Plan inspection](../bench/queries/README.md).
+
 **Requires** Q03 Q04 S07
 
 **Files** `engine/{planner,plan,index_scan,stats}.blood`, `test/{plans,index_parity}_tests.blood`, `bench/queries/`.
@@ -75,6 +85,8 @@ All paths are in `hemocortex`. Start with the SQL that the shared examples actua
 **Stop** Reject any faster plan that changes visibility, ordering, errors or write conflicts. Defer speculative optimizer work until a trace demonstrates a need.
 
 ## Q06 Run independent relational correctness and recovery suites
+
+**Verified work.** [Differential tests](../test/corpus/README.md).
 
 **Requires** Q05
 

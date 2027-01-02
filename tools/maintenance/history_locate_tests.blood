@@ -1,0 +1,78 @@
+namespace hc_maintain
+
+test "K02 locate a UTC time across adjacent encrypted windows with distinct keys after losing the recorder" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base = d.path()
+        let root = "$base/state"
+        let second = "$base/second"
+        policy_fixture(base)?
+        std.sys.Fs.create_dir_mode(second, 448)?
+        {
+            let owner = provide { WindowClock(100) } {
+                hemocortex.HistoryOwner.start(hemocortex.Store.open("$base/live-story")?, "$base/archive", 1_048_576, 10_000_000_000)?
+            }
+            defer hemocortex.HistoryOwner.close(move owner)
+            provide { WindowClock(200) } {
+                owner.exec_script("CREATE TABLE articles(id INTEGER PRIMARY KEY, title TEXT);
+                    INSERT INTO articles VALUES (1,'First')")?
+                std.sys.write_text("$base/stale.json", std.json.encode(owner.status()))?
+            }
+            provide { WindowClock(300) } {
+                owner.exec_script("UPDATE articles SET title='Edited'")?
+                let rotation = owner.rotate("$base/next", 1_048_576, 10_000_000_000)?
+                std.sys.write_text("$base/status.json", std.json.encode(rotation.previous))?
+            }
+            provide { WindowClock(400) } {
+                owner.exec_script("DELETE FROM articles")?
+                std.sys.write_text("$base/now.json", std.json.encode(owner.status()))?
+            }
+        }
+        provide { PolicyEnv(base) } {
+            let old = save_window(base)?
+            let stale = std.json.decode<SealedHistory>(sealed_history_command(
+                ["seal","$base/archive","$base/stale.json",root.clone(),"offsite","backup-key"])?)?
+            let new = std.json.decode<SealedHistory>(sealed_history_command(
+                ["seal","$base/next","$base/now.json",second.clone(),"offsite","rotated"])?)?
+            std.sys.Fs.remove_tree("$base/archive")?
+            std.sys.Fs.remove_tree("$base/next")?
+            std.sys.Fs.remove("$base/live-story")?
+            let args: Vec<str> = ["locate",root.clone(),old.id.clone(),second.clone(),new.id.clone(),"200"]
+            for (time,sequence) in [("200",1u64),("299",1),("300",2),("399",2),("latest",3)] {
+                args[5] = time.clone()
+                let located = std.json.decode<LocatedHistory>(sealed_history_command(args)?)?
+                let earlier = sequence == 1
+                assert located.plan.sequence == sequence && located.boundary_ns == 300 && !located.originals
+                assert (located.source == "first") == earlier && (located.id == old.id) == earlier
+                let out = "$base/out-$time"
+                let _ = sealed_history_command(["recover",if earlier { root.clone() } else { second.clone() },
+                    located.id.clone(),time.clone(),out.clone()])?
+                provide { hemocortex.Open("$out/database.hcx") } {
+                    let title = sql"SELECT title FROM articles".scalar_opt<str>()?
+                    if sequence == 1 { assert title == .Some("First") }
+                    if sequence == 2 { assert title == .Some("Edited") }
+                    if sequence == 3 { assert title is .None }
+                }
+            }
+            args[0] = "retention"
+            let retained = std.json.decode<HistoryRetention>(sealed_history_command(args)?)?
+            assert !retained.originals && retained.shared_versions == 0 && retained.shared_original_bytes == 0
+            assert retained.first_bytes == old.bytes && retained.second_bytes == new.bytes
+            assert !retained.requires_first && retained.bytes_outside_window == old.bytes
+            args[2] = stale.id.clone()
+            assert (try sealed_history_command(args)) is .Err(.Constraint)
+            args[0] = "locate"
+            assert (try sealed_history_command(args)) is .Err(.Constraint)
+            args[2] = old.id.clone()
+            {
+                let lock = policy_lock(second)?
+                defer std.sys.Fs.close_quiet(move lock)
+                assert (try sealed_history_command(args)) is .Err(.Busy)
+            }
+            std.sys.Fs.write(history_copy_path("$base/vault", old.id), b"broken")?
+            assert (try sealed_history_command(args)) is .Err(.Decode)
+            assert std.sys.Fs.list(root)?.len() == 2 && std.sys.Fs.list(second)?.len() == 1
+        }
+    }
+}

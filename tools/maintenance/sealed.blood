@@ -1,0 +1,229 @@
+namespace hc_maintain
+
+// HCXSEA01 | 32-byte random salt | authenticated three u64 LE lengths |
+// authenticated chunks of each of the three files, manifest last. File names
+// are fixed by the caller's layout, never supplied by an archive. Each record
+// includes the 16-byte AES-GCM tag. The receipt is kept outside the vault.
+priv const SEALED_CHUNK: u64 = 65_536
+priv const SEALED_HEADER: u64 = 80
+
+@derive(Copy)
+priv enum SealedLayout { Journal, Pages, History, Originals }
+
+priv fn sealed_names(layout: SealedLayout) -> Vec<str> {
+    match layout {
+        .Journal => ["checkpoint.bin", "committed.wal", "manifest.json"],
+        .Pages => ["image.hcp", "commit.hch", "manifest.hcb"],
+        .History => ["base.bin", "journal.wal", "timeline.json"],
+        .Originals => ["objects.bin", "index.json", "manifest.json"],
+    }
+}
+
+// Keep existing Daily copy identities stable. A history bundle cannot be
+// opened as a Daily journal, even if both use the same key and identifier.
+priv fn sealed_context(layout: SealedLayout, context: str) -> str {
+    match layout {
+        .Journal => "HCXSEA01/false/$context",
+        .Pages => "HCXSEA01/true/$context",
+        .History => "HCXSEA01/history-v1/$context",
+        .Originals => "HCXSEA01/originals-v1/$context",
+    }
+}
+
+priv fn sealed_input(path: str) -> std.os.Fd needs { std.sys.Fs } fails { sql.Error } {
+    let meta = std.sys.Fs.lstat(path) ?? fail sql.Error.Connection
+    if meta.kind != .File || meta.nlink > 1 { fail .Usage }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail .Connection
+    errdefer std.sys.Fs.close_quiet(move fd)
+    if (std.sys.Fs.stat_fd(fd) ?? fail sql.Error.Connection).file_id() != meta.file_id() { fail .Usage }
+    move fd
+}
+
+priv fn sealed_output(path: str) -> std.os.Fd needs { std.sys.Fs } fails { sql.Error } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 384) ?? fail .Connection
+}
+
+priv fn sealed_sync(fd: std.os.Fd, expected: u64) needs { std.sys.Fs } fails { sql.Error } {
+    std.sys.Fs.sync(fd, .Stable) ?? fail .Connection
+    if (std.sys.Fs.size(fd) ?? fail sql.Error.Connection) != expected { fail .Connection }
+}
+
+priv fn sealed_hash(fd: std.os.Fd, size: u64) -> str needs { std.sys.Fs } fails { sql.Error } {
+    let sha = std.crypto.Sha256.new()
+    let at = 0u64
+    while at < size {
+        let n = std.num.min(SEALED_CHUNK, size - at)
+        sha.update(std.sys.Fs.read_exact_at(fd, at, n) ?? fail sql.Error.Connection)
+        at += n
+    }
+    std.enc.hex_str(sha.finish())
+}
+
+// Derive an independent key per attempt (including a retry of the same
+// archive ID). The record's absolute offset is unique under that key.
+priv fn sealed_key(key: [u8], salt: [u8]) -> std.crypto.Secret<Vec<u8>> fails { sql.Error } {
+    if key.len() != 32 { fail .Usage }
+    let raw = std.crypto.hkdf_sha256_extract(salt, key)
+    let prk = std.crypto.Secret.from_mut(mut raw)
+    defer std.crypto.Secret.wipe(move prk)
+    let expanded = std.crypto.hkdf_sha256_expand(prk.expose_bytes(), "HCXSEA01", 32) ?? fail sql.Error.Internal
+    std.crypto.Secret.new(move expanded)
+}
+
+priv fn sealed_nonce(offset: u64) -> std.bytes.Bytes {
+    let nonce = std.bytes.Bytes.with_capacity(12)
+    nonce.push_u32_le(0)
+    nonce.push_u64_le(offset)
+    move nonce
+}
+
+priv fn sealed_size(sizes: [u64]) -> u64 fails { sql.Error } {
+    let total = SEALED_HEADER
+    for n in sizes {
+        if n == 0 || n > std.sys.MAX_FILE_LEN - total { fail .Decode }
+        total += n
+        let tags = 16 * (1 + (n - 1) / SEALED_CHUNK)
+        if tags > std.sys.MAX_FILE_LEN - total { fail .Decode }
+        total += tags
+    }
+    total
+}
+
+priv fn seal_record(fd: std.os.Fd, mut offset: u64, mut sha: std.crypto.Sha256, key: [u8], aad: str, bytes: [u8])
+    needs { std.sys.Fs } fails { sql.Error } {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 16)
+    let nonce = sealed_nonce(offset)
+    std.crypto.aes_gcm_seal(key, nonce.view_of(), aad, bytes, mut out) ?? fail .Internal
+    std.sys.Fs.write_all(fd, out.view_of()) ?? fail .Connection
+    sha.update(out.view_of())
+    offset += out.len()
+}
+
+priv fn unseal_record(fd: std.os.Fd, mut offset: u64, key: [u8], aad: str, n: u64)
+    -> std.bytes.Bytes needs { std.sys.Fs } fails { sql.Error } {
+    let input = std.sys.Fs.read_exact_at(fd, offset, n + 16) ?? fail sql.Error.Connection
+    let out = std.bytes.Bytes.with_capacity(n)
+    let nonce = sealed_nonce(offset)
+    std.crypto.aes_gcm_open(key, nonce.view_of(), aad, input, mut out) ?? fail .Decode
+    offset += n + 16
+    move out
+}
+
+priv fn seal_archive(directory: str, file: str, key: [u8], context: str, pages: bool)
+    -> str needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    seal_files(directory, file, key, context, if pages { .Pages } else { .Journal })?
+}
+
+priv fn seal_files(directory: str, file: str, key: [u8], context: str, layout: SealedLayout)
+    -> str needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    if context.is_empty() || (std.sys.Fs.lstat(directory) ?? fail sql.Error.Connection).kind != .Dir { fail .Usage }
+    let names = sealed_names(layout)
+    let sizes = Vec.new<u64>()
+    let lengths = std.bytes.Bytes.with_capacity(24)
+    for name in names {
+        let meta = std.sys.Fs.lstat("$directory/$name") ?? fail sql.Error.Connection
+        if meta.kind != .File || meta.nlink > 1 { fail .Usage }
+        sizes.push(meta.len)
+        lengths.push_u64_le(meta.len)
+    }
+    let total = sealed_size(sizes)?
+    let salt = std.sys.Random.bytes(32) ?? fail sql.Error.Connection
+    let derived = sealed_key(key, salt)?
+    defer std.crypto.Secret.wipe(move derived)
+    let aad = sealed_context(layout, context)
+    let output = sealed_output(file)?
+    defer std.sys.Fs.close_quiet(move output)
+    // Hash what the trusted sender submitted. Retrieval compares the remote
+    // bytes with that receipt before the scheduler accepts the backup.
+    let prefix = std.bytes.Bytes.with_capacity(40)
+    prefix.push_str("HCXSEA01")
+    prefix.push_bytes(salt)
+    let sha = std.crypto.Sha256.new()
+    std.sys.Fs.write_all(output, prefix.view_of()) ?? fail .Connection
+    sha.update(prefix.view_of())
+    let offset = prefix.len()
+    seal_record(output, mut offset, mut sha, derived.expose_bytes(), aad, lengths.view_of())?
+    for i in 0u64..names.len() {
+        let input = sealed_input("$directory/${names[i]}")?
+        defer std.sys.Fs.close_quiet(move input)
+        let at = 0u64
+        while at < sizes[i] {
+            let n = std.num.min(SEALED_CHUNK, sizes[i] - at)
+            let plain = std.sys.Fs.read_exact_at(input, at, n) ?? fail sql.Error.Connection
+            seal_record(output, mut offset, mut sha, derived.expose_bytes(), aad, plain)?
+            at += n
+        }
+        if (std.sys.Fs.size(input) ?? fail sql.Error.Connection) != sizes[i] { fail .Decode }
+    }
+    sealed_sync(output, total)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(file) ?? ".")) ?? fail .Connection
+    std.enc.hex_str(sha.finish())
+}
+
+// Only clean up names in the directory created by this call. The maintenance
+// owner holds the private work area stable for the duration of the operation.
+priv fn sealed_discard(directory: str, names: [str]) needs { std.sys.Fs } {
+    for name in names {
+        if (try std.sys.Fs.remove("$directory/$name")) is .Err(e) && e.kind != .NotFound { return }
+    }
+    std.sys.Fs.remove(directory) ?? return
+}
+
+priv fn unseal_archive(file: str, directory: str, key: [u8], context: str, pages: bool, digest: str)
+    needs { std.sys.Fs } fails { sql.Error } {
+    unseal_files(file, directory, key, context, if pages { .Pages } else { .Journal }, digest)?
+}
+
+priv fn sealed_read_key(input: std.os.Fd, total: u64, key: [u8]) -> std.crypto.Secret<Vec<u8>>
+    needs { std.sys.Fs } fails { sql.Error } {
+    if total < SEALED_HEADER { fail .Decode }
+    let prefix = std.sys.Fs.read_exact_at(input, 0, 40) ?? fail sql.Error.Connection
+    let magic: [u8] = "HCXSEA01"
+    if prefix[0..8] != magic { fail .Decode }
+    sealed_key(key, prefix[8..40])?
+}
+
+// Expiry can authenticate a retained key and the archive identity without
+// materializing the database. Restore uses exactly the same header check.
+priv fn sealed_lengths(input: std.os.Fd, key: [u8], aad: str, total: u64)
+    -> Vec<u64> needs { std.sys.Fs } fails { sql.Error } {
+    let offset = 40u64
+    let lengths = unseal_record(input, mut offset, key, aad, 24)?
+    let cursor = std.bytes.Reader.new(lengths.view_of())
+    let sizes = Vec.new<u64>()
+    for _ in 0u64..3 { sizes.push(cursor.u64_le() ?? fail sql.Error.Decode) }
+    if offset != SEALED_HEADER || sealed_size(sizes)? != total { fail .Decode }
+    move sizes
+}
+
+priv fn unseal_files(file: str, directory: str, key: [u8], context: str, layout: SealedLayout, digest: str)
+    needs { std.sys.Fs } fails { sql.Error } {
+    if context.is_empty() { fail .Usage }
+    let input = sealed_input(file)?
+    defer std.sys.Fs.close_quiet(move input)
+    let total = std.sys.Fs.size(input) ?? fail sql.Error.Connection
+    let derived = sealed_read_key(input,total,key)?
+    defer std.crypto.Secret.wipe(move derived)
+    let aad = sealed_context(layout, context)
+    let sizes = sealed_lengths(input,derived.expose_bytes(),aad,total)?
+    let names = sealed_names(layout)
+    if sizes.len() != names.len() || sealed_hash(input, total)? != digest { fail .Decode }
+    let offset = SEALED_HEADER
+    std.sys.Fs.create_dir_mode(directory, 448) ?? fail .Connection
+    errdefer sealed_discard(directory, names)
+    for i in 0u64..names.len() {
+        let output = sealed_output("$directory/${names[i]}")?
+        defer std.sys.Fs.close_quiet(move output)
+        let remaining = sizes[i]
+        while remaining > 0 {
+            let n = std.num.min(SEALED_CHUNK, remaining)
+            let bytes = unseal_record(input, mut offset, derived.expose_bytes(), aad, n)?
+            std.sys.Fs.write_all(output, bytes.view_of()) ?? fail .Connection
+            remaining -= n
+        }
+        sealed_sync(output, sizes[i])?
+    }
+    if offset != total || (std.sys.Fs.size(input) ?? fail sql.Error.Connection) != total { fail .Decode }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(directory)) ?? fail .Connection
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(directory) ?? ".")) ?? fail .Connection
+}

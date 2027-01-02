@@ -1,0 +1,112 @@
+namespace studio
+
+priv const PLAIN_STORY: str = "  <script>save</script>\t &\u{a0}🌕\r\n \t\r\nsave\rhttps://example.test \u{2029}* Pier"
+priv const PASTED_LINES: str = "<script>save</script> & 🌕\nsave\nhttps://example.test\n* Pier"
+
+test "C04 signed Studio paste previews and undoes a whole literal batch, then matches the terminal after restore" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let db = "$root/db"
+        provide { hemocortex.Open(db), StorySession(12,true,true) } { shared_article()? }
+        let copy = hemocortex.backup(db,"$root/before")?
+        assert hemocortex.restore("$root/before","$root/native")? == copy
+        let (portable,review,view) = provide { hemocortex.Open(db), StorySession(12,true,true), PortableEditor } {
+            let page = listener_text(FIELD_URL,"Host: $FIELD_HOST")
+            let before = hc_assets.read_rich(field_target())?
+            assert page.contains("Paste paragraphs") && page.contains("value=\"paste\"")
+            let edits = field_controls(page,"paste")?
+            let preview = field_submit(edits,[("new_text",PLAIN_STORY)])
+            assert preview.status == 200 && preview.header("Cache-Control") == .Some("private, no-store")
+            let html = edit_response(preview)
+            assert html.contains("&lt;script&gt;save&lt;/script&gt; &amp; 🌕") && !html.contains("<script>")
+            assert html.contains("<p>save</p>") && !html.contains("href=\"https://example.test\"")
+            assert html.contains("6 blocks · 5 spans") && html.contains("data-hc-row")
+            let undo = field_submit(field_controls(html,"undo")?)
+            assert undo.status == 200
+            let old = edit_response(undo)
+            assert import_header(old,"draft")? == import_header(page,"draft")?
+            assert import_header(old,"previous")?.is_empty()
+            assert hc_assets.read_rich(field_target())?.review == before.review
+            let retry = field_submit(field_controls(old,"paste")?,[("new_text",PLAIN_STORY)])
+            assert import_header(edit_response(retry),"draft")? == import_header(html,"draft")?
+            let saved = field_submit(field_controls(edit_response(retry),"save")?)
+            assert saved.status == 200 && field_submit(edits,[("new_text",PLAIN_STORY)]).status == 409
+            let value = hc_assets.read_rich(field_target())?
+            assert value.revision == 3 && value.review.text == "Visit Harbor\n$PASTED_LINES"
+            assert value.review.rows == before.review.rows && value.review.images == before.review.images
+            let exported = field_submit(export_controls(edit_response(saved))?)
+            assert exported.status == 200
+            let raw = edit_response(exported).clone()
+            assert hc_schema.import_portable_text(raw,8,hc_schema.RichField {})? == value.review
+            (move raw,value.review,hc_assets.render_native_rich(field_target())?)
+        }
+        let backup = "$root/native/database.hcx"
+        provide { hemocortex.Open(backup), StorySession(12,true,true), NativeEditing } {
+            let stale = hc_story_reader.begin_edit(field_target(),2)?
+            hc_story_reader.paste(mut stale,PLAIN_STORY)?
+            let draft = hc_story_reader.begin_edit(field_target(),2)?
+            hc_story_reader.change(mut draft,"paste ${std.json.encode(PLAIN_STORY)}")?
+            hc_story_reader.change(mut draft,"undo")?
+            assert (try hc_story_reader.save(draft)) is .Err(.Usage)
+            hc_story_reader.paste(mut draft,PLAIN_STORY)?
+            assert hc_story_reader.save(draft)? == 3
+            assert (try hc_story_reader.save(stale)) is .Err(.Transaction)
+            assert hc_assets.read_rich(field_target())?.review == review
+            assert hc_story_reader.export_saved(field_target())? == portable
+            assert hc_assets.render_native_rich(field_target())? == view
+        }
+        let after = hemocortex.backup(backup,"$root/after")?
+        assert hemocortex.restore("$root/after","$root/check")? == after
+        provide { hemocortex.Open("$root/check/database.hcx") } {
+            let (form,draft) = provide { StorySession(12,true,true), NativeEditing, PortableEditor } {
+                let page = listener_text(FIELD_URL,"Host: $FIELD_HOST")
+                assert page.contains("&lt;script&gt;") && !page.contains("<script>")
+                assert edit_response(field_submit(export_controls(page)?)) == portable
+                assert hc_story_reader.export_saved(field_target())? == portable
+                assert hc_assets.render_native_rich(field_target())? == view
+                assert hc_assets.follow_rich_row(field_target(),3,"story")?.row == 4
+                let draft = hc_story_reader.begin_edit(field_target(),3)?
+                hc_story_reader.paste(mut draft,"Late")?
+                (field_controls(page,"paste")?,move draft)
+            }
+            for i in 0u64..2 {
+                provide { StorySession(12,i!=0,i!=1), NativeEditing, PortableEditor } {
+                    assert field_submit(form,[("new_text","Late")]).status == 404
+                    assert (try hc_story_reader.save(draft)) is .Err(.NotFound)
+                }
+            }
+            provide { StorySession(12,true,true) } {
+                let current = hc_assets.read_rich(field_target())?
+                assert current.revision == 3 && current.review == review
+            }
+        }
+    }
+}
+
+test "C04 bad or mixed pastes never change the authorized field or add references" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { hemocortex.Open(dir.join("paste")?), StorySession(12,true,true), NativeEditing, PortableEditor } {
+            shared_article()?
+            let before = hc_assets.read_rich(field_target())?
+            let page = listener_text(FIELD_URL,"Host: $FIELD_HOST")
+            let form = field_controls(page,"paste")?
+            let draft = hc_story_reader.begin_edit(field_target(),2)?
+            for text in [""," \r\n\t","good\n\x1b[2m","bad\u{202e}",std.text.repeat("X\n",23),
+                std.text.repeat("a",4097)] {
+                assert field_submit(form,[("new_text",text.clone())]).status == 422
+                assert (try hc_story_reader.paste(mut draft,text)) is .Err(.Usage)
+            }
+            for change in [("new_style","h1"),("text_label","Other"),("row_label",""),("add_image","1:1")] {
+                assert field_submit(form,[("new_text","One\nTwo"),change.clone()]).status == 422
+            }
+            assert field_submit(form,[("new_text","hello"),("token","bad")]).status == 403
+            assert (try hc_story_reader.save(draft)) is .Err(.Usage)
+            let now = hc_assets.read_rich(field_target())?
+            assert now.revision == before.revision && now.review == before.review
+        }
+    }
+}

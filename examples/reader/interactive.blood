@@ -1,0 +1,100 @@
+namespace hc_story_reader
+
+// Print only editable text and stable keys. Keep private destinations and
+// asset IDs off the terminal. Styling hints come from validated mark kinds.
+priv fn display(draft: Draft) -> str fails { sql.Error } {
+    let output = "Body · revision ${draft.revision}\n"
+    for row in draft.menu.choices.rows { output.push("Row choice    ${row.name}  ${row.label}\n") }
+    for image in draft.menu.choices.images { output.push("Image choice  ${image.name}  ${image.label}\n") }
+    for block in draft.doc.blocks {
+        let label = match block.kind {
+            "heading" => "h${block.level}",
+            "list_item" => "bullet${block.level}",
+            _ => block.kind.clone(),
+        }
+        output.push("\n${block.key}  [$label]\n")
+        if block.image is .Some(image) {
+            if !printable(image.alt) || !printable(image.caption) { fail .Decode }
+            output.push("  alt      ${image.alt}\n  caption  ${image.caption}\n")
+        }
+        for span in block.spans {
+            if !printable(span.text) { fail .Decode }
+            output.push("  ${span.key}")
+            for key in span.marks {
+                for mark in draft.doc.marks {
+                    if mark.key == key { output.push(" [${mark.kind}]"); break }
+                }
+            }
+            output.push("  ${span.text}\n")
+        }
+    }
+    move output
+}
+
+priv const EDIT_HELP: str = "text SPAN WORDS  ·  style BLOCK paragraph|quote|h1..h6|bullet1..bullet4
+add STYLE WORDS  ·  append BLOCK WORDS  ·  row SPAN CHOICE  ·  unlink SPAN
+image CHOICE ALT
+paste  ·  paste \"LINE\\nLINE\"
+alt IMAGE WORDS  ·  caption IMAGE WORDS  ·  up BLOCK  ·  down BLOCK
+show  ·  undo  ·  save  ·  cancel"
+
+/// Run a bounded terminal session on the authenticated host. A line feed
+/// commits a command, never the document. Only an explicit save writes.
+pub fn edit(target: hc_assets.Target, revision: i64) -> Option<i64>
+    needs { sql.Db, hc_assets.Host, hc_assets.RichHost, EditorHost, std.sys.Stdio }
+    fails { sql.Error, std.sys.IoError } {
+    let draft = begin_edit(target,revision)?
+    std.sys.Stdio.eprintln(display(draft)?)
+    std.sys.Stdio.eprintln(EDIT_HELP)
+    let line = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let total = 0u64
+    let count = 0u64
+    let pasting = false
+    loop {
+        chunk.clear()
+        if std.sys.Stdio.read_in(mut chunk)? == 0 {
+            if !pasting { return .None }
+            // A terminal Ctrl+D on an empty line ends this read. Ordinary
+            // piped EOF repeats on the next read and discards the draft.
+            paste(mut draft,std.bytes.to_str(line.view_of()) ?? fail sql.Error.Usage)?
+            check_source(draft,load(target)?)?
+            std.sys.Stdio.eprintln(display(draft)?)
+            std.sys.Stdio.eprintln("Paste preview. Use undo, save or cancel.")
+            pasting = false
+            line.clear()
+            continue
+        }
+        for i in 0u64..chunk.len() {
+            total += 1
+            if total > 65_536 { fail sql.Error.Usage }
+            let byte = chunk.byte(i)
+            if pasting {
+                if line.len() >= 2*hc_schema.RICH_PASTE_BYTES { fail sql.Error.Usage }
+                line.push_byte(byte)
+                continue
+            }
+            if byte != 10 {
+                if line.len() >= 4160 { fail sql.Error.Usage }
+                line.push_byte(byte)
+                continue
+            }
+            let command = std.bytes.to_str(line.view_of()) ?? fail sql.Error.Usage
+            count += 1
+            if count > 64 { fail sql.Error.Usage }
+            if command == "cancel" { return .None }
+            if command == "save" { return .Some(save(draft)?) }
+            if command == "paste" {
+                pasting = true
+                std.sys.Stdio.eprintln("Paste plain text (4 KiB). Press Enter, then Ctrl+D on an empty line to preview.")
+            } else if command == "show" {
+                check_source(draft,load(target)?)?
+                std.sys.Stdio.eprintln(display(draft)?)
+            } else {
+                change(mut draft,command)?
+                std.sys.Stdio.eprintln("Draft updated. Use show to review or save to apply.")
+            }
+            line.clear()
+        }
+    }
+}

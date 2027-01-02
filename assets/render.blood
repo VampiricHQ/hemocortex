@@ -1,0 +1,58 @@
+namespace hc_assets
+
+/// Request-local output. Discard after use and reauthorize each subsequent
+/// read, including hydration of a row or image slot.
+pub struct RenderedRich {
+    pub revision: i64
+    pub content: hc_schema.RichRender
+}
+
+priv fn render_access(tx: u64, a: Authorized, review: hc_schema.RichReview)
+    needs { sql.Db, RichHost } fails { sql.Error } {
+    provide { sql.InTx(tx) } {
+        for image in review.images { let _ = permitted(a, image)? }
+    }
+    rich_follow(tx, a.who, review)?
+}
+
+priv fn view_rich(target: Target, candidate: Option<(i64, str)>) -> RenderedRich
+    needs { sql.Db, Host, RichHost } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> RenderedRich {
+        let (a, field) = rich_authorize(tx.id(), target, .None)?
+        let current = provide { sql.InTx(tx.id()) } { stored_rich(a, field)? }
+        if current is .Some(stored) { render_access(tx.id(), a, stored)? }
+        let review = if candidate is .Some(edit) {
+            let (expected, raw) = edit
+            if a.revision != expected { fail sql.Error.Transaction }
+            let data = hc_schema.review_rich_text(raw, a.who.project, field) ?? fail sql.Error.Usage
+            render_access(tx.id(), a, data)?
+            move data
+        } else { current ?? fail sql.Error.NotFound }
+        let doc = hc_schema.parse_rich_text(review.canonical, a.who.project, field) ?? fail sql.Error.Decode
+        let content = hc_schema.render_rich(a.who.project, field, doc) ?? fail sql.Error.Constraint
+        RenderedRich { revision: a.revision, content: move content }
+    })?
+}
+
+/// Check the stored value, reference indexes, exact image versions and linked
+/// rows in the same snapshot before returning any part of the view.
+pub fn render_rich(target: Target) -> RenderedRich needs { sql.Db, Host, RichHost } fails { sql.Error } {
+    view_rich(target, .None)?
+}
+
+/// Preview an unsaved edit without advancing the revision or persisting HTML.
+/// The host still owns edit permission and must reauthorize at save time.
+pub fn preview_rich(target: Target, expected: i64, raw: str) -> RenderedRich
+    needs { sql.Db, Host, RichHost } fails { sql.Error } {
+    if expected <= 0 || raw.len() > hc_schema.MAX_BYTES { fail .Usage }
+    view_rich(target, .Some((expected, raw.clone())))?
+}
+
+/// The indexed plain_text column alone is never sufficient authorization.
+/// Even an image or row link beyond the requested prefix can deny this read.
+pub fn snippet(target: Target, limit: u64) -> hc_schema.RichSnippet
+    needs { sql.Db, Host, RichHost } fails { sql.Error } {
+    if limit == 0 || limit > hc_schema.MAX_SNIPPET_BYTES { fail .Usage }
+    let value = read_rich(target)?
+    value.review.snippet(limit) ?? fail sql.Error.Decode
+}

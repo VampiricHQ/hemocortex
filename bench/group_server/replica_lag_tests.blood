@@ -1,0 +1,98 @@
+namespace hc_group_server
+
+test "K02 live replica lag rejects stale, unmeasured or wrongly scoped samples during a long outage" {
+    let (loss,_,trace) = loss_timer_fixture()
+    let report = loss.lag_before_loss
+    let begin = 370_500_000_000i64
+    let end = 371_500_000_000i64
+    assert observed_lag(std.json.encode(report),trace,true,true,begin,end)? == report
+    for fault in 0u64..13 {
+        let r = report.clone()
+        let s = report.observation ?? fail sql.Error.Decode
+        match fault {
+            0 => { r.target = "primary"; r.replica_pending = false },
+            1 => r.active = false,
+            2 => r.goal_seconds = 299,
+            3 => r.replica_pending = false,
+            4 => { r.sampled_ns = begin-1; s.lag_ns = (r.sampled_ns-3_000_000_000).to_u64() },
+            5 => { r.sampled_ns = end+1; s.lag_ns = (r.sampled_ns-3_000_000_000).to_u64() },
+            6 => { s.latest_sequence -= 1; s.pending_sequences -= 1 },
+            7 => { s.protected_sequence += 1; s.pending_sequences -= 1 },
+            8 => s.protected_ns = 1200,
+            9 => s.latest_ns += 10_000,
+            10 => s.latest_ns -= 6_000_000_000,
+            11 => { s.first_pending_ns = .Some(4_000_000_000); s.lag_ns = 367_000_000_000 },
+            _ => { r.status = "unmeasured"; r.reason = "receipt_unavailable" },
+        }
+        r.observation = if fault == 12 { .None } else { .Some(s) }
+        assert (try observed_lag(std.json.encode(r),trace,true,true,begin,end)) is .Err(.Decode)
+    }
+}
+
+test "K02 lag after a partial concurrent burst agrees with the verified tip and restored sequence" {
+    let trace = lag_bursts(24)
+    let report = hc_schema.ProtectionLag { version: 1, target: "replica", active: true, status: "within_goal",
+        reason: "none", alert: false, replica_pending: false, sampled_ns: 1300, goal_seconds: 300,
+        observation: .Some(hc_schema.LagSample { protected_sequence: 13, protected_ns: 1040,
+            latest_sequence: 25, latest_ns: 1180, windows: 1, pending_sequences: 12,
+            first_pending_ns: .Some(1070), lag_ns: 230 }) }
+    let checked = observed_lag(std.json.encode(report),trace,false,false,1250,1350)?
+    let restored = repeat_fixture_sample("a",1,24,12)
+    lag_restored(checked,restored,1040)?
+    assert (try lag_restored(checked,restored,1041)) is .Err(.Decode)
+    for fault in 0u64..3 {
+        let wrong = restored.clone()
+        match fault {
+            0 => wrong.sequence -= 1,
+            1 => wrong.recovered += 1,
+            _ => wrong.sample_utc_ns = 1299,
+        }
+        assert (try lag_restored(checked,wrong,1040)) is .Err(.Decode)
+    }
+}
+
+@timeout(ms: 180_000)
+test "K02 a real replica lag alert clears after retry and a fresh tick catches up the tail" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let server = std.sys.Env.var("HC_REPLICA_TEST_SERVER") ?? ""
+        let maint = std.sys.Env.var("HC_REPLICA_TEST_MAINTAIN") ?? ""
+        if server.is_empty() && maint.is_empty() {
+            std.r#test.skip("Set HC_REPLICA_TEST_SERVER and HC_REPLICA_TEST_MAINTAIN to absolute executable paths")
+        }
+        assert server.starts_with("/") && maint.starts_with("/")
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("trial")?
+        let trial = ReplicaTrial { server, maint, root: root.clone() }
+        prepare_trial(trial)?
+        let child = repeat_owner(trial)?
+        defer child.abort()
+        let port = ready(mut child)?
+        let client = RepeatClient { port, pid: child.pid(), path: "$root/observer/acks.json", timed: false }
+        let trace = Vec.new<Ack>()
+        let initial = seed_repeat(trial,client,mut trace)?
+        let _ = disconnect_slot(trial,client,initial,mut trace,false)?
+        let offline = trial_lag(trial,trace,initial.current_window,true,false)?
+        assert offline.alert && offline.status == "within_goal" && offline.replica_pending
+        assert (offline.observation ?? fail sql.Error.Decode).pending_sequences == 144
+        assert std.sys.Fs.list("$root/mirror")?.is_empty()
+        std.sys.Fs.rename("$root/mirror","$root/refused")?
+        std.sys.Fs.rename("$root/held","$root/mirror")?
+        let retry = tick_trial(trial,false)?
+        write_burst(client.port,client.pid,client.path,mut trace)?
+        let resumed = trial_lag(trial,trace,retry.current_window,false,false)?
+        assert !resumed.alert && !resumed.replica_pending
+        assert (resumed.observation ?? fail sql.Error.Decode).pending_sequences == 8
+        approve_trial(trial,retry.current_window)?
+        let last = tick_trial(trial,false)?
+        let caught_up = trial_lag(trial,trace,last.current_window,false,false)?
+        let at_tip = caught_up.observation ?? fail sql.Error.Decode
+        assert !caught_up.alert && at_tip.pending_sequences == 0 && at_tip.first_pending_ns.is_none()
+        assert at_tip.windows == 1 && at_tip.latest_sequence == 161 && at_tip.lag_ns == 0
+        take_primary_offline(root,mut child)?
+        let restored = sample_replica(trial,last.last_replica,"$root/after",trace,true)?
+        lag_restored(caught_up,restored,trial_window(trial,last.last_replica,"latest")?.through_ns)?
+        assert restored.recovered == 160
+    }
+}

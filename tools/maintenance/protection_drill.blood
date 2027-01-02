@@ -1,0 +1,75 @@
+namespace hc_maintain
+
+// Inspect the first recorded publication not covered by the selected
+// encrypted copy. Do not infer current writer health from a saved file.
+priv fn observed_queue(state: Protection, item: SealedHistory, sample: i64)
+    -> hc_schema.RecoveryObservation needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    // A primary receipt can cover the current tip while the required
+    // independent copy is still behind. Do not report a false zero lag.
+    if !state.policy.replicaDestination.is_empty() &&
+        (state.replica_pending.is_some() || state.last_replica.is_empty()) { fail .Constraint }
+    let (tip, _, projects) = checked_tip(state, sample / 1_000_000_000)?
+    if tip.receipt.utc_ns > sample || projects != state.projects { fail .Constraint }
+    if state.current_window is .Some(_) {
+        // An earlier terminal receipt alone cannot measure a newer
+        // publisher's backlog, even when the earlier export is complete.
+        let probe = state.clone()
+        if follow_next(mut probe)? { fail .Constraint }
+    }
+    let (_, times) = hemocortex.history_times(state.archive, tip.receipt, .Some(item.status.receipt.clone()))?
+    let pending = for time in times {
+        if time.sequence > item.status.receipt.sequence { break Option.Some(time.utc_ns) }
+    } else { Option.None }
+    hc_schema.RecoveryObservation { latest_sequence: tip.receipt.sequence,
+        latest_ns: tip.receipt.utc_ns, first_pending_ns: pending }
+}
+
+// A missing live volume must not stop the operator rehearsing recovery
+// from a relocated, separately trusted receipt directory and vault.
+priv fn protection_drill(args: [str]) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if args.len() != 4 { fail .Usage }
+    let lag = std.num.parse_u64(args[2]) ?? fail sql.Error.Usage
+    let goal = std.num.parse_u64(args[3]) ?? fail sql.Error.Usage
+    if !hc_schema.drill_goal(lag) || !hc_schema.drill_goal(goal) { fail .Usage }
+    let root = private_directory(args[1])?
+    let lock = policy_lock(root)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let sampled_ns = std.sys.Clock.wall().ns
+    if sampled_ns < 0 { fail .Usage }
+    let observation: Option<hc_schema.RecoveryObservation> = .None
+    let item = if has_replica(root)? {
+        let replica = read_replica(root)?
+        replica.copies[replica.copies.len()-1].clone()
+    } else {
+        let state = read_protection(root)?
+        if state.copies.is_empty() { fail .NotFound }
+        let latest = state.copies[state.copies.len()-1]
+        if (try observed_queue(state, latest, sampled_ns)) is .Ok(tip) { observation = .Some(tip) }
+        latest.clone()
+    }
+    let begin = std.sys.Clock.now()
+    let copy = history_anchor(root, item.id)?
+    if std.json.encode(copy) != std.json.encode(item) { fail .Decode }
+    let vault = history_vault(root, copy.destination)?
+    let reader = policy_lock(vault,true)?
+    defer std.sys.Fs.close_quiet(move reader)
+    let key = std.crypto.Secret.new(policy_key(copy.key_ref, root, vault)?)
+    defer std.crypto.Secret.wipe(move key)
+    let work = scratch_directory(root)?
+    errdefer discard_scratch(work)
+    rehearse_window(vault, key.expose_bytes(), mut copy, work)?
+    let end = std.sys.Clock.now()
+    if end < begin { fail .Connection }
+    std.sys.Fs.remove_tree(work) ?? fail .Connection
+    let report = hc_schema.RecoveryReport {
+        version: 1, id: copy.id.clone(), sampled_ns, protected_ns: copy.status.receipt.utc_ns,
+        sequence: copy.status.receipt.sequence, bytes: copy.bytes, original_bytes: copy.object_bytes ?? 0,
+        checks: copy.checks.clone(), observed: observation, duration_ns: end - begin, lag_goal_seconds: lag,
+        restore_goal_seconds: goal, recorded_lag: "unmeasured", restore_time: hc_schema.drill_result(end - begin, goal)
+    }
+    if report.lag_ns() is .Some(elapsed) { report.recorded_lag = hc_schema.drill_result(elapsed, lag) }
+    let raw = std.json.encode(report)
+    if hc_schema.parse_recovery_report(raw) is .None { fail .Decode }
+    move raw
+}

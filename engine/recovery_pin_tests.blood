@@ -1,0 +1,66 @@
+namespace hemocortex
+
+priv fn check_closed_copy(source: str, db_id: str, recovered: str) needs { std.sys.Fs } fails { sql.Error } {
+    let pin = RecoveryPin.acquire(source,db_id,recovered)?
+    defer RecoveryPin.close(move pin)
+    pin.check()?
+}
+
+test "K03 original collection holds the exact closed journal and never repairs or truncates it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        for legacy in [false,true] {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let base = dir.path()
+            let source = "$base/source"
+            if legacy {
+                std.sys.Fs.write(source,std.sys.Fs.read("test/fixtures/likes-v1.bin")?)?
+                std.sys.Fs.write("$source.head",std.sys.Fs.read("test/fixtures/likes-v1-head.bin")?)?
+            } else {
+                provide { Open(source) } { sql.exec_script("CREATE TABLE tags(id INTEGER PRIMARY KEY)")? }
+            }
+            let owner = HistoryOwner.start(Store.open(source)?,"$base/archive",16_777_216,10_000_000_000)?
+            let status = owner.status()
+            HistoryOwner.close(move owner)
+            let receipt = status.receipt
+            let _ = restore_history("$base/archive",receipt,receipt.utc_ns,"$base/restored")?
+            let target = "$base/restored/database.hcx"
+            let bytes = std.sys.Fs.read(source)?
+            let id = status.database
+            assert std.sys.Fs.read(target)? == bytes
+            assert (try check_closed_copy(target,id,source)) is .Err(.Constraint)
+            {
+                let pin = RecoveryPin.acquire(source,id,target)?
+                defer RecoveryPin.close(move pin)
+                pin.check_restore(target)?
+                let _ = restore_history("$base/archive",receipt,receipt.utc_ns,"$base/another")?
+                let copy = "$base/another/database.hcx"
+                pin.check_restore(copy)?
+                let other = std.sys.Fs.open(copy,.ReadWriteNoFollow)?
+                defer std.sys.Fs.close_quiet(move other)
+                std.sys.Fs.write_at(other,16,b"changed")?
+                assert (try pin.check_restore(copy)) is .Err(_)
+                assert std.sys.Fs.read_exact_at(other,16,7)? == b"changed"
+                assert (try backup_scope(source,0)) is .Err(.Busy)
+                assert (try check_closed_copy(source,id,target)) is .Err(.Busy)
+                std.sys.Fs.rename(source,"$base/held")?
+                std.sys.Fs.write(source,bytes)?
+                assert (try pin.check()) is .Err(.Constraint)
+                std.sys.Fs.remove(source)?
+                std.sys.Fs.rename("$base/held",source)?
+                pin.check()?
+            }
+            check_closed_copy(source,id,target)?
+            let fd = std.sys.Fs.open(source,.ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_at(fd,bytes.len(),b"tail")?
+            assert (try check_closed_copy(source,id,target)) is .Err(_)
+            assert std.sys.Fs.size(fd)? == bytes.len()+4
+            std.sys.Fs.truncate(fd,bytes.len())?
+            std.sys.Fs.write_at(fd,16,b"changed")?
+            assert (try check_closed_copy(source,id,target)) is .Err(_)
+            assert std.sys.Fs.read_exact_at(fd,16,7)? == b"changed"
+            assert std.sys.Fs.read(target)? == bytes
+        }
+    }
+}

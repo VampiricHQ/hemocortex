@@ -1,0 +1,104 @@
+namespace hc_publish
+
+pub struct Draft { pub revision: i64, pub review: hc_schema.RichReview }
+
+/// A public result never contains a draft pointer, author, private document
+/// or editor metadata. Authorization covers the live graph on every read.
+pub struct Page { pub generation: i64, pub content: hc_schema.RichRender }
+
+priv fn append_draft(key: Story, expected: i64, actor: i64, data: Checked)
+    -> i64 needs { sql.Db } fails { sql.Error } {
+    if expected < 0 || expected == std.i64.MAX { fail .Usage }
+    let revision = expected + 1
+    let _ = sql"INSERT INTO hc_revisions VALUES (${key.project},${key.id},${key.locale},
+        $revision,$actor,${data.review.canonical},${data.images})".exec()?
+    if expected == 0 {
+        let _ = sql"INSERT INTO hc_story_heads VALUES (${key.project},${key.id},${key.locale},1,0,0)".exec()?
+    } else if sql"UPDATE hc_story_heads SET draft=$revision WHERE project=${key.project}
+            AND story_id=${key.id} AND locale=${key.locale} AND draft=$expected".exec()? != 1 {
+        fail .Transaction
+    }
+    revision
+}
+
+/// Use expected=0 only for creation. A stale edit cannot overwrite a newer draft.
+pub fn save(key: Story, expected: i64, raw: str) -> i64 needs { sql.Db, Host } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> i64 {
+        let who = authorize(tx.id(), key, .Edit)?
+        provide { sql.InTx(tx.id()) } {
+            if heads(key)?.draft != expected { fail sql.Error.Transaction }
+            let data = check_body(tx.id(), key, .Edit, who.field, raw, [])?
+            append_draft(key, expected, who.actor, data)?
+        }
+    })?
+}
+
+/// Undo creates a new revision. The old body still needs current read and
+/// edit permission for every dependency before it can be copied.
+pub fn undo(key: Story, expected: i64, revision: i64) -> i64 needs { sql.Db, Host } fails { sql.Error } {
+    if revision <= 0 || revision >= expected { fail .Usage }
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> i64 {
+        let who = authorize(tx.id(), key, .Edit)?
+        let reader = authorize(tx.id(), key, .Preview)?
+        if reader.actor != who.actor || reader.epoch != who.epoch { fail sql.Error.NotFound }
+        provide { sql.InTx(tx.id()) } {
+            if heads(key)?.draft != expected { fail sql.Error.Transaction }
+            let old = load_revision(tx.id(), key, .Preview, reader.field, revision, [])?
+            let copy = check_body(tx.id(), key, .Edit, who.field, old.review.canonical, [])?
+            if copy.images != old.images { fail sql.Error.Decode }
+            if copy.rows != old.rows { fail sql.Error.Transaction }
+            append_draft(key, expected, who.actor, copy)?
+        }
+    })?
+}
+
+/// Omitting revision selects the latest private draft. A supplied revision
+/// is exact. A missing or denied revision never falls back to another view.
+pub fn preview(key: Story, revision: Option<i64> = .None) -> Draft needs { sql.Db, Host } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> Draft {
+        let who = authorize(tx.id(), key, .Preview)?
+        provide { sql.InTx(tx.id()) } {
+            let version = revision ?? heads(key)?.draft
+            if version <= 0 { fail sql.Error.NotFound }
+            let data = load_revision(tx.id(), key, .Preview, who.field, version, [])?
+            Draft { revision: version, review: move data.review }
+        }
+    })?
+}
+
+@derive(Copy, sql.Row)
+priv struct Published { published: i64, generation: i64 }
+
+priv fn live_page(tx: u64, key: Story) -> Page needs { sql.Db, Host } fails { sql.Error } {
+    let who = authorize(tx, key, .Live)?
+    provide { sql.InTx(tx) } {
+        let pointer = sql"SELECT published,generation FROM hc_story_heads WHERE project=${key.project}
+            AND story_id=${key.id} AND locale=${key.locale} AND published>0".query_one<Published>()?
+        let data = load_revision(tx, key, .Live, who.field, pointer.published, [])?
+        let doc = hc_schema.parse_rich_text(data.review.canonical, key.project, who.field) ?? fail sql.Error.Decode
+        let content = hc_schema.render_rich(key.project, who.field, doc) ?? fail sql.Error.Constraint
+        Page { generation: pointer.generation, content: move content }
+    }
+}
+
+pub fn live(key: Story) -> Page needs { sql.Db, Host } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> Page { live_page(tx.id(), key)? })?
+}
+
+/// Resolve a related set on one authorized snapshot. A missing or denied
+/// page rejects the whole set. Preserve the caller's requested order.
+pub fn live_set(keys: [Story]) -> Vec<Page> needs { sql.Db, Host } fails { sql.Error } {
+    if keys.is_empty() || keys.len() > MAX_STORIES { fail .Usage }
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> Vec<Page> {
+        let seen: Vec<i64> = []
+        let pages: Vec<Page> = []
+        for key in keys {
+            if key.project != keys[0].project || key.locale != keys[0].locale || seen.contains(key.id) {
+                fail sql.Error.Usage
+            }
+            seen.push(key.id)
+            pages.push(live_page(tx.id(), key)?)
+        }
+        move pages
+    })?
+}

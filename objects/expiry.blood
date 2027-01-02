@@ -1,0 +1,125 @@
+namespace hc_objects
+
+/// A one-upload review for this host and owner. Keep the value in the
+/// trusted host. The private fields bind the observed file and reservation.
+@derive(Eq)
+pub struct ExpiredUpload {
+    pub upload: i64
+    pub expires: i64
+    pub grace_seconds: i64
+    pub reserved_bytes: u64
+    pub received: u64
+    pub staged_bytes: u64
+    pub sealed: bool
+    pub missing: bool
+    reviewed_at: i64
+    eligible_at: i64
+    directory: std.sys.FileId
+    file: Option<std.sys.Stat>
+    reservation: Stage
+}
+
+/// Totals cover only the returned items. Disk length includes unacknowledged
+/// tails. SQL quota covers the full declared size until cancellation commits.
+pub struct ExpiryPreview {
+    pub items: Vec<ExpiredUpload>
+    pub more: bool
+    pub reserved_bytes: u64
+    pub staged_bytes: u64
+}
+
+@derive(sql.Row, Copy)
+priv struct ExpiryId { upload_id: i64 }
+
+priv fn expiry_clock(grace: i64) -> i64 needs { std.sys.Clock } fails { sql.Error } {
+    let ns = std.sys.Clock.wall().ns
+    if grace < 0 || grace > 31_536_000 || ns < 0 { fail .Usage }
+    ns / 1_000_000_000
+}
+
+priv fn expiry_root(root: str) -> std.sys.FileId needs { std.sys.Fs } fails { sql.Error } {
+    check_root(root)?
+    let info = std.sys.Fs.lstat(root) ?? fail sql.Error.Connection
+    info.file_id() ?? fail .Usage
+}
+
+priv fn observed_stage(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { sql.Error } {
+    match try std.sys.Fs.lstat(path) {
+        .Err(e) => if e.kind == .NotFound { .None } else { fail sql.Error.Connection },
+        .Ok(info) => {
+            let fd = existing(path)?
+            defer std.sys.Fs.close_quiet(move fd)
+            if info.file_id().is_none() || (std.sys.Fs.stat_fd(fd) ?? fail sql.Error.Connection) != info {
+                fail .Transaction
+            }
+            .Some(info)
+        }
+    }
+}
+
+priv fn review_expired(who: Access, item: Stage, grace: i64, now: i64, directory: std.sys.FileId)
+    -> ExpiredUpload needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if item.phase != 0 || item.expires > now - grace { fail .Transaction }
+    check_unpublished(who, item)?
+    let part = observed_stage(pathname(who.root, item, false))?
+    let blob = observed_stage(pathname(who.root, item, true))?
+    if blob.is_some() && (part.is_some() || item.received != item.size) { fail .Decode }
+    let file = if blob.is_some() { blob } else { part }
+    let length = if file is .Some(info) { info.len } else { 0u64 }
+    if length > item.size.to_u64() { fail .Decode }
+    ExpiredUpload { upload: item.upload_id, expires: item.expires, grace_seconds: grace,
+        reserved_bytes: item.size.to_u64(), received: item.received.to_u64(),
+        staged_bytes: length, sealed: blob.is_some(), missing: length < item.received.to_u64(),
+        reviewed_at: now, eligible_at: item.expires + grace, directory, file, reservation: item.clone() }
+}
+
+/// Preview at most 64 expired reservations for the authenticated owner.
+/// Continue after an upload ID without cancelling the earlier items.
+pub fn expired_uploads(grace_seconds: i64, limit: u64, after: i64 = 0) -> ExpiryPreview
+    needs { sql.Db, Host, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if limit == 0 || limit > 64 || after < 0 { fail .Usage }
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> ExpiryPreview {
+        let who = actor(tx.id())?
+        let directory = expiry_root(who.root)?
+        let now = expiry_clock(grace_seconds)?
+        let cutoff = now - grace_seconds
+        let bound = limit.to_i64() + 1
+        provide { sql.InTx(tx.id()) } {
+            let rows = sql"SELECT upload_id FROM hc_object_uploads
+                WHERE project=${who.project} AND owner=${who.owner} AND phase=0 AND expires<=$cutoff AND upload_id>$after
+                ORDER BY upload_id LIMIT $bound".query_as<ExpiryId>()?
+            let result = ExpiryPreview { items: [], more: rows.len() > limit, reserved_bytes: 0, staged_bytes: 0 }
+            for row in rows {
+                if result.items.len() == limit { break }
+                let item = stage(who.project, who.owner, row.upload_id)?
+                let candidate = review_expired(who, item, grace_seconds, now, directory)?
+                result.reserved_bytes += candidate.reserved_bytes
+                result.staged_bytes += candidate.staged_bytes
+                result.items.push(move candidate)
+            }
+            if expiry_root(who.root)? != directory { fail sql.Error.Transaction }
+            move result
+        }
+    })?
+}
+
+/// Cancel one reviewed reservation. A committed replay returns false.
+/// Filesystem changes outlive SQL rollback. Review again if bytes changed.
+pub fn expire_upload(item: ExpiredUpload) -> bool
+    needs { sql.Db, Host, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> bool {
+        let who = actor(tx.id())?
+        if who.project != item.reservation.project || who.owner != item.reservation.owner { fail sql.Error.NotFound }
+        if item.upload != item.reservation.upload_id || expiry_root(who.root)? != item.directory { fail sql.Error.Transaction }
+        provide { sql.InTx(tx.id()) } {
+            let current = stage(who.project, who.owner, item.upload)?
+            if current.phase == 2 { return false }
+            let now = expiry_clock(item.grace_seconds)?
+            if now < item.reviewed_at || now < item.eligible_at { fail sql.Error.Transaction }
+            let checked = review_expired(who, current, item.grace_seconds, item.reviewed_at, item.directory)?
+            if checked != item { fail sql.Error.Transaction }
+            discard(who, current, .Some(checked))?
+            true
+        }
+    })?
+}

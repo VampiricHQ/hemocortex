@@ -1,0 +1,88 @@
+namespace hc_example
+
+// A comment points to the story and its section. Only the section still
+// exists in the current archive. Reader 23 lost access before the repair.
+priv fn graph_request() -> hemocortex.GraphRequest {
+    let comment = hemocortex.TableGrant { table: "comments", role: 1, create: true,
+        visible: ["id","revision","story_id","section_id","body"], editable: ["story_id","section_id","body"] }
+    let story = hemocortex.TableGrant { table: "stories", role: 1, create: true,
+        visible: ["id","revision","section_id","title"], editable: ["section_id","title"] }
+    let section = hemocortex.TableGrant { table: "sections", role: 1, visible: ["id","revision"] }
+    hemocortex.GraphRequest { version: 1, project: 8, owner: 12, role: 1, rows: [
+        hemocortex.GraphPick { grant: comment, row: 41, replacement: 73 },
+        hemocortex.GraphPick { grant: story, row: 7, replacement: 18 },
+        hemocortex.GraphPick { grant: section, row: 5, replacement: 0 }
+    ] }
+}
+
+priv fn graph_fixture(root: str) needs { std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    private_example_root(root)?
+    std.sys.Fs.create_dir_mode(root,448)?
+    let live = "$root/live.hcx"
+    provide { hemocortex.Open(live) } {
+        sql.exec_script("${hemocortex.ACCESS_SCHEMA};
+            INSERT INTO hc_role_members VALUES (8,12,1,1),(8,23,2,2);
+            INSERT INTO hc_read_shares VALUES (8,12,23);
+            CREATE TABLE sections(project INTEGER NOT NULL, owner INTEGER NOT NULL, id INTEGER NOT NULL,
+                revision INTEGER NOT NULL, title TEXT NOT NULL, PRIMARY KEY(project,owner,id));
+            CREATE TABLE stories(project INTEGER NOT NULL, owner INTEGER NOT NULL, id INTEGER NOT NULL,
+                revision INTEGER NOT NULL, section_id INTEGER NOT NULL, title TEXT NOT NULL,
+                PRIMARY KEY(project,owner,id),
+                FOREIGN KEY(project,owner,section_id) REFERENCES sections(project,owner,id));
+            CREATE TABLE comments(project INTEGER NOT NULL, owner INTEGER NOT NULL, id INTEGER NOT NULL,
+                revision INTEGER NOT NULL, story_id INTEGER NOT NULL, section_id INTEGER NOT NULL, body TEXT NOT NULL,
+                PRIMARY KEY(project,owner,id),
+                FOREIGN KEY(project,owner,story_id) REFERENCES stories(project,owner,id),
+                FOREIGN KEY(project,owner,section_id) REFERENCES sections(project,owner,id));
+            INSERT INTO sections VALUES (8,12,5,2,'Field notes');
+            INSERT INTO stories VALUES (8,12,7,3,5,'Morning tide');
+            INSERT INTO comments VALUES (8,12,41,4,7,5,'Seen from the pier')")?
+    }
+    let _ = hemocortex.backup(live,"$root/earlier")?
+    provide { hemocortex.Open(live) } {
+        sql.exec_script("DELETE FROM hc_read_shares WHERE project=8 AND reader=23;
+            DELETE FROM comments WHERE project=8 AND id=41;
+            DELETE FROM stories WHERE project=8 AND id=7;
+            UPDATE sections SET revision=6,title='Coastal notes' WHERE project=8 AND id=5")?
+    }
+    let _ = hemocortex.backup(live,"$root/current")?
+    graph_files(root,graph_request())?
+}
+
+// Both fixtures use the same owner, historical IDs and access transition.
+priv fn graph_files(root: str, graph: hemocortex.GraphRequest) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let access = r#"{"version":1,"epoch":17,"members":[{"project":8,"principal":12,"role":1},{"project":8,"principal":23,"role":2}],"shares":[]}"#
+    std.sys.write_text("$root/access.json",access)?
+    std.sys.write_text("$root/graph.json",std.json.encode(graph))?
+    let search = hemocortex.IncomingRequest { version: 1, project: 8, owner: 12, role: 1,
+        parent: graph.rows[1].grant.clone(), row: 7, children: [graph.rows[0].grant.clone()] }
+    std.sys.write_text("$root/incoming.json",std.json.encode(search))?
+    let parents = Vec.new<hemocortex.TableGrant>()
+    for i in 1u64..graph.rows.len() { parents.push(graph.rows[i].grant.clone()) }
+    let links = hemocortex.OutgoingRequest { version: 1, project: 8, owner: 12, role: 1,
+        child: graph.rows[0].grant.clone(), row: 41, parents }
+    std.sys.write_text("$root/outgoing.json",std.json.encode(links))?
+}
+
+priv fn check_graph_fixture(root: str) needs { std.sys.Fs } fails { sql.Error } {
+    let path = "$root/database.hcx"
+    let _ = hemocortex.backup_scope(path,0)?
+    let store = hemocortex.Store.open(path)?
+    defer hemocortex.Store.close(move store)
+    let request = graph_request()
+    let who = hemocortex.AppPrincipal { project: 8, principal: 12, role: 1, epoch: 17 }
+    let sections = hemocortex.TableGrant { table: "sections", role: 1, visible: ["id","revision","title"] }
+    let owner = store.app_session(who,[request.rows[0].grant.clone(),request.rows[1].grant.clone(),sections])?
+    defer hemocortex.AppSession.close(move owner)
+    let comments = store.query_as(owner,"SELECT id,revision,story_id,section_id,body FROM comments",[])?
+    let stories = store.query_as(owner,"SELECT id,revision,section_id,title FROM stories",[])?
+    let kept = store.query_as(owner,"SELECT id,revision,title FROM sections",[])?
+    if comments.items.len() != 1 || comments.items[0].vals != [.Int(73),.Int(1),.Int(18),.Int(5),.Text("Seen from the pier")] ||
+        stories.items.len() != 1 || stories.items[0].vals != [.Int(18),.Int(1),.Int(5),.Text("Morning tide")] ||
+        kept.items.len() != 1 || kept.items[0].vals != [.Int(5),.Int(6),.Text("Coastal notes")] { fail .Decode }
+    let reader = hemocortex.AppPrincipal { project: 8, principal: 23, role: 2, epoch: 17 }
+    let grant = hemocortex.TableGrant { role: 2, table: "comments", visible: ["id"], shared_read: true }
+    let prior = store.app_session(reader,[grant])?
+    defer hemocortex.AppSession.close(move prior)
+    if !store.query_as(prior,"SELECT id FROM comments",[])?.items.is_empty() { fail .Decode }
+}

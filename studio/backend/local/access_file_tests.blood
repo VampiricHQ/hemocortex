@@ -1,0 +1,103 @@
+namespace studio
+
+priv const ACCESS_PATH: str = "/backends/2/schema/access"
+
+priv fn send_access(raw: str) -> http.Response needs { http.App } {
+    transfer_upload(raw, "access", ACCESS_PATH)
+}
+
+priv fn confirm_access(page: str, confirm: str = "WIDEN 2 TABLES", replace: str = "")
+    -> http.Response needs { http.App } fails { sql.Error } {
+    let batch = if replace.is_empty() { import_header(page, "batch")? } else { schema_file_batch(replace) }
+    import_post(ACCESS_PATH, [("batch", batch), ("approval", import_header(page, "approval")?), ("confirm", confirm.clone())])
+}
+
+priv fn interrupt_access(file: hc_schema.AccessDocument) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let target = owned_project(2, "backend", LOCAL_OWNER)?
+            let review = access_file_review(target, file)?
+            apply_access_file(target, file, review)?
+            if backend_named_table(2, "lakes")?.policy != "public" { fail sql.Error.Internal }
+            fail sql.Error.Connection
+        }
+    })?
+}
+
+priv fn access_file_trial(raw: str) -> str needs { sql.Db, http.App, std.r#test.Asserts } fails { sql.Error } {
+    // The IDs and table order differ. An extra local table is never opened.
+    let _ = backend_create_table(2, "drafts", "text", "closed")?
+    let park = backend_create_table(2, "parks", "text", "owner")?
+    let _ = field_add(2, park, "district", "text")?
+    let lake = backend_create_table(2, "lakes", "number", "closed")?
+    let _ = field_add(2, lake, "swimming", "boolean")?
+    let _ = backend_save(2, lake, 0, 0, "Local row", "8")?
+    let prior = std.json.encode(project_schema(2, LOCAL_OWNER)?)
+    assert transfer_upload(raw).status == 422
+    assert transfer_upload(raw, "schema", ACCESS_PATH).status == 403
+    assert send_access(raw.replace("swimming", "unrelated")).status == 422
+    assert send_access(raw.replace("boolean", "number")).status == 422
+    assert send_access(raw.replace("lakes", "missing")).status == 422
+    assert send_access(raw.replace("public", "everyone")).status == 422
+    let preview = send_access(raw)
+    assert preview.status == 200 && preview.headers.contains("no-store")
+    let page = edit_response(preview)
+    assert page.contains("WIDEN 2 TABLES") && page.contains("swimming") && !page.contains("Local row")
+    assert confirm_access(page, "APPLY 2 TABLES")?.status == 422
+    assert confirm_access(page, "WIDEN 2 TABLES", raw.replace("true", "false"))?.status == 409
+    assert std.json.encode(project_schema(2, LOCAL_OWNER)?) == prior
+    let _ = backend_register(2, "Tide", "http://localhost:4701")?
+    assert confirm_access(page)?.status == 409
+    let fresh = edit_response(send_access(raw))
+    let _ = backend_save(2, lake, 1, 1, "Revised", "9")?
+    assert confirm_access(fresh)?.status == 409
+    let current = edit_response(send_access(raw))
+    let count = sql"SELECT COUNT(*) FROM activity".scalar<i64>()?
+    let file = hc_schema.parse_access(raw) ?? fail sql.Error.Decode
+    assert (try interrupt_access(file)) is .Err(.Connection)
+    assert sql"SELECT COUNT(*) FROM activity".scalar<i64>()? == count
+    assert std.json.encode(project_schema(2, LOCAL_OWNER)?) == prior
+    assert confirm_access(current)?.status == 303
+    let no_change = edit_response(send_access(raw))
+    assert no_change.contains("Access matches") && !no_change.contains("name=\"approval\"")
+    current
+}
+
+priv fn access_transfer_round(round: i64, prior: str) -> str
+    needs { sql.Db, http.App, std.r#test.Asserts } fails { sql.Error } {
+    if round == 0 {
+        let schema = transfer_export()?
+        let response = http.call(.Get, "/backends/2/export/access", "Host: 127.0.0.1:4121")
+        assert response.status == 200 && response.header("Cache-Control") == .Some("private, no-store")
+        assert response.header("Content-Disposition") == .Some("attachment; filename=hemocortex-access.json")
+        let raw = std.bytes.to_str(response.body.as_bytes()) ?? fail sql.Error.Decode
+        assert !raw.contains("Private note") && !raw.contains("Source record") && !raw.contains("feed_epoch")
+        assert raw.contains("swimming") && raw.contains("district") && raw.contains("public")
+        assert send_access(schema).status == 422
+        return raw
+    }
+    let page = if round == 1 { access_file_trial(prior)? } else { prior.clone() }
+    assert confirm_access(page)?.status == 303
+    assert confirm_access(page, "WIDEN 1 TABLE")?.status == 409
+    assert sql"SELECT COUNT(*) FROM activity WHERE project_id=2 AND actor=11 AND revision=2
+        AND action LIKE 'Applied access file%'".scalar<i64>()? == 1
+    let projection = std.json.encode(backend_app_schema(2)?)
+    assert projection.contains("swimming") && !projection.contains("district") && !projection.contains("drafts")
+    let lake = backend_named_table(2, "lakes")?
+    assert lake.policy == "public" && backend_named_table(2, "parks")?.policy == "public"
+    assert backend_named_table(2, "drafts")?.policy == "closed"
+    assert backend_rows(2, lake.id)?.len() == 1 && backend_rows(2, lake.id)?[0].title == "Revised"
+    let api = "Host: 127.0.0.1:4121\r\nX-Client-Id: 1"
+    assert listener_text("/api/v1/2/tables/lakes", api).contains("Revised")
+    if round == 2 {
+        let _ = backend_save(2, lake.id, 0, 0, "Later", "7")?
+        assert confirm_access(page)?.status == 409
+        let raw = schema_file_unpack(import_header(page, "batch")?)?
+        let restricted = raw.replace("public", "owner")
+        let review = edit_response(send_access(restricted))
+        assert review.contains("APPLY 2 TABLES")
+        assert confirm_access(review, "APPLY 2 TABLES")?.status == 303
+        assert http.call(.Get, "/api/v1/2/tables/lakes", api).status == 404
+    }
+    page
+}

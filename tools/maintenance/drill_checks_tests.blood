@@ -1,0 +1,131 @@
+namespace hc_maintain
+
+priv fn drill_studio_fixture() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.migrate([sql.Migration {
+        version: 1, name: "hc_studio_database", up: "
+            CREATE TABLE hc_studio_backend(id INTEGER PRIMARY KEY, catalog TEXT NOT NULL);
+            CREATE TABLE projects(id INTEGER PRIMARY KEY);
+            CREATE TABLE api_sessions(digest TEXT PRIMARY KEY);
+            CREATE TABLE api_requests(id INTEGER PRIMARY KEY);
+            CREATE TABLE api_files(id INTEGER PRIMARY KEY, size INTEGER NOT NULL, content TEXT NOT NULL);
+            CREATE TABLE api_file_links(file INTEGER PRIMARY KEY REFERENCES api_files(id),
+                session_digest TEXT REFERENCES api_sessions(digest) ON DELETE CASCADE);
+            INSERT INTO projects VALUES (2);
+            INSERT INTO api_sessions VALUES ('fictional-session');
+            INSERT INTO api_requests VALUES (11);
+            INSERT INTO api_files VALUES (2, 3, 'AAH/');
+            INSERT INTO api_file_links VALUES (2, 'fictional-session')"
+    }])?
+    let columns = sql"SHOW COLUMNS".query_as<DrillColumn>()?
+    let stamp = std.enc.hex_32(std.crypto.sha256(std.json.encode(columns)))
+    let _ = sql"INSERT INTO hc_studio_backend VALUES (1, $stamp)".exec()?
+}
+
+test "K01 drill invalidates Studio credentials in the disposable copy only" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let db = dir.join("live")?
+        let archive = dir.join("snapshot")?
+        let rehearsal = dir.join("rehearsal")?
+        provide { hemocortex.Open(db) } { drill_studio_fixture()? }
+        let receipt = hemocortex.backup(db, archive)?
+        assert hemocortex.restore(archive, rehearsal)? == receipt
+        let checks = drill_checks(rehearsal, 0)?
+        assert checks.contains("studio_catalog") && checks.contains("studio_files")
+        assert checks.contains("sessions_invalidated") && checks.contains("requests_invalidated")
+        assert checks.contains("file_links_invalidated")
+        provide { hemocortex.Open("$rehearsal/database.hcx") } {
+            assert sql"SELECT COUNT(*) FROM api_sessions".scalar<i64>()? == 0
+            assert sql"SELECT COUNT(*) FROM api_requests".scalar<i64>()? == 0
+            assert sql"SELECT COUNT(*) FROM api_file_links".scalar<i64>()? == 0
+            assert sql"SELECT content FROM api_files WHERE id=2".scalar<str>()? == "AAH/"
+        }
+        assert hemocortex.verify_backup(archive)? == receipt
+        provide { hemocortex.Open(db) } {
+            assert sql"SELECT COUNT(*) FROM api_sessions".scalar<i64>()? == 1
+            assert sql"SELECT COUNT(*) FROM api_requests".scalar<i64>()? == 1
+            assert sql"SELECT COUNT(*) FROM api_file_links".scalar<i64>()? == 1
+        }
+    }
+}
+
+test "K01 paged drill catches invalid private file data and drifted Studio schema" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let copy = dir.join("pages")?
+        provide { hemocortex.Paged(copy, 14, true) } {
+            drill_studio_fixture()?
+            let _ = sql"UPDATE api_files SET size=9".exec()?
+        }
+        assert (try drill_checks(copy, 14)) is .Err(.Decode)
+        provide { hemocortex.Paged(copy, 14, false) } {
+            let _ = sql"UPDATE api_files SET size=3".exec()?
+        }
+        assert drill_checks(copy, 14)?.contains("studio_files")
+        provide { hemocortex.Paged(copy, 14, false) } {
+            sql.exec_script("CREATE TABLE unexpected(id INTEGER PRIMARY KEY)")?
+        }
+        assert (try drill_checks(copy, 14)) is .Err(.Decode)
+    }
+}
+
+test "K01 public v1 example drill detects a missing match" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("database.hcx")?
+        std.sys.Fs.write(path, std.sys.Fs.read("test/fixtures/likes-v1.bin")?)?
+        std.sys.Fs.write("$path.head", std.sys.Fs.read("test/fixtures/likes-v1-head.bin")?)?
+        assert drill_checks(dir.path(), 0)?.contains("reciprocal_matches")
+        provide { hemocortex.Open(path) } {
+            assert sql"DELETE FROM matches".exec()? == 1
+        }
+        assert (try drill_checks(dir.path(), 0)) is .Err(.Decode)
+    }
+}
+
+test "K01 missing databases and similar application tables are never initialized or scrubbed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("database.hcx")?
+        assert (try drill_checks(dir.path(), 0)) is .Err(_)
+        assert !std.sys.Fs.exists(path)?
+        provide { hemocortex.Open(path) } {
+            sql.exec_script("CREATE TABLE api_sessions(id INTEGER);
+                CREATE TABLE likes(actor INTEGER, target INTEGER);
+                CREATE TABLE matches(lo INTEGER, hi INTEGER);
+                INSERT INTO api_sessions VALUES (42);
+                INSERT INTO likes VALUES (11,22),(22,11)")?
+        }
+        assert drill_checks(dir.path(), 0)? == ["sql_reopen", "show_columns"]
+        provide { hemocortex.Open(path) } {
+            assert sql"SELECT id FROM api_sessions".scalar<i64>()? == 42
+        }
+    }
+}
+
+test "K01 raw Studio drill compares every BLOB against its content ID" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("database.hcx")?
+        provide { hemocortex.Open(path) } {
+            sql.exec_script("CREATE TABLE studio_assets(id TEXT PRIMARY KEY, name TEXT NOT NULL,
+                mime TEXT NOT NULL, bytes BLOB NOT NULL)")?
+            for number in 0u8..2 {
+                let bytes: Vec<u8> = [255, 216, 255, 0, 0, 0, 0, 0, 0, number, 255, 217]
+                let digest = std.enc.hex_str(std.crypto.sha256(bytes))
+                let _ = sql.Db.run(.Auto, .Exec, "INSERT INTO studio_assets VALUES (?, 'Moon','image/jpeg',?)",
+                    [.Text(digest), .Bytes(bytes)], 0)?
+            }
+        }
+        assert drill_checks(dir.path(), 0)?.contains("image_digests")
+        provide { hemocortex.Open(path) } {
+            let _ = sql.Db.run(.Auto, .Exec, "UPDATE studio_assets SET bytes=?", [.Bytes([0,1])], 0)?
+        }
+        assert (try drill_checks(dir.path(), 0)) is .Err(.Decode)
+    }
+}

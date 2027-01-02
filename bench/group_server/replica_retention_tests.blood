@@ -1,0 +1,157 @@
+namespace hc_group_server
+
+// Replies within a burst arrive in reverse ID order. The second burst is
+// observed exactly at the five-minute cutoff, the third just after it.
+priv fn retention_trace() -> Vec<Ack> {
+    let trace = lag_bursts(32)
+    let times = [100_000_000_000i64,300_000_000_000,300_000_000_001,600_000_000_001]
+    for i in 0u64..trace.len() { trace[i].utc_ns = times[i/8] }
+    move trace
+}
+
+priv fn retention_windows() -> (RetainedWindow,RetainedWindow) {
+    let latest = RetainedWindow {
+        oldest_ns: 90_000_000_000, through_ns: 600_000_000_000, retained_seconds: 300, target_met: true,
+        plan: RetainedPosition { sequence: 33, selected_ns: 600_000_000_000, target_ns: 600_000_000_000 }
+    }
+    let past = latest
+    past.plan = RetainedPosition { sequence: 21, selected_ns: 300_000_000_000, target_ns: 300_000_000_000 }
+    (move latest,move past)
+}
+
+test "K02 retention cutoff includes tied replies and at most one more burst" {
+    let (latest,window) = retention_windows()
+    let trace = retention_trace()
+    let current = repeat_fixture_sample("a",602,32,32)
+    for count in 15u64..26 {
+        let past = repeat_fixture_sample("a",603,32,count)
+        window.plan.sequence = past.sequence
+        let result = try verify_retention(latest,window,trace,current,past)
+        if count < 16 || count > 24 { assert result == .Err(.Decode) }
+        else { assert result == .Ok(16) }
+    }
+    // A cutoff between publications selects the preceding point.
+    window.plan.sequence = 17
+    window.plan.selected_ns -= 1
+    assert verify_retention(latest,window,trace,current,repeat_fixture_sample("a",603,32,16))? == 16
+
+    // A rotation boundary can be the cutoff and tie multiple bursts.
+    latest.oldest_ns = 300_000_000_000
+    window.oldest_ns = latest.oldest_ns
+    window.plan.selected_ns = latest.oldest_ns
+    for i in 16u64..24 { trace[i].utc_ns = latest.oldest_ns }
+    window.plan.sequence = 25
+    assert verify_retention(latest,window,trace,current,repeat_fixture_sample("a",603,32,24))? == 24
+}
+
+test "K02 retention requires consistent bounds and exact latest and cutoff selections" {
+    let trace = retention_trace()
+    let current = repeat_fixture_sample("a",602,32,32)
+    let past = repeat_fixture_sample("a",603,32,20)
+    for fault in 0u64..17 {
+        let (latest,window) = retention_windows()
+        match fault {
+            0 => latest.target_met = false,
+            1 => window.target_met = false,
+            2 => latest.retained_seconds = 299,
+            3 => window.retained_seconds = 301,
+            4 => latest.oldest_ns = std.i64.MIN,
+            5 => window.through_ns = std.i64.MIN,
+            6 => latest.oldest_ns = 300_000_000_001,
+            7 => window.oldest_ns += 1,
+            8 => window.through_ns += 1,
+            9 => latest.plan.sequence -= 1,
+            10 => latest.plan.selected_ns -= 1,
+            11 => latest.plan.target_ns -= 1,
+            12 => window.plan.sequence += 1,
+            13 => window.plan.target_ns -= 1,
+            14 => window.plan.target_ns += 1,
+            15 => window.plan.selected_ns += 1,
+            _ => window.plan.selected_ns = 89_999_999_999,
+        }
+        std.r#test.assert_eq("window $fault", (try verify_retention(latest,window,trace,current,past)) == .Err(.Decode), true)
+    }
+}
+
+test "K02 retention rejects impossible restore samples and malformed acknowledgements" {
+    for fault in 0u64..19 {
+        let (latest,window) = retention_windows()
+        let trace = retention_trace()
+        let current = repeat_fixture_sample("a",602,32,32)
+        let past = repeat_fixture_sample("a",603,32,20)
+        match fault {
+            0 => past.generation = std.text.repeat("b",64),
+            1 => { past.generation = ""; current.generation = "" },
+            2 => current.acknowledged -= 1,
+            3 => past.acknowledged += 1,
+            4 => current.recovered -= 1,
+            5 => past.recovered = std.u64.MAX,
+            6 => { current.sequence += 1; latest.plan.sequence += 1 },
+            7 => { past.sequence += 1; window.plan.sequence += 1 },
+            8 => current.lag_ns = 1,
+            9 => past.lag_ns = 0,
+            10 => current.restore_ns = 0,
+            11 => past.restore_ns = 0,
+            12 => current.sample_ns = trace[24].ack_ns - 1,
+            13 => past.sample_ns = current.sample_ns,
+            14 => past.sample_utc_ns = current.sample_utc_ns - 1,
+            15 => trace[31].score += 1,
+            16 => trace[8].utc_ns -= 1,
+            17 => {
+                for i in 0u64..16 { trace[i].utc_ns = 300_000_000_001 }
+                past = repeat_fixture_sample("a",603,32,8)
+                window.plan.sequence = 9
+            },
+            _ => {
+                for i in 16u64..32 { trace[i].utc_ns = 300_000_000_000 }
+                past = repeat_fixture_sample("a",603,32,32)
+                window.plan.sequence = 33
+            },
+        }
+        std.r#test.assert_eq("sample $fault", (try verify_retention(latest,window,trace,current,past)) == .Err(.Decode), true)
+    }
+}
+
+priv fn five_round_fixture() -> RepeatRun {
+    let run = repeat_fixture()
+    run.bursts = 117
+    run.elapsed_ns = 357_000_000_000
+    run.replica_files = 7
+    run.outages.push(RepeatOutage { due: 240, next_run: 300, retry_ns: 20_000_000, retry_in_flight_after_burst: true,
+        outage: repeat_fixture_sample("d",241,632,480), resumed: repeat_fixture_sample("e",242,648,636) })
+    run.outages.push(RepeatOutage { due: 300, next_run: 360, retry_ns: 10_000_000, retry_in_flight_after_burst: false,
+        outage: repeat_fixture_sample("e",301,792,636), resumed: repeat_fixture_sample("f",302,808,800) })
+    run.caught_up = repeat_fixture_sample("0",361,936,936)
+    move run
+}
+
+test "K02 five timed outages require consecutive slots and complete recovery of 936 replies" {
+    let valid = five_round_fixture()
+    check_repeat(valid,5)?
+    for count in 792u64..801 {
+        let run = valid.clone()
+        run.outages[4].resumed = repeat_fixture_sample("f",302,808,count)
+        check_repeat(run,5)?
+    }
+    for rounds in [0u64,3,4,6,std.u64.MAX] { assert (try check_repeat(valid,rounds)) == .Err(.Decode) }
+    assert (try check_repeat(repeat_fixture(),5)) == .Err(.Decode)
+    for fault in 0u64..13 {
+        let run = valid.clone()
+        match fault {
+            0 => run.waited_for_slots = false,
+            1 => run.bursts = 77,
+            2 => run.replica_files = 6,
+            3 => run.outages.truncate(4),
+            4 => { run.outages[4].due += 60; run.outages[4].next_run += 60 },
+            5 => run.outages[3].outage = repeat_fixture_sample("d",241,632,479),
+            6 => run.outages[4].outage = repeat_fixture_sample("e",301,792,637),
+            7 => run.outages[4].resumed = repeat_fixture_sample("f",302,808,791),
+            8 => run.outages[4].resumed = repeat_fixture_sample("f",302,808,801),
+            9 => run.outages[4].resumed.generation = valid.outages[0].outage.generation.clone(),
+            10 => run.caught_up.generation = valid.outages[4].resumed.generation.clone(),
+            11 => run.caught_up = repeat_fixture_sample("0",361,936,935),
+            _ => run.caught_up = repeat_fixture_sample("0",361,616,616),
+        }
+        std.r#test.assert_eq("five rounds $fault", (try check_repeat(run,5)) == .Err(.Decode), true)
+    }
+}

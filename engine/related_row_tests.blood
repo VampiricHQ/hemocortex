@@ -1,0 +1,139 @@
+namespace hemocortex
+
+priv const RELATED_PAIR: str = "
+    CREATE TABLE posts(project INT, owner INT, id INT, revision INT NOT NULL, title TEXT NOT NULL,
+        PRIMARY KEY(project,owner,id));
+    CREATE TABLE replies(project INT, id INT, owner INT, revision INT NOT NULL,
+        body TEXT, post INT NOT NULL, PRIMARY KEY(project,owner,id),
+        FOREIGN KEY(project,owner,post) REFERENCES posts);
+    INSERT INTO posts VALUES (7,7,11,3,'Earlier title');
+    INSERT INTO replies VALUES (7,12,7,2,NULL,11),(7,13,7,1,'Keep',11)"
+
+priv fn related_pick() -> RelatedRequest {
+    RelatedRequest { version: 1, project: 7, owner: 7, role: 9, row: 12, replacement: 15,
+        child: TableGrant { role: 9, table: "replies", visible: ["id","revision","post","body"],
+            editable: ["post","body"], create: true },
+        parent: TableGrant { role: 9, table: "posts", visible: ["id","revision"] } }
+}
+
+priv fn related_fixture(path: str, pair: str = RELATED_PAIR) -> str needs { std.sys.Fs } fails { sql.Error } {
+    provide { Open("$path-live") } {
+        sql.exec_script("$ACCESS_SCHEMA; INSERT INTO hc_role_members VALUES (7,7,9,4); $pair")?
+    }
+    let before = backup("$path-live","$path-backup")?
+    if restore("$path-backup",path)? != before { fail .Decode }
+    "$path/database.hcx"
+}
+
+test "K04 related selections reject ambiguous dependency order, implicit writes and additional edges" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let pair = RELATED_PAIR
+        let cases = [
+            pair.replace("KEY(project,owner,post)","KEY(owner,project,post)"),
+            pair.replace("REFERENCES posts","REFERENCES posts ON DELETE CASCADE"),
+            pair.replace("post INT NOT NULL","post INT"),
+            pair.replace("body TEXT","body TEXT DEFAULT 'autofill'"),
+            pair.replace("body TEXT","body TEXT UNIQUE"),
+            pair.replace("title TEXT NOT NULL","title TEXT NOT NULL CHECK(revision>0)"),
+            "$pair; CREATE TABLE flags(project INT,owner INT,reply INT,
+                FOREIGN KEY(project,owner,reply) REFERENCES replies)"
+        ]
+        for i in 0u64..cases.len() {
+            let path = related_fixture(dir.join("case-$i")?,cases[i])?
+            assert (try select_related_row(path,related_pick())) is .Err(.Usage)
+        }
+    }
+}
+
+test "K04 a changed parent must advance its revision and a repair needs the owner's exact current role and epoch" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = related_fixture(dir.join("pair")?)?
+        let request = related_pick()
+        let selection = select_related_row(path,request)?
+        assert (try recover_related_row(path,selection,4)) is .Err(.Constraint)
+        provide { Open(path) } {
+            sql.exec_script("DELETE FROM replies WHERE id=12; UPDATE posts SET title='Edited'")?
+        }
+        let before = std.sys.Fs.read(path)?
+        assert (try recover_related_row(path,selection,3)) is .Err(.NotFound)
+        assert (try recover_related_row(path,selection,4)) is .Err(.Transaction)
+        assert std.sys.Fs.read(path)? == before
+        provide { Open(path) } {
+            sql.exec_script("UPDATE posts SET revision=2")?
+        }
+        assert (try recover_related_row(path,selection,4)) is .Err(.Transaction)
+        provide { Open(path) } {
+            sql.exec_script("UPDATE posts SET revision=4; UPDATE hc_role_members SET role_id=1")?
+        }
+        assert (try recover_related_row(path,selection,4)) is .Err(.NotFound)
+        provide { Open(path) } {
+            sql.exec_script("UPDATE hc_role_members SET role_id=9; ALTER TABLE posts ADD COLUMN hidden TEXT")?
+        }
+        assert (try recover_related_row(path,selection,4)) is .Err(.Constraint)
+        provide { Open(path) } {
+            assert sql"SELECT COUNT(*) FROM replies".scalar<i64>()? == 1
+        }
+    }
+}
+
+test "K04 a late receipt conflict rolls back the child and a distinct repair reuses the receipt table" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = related_fixture(dir.join("pair")?)?
+        let request = related_pick()
+        let first = select_related_row(path,request)?
+        request.replacement = 16
+        let duplicate = select_related_row(path,request)?
+        request.row = 13
+        let second = select_related_row(path,request)?
+        provide { Open(path) } { sql.exec_script("DELETE FROM replies")? }
+        let change = recover_related_row(path,first,4)?
+        assert change.receipt_table_created && change.source_revision == 2 && change.parent_revision == 3
+        verify_related_row(path,first,4,change)?
+        let before = std.sys.Fs.read(path)?
+        assert (try recover_related_row(path,duplicate,4)) is .Err(.UniqueViolation)
+        assert std.sys.Fs.read(path)? == before
+        let next = recover_related_row(path,second,4)?
+        assert !next.receipt_table_created
+        verify_related_row(path,second,4,next)?
+        provide { Open(path) } {
+            assert sql"SELECT COUNT(*) FROM hc_recovered_rows".scalar<i64>()? == 2
+            assert sql"SELECT COUNT(*) FROM replies WHERE id=15 AND body IS NULL AND revision=1".scalar<i64>()? == 1
+            assert sql"SELECT body FROM replies WHERE id=16".scalar<str>()? == "Keep"
+            sql.exec_script("UPDATE replies SET body='' WHERE id=15")?
+        }
+        assert (try verify_related_row(path,first,4,change)) is .Err(.Decode)
+    }
+}
+
+priv fn related_app_write(path: str, grant: TableGrant) needs { std.sys.Fs } fails { sql.Error } {
+    let store = Store.open(path)?
+    defer Store.close(move store)
+    let who = AppPrincipal { project: 7, principal: 7, role: 9, epoch: 4 }
+    let session = store.app_session(who,[grant.clone()])?
+    defer AppSession.close(move session)
+    let _ = store.change_as(session,AppChange {
+        operation: .Create, table: "replies", id: 15, expected: 0, fields: [("post",.Int(11))] })?
+}
+
+test "K04 ordinary app writes still deny a related insert and a malformed receipt table blocks recovery" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = related_fixture(dir.join("pair")?)?
+        let request = related_pick()
+        let selection = select_related_row(path,request)?
+        assert (try related_app_write(path,request.child)) is .Err(.Usage)
+        provide { Open(path) } {
+            sql.exec_script("DELETE FROM replies WHERE id=12; CREATE TABLE hc_recovered_rows(id INT PRIMARY KEY)")?
+        }
+        let before = std.sys.Fs.read(path)?
+        assert (try recover_related_row(path,selection,4)) is .Err(.Usage)
+        assert std.sys.Fs.read(path)? == before
+    }
+}

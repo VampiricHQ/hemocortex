@@ -1,0 +1,123 @@
+namespace studio
+
+priv fn original_preview_form(project: Project, token: str, status: u16 = 200) -> http.Response {
+    let notice = if status == 200 { html.Html.empty() } else {
+        html"""
+          <p role="alert">Paste only the complete original preview. Keep plans, approvals and paths outside Studio.</p>
+        """
+    }
+    let body = html"""
+      <main class="vc-wrap vc-recovery vc-original">
+        <a href="/local/backup/history">Encrypted history copies</a>
+        <h1>Review a retired original</h1>
+        <p>Check which encrypted copies would preserve an older file after the operator removes the retired
+          version from local storage. Studio cannot read or delete the file.</p>
+        <form class="vc-panel" method="post" action="/local/backup/original" autocomplete="off">
+          ${cms_token(token)}
+          $notice
+          <label for="original-preview">Original preview JSON</label>
+          <p id="original-help">Paste the original preview (up to 16 KiB) or the complete disk allocation report
+            (up to 20 KiB). Leave paths, keys and approvals on the operator host.</p>
+          <textarea id="original-preview" name="preview" rows="7" spellcheck="false"
+            maxlength="${hc_schema.SPACE_PREVIEW_BYTES}" aria-describedby="original-help" required></textarea>
+          <button class="primary" name="intent" value="review">Review recovery copies</button>
+        </form>
+        <h2>Prepare a preview</h2>
+        <p>For one schedule, run this command on the operator host.</p>
+        <code class="vc-command">vamp db protection original-preview STATE JOURNAL PROJECT UPLOAD</code>
+        <p>For multiple schedules, include every registered schedule in the private group file.</p>
+        <code class="vc-command">vamp db protection original-group-preview GROUP_FILE JOURNAL PROJECT UPLOAD</code>
+        <p>To include disk allocation, use <code>original-space</code> or <code>original-group-space</code>
+          with the same arguments. The report includes the preview.</p>
+        <p>You can also replace <code>vamp db</code> with <code>hc_maintain</code>. Copy the preview JSON
+          without the group file or any command arguments.</p>
+      </main>
+    """
+    let response = studio_page(project, "database", body)
+    response.status = status
+    response.with_header("Cache-Control", "private, no-store")
+}
+
+// Retain the exact Unix second when a valid count falls outside the
+// calendar supported by the shared UTC formatter.
+priv fn original_preview_time(seconds: i64) -> str {
+    if seconds < 0 || seconds > std.i64.MAX / 1_000_000 { return "$seconds Unix seconds" }
+    let time = hc_schema.PgTimestamptz.from_sql(seconds * 1_000_000) ?? return "$seconds Unix seconds"
+    time.text().replace("T"," ").replace(".000000Z"," UTC")
+}
+
+priv fn original_preview_window(w: hc_schema.OriginalWindow, number: u64) -> html.Html {
+    let replica = if w.replicated { "Required replica verified" } else { "No replica required" }
+    html"""
+      <article class="vc-original-window">
+        <div class="vc-heading"><h3>$number · ${w.destination}</h3><span>$replica</span></div>
+        <dl>
+          <div><dt>Protected copy</dt><dd><code>${w.protected_copy}</code></dd></div>
+          <div><dt>Replacement copy</dt><dd><code>${w.replacement}</code></dd></div>
+        </dl>
+      </article>
+    """
+}
+
+priv fn original_preview_summary(p: hc_schema.OriginalPreview, allocation: html.Html) -> html.Html {
+    let windows: Vec<html.Html> = []
+    for i in 0u64..p.schedules.len() { windows.push(original_preview_window(p.schedules[i],i+1)) }
+    let size = if p.bytes == 1 { "1 byte" } else { "${p.bytes} bytes" }
+    let coverage = if p.schedules.len() == 1 { "One backup schedule" } else { "${p.schedules.len()} backup schedules" }
+    let order = if p.schedules.len() == 1 { html.Html.empty() } else {
+        html"""
+          <p>Schedules follow the group file order. The first schedule keeps the collection receipt.</p>
+        """
+    }
+    html"""
+      <main class="vc-wrap vc-recovery vc-original" id="original-review">
+        <a href="/local/backup/original">Review another original</a>
+        <h1>Retired original preview</h1>
+        <p><strong>Preview only.</strong> Studio has not removed a file or released any quota.</p>
+        <section class="vc-panel" id="original-identity">
+          <div class="vc-heading"><h2>Object ${p.object} · revision ${p.revision}</h2><strong>$size</strong></div>
+          <dl>
+            <div><dt>Project ID</dt><dd>${p.project}</dd></div>
+            <div><dt>Upload ID</dt><dd>${p.upload}</dd></div>
+            <div><dt>Retired</dt><dd>${original_preview_time(p.retired_at)}</dd></div>
+            <div><dt>Eligible for removal</dt><dd>${original_preview_time(p.eligible_at)}</dd></div>
+          </dl>
+        </section>
+        $allocation
+        <section class="vc-panel" id="original-schedules">
+          <h2>$coverage</h2>
+          <p>Each protected copy contains the retired version for earlier restores. Its replacement excludes that version.</p>
+          $order
+          ${html.Html.concat(windows)}
+        </section>
+        <section class="vc-panel" id="original-receipt">
+          <h2>Before releasing quota</h2>
+          <p>Compare this review ID and every copy ID with a fresh preview on the operator host.
+            Stop if anything differs. Only the operator can approve collection.</p>
+          <p>Review ID<br><code id="original-review-id">${p.review_id}</code></p>
+          <p>Release quota only after checking the <strong>collected</strong> receipt for this project and upload.</p>
+        </section>
+      </main>
+    """
+}
+
+priv fn local_original_preview(req: http.Request, name: str, token: str) -> http.Response {
+    let title = if name.is_empty() { "Local database" } else { name.clone() }
+    let project = Project { id: 2, name: move title, kind: "backend" }
+    if !req.query().is_empty() { return original_preview_form(project,token,422) }
+    if req.head.method == .Get {
+        if !req.body_bytes().is_empty() { return original_preview_form(project,token,422) }
+        return original_preview_form(project,token)
+    }
+    let fields = form_fields(req, ["preview","intent"]) ?? return original_preview_form(project,token,422)
+    if fields[1] != "review" { return original_preview_form(project,token,422) }
+    let (preview,allocation) = if hc_schema.parse_space_preview(fields[0]) is .Some(report) {
+        let item = report.original ?? return original_preview_form(project,token,422)
+        (item.clone(),space_allocation(report))
+    } else {
+        if fields[0].len() > hc_schema.ORIGINAL_PREVIEW_BYTES { return original_preview_form(project,token,413) }
+        let item = hc_schema.parse_original_preview(fields[0]) ?? return original_preview_form(project,token,422)
+        (item,html.Html.empty())
+    }
+    studio_page(project, "database", original_preview_summary(preview,allocation)).with_header("Cache-Control","private, no-store")
+}

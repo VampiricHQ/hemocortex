@@ -1,0 +1,178 @@
+namespace hc_maintain
+
+// Keep this projection in the same order as Studio's local_catalog stamp.
+// A table with a familiar name is never sufficient to authorize a scrub.
+@derive(sql.Row, std.Json)
+priv struct DrillColumn {
+    table_name: str
+    column_name: str
+    data_type: str
+    nullable: bool
+    primary_key: bool
+    identity: bool
+    has_default: bool
+    reference_table: str
+    reference_column: str
+}
+
+priv fn drill_column(columns: [DrillColumn], table: str, name: str, kind: str) -> bool {
+    for column in columns {
+        if column.table_name == table && column.column_name == name { return column.data_type == kind }
+    }
+    false
+}
+
+@derive(sql.Row)
+priv struct DrillFile { id: i64, size: i64, content: str }
+
+// Read one file at a time even when a project holds its full quota.
+priv fn check_studio_files(expected: i64) needs { sql.Db } fails { sql.Error } {
+    let last = 0i64
+    for _ in 0i64..expected {
+        let file = sql"SELECT id,size,content FROM api_files WHERE id>$last ORDER BY id LIMIT 1"
+            .query_one<DrillFile>()?
+        let bytes = std.enc.base64_decode_vec(file.content, .Standard) ?? fail sql.Error.Decode
+        if bytes.is_empty() || bytes.len() > 32_768 || bytes.len().to_i64() != file.size ||
+            std.enc.base64_str(bytes, .Standard) != file.content { fail .Decode }
+        last = file.id
+    }
+    if sql"SELECT COUNT(*) FROM api_files".scalar<i64>()? != expected { fail .Decode }
+}
+
+priv fn scrub_studio(links: bool) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            if links { let _ = sql"DELETE FROM api_file_links".exec()? }
+            let _ = sql"DELETE FROM api_requests".exec()?
+            let _ = sql"DELETE FROM api_sessions".exec()?
+        }
+    })?
+}
+
+priv fn verify_studio_scrub(links: bool) needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT COUNT(*) FROM api_sessions".scalar<i64>()? != 0 ||
+        sql"SELECT COUNT(*) FROM api_requests".scalar<i64>()? != 0 ||
+        (links && sql"SELECT COUNT(*) FROM api_file_links".scalar<i64>()? != 0) { fail .Decode }
+}
+
+priv fn check_matches() needs { sql.Db } fails { sql.Error } {
+    let reciprocal = sql"SELECT COUNT(*) FROM likes a JOIN likes b ON a.actor=b.target AND a.target=b.actor
+        WHERE a.actor<a.target".scalar<i64>()?
+    let complete = sql"SELECT COUNT(*) FROM matches m JOIN likes a ON m.lo=a.actor AND m.hi=a.target
+        JOIN likes b ON m.hi=b.actor AND m.lo=b.target WHERE m.lo<m.hi".scalar<i64>()?
+    if complete != reciprocal || complete != sql"SELECT COUNT(*) FROM matches".scalar<i64>()? { fail .Decode }
+}
+
+// Raw Studio stores the digest as the image ID. Verify the original BLOB
+// directly and avoid materializing more than one image in a result set.
+priv fn raw_images(columns: [DrillColumn]) -> bool {
+    let names = ["id", "name", "mime", "bytes"]
+    let i = 0u64
+    for column in columns {
+        if column.table_name != "studio_assets" { continue }
+        let kind = if i == 3 { "bytes" } else { "text" }
+        if i >= names.len() || column.column_name != names[i] || column.data_type != kind ||
+            column.primary_key != (i == 0) || column.nullable { return false }
+        i += 1
+    }
+    i == names.len()
+}
+
+priv fn check_raw_images() needs { sql.Db } fails { sql.Error } {
+    let last = ""
+    let query = "SELECT id,bytes FROM studio_assets WHERE id>? ORDER BY id LIMIT 1"
+    let count = sql"SELECT COUNT(*) FROM studio_assets".scalar<i64>()?
+    for _ in 0i64..count {
+        let .Rows { rows } = sql.Db.run(.Auto, .Query, query, [.Text(last.clone())], 0)?
+            else { fail sql.Error.Decode }
+        if rows.items.len() != 1 { fail .Decode }
+        let .Text(id) = rows.items[0].vals[0] else { fail sql.Error.Decode }
+        let .Bytes(bytes) = rows.items[0].vals[1] else { fail sql.Error.Decode }
+        if id != std.enc.hex_str(std.crypto.sha256(bytes)) { fail .Decode }
+        last = id.clone()
+    }
+}
+
+priv fn check_restored_sql(originals: bool = false, scrub: bool = true) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let columns = sql"SHOW COLUMNS".query_as<DrillColumn>()?
+    let checks: Vec<str> = ["sql_reopen", "show_columns"]
+    // A physical SQL backup alone cannot deliver any external file. Leave
+    // pending uploads and delivery leases untouched in the source image.
+    if drill_column(columns, "hc_object_versions", "digest", "text") &&
+        drill_column(columns, "hc_object_uploads", "phase", "integer") {
+        checks.push(if originals { "external_originals" } else { "database_only_external_objects_excluded" })
+    }
+    if drill_column(columns, "hc_outbox", "phase", "text") &&
+        drill_column(columns, "hc_replays", "generation", "integer") {
+        checks.push("outbox_dispatch_disabled")
+    }
+    let publishing = columns.any(|c: DrillColumn| c.table_name == "hc_revisions" || c.table_name == "hc_story_heads" ||
+        c.table_name == "hc_publications" || c.table_name == "hc_releases")
+    if publishing {
+        hc_publish.verify_catalog()?
+        checks.push("publishing_catalog")
+    }
+    if columns.any(|c: DrillColumn| c.table_name == "hc_schedules") {
+        hc_jobs.verify_schedules()?
+        checks.push("schedules_disabled")
+    }
+    if columns.any(|c: DrillColumn| c.table_name == "hc_deployments") {
+        hc_jobs.verify_deployments()?
+        checks.push("deployments_disabled")
+    }
+    let assets = drill_column(columns, "hc_assets", "latest", "integer") &&
+        drill_column(columns, "hc_asset_versions", "content", "bytes") &&
+        drill_column(columns, "hc_asset_placements", "ordinal", "integer")
+    let fields = drill_column(columns, "hc_rich_fields", "document", "text")
+    let links = drill_column(columns, "hc_rich_links", "target_row", "integer")
+    if fields != links || (fields && !assets) { fail .Decode }
+    if assets {
+        hc_assets.verify_originals()?
+        checks.push("asset_versions")
+        if fields {
+            hc_assets.verify_rich_fields()?
+            checks.push("rich_fields")
+        }
+    }
+    if raw_images(columns) {
+        check_raw_images()?
+        checks.push("image_digests")
+    }
+    if !drill_column(columns, "schema_migrations", "version", "integer") ||
+        !drill_column(columns, "schema_migrations", "name", "text") { return move checks }
+    if drill_column(columns, "hc_studio_backend", "catalog", "text") &&
+        sql"SELECT COUNT(*) FROM schema_migrations WHERE version=1 AND name='hc_studio_database'".scalar<i64>()? == 1 {
+        let stamp = std.enc.hex_32(std.crypto.sha256(std.json.encode(columns)))
+        if sql"SELECT catalog FROM hc_studio_backend WHERE id=1".scalar<str>()? != stamp { fail .Decode }
+        checks.push("studio_catalog")
+        let links = drill_column(columns, "api_file_links", "file", "integer")
+        let files = sql"SELECT COUNT(*) FROM api_files".scalar<i64>()?
+        if scrub { scrub_studio(links)? }
+        verify_studio_scrub(links)?
+        checks.push("sessions_invalidated")
+        checks.push("requests_invalidated")
+        if links { checks.push("file_links_invalidated") }
+        check_studio_files(files)?
+        checks.push("studio_files")
+    } else if drill_column(columns, "likes", "actor", "integer") &&
+        drill_column(columns, "likes", "target", "integer") &&
+        drill_column(columns, "matches", "lo", "integer") &&
+        drill_column(columns, "matches", "hi", "integer") &&
+        sql"SELECT COUNT(*) FROM schema_migrations WHERE version=1 AND name='matches'".scalar<i64>()? == 1 {
+        check_matches()?
+        checks.push("reciprocal_matches")
+    }
+    move checks
+}
+
+// Only for a freshly restored, private scratch target. No Studio web
+// process, application code, dispatcher or network capability is involved.
+priv fn drill_checks(directory: str, identity: u64, originals: bool = false) -> Vec<str> needs { std.sys.Fs } fails { sql.Error } {
+    if identity != 0 {
+        provide { hemocortex.Paged(directory, identity, false) } { return check_restored_sql()? }
+    }
+    let path = "$directory/database.hcx"
+    // Open also supports initialization. A missing restore must fail instead.
+    if (std.sys.Fs.lstat(path) ?? fail sql.Error.Connection).kind != .File { fail .Usage }
+    provide { hemocortex.Open(path) } { check_restored_sql(originals)? }
+}

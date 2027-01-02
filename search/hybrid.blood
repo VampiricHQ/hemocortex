@@ -1,0 +1,137 @@
+namespace hc_search
+
+// One authorized snapshot for both channels. A stale, missing or unshared
+// embedding cannot remove an otherwise searchable published story.
+priv const VECTOR_SCAN: str = "SELECT s.owner,s.id,s.revision,s.title,s.body,s.project,v.embedding
+    FROM stories s LEFT JOIN story_vectors v ON s.project=v.project AND s.owner=v.owner
+    AND s.id=v.id AND s.revision=v.revision AND v.model=? AND v.dimensions=?
+    WHERE s.published=TRUE ORDER BY s.owner,s.id LIMIT 1025"
+
+priv fn vector_plan(space: Space, query: VectorQuery) -> Option<(Query,Pattern)> fails { sql.Error } {
+    if query.model != space.model || query.values.len() != space.dimensions { fail .Constraint }
+    if query.k == 0 || query.k > 50 || query.text.len() > 256 { fail .Usage }
+    let nonzero = finite(query.values)?
+    if !nonzero && query.metric == .Cosine { fail .Constraint }
+    if query.text.is_empty() { return .None }
+    let text = Query { text: query.text.clone(), mode: query.mode, fold_accents: query.fold_accents }
+    let pattern = prepare(text)?
+    .Some((move text, move pattern))
+}
+
+priv fn same_rank(a: Neighbor, b: Neighbor) -> std.Ordering {
+    if a.source.owner != b.source.owner { return a.source.owner.cmp(b.source.owner) }
+    a.source.id.cmp(b.source.id)
+}
+
+priv fn by_distance(a: Neighbor, b: Neighbor) -> std.Ordering {
+    match (a.distance,b.distance) {
+        (.Some(x),.Some(y)) => {
+            if x < y { return .Less }
+            if x > y { return .Greater }
+        },
+        (.Some(_),.None) => return .Less,
+        (.None,.Some(_)) => return .Greater,
+        _ => {},
+    }
+    same_rank(a,b)
+}
+
+// Reciprocal rank fusion with constant 60. Never round a score to decide
+// ties. Even 4096 block ranks keep all cross products below 2^38.
+priv fn reciprocal(hit: Neighbor) -> (u64,u64) {
+    if hit.vector_rank == 0 { return (1,60 + hit.lexical_rank) }
+    if hit.lexical_rank == 0 { return (1,60 + hit.vector_rank) }
+    let a = 60 + hit.vector_rank
+    let b = 60 + hit.lexical_rank
+    (a+b, a*b)
+}
+
+priv fn by_relevance(a: Neighbor, b: Neighbor) -> std.Ordering {
+    let (x,y) = reciprocal(a)
+    let (v,w) = reciprocal(b)
+    if v*y != x*w { return (v*y).cmp(x*w) }
+    same_rank(a,b)
+}
+
+priv fn candidates(space: Space, query: VectorQuery, rows: sql.Rows) -> Vec<Neighbor> fails { sql.Error } {
+    if rows.items.len() > 1024 { fail .Usage }
+    let all = Vec.new<Neighbor>()
+    let bytes = 0u64
+    let previous = (0i64,0i64)
+    for row in rows.items {
+        if row.vals.len() != 7 { fail .Decode }
+        let .Int(owner) = row.vals[0] else { fail sql.Error.Decode }
+        let .Int(id) = row.vals[1] else { fail sql.Error.Decode }
+        let .Int(revision) = row.vals[2] else { fail sql.Error.Decode }
+        let .Text(title) = row.vals[3] else { fail sql.Error.Decode }
+        let .Text(body) = row.vals[4] else { fail sql.Error.Decode }
+        let .Int(project) = row.vals[5] else { fail sql.Error.Decode }
+        if owner <= 0 || id <= 0 || revision <= 0 || project <= 0 || previous == (owner,id) { fail .Decode }
+        previous = (owner,id)
+        if title.len() > 2048 || body.len() > 32_768 { fail .Usage }
+        bytes += title.len() + body.len()
+        if bytes > 1_048_576 { fail .Usage }
+        let source = Source { project, owner, id, revision }
+        let neighbor = Neighbor { source }
+        match row.vals[6] {
+            .Null => {},
+            .Bytes(data) => {
+                if decode_embedding(space, source, title, body, data)? is .Some((block,values)) {
+                    if query.metric == .L2 || values.any(|v: f32| v != 0.0) {
+                        neighbor.distance = .Some(distance(query.values, values, query.metric)?)
+                        neighbor.block = .Some(block)
+                    }
+                }
+            },
+            _ => fail sql.Error.Decode,
+        }
+        all.push(move neighbor)
+    }
+    all
+}
+
+priv fn ranked_neighbors(space: Space, query: VectorQuery, lexical: Option<(Query,Pattern)>, move rows: sql.Rows)
+    -> Vec<Neighbor> fails { sql.Error } {
+    let all = candidates(space, query, rows)?
+    if lexical is .Some((text,pattern)) {
+        // Keep only the five columns used by the ordinary lexical scanner.
+        for row in mut rows.items { row.vals.truncate(5) }
+        let hits = rank_all(text, pattern, rows)?
+        let lookup = Map.new<str,u64>()
+        for i in 0u64..hits.len() { lookup.insert("${hits[i].owner}/${hits[i].id}", i) }
+        for item in mut all {
+            let i = lookup.get("${item.source.owner}/${item.source.id}") ?? continue
+            item.lexical_rank = i+1
+            item.highlight = .Some(hits[i])
+        }
+    }
+    let ranked = Vec.new<Neighbor>()
+    for item in move all {
+        if item.distance.is_some() || item.lexical_rank > 0 { ranked.push(move item) }
+    }
+    ranked.sort_by(|a: Neighbor, b: Neighbor| -> std.Ordering { by_distance(a,b) })
+    for i in 0u64..ranked.len() {
+        if ranked[i].distance.is_none() { break }
+        ranked[i].vector_rank = i+1
+    }
+    if lexical.is_some() {
+        ranked.sort_by(|a: Neighbor, b: Neighbor| -> std.Ordering { by_relevance(a,b) })
+    }
+    if ranked.len() > query.k { ranked.truncate(query.k) }
+    ranked
+}
+
+/// Exhaustive vector top-k or rank fusion over the same permitted rows.
+pub fn nearest(store: hemocortex.Store, session: hemocortex.AppSession, space: Space, query: VectorQuery)
+    -> Vec<Neighbor> needs { std.sys.Fs } fails { sql.Error } {
+    let lexical = vector_plan(space, query)?
+    let rows = store.query_as(session, VECTOR_SCAN, [.Text(space.model.clone()),.Int(space.dimensions.to_i64())])?
+    ranked_neighbors(space, query, lexical, move rows)?
+}
+
+pub fn nearest_history(db: hemocortex.HistoryDb, session: hemocortex.AppSession, space: Space, query: VectorQuery)
+    -> Vec<Neighbor> needs { std.sys.Fs } fails { sql.Error } {
+    let lexical = vector_plan(space, query)?
+    let rows = db.query_as(session, VECTOR_SCAN, [.Text(space.model.clone()),.Int(space.dimensions.to_i64())])?
+    ranked_neighbors(space, query, lexical, move rows)?
+}

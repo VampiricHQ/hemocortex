@@ -1,0 +1,108 @@
+namespace hc_search
+
+/// Block IDs are scoped to hit.source, including its revision. The range
+/// covers the whole passage. A lexical highlight is a subrange in its field.
+pub struct BlockHit {
+    pub hit: Neighbor
+    pub block_id: u64
+    pub start: u64
+    pub end: u64
+}
+
+priv const BLOCK_SCAN: str = "SELECT s.owner,s.id,s.revision,s.title,s.body,s.project,v.revision,v.embedding
+    FROM stories s LEFT JOIN story_vectors v ON s.project=v.project AND s.owner=v.owner
+    AND s.id=v.id AND s.revision=v.revision AND v.model=? AND v.dimensions=?
+    WHERE s.published=TRUE ORDER BY s.owner,s.id LIMIT 1025"
+
+priv fn lexical_block(query: Query, pattern: Pattern, block: Passage, source: Source, mut count: u64)
+    -> Option<Hit> fails { sql.Error } {
+    let tokens = words(block.text,query.fold_accents,4096-count)?
+    count += tokens.len()
+    let hit = Hit { owner: source.owner, id: source.id, revision: source.revision,
+        score: 0, field: block.field, start: 0, end: 0 }
+    let found = Vec.filled<bool>(pattern.terms.len(),false)
+    rank_field(tokens,block.field,pattern,mut found,mut hit)
+    if hit.score == 0 || (pattern.mode == .Terms && found.contains(false)) { return .None }
+    hit.start += block.start
+    hit.end += block.start
+    .Some(hit)
+}
+
+priv fn by_block_text(a: BlockHit, b: BlockHit) -> std.Ordering {
+    match (a.hit.highlight,b.hit.highlight) {
+        (.Some(x),.Some(y)) => { if x.score != y.score { return y.score.cmp(x.score) } },
+        (.Some(_),.None) => return .Less,
+        (.None,.Some(_)) => return .Greater,
+        _ => {},
+    }
+    let tie = same_rank(a.hit,b.hit)
+    if tie != .Equal { return tie }
+    a.block_id.cmp(b.block_id)
+}
+
+priv fn ranked_blocks(space: BlockSpace, query: VectorQuery, lexical: Option<(Query,Pattern)>, rows: sql.Rows)
+    -> Vec<BlockHit> fails { sql.Error } {
+    let ranked = Vec.new<BlockHit>()
+    let total = 0u64
+    for row in block_rows(space,rows)? {
+        let count = 0u64
+        for block in row.passages {
+            let hit = Neighbor { source: row.source, block: .Some(block.field) }
+            if row.current {
+                let i = vector_at(row.vectors,block.digest) ?? fail sql.Error.Decode
+                let values = row.vectors[i].values
+                if query.metric == .L2 || values.any(|v: f32| v != 0.0) {
+                    hit.distance = .Some(distance(query.values,values,query.metric)?)
+                }
+            }
+            if lexical is .Some((text,pattern)) {
+                hit.highlight = lexical_block(text,pattern,block,row.source,mut count)?
+            }
+            if hit.distance.is_some() || hit.highlight.is_some() {
+                ranked.push(BlockHit { hit: move hit, block_id: block.id, start: block.start, end: block.end })
+            }
+        }
+        total += count
+        if total > 65_536 { fail .Usage }
+    }
+    if lexical.is_some() {
+        ranked.sort_by(|a: BlockHit, b: BlockHit| -> std.Ordering { by_block_text(a,b) })
+        for i in 0u64..ranked.len() {
+            if ranked[i].hit.highlight.is_none() { break }
+            ranked[i].hit.lexical_rank = i+1
+        }
+    }
+    ranked.sort_by(|a: BlockHit, b: BlockHit| -> std.Ordering {
+        let order = by_distance(a.hit,b.hit)
+        if order != .Equal { return order }
+        a.block_id.cmp(b.block_id)
+    })
+    for i in 0u64..ranked.len() {
+        if ranked[i].hit.distance.is_none() { break }
+        ranked[i].hit.vector_rank = i+1
+    }
+    if lexical.is_some() {
+        ranked.sort_by(|a: BlockHit, b: BlockHit| -> std.Ordering {
+            let order = by_relevance(a.hit,b.hit)
+            if order != .Equal { return order }
+            a.block_id.cmp(b.block_id)
+        })
+    }
+    if ranked.len() > query.k { ranked.truncate(query.k) }
+    ranked
+}
+
+/// Search individual passages, with fresh access checks on every call.
+pub fn nearest_blocks(store: hemocortex.Store, session: hemocortex.AppSession, space: BlockSpace, query: VectorQuery)
+    -> Vec<BlockHit> needs { std.sys.Fs } fails { sql.Error } {
+    let lexical = vector_plan(space.space,query)?
+    let rows = store.query_as(session,BLOCK_SCAN,[.Text(space.storage.model.clone()),.Int(space.space.dimensions.to_i64())])?
+    ranked_blocks(space,query,lexical,rows)?
+}
+
+pub fn nearest_blocks_history(db: hemocortex.HistoryDb, session: hemocortex.AppSession, space: BlockSpace, query: VectorQuery)
+    -> Vec<BlockHit> needs { std.sys.Fs } fails { sql.Error } {
+    let lexical = vector_plan(space.space,query)?
+    let rows = db.query_as(session,BLOCK_SCAN,[.Text(space.storage.model.clone()),.Int(space.space.dimensions.to_i64())])?
+    ranked_blocks(space,query,lexical,rows)?
+}

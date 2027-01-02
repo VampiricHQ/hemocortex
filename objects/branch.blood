@@ -1,0 +1,72 @@
+namespace hc_objects
+
+/// An immutable upload selected by a branch. The physical ID is local to
+/// its project. Two uploads of identical bytes still need separate holds.
+@derive(std.Json, Eq, Copy)
+@std.Json(deny_unknown_fields)
+pub struct BranchOriginal {
+    pub project: i64
+    pub upload: i64
+    pub bytes: u64
+}
+
+// Bind a managed read to the verified owner, version and block manifest,
+// including when an application supplies its own branch catalog.
+priv fn branch_identity(item: Stage, blocks: str) -> str {
+    let prefix = "hc-branch-upload-1/${item.project}/${item.owner}/${item.upload_id}/${item.object_id}/${item.revision}"
+    std.enc.hex_32(std.crypto.sha256("$prefix/${item.size}/${item.digest}/$blocks"))
+}
+
+/// Filter the usual application-authorized read to the operator's held
+/// versions. The caller must hold the media directory lock while reading.
+pub fn branch_segment(root: str, selected: [str], object: ObjectRef, offset: i64, size: i64)
+    -> Segment needs { sql.Db, Host, std.sys.Fs } fails { sql.Error } {
+    if root.is_empty() || selected.is_empty() || selected.len() > 4096 { fail .Usage }
+    read_segment(object,offset,size,root,selected)?
+}
+
+/// Operator-only. Open the trusted restored branch database and supply the
+/// matching private media directory. The SQL snapshot selects every live
+/// version, including older revisions, in project and upload order. The same
+/// 4096-file and 1 GiB limits apply as for an original bundle. Directory
+/// entries, unfinished uploads and retirements cannot create holds.
+/// The caller must retain its own shared media lock through publication of
+/// the hold. This function's reader protects only the verification itself.
+pub fn branch_originals(root: str) -> Vec<BranchOriginal> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let (originals,_) = branch_inventory(root)?
+    move originals
+}
+
+/// Also return opaque bindings to each exact version in the same order.
+/// Retain this list only in the private ledger of a managed lease.
+pub fn branch_inventory(root: str) -> (Vec<BranchOriginal>,Vec<str>) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let reader = original_reader(root)?
+    defer std.sys.Fs.close_quiet(move reader)
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> (Vec<BranchOriginal>,Vec<str>) {
+        provide { sql.InTx(tx.id()) } {
+            let count = original_count()?
+            if count < 0 || count > PACK_LIMIT { fail sql.Error.Usage }
+            // Check the transport budget before opening any payload.
+            let remaining = sql"SELECT COALESCE(SUM(size),0) FROM hc_object_versions".scalar<i64>()?
+            if remaining < 0 || remaining.to_u64() > PACK_BYTES { fail sql.Error.Usage }
+            let originals = Vec.new<BranchOriginal>()
+            let identities = Vec.new<str>()
+            let project = 0i64
+            let upload = 0i64
+            for i in 0i64..count {
+                let (item,blocks) = original_at(i)?
+                if item.project < 1 || item.owner < 1 || item.upload_id < 1 || item.size < 1 ||
+                    item.size > remaining || item.project < project ||
+                    (item.project == project && item.upload_id <= upload) { fail sql.Error.Decode }
+                original_file(root,.None,item,blocks)?
+                project = item.project
+                upload = item.upload_id
+                remaining -= item.size
+                identities.push(branch_identity(item,blocks))
+                originals.push(BranchOriginal { project, upload, bytes: item.size.to_u64() })
+            }
+            if remaining != 0 { fail sql.Error.Decode }
+            (move originals,move identities)
+        }
+    })?
+}

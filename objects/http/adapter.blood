@@ -1,0 +1,174 @@
+namespace hc_object_http
+
+priv const PROTOCOL: str = "1.0.0"
+priv const LIFETIME: i64 = 3600
+
+// Request.header returns the first match. Reject ambiguous credentials,
+// control headers and framing before delegating to the application's gate.
+priv fn unambiguous(req: http.Request) -> bool {
+    if req.head.header_count > 32 || req.head.headers.len > 8192 || req.head.target.len > 200 ||
+        req.head.target.len != req.head.path_len || req.head.authority.len != 0 || req.head.chunked ||
+        req.trailers.len != 0 || req.head.upgrade { return false }
+    let start = req.head.headers.off.to_u64()
+    let raw = http.text(req.rx.view_of(), start, start + req.head.headers.len.to_u64()) ?? return false
+    let seen: Vec<str> = []
+    for line in raw.lines() {
+        if line.is_empty() { continue }
+        let field = line.split_once(":") ?? return false
+        for name in seen { if field.before.eq_ignore_ascii_case(name) { return false } }
+        seen.push(field.before.clone())
+    }
+    for name in ["X-HTTP-Method-Override", "X-Method-Override", "Content-Encoding", "Content-Range",
+        "If-Range", "Trailer", "Upload-Defer-Length", "Upload-Concat", "Upload-Checksum", "Upload-Metadata"] {
+        if req.header(name) is .Some { return false }
+    }
+    true
+}
+
+priv fn number(raw: str) -> i64 fails { sql.Error } {
+    if raw.is_empty() || raw.len() > 19 || (raw.len() > 1 && raw.byte(0) == '0') { fail .Usage }
+    for i in 0..raw.len() { if !std.text.is_ascii_digit(raw.byte(i)) { fail .Usage } }
+    std.num.parse_i64(raw) ?? fail sql.Error.Usage
+}
+
+priv fn positive(raw: str) -> i64 fails { sql.Error } {
+    let n = number(raw)?
+    if n <= 0 { fail .Usage }
+    n
+}
+
+priv fn identifier(req: http.Request, idx: u64) -> i64 fails { sql.Error } {
+    positive(req.param(idx) ?? fail sql.Error.Usage)?
+}
+
+priv fn create(who: Subject, req: http.Request) -> http.Response
+    needs { sql.Db, hc_objects.Host, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let size = positive(req.header("Upload-Length") ?? fail sql.Error.Usage)?
+    if size > hc_objects.MAX_BYTES { return http.Response.status(413) }
+    let digest = req.header("HC-SHA256") ?? fail sql.Error.Usage
+    let previous: Option<hc_objects.ObjectRef> = .None
+    let id = req.header("HC-Previous-ID")
+    let version = req.header("HC-Previous-Version")
+    if id is .Some || version is .Some {
+        previous = .Some(hc_objects.ObjectRef { project: who.project,
+            id: positive(id ?? fail sql.Error.Usage)?, version: positive(version ?? fail sql.Error.Usage)? })
+    }
+    let upload = hc_objects.start(size, digest, "application/octet-stream", LIFETIME, previous)?
+    http.Response.empty(201).with_header("Location", "/hc/objects/${who.project}/uploads/$upload")
+        .with_header("Upload-Offset", "0")
+}
+
+priv fn part(req: http.Request, who: Subject) -> http.Response
+    needs { sql.Db, hc_objects.Host, std.sys.Fs } fails { sql.Error } {
+    let object = hc_objects.ObjectRef { project: who.project, id: identifier(req, 1)?, version: identifier(req, 2)? }
+    let raw = req.header("Range") ?? return http.Response.status(400)
+    if raw.len() > 45 || !raw.starts_with("bytes=") { return http.Response.status(416) }
+    let limits = raw[6..].split_once("-") ?? return http.Response.status(416)
+    let first = number(limits.before) ?? return http.Response.status(416)
+    let last = number(limits.after) ?? return http.Response.status(416)
+    if last < first || last - first >= hc_objects.CHUNK_BYTES.to_i64() { return http.Response.status(416) }
+    let fetched = try hc_objects.segment(object, first, last - first + 1)
+    if fetched is .Err(.Usage) { return http.Response.status(416) }
+    let part = fetched?
+    http.Response.bytes(206, move part.bytes)
+        .with_header("Accept-Ranges", "bytes")
+        .with_header("Content-Range", "bytes $first-$last/${part.total}")
+        .with_header("Content-Disposition", "attachment")
+}
+
+priv fn transfer(req: http.Request, who: Subject) -> http.Response
+    needs { sql.Db, hc_objects.Host, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if req.route_id == 25006 { return part(req, who)? }
+    if req.route_id == 25007 {
+        return http.Response.empty(204).with_header("Tus-Version", PROTOCOL)
+            .with_header("Tus-Max-Size", "${hc_objects.MAX_BYTES}")
+            .with_header("HC-Chunk-Size", "${hc_objects.CHUNK_BYTES}")
+    }
+    if req.header("Tus-Resumable") != .Some(PROTOCOL.clone()) {
+        return http.Response.status(412).with_header("Tus-Version", PROTOCOL)
+    }
+    if req.route_id == 25001 { return create(who, req)? }
+    let upload = identifier(req, 1)?
+    match req.route_id {
+        25002 => {
+            let state = hc_objects.progress(upload)?
+            http.Response.empty(200).with_header("Upload-Offset", "${state.received}")
+                .with_header("Upload-Length", "${state.size}")
+        },
+        25003 => {
+            if req.header("Content-Type") != .Some("application/offset+octet-stream") {
+                return http.Response.status(415)
+            }
+            let offset = number(req.header("Upload-Offset") ?? fail sql.Error.Usage)?
+            let next = hc_objects.append(upload, offset, req.body_bytes())?
+            http.Response.empty(204).with_header("Upload-Offset", "$next")
+        },
+        25004 => http.Response.json(200, hc_objects.finish(upload)?),
+        25005 => {
+            hc_objects.cancel(upload)?
+            http.Response.empty(204)
+        },
+        _ => http.Response.status(404),
+    }
+}
+
+priv fn matched(req: http.Request) -> bool {
+    if req.match_status != 200 { return false }
+    match req.route_id {
+        25001 => req.method() == .Post && req.pattern == COLLECTION,
+        25002 => req.method() == .Head && req.pattern == UPLOAD,
+        25003 => req.method() == .Patch && req.pattern == UPLOAD,
+        25004 => req.method() == .Post && req.pattern == FINISH,
+        25005 => req.method() == .Delete && req.pattern == UPLOAD,
+        25006 => req.method() == .Get && req.pattern == VERSION,
+        25007 => req.method() == .Options && req.pattern == COLLECTION,
+        _ => false,
+    }
+}
+
+priv fn serve(req: http.Request) -> http.Response
+    needs { sql.Db, Application, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if !matched(req) { return http.Response.status(404) }
+    if !unambiguous(req) { return http.Response.status(400) }
+    if req.body_bytes().len() > hc_objects.CHUNK_BYTES ||
+        (req.route_id != 25003 && !req.body_bytes().is_empty()) { return http.Response.status(413) }
+    let who = match try Application.authenticate(req) {
+        .Ok(actor) => actor,
+        .Err(.NotFound) => return http.Response.status(403),
+        .Err(err) => fail err,
+    }
+    if who.project <= 0 || who.owner <= 0 || identifier(req, 0)? != who.project { fail .NotFound }
+    provide { Bound(who) } { transfer(req, who)? }
+}
+
+priv fn failure(error: sql.Error) -> http.Response {
+    let status: u16 = match error {
+        .NotFound => 404,
+        .Usage => 400,
+        .Transaction | .Constraint => 409,
+        .Timeout => 410,
+        .Decode => 422,
+        .Connection | .Busy => 503,
+        _ => 500,
+    }
+    http.Response.status(status)
+}
+
+/// Only for requests matched by routes(). Never log request bodies, proof
+/// headers or authentication state. Every result, including a range, is private.
+pub fn handle(req: http.Request) -> http.Response needs { Application, sql.Db, std.sys.Fs, std.sys.Clock } {
+    let response = try { serve(req)? } catch { error => failure(error) }
+    if matched(req) && req.route_id != 25006 {
+        response = response.with_header("Tus-Resumable", PROTOCOL)
+    }
+    response.with_header("Cache-Control", "private, no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+pub layer Adapter: http.App needs { Application, sql.Db, std.sys.Fs, std.sys.Clock } {
+    fn routes(mut router: http.RouterBuilder) fails { http.RouteConflict } {
+        hc_object_http.routes(mut router)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response { hc_object_http.handle(req) }
+}

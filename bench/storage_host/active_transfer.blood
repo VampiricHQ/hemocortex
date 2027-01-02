@@ -1,0 +1,90 @@
+namespace hc_storage_host
+
+priv fn stage_active(root: str, report: str, route: Route) -> Shipment
+    needs { std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    isolated([root.clone(),report.clone(),route.trust.clone(),route.data.clone()])?
+    private_dir(root)?
+    check_new(route.trust)?
+    check_new(route.data)?
+    let raw = read_text("$root/observer/acks.json",ACTIVE_LIMIT)?
+    let trace = std.json.decode<Vec<Ack>>(raw) ?? fail sql.Error.Decode
+    if raw != "${std.json.encode(trace)}\n" { fail sql.Error.Decode }
+    let run = std.json.decode<ActiveRun>(read_text(report,65_536)?) ?? fail sql.Error.Decode
+    check_export_times(run,read_text("$root/observer/timing.json",65_536)?)?
+    let hashes = Vec.new<str>()
+    for i in 1u64..6u64 { hashes.push(journal_hash("$root/minute-$i")?) }
+    let e = ActiveEvidence { run,trace,hashes,latest_hash: journal_hash("$root/final")?,
+        retained_hash: journal_hash("$root/cutoff")? }
+    let ids = validate_active(e)?
+    let record = "${std.json.encode(e)}\n"
+    if record.len() > ACTIVE_LIMIT { fail sql.Error.Decode }
+    ship(root,route,ids,record)?
+}
+
+@derive(std.Json, Copy)
+priv struct ExportResult {
+    through_ns: i64
+    recovered: u64
+    observed: u64
+    missing: u64
+    lag_ns: u64
+}
+
+@derive(std.Json)
+priv struct ActiveReport {
+    version: u64 = 2
+    status: str = "verified"
+    shipment: Shipment
+    retrieved_ns: u64
+    captures: Vec<ExportResult>
+    acknowledged: u64
+    recovered: u64
+    latest_sequence: u64
+    through_ns: i64
+    windows: u64
+    checked_at_ns: i64
+    selected_ns: i64
+    retained_rows: u64
+    checked_300s: bool = true
+    refusals: Vec<str>
+}
+
+priv fn verify_active(client: Client, route: Route) -> ActiveReport
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    check_receiver(client,route)?
+    let raw = read_text("${route.trust}/evidence.json",ACTIVE_LIMIT)?
+    let e = std.json.decode<ActiveEvidence>(raw) ?? fail sql.Error.Decode
+    if raw != "${std.json.encode(e)}\n" { fail sql.Error.Decode }
+    let ids = validate_active(e)?
+    let (shipment,retrieved_ns) = receive_files(client.work,route,ids)?
+    let b = e.run.final.generation
+    let latest = timeline(client,b,e.run.final.sequence,"latest",32)?
+    if !latest.target_met || latest.through_ns < 300_000_000_000 || latest.windows > e.run.windows ||
+        latest.through_ns < e.trace[ACTIVE_TOTAL-9].utc_ns || latest.through_ns > e.trace[ACTIVE_TOTAL-1].utc_ns {
+        fail sql.Error.Decode
+    }
+    let edge = latest.through_ns-300_000_000_000
+    let count = 0u64
+    for item in e.trace { if item.utc_ns <= edge { count += 1 } }
+    if count != e.run.acknowledged_by_cutoff { fail sql.Error.Decode }
+    let past = timeline(client,b,e.run.cutoff.sequence,"$edge",32)?
+    if past.through_ns != latest.through_ns || past.oldest_ns != latest.oldest_ns ||
+        past.plan.database != latest.plan.database || past.windows != latest.windows { fail sql.Error.Decode }
+    let captures = Vec.new<ExportResult>()
+    for i in 0u64..5u64 {
+        let point = e.run.captures[i]
+        let window = timeline(client,ids[i],point.restored.sequence,"latest",32)?
+        if window.windows > point.window || window.plan.database != latest.plan.database || window.through_ns != point.through_ns ||
+            window.through_ns >= latest.through_ns { fail sql.Error.Decode }
+        reopen(client,ids[i],window,"minute-${i+1}",e.hashes[i],e.trace,.Some(point.clone()))?
+        captures.push(ExportResult { through_ns: point.through_ns, recovered: point.restored.recovered,
+            observed: point.timing.observed_acks, missing: point.missing_at_exit, lag_ns: point.lag_at_exit_ns })
+    }
+    reopen(client,b,past,"retained",e.retained_hash,e.trace,.None,.Some(e.run.cutoff.clone()))?
+    refusals(client,b,latest)?
+    reopen(client,b,latest,"after",e.latest_hash,e.trace)?
+    ActiveReport { shipment,retrieved_ns,captures: move captures, acknowledged: e.trace.len(),
+        recovered: latest.plan.sequence-1, latest_sequence: latest.plan.sequence, through_ns: latest.through_ns,
+        windows: latest.windows, checked_at_ns: edge, selected_ns: past.plan.selected_ns, retained_rows: past.plan.sequence-1,
+        refusals: ["beyond_tip","missing_ciphertext","changed_ciphertext"] }
+}

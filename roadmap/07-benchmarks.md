@@ -6,6 +6,8 @@ Measure what a visitor can do within a fixed budget for the whole application. T
 
 ## B01 Freeze the workloads and comparison rules
 
+**Verified work.** [Protocol v3](../spec/benchmark-v3/protocol.json).
+
 **Requires** F03
 
 **Files** `benchmarks/database/{README.md,protocol.json}`, `benchmarks/database/harness/{fixtures,trace,trace_tests}.blood`.
@@ -20,6 +22,8 @@ Measure what a visitor can do within a fixed budget for the whole application. T
 
 ## B02 Bound the whole application and drive real requests
 
+**Verified work.** [Resource enforcement and HTTP driver](https://github.com/VampiricHQ/vampiric.dev/blob/85a01bd/benchmarks/database/host/CONTROLS.md).
+
 **Requires** B01
 
 **Files** `benchmarks/database/harness/{package.blood,main.blood,host.blood,driver.blood,driver_tests.blood}`. Reuse the process lifecycle in `benchmarks/http/harness/main.blood`.
@@ -33,6 +37,8 @@ Measure what a visitor can do within a fixed budget for the whole application. T
 **Stop** Refuse an unenforced budget, an untracked server or any target using live demo traffic.
 
 ## B03 Prove equivalent outcomes before scoring
+
+**Verified work.** [The 18 recovery checks](https://github.com/VampiricHQ/vampiric.dev/tree/0f22ecd56bdd369141a1ca125fc6c1fb4e9d00ec/benchmarks/database/profiles).
 
 **Requires** B02 A07
 

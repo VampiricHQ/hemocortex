@@ -1,0 +1,130 @@
+namespace hc_assets
+
+pub const MAX_USAGE_FIELDS: u64 = 32
+
+/// Ordinal is the zero-based position inside an authorized field's complete
+/// placement list. For rich text this is the order among inline images.
+@derive(Eq)
+pub struct Usage {
+    pub target: Target
+    pub key: str
+    pub ordinal: u64
+}
+
+// Hosts keep ordinary file fields and rich fields disjoint. Also refuse
+// ordinary access to an existing rich document, even if a host accidentally
+// lists its field under both policies. The rich schema is optional.
+priv fn contains_rich(a: Authorized) -> bool needs { sql.Db } fails { sql.Error } {
+    match try sql"SELECT 1 FROM hc_rich_fields LIMIT 1".scalar_opt<i64>() {
+        .Err(.NotFound) => return false,
+        .Err(reason) => fail reason,
+        .Ok(.None) => return false,
+        .Ok(.Some(_)) => {},
+    }
+    sql"SELECT 1 FROM hc_rich_fields WHERE project=${a.who.project} AND table_name=${a.target.table}
+        AND row_id=${a.target.row} AND field_name=${a.target.field} LIMIT 1".scalar_opt<i64>()? is .Some
+}
+
+// A partially readable list could reveal a hidden sibling's position.
+// Apply the same checks as an ordinary or rich read before emitting any hit.
+priv fn ordinary_uses(tx: u64, who: Subject, target: Target) -> Vec<hc_schema.AssetPlacement>
+    needs { sql.Db, Host } fails { sql.Error } {
+    let a = authorize(tx, target, .None)?
+    if a.who != who { fail .NotFound }
+    provide { sql.InTx(tx) } {
+        if contains_rich(a)? { fail .NotFound }
+        let items = links(a)?
+        for item in items { let _ = permitted(a, item)? }
+        move items
+    }
+}
+
+priv fn rich_uses(tx: u64, who: Subject, target: Target) -> Vec<hc_schema.AssetPlacement>
+    needs { sql.Db, Host, RichHost } fails { sql.Error } {
+    let (a, field) = rich_authorize(tx, target, .None)?
+    if a.who != who { fail .NotFound }
+    let review = provide { sql.InTx(tx) } {
+        let data = stored_rich(a, field)? ?? fail sql.Error.NotFound
+        for item in data.images { let _ = permitted(a, item)? }
+        move data
+    }
+    rich_follow(tx, who, review)?
+    move review.images
+}
+
+priv fn find_uses(tx: sql.Tx, asset: hc_schema.AssetRef, candidates: [Target],
+    read: |u64, Subject, Target| -> Result<Vec<hc_schema.AssetPlacement>, sql.Error> from { read })
+    -> Vec<Usage> needs { sql.Db, Host } fails { sql.Error } {
+    if candidates.len() > MAX_USAGE_FIELDS { fail .Usage }
+    let who = subject()?
+    provide { sql.InTx(tx.id()) } { let _ = lookup(who, asset)? }
+    let seen: Vec<Target> = []
+    let result: Vec<Usage> = []
+    for target in candidates {
+        if target.row <= 0 || !hc_schema.identifier(target.table) || !hc_schema.identifier(target.field) ||
+            seen.contains(target) { continue }
+        seen.push(target.clone())
+        // Missing, denied and invalid fields all look like a non-match.
+        // A failed operation invalidates the entire lookup.
+        let checked = read(tx.id(), who, target)
+        if checked is .Err(reason) && (reason == .NotFound || reason == .Constraint ||
+            reason == .Usage || reason == .Decode) { continue }
+        let items = checked?
+        for i in 0..items.len() {
+            if items[i].asset == asset {
+                result.push(Usage { target: target.clone(), key: items[i].key.clone(), ordinal: i })
+            }
+        }
+    }
+    move result
+}
+
+/// Ask about one owned version. Supply up to 32 ordinary candidate fields
+/// from a trusted host's normal parent list, independent of asset usage.
+/// Never pre-limit or paginate raw placement hits. Return at most 32 uses
+/// per field in caller order, with no total, cursor or hidden-row offsets.
+/// Signal denial as NotFound or Constraint. Invalid fields (Usage or Decode)
+/// are omitted too. Operational failures abort the query. An empty result
+/// never establishes that a version can be deleted. Use remove for that.
+pub fn used_by(asset: hc_schema.AssetRef, candidates: [Target]) -> Vec<Usage>
+    needs { sql.Db, Host } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> Vec<Usage> {
+        used_by_in(tx, asset, candidates)?
+    })?
+}
+
+/// Check the same ordinary candidates in the host's current snapshot.
+pub fn used_by_in(tx: sql.Tx, asset: hc_schema.AssetRef, candidates: [Target]) -> Vec<Usage>
+    needs { sql.Db, Host } fails { sql.Error } {
+    find_uses(tx, asset, candidates, |id: u64, who: Subject, target: Target| -> Result<Vec<hc_schema.AssetPlacement>, sql.Error> {
+        try ordinary_uses(id, who, target)
+    })?
+}
+
+/// The same candidate rules apply to rich fields. The whole document and
+/// every linked row must pass the host's current read policy.
+pub fn used_by_rich(asset: hc_schema.AssetRef, candidates: [Target]) -> Vec<Usage>
+    needs { sql.Db, Host, RichHost } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> Vec<Usage> {
+        used_by_rich_in(tx, asset, candidates)?
+    })?
+}
+
+/// Read rich uses in the host's existing snapshot. A picker can narrow
+/// access further to an explicit menu of allowed versions. Suppress the
+/// entire field when even one sibling falls outside that menu.
+pub fn used_by_rich_in(tx: sql.Tx, asset: hc_schema.AssetRef, candidates: [Target],
+    visible: Option<Vec<hc_schema.AssetRef>> = .None) -> Vec<Usage>
+    needs { sql.Db, Host, RichHost } fails { sql.Error } {
+    if visible is .Some(pins) {
+        if pins.len() > hc_schema.MAX_PLACEMENTS { fail .Usage }
+        if !pins.contains(asset) { fail .NotFound }
+    }
+    find_uses(tx, asset, candidates, |id: u64, who: Subject, target: Target| -> Result<Vec<hc_schema.AssetPlacement>, sql.Error> {
+        let checked = try rich_uses(id, who, target)
+        if checked is .Ok(items) && visible is .Some(pins) {
+            for item in items { if !pins.contains(item.asset) { return .Err(.NotFound) } }
+        }
+        move checked
+    })?
+}

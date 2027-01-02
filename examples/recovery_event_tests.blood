@@ -1,0 +1,132 @@
+namespace hc_example
+
+priv layer RecoveryWall(second: i64): std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: second * 1_000_000_000 } }
+    ..
+}
+
+// The receiver's primary key excludes the attempt. Commit the effect on
+// the first delivery, lose the acknowledgment, then accept an exact repeat.
+priv fn receive_repair(item: hc_jobs.Delivery) -> hc_jobs.Reply needs { sql.Db } fails { sql.Error } {
+    let scope = item.scope
+    let e = item.change
+    match try sql"INSERT INTO effects VALUES (${scope.project},${scope.handler},${scope.version},
+        ${e.event_id},${e.row_id},${e.revision})".exec() {
+        .Ok(_) => return .Retry,
+        .Err(.UniqueViolation) => {},
+        .Err(reason) => fail reason,
+    }
+    let matching = sql"SELECT COUNT(*) FROM effects WHERE project=${scope.project} AND handler=${scope.handler}
+        AND handler_version=${scope.version} AND event_id=${e.event_id}
+        AND row_id=${e.row_id} AND revision=${e.revision}".scalar<i64>()?
+    if matching == 1 { .Accepted } else { .Reject }
+}
+
+priv fn deliver_repair(path: str, item: hc_jobs.Delivery) -> hc_jobs.Reply
+    needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if item.scope != recovery_events() { return .Reject }
+    let e = item.change
+    let allowed = sql"SELECT COUNT(*) FROM stories s JOIN hc_role_members m
+        ON m.project=s.project AND m.principal=s.owner
+        WHERE s.project=${item.scope.project} AND s.id=${e.row_id} AND s.owner=12
+        AND s.revision=${e.revision} AND m.role_id=1".scalar<i64>()?
+    if allowed != 1 { return .Reject }
+    provide { hemocortex.Open(path) } { receive_repair(item)? }
+}
+
+priv layer RecoveryReceiver(path: str): hc_jobs.Receiver needs { sql.Db, std.sys.Fs } {
+    fn deliver(item: hc_jobs.Delivery) -> hc_jobs.Reply { deliver_repair(path, item) ?? return .Retry }
+}
+
+priv fn poll_repair(worker: hc_jobs.Worker, receiver: str, second: i64)
+    -> hc_jobs.Step needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { hc_jobs.Local(worker), RecoveryWall(second), RecoveryReceiver(receiver) } { worker.run_one()? }
+}
+
+priv fn run_repair_worker(target: str, receiver: str, key: str, due: i64, allowed: bool, revision: i64 = 9)
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { sql.Error } {
+    let worker = hc_jobs.Worker.open(target, recovery_events())?
+    defer hc_jobs.Worker.close(move worker)
+    assert !worker.active()? && poll_repair(worker, receiver, due)? == .Disabled
+    provide { hemocortex.Open(receiver) } { assert sql"SELECT COUNT(*) FROM effects".scalar<i64>()? == 0 }
+    let permit = hc_jobs.approve(target, recovery_events())?
+    defer hc_jobs.Approval.close(move permit)
+    worker.enable(permit)?
+    if !allowed {
+        assert poll_repair(worker, receiver, due)? == .Dead
+        provide { hemocortex.Open(receiver) } { assert sql"SELECT COUNT(*) FROM effects".scalar<i64>()? == 0 }
+        return
+    }
+    assert poll_repair(worker, receiver, due)? == .Retrying
+    provide { hemocortex.Open(receiver) } {
+        assert sql"SELECT COUNT(*) FROM effects WHERE event_id=$key AND row_id=3 AND revision=$revision".scalar<i64>()? == 1
+    }
+    assert poll_repair(worker, receiver, due+4)? == .Idle
+    assert poll_repair(worker, receiver, due+5)? == .Delivered
+    assert poll_repair(worker, receiver, due+6)? == .Idle
+}
+
+priv fn create_receiver(path: str) needs { std.sys.Fs } fails { sql.Error } {
+    provide { hemocortex.Open(path) } {
+        sql.exec_script("CREATE TABLE effects(project INTEGER NOT NULL, handler TEXT NOT NULL,
+            handler_version INTEGER NOT NULL, event_id TEXT NOT NULL, row_id INTEGER NOT NULL,
+            revision INTEGER NOT NULL, PRIMARY KEY(project,handler,handler_version,event_id))")?
+    }
+}
+
+test "K04 a retired story repair delivers one fresh authorized event despite a lost acknowledgment and replay" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let demo = "$base/demo"
+        let source = "$base/morning/database.hcx"
+        let receiver = "$base/receiver.hcx"
+        object_story(demo, .Retired)?
+        let morning = std.json.decode<hemocortex.HistoryStatus>(std.sys.Fs.read_text("$demo/morning.json")?)?
+        let latest = std.json.decode<hemocortex.HistoryStatus>(std.sys.Fs.read_text("$demo/status.json")?)?
+        copy_edition(demo, morning, "$base/morning")?
+        create_receiver(receiver)?
+        let scope = recovery_events()
+        assert scope.project == 8 && scope.handler == "story_recovered" && scope.version == 1
+        for branch in ["revoked", "edited", "working"] {
+            let root = "$base/$branch"
+            let target = "$root/database.hcx"
+            copy_edition(demo, latest, root)?
+            assert std.sys.Fs.list("$root/objects")?.is_empty()
+            let plan = std.json.decode<StoryPlan>(story_recovery(target, source, .None)?)?
+            assert plan.cover_version == 1 && plan.new_download_id == .Some(3) && plan.queued_handler == scope.handler
+            provide { hemocortex.Open(target) } { assert sql"SELECT COUNT(*) FROM hc_outbox".scalar<i64>()? == 0 }
+            let key = event_key(plan)
+            let approval = Option<str>.Some(plan.approval.clone())
+            assert story_recovery(target, source, approval)?.contains("recovered")
+            assert story_recovery(target, source, approval)?.contains("replayed")
+            let due = provide { hemocortex.Open(target) } {
+                let feed = hc_jobs.feed(scope, .None, 2)?
+                assert feed.items.len() == 1 && feed.items[0].event_id == key && feed.items[0].seq == 1
+                assert feed.items[0].row_id == 3 && feed.items[0].revision == 9
+                let pending = hc_jobs.activity(scope, key)?
+                assert pending.phase == "pending" && pending.attempts == 0
+                if branch == "revoked" {
+                    assert sql"UPDATE hc_role_members SET role_id=2,epoch=2 WHERE project=8 AND principal=12".exec()? == 1
+                } else if branch == "edited" {
+                    assert sql"UPDATE stories SET revision=10 WHERE project=8 AND id=3 AND revision=9".exec()? == 1
+                }
+                feed.items[0].scheduled_at
+            }
+            run_repair_worker(target, receiver, key, due, branch == "working")?
+            if branch != "working" { continue }
+            let committed = hemocortex.backup_scope(target, 0)?
+            assert story_recovery(target, source, approval)?.contains("replayed")
+            assert hemocortex.backup_scope(target, 0)? == committed
+            read_object_story(root)?
+            assert !story_shared(root)?
+            provide { hemocortex.Open(target) } {
+                assert sql"SELECT COUNT(*) FROM hc_outbox".scalar<i64>()? == 1
+                let done = hc_jobs.activity(scope, key)?
+                assert done.phase == "done" && done.attempts == 2 && done.replays == 0
+            }
+            provide { hemocortex.Open(receiver) } { assert sql"SELECT COUNT(*) FROM effects".scalar<i64>()? == 1 }
+        }
+    }
+}

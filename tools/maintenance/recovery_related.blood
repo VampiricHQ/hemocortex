@@ -1,0 +1,194 @@
+namespace hc_maintain
+
+// The earlier archive supplies a selection only. Reconcile access on the
+// current copy before recovering any related data, then verify both again.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct RelatedReview {
+    version: i64 = 1
+    status: str = "review"
+    earlier: hemocortex.BackupInfo
+    current: hemocortex.BackupInfo
+    output: hemocortex.BackupInfo
+    binding: str
+    access: hemocortex.AccessReview
+    change: hemocortex.RelatedChange
+    checks: Vec<str>
+    @std.Json(omit_empty) approval: str = ""
+}
+
+priv struct RelatedRecoveryInputs {
+    source: str
+    current: RecoveryInputs
+    selection: str
+    binding: str
+}
+
+priv fn related_recovery_inputs(args: [str], apply: bool) -> RelatedRecoveryInputs
+    needs { std.sys.Fs } fails { sql.Error } {
+    let target = args[3]
+    let mode = args[4]
+    if mode == "studio" { fail .Usage }
+    let earlier = recovery_inputs(RecoveryRequest { source: args[1].clone(), target: target.clone(),
+        mode: mode.clone(), media: "" },apply)?
+    let current = recovery_inputs(RecoveryRequest { source: args[2].clone(), target: target.clone(),
+        mode: mode.clone(), media: "" },apply)?
+    if earlier.destination != current.destination || in_tree(earlier.archive,current.archive) ||
+        in_tree(current.archive,earlier.archive) || in_tree(earlier.archive,current.destination) ||
+        in_tree(current.archive,current.destination) { fail .Usage }
+    if earlier.authority != current.authority { fail .Constraint }
+
+    let _ = hemocortex.backup_parent(args[5])?
+    let graph = args[0].starts_with("graph-")
+    let limit = if graph { 65_536u64 } else { 16_384u64 }
+    let file = std.sys.Fs.lstat(args[5]) ?? fail sql.Error.Connection
+    if file.kind != .File || file.nlink != 1 || (file.mode & 63) != 0 || file.len == 0 || file.len > limit {
+        fail .Usage
+    }
+    let access = std.sys.Fs.resolve(mode) ?? fail sql.Error.Connection
+    let selection = std.sys.Fs.resolve(args[5]) ?? fail sql.Error.Connection
+    if selection == access || in_tree(access,current.destination) || in_tree(selection,current.destination) ||
+        in_tree(selection,earlier.archive) || in_tree(selection,current.archive) { fail .Usage }
+    let raw = review_input(selection,limit)?
+    let domain = if graph { "hc-graph-recovery-input-1" } else { "hc-related-recovery-input-1" }
+    let parts: Vec<str> = [domain,earlier.binding,current.binding.clone(),
+        fingerprint(selection)?,std.enc.hex_32(std.crypto.sha256(raw))]
+    let binding = std.enc.hex_32(std.crypto.sha256(std.json.encode(parts)))
+    RelatedRecoveryInputs { source: earlier.archive, current, selection: raw, binding }
+}
+
+priv fn recovery_related_approval(review: RelatedReview) -> str {
+    std.enc.hex_32(std.crypto.sha256("hc-related-recovery-1/${std.json.encode(review)}"))
+}
+
+// Subtract only after checking each count. The non-access records must
+// increase by precisely one row and one receipt per restored selection.
+priv fn related_recovery_records(total: u64, members: u64, shares: u64) -> u64 fails { sql.Error } {
+    if members > total || shares > total - members { fail .Decode }
+    total - members - shares
+}
+
+priv fn check_related_output(current: hemocortex.BackupInfo, output: hemocortex.BackupInfo,
+    access: hemocortex.AccessReview, change: hemocortex.RelatedChange) fails { sql.Error } {
+    check_recovery_totals(current,output,access,change.receipt_table_created,1)?
+}
+
+priv fn check_recovery_totals(current: hemocortex.BackupInfo, output: hemocortex.BackupInfo,
+    access: hemocortex.AccessReview, receipt_table_created: bool, restored: u64,
+    key_table_created: bool = false) fails { sql.Error } {
+    if restored < 1 || restored > 16 { fail .Decode }
+    let created = if receipt_table_created { 1u64 } else { 0u64 }
+    if key_table_created { created += 1 }
+    let added = 2 * restored
+    if output.sequence <= current.sequence || output.sequence - current.sequence != 2 ||
+        output.journal_bytes <= current.journal_bytes || output.journal != current.journal ||
+        output.tables < current.tables || output.tables - current.tables != created || output.records < added {
+        fail .Decode
+    }
+    let prior = related_recovery_records(current.records,access.current_members,access.current_shares)?
+    if related_recovery_records(output.records - added,access.members,access.shares)? != prior { fail .Decode }
+}
+
+priv fn restore_selection_source(inputs: RelatedRecoveryInputs, work: str)
+    -> (hemocortex.BackupInfo,hemocortex.BackupInfo)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let (earlier,current) = hemocortex.verify_backup_ancestor(inputs.source,inputs.current.archive)?
+    let source = "$work/earlier"
+    if hemocortex.restore(inputs.source,source)? != earlier { fail .Constraint }
+    (move earlier,move current)
+}
+
+priv fn prepare_selection_target(inputs: RelatedRecoveryInputs, work: str, current: hemocortex.BackupInfo,
+    keep_source: bool = false)
+    -> (str,hemocortex.AccessReview,Vec<str>) needs { std.sys.Fs } fails { sql.Error } {
+    if !keep_source { std.sys.Fs.remove_tree("$work/earlier") ?? fail .Connection }
+    let ready = "$work/prepared"
+    let base = rehearse_recovery(inputs.current,ready)?
+    if base.archive != current { fail .Constraint }
+    let access = base.access ?? fail sql.Error.Usage
+    if base.prepared_sequence <= current.sequence || base.prepared_sequence - current.sequence != 1 {
+        fail .Decode
+    }
+    ("$ready/database.hcx",move access,base.checks.clone())
+}
+
+priv fn verify_selection_target(inputs: RelatedRecoveryInputs, journal: str, prior: [str], check: str)
+    -> Vec<str> needs { std.sys.Fs } fails { sql.Error } {
+    let authority = inputs.current.authority ?? fail sql.Error.Usage
+    let checks = provide { hemocortex.Open(journal) } {
+        hemocortex.verify_recovered_access(authority)?
+        check_restored_sql(false,false)?
+    }
+    checks.push("access_reconciled")
+    if checks.view_of() != prior { fail .Decode }
+    checks.push("journal_ancestor")
+    checks.push(check.clone())
+    move checks
+}
+
+priv fn rehearse_related_recovery(inputs: RelatedRecoveryInputs, work: str) -> RelatedReview
+    needs { std.sys.Fs } fails { sql.Error } {
+    let request = std.json.decode<hemocortex.RelatedRequest>(inputs.selection) ?? fail sql.Error.Usage
+    let (earlier,current) = restore_selection_source(inputs,work)?
+    let selection = hemocortex.select_related_row("$work/earlier/database.hcx",request)?
+    let (journal,access,prior) = prepare_selection_target(inputs,work,current)?
+    let change = hemocortex.recover_related_row(journal,selection,access.epoch)?
+    hemocortex.verify_related_row(journal,selection,access.epoch,change)?
+    let checks = verify_selection_target(inputs,journal,prior,"related_row")?
+    let output = hemocortex.backup(journal,"$work/result")?
+    check_related_output(current,output,access,change)?
+    checks.push("output_backup")
+    let review = RelatedReview {
+        earlier, current, output, binding: inputs.binding.clone(), access, change, checks
+    }
+    review.approval = recovery_related_approval(review)
+    move review
+}
+
+priv fn verify_selection_inputs(inputs: RelatedRecoveryInputs, args: [str], apply: bool,
+    earlier: hemocortex.BackupInfo, current: hemocortex.BackupInfo) needs { std.sys.Fs } fails { sql.Error } {
+    let final_inputs = related_recovery_inputs(args,apply)?
+    if final_inputs.binding != inputs.binding || hemocortex.verify_backup(inputs.source)? != earlier ||
+        hemocortex.verify_backup(inputs.current.archive)? != current { fail .Constraint }
+}
+
+priv fn publish_selection(inputs: RelatedRecoveryInputs, work: str, args: [str], apply: bool,
+    earlier: hemocortex.BackupInfo, current: hemocortex.BackupInfo, output: hemocortex.BackupInfo)
+    -> str needs { std.sys.Fs } fails { sql.Error } {
+    verify_selection_inputs(inputs,args,apply,earlier,current)?
+    if !apply { return "review" }
+    if published_row_matches(inputs.current,output,work)? { return "replayed" }
+    publish_recovery(inputs.current,"$work/prepared")?
+    "prepared"
+}
+
+priv fn recovery_related_command(args: [str]) -> str needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    let apply = args[0] == "related-apply"
+    if (apply && (args.len() != 7 || !hex_id(args[6],64))) || (!apply && args.len() != 6) { fail .Usage }
+    let inputs = related_recovery_inputs(args,apply)?
+    let work = scratch_directory(inputs.current.parent)?
+    errdefer discard_scratch(work)
+    let review = rehearse_related_recovery(inputs,work)?
+    if apply && review.approval != args[6] { fail .Constraint }
+    review.status = publish_selection(inputs,work,args,apply,review.earlier,review.current,review.output)?
+    if apply { review.approval = "" }
+    std.sys.Fs.remove_tree(work) ?? fail .Connection
+    std.json.encode(review)
+}
+
+priv fn recovery_related_error(reason: sql.Error) -> u8 needs { std.sys.Stdio } {
+    if reason == .Usage {
+        std.sys.Stdio.eprintln("HC_RELATED_INPUT Use two successive embedded backups and private access and selection files.")
+        std.sys.Stdio.eprintln("hc_maintain recovery related-plan EARLIER CURRENT NEW_DIRECTORY ACCESS_FILE SELECTION_FILE")
+        std.sys.Stdio.eprintln("hc_maintain recovery related-preview PRIVATE_PLAN_FILE")
+        std.sys.Stdio.eprintln("hc_maintain recovery related-apply EARLIER CURRENT NEW_DIRECTORY ACCESS_FILE SELECTION_FILE APPROVAL")
+        return 2
+    }
+    if reason == .Constraint || reason == .Transaction || reason == .NotFound ||
+        reason == .ForeignKeyViolation || reason == .UniqueViolation {
+        std.sys.Stdio.eprintln("HC_RELATED_REVIEW Check journal ancestry, row references, access and approval. Review a fresh plan.")
+        return 2
+    }
+    std.sys.Stdio.eprintln("HC_RELATED_FAILED Check backup integrity, file ownership and space. Isolate any incomplete copy.")
+    1
+}

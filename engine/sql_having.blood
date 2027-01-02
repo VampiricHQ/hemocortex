@@ -1,0 +1,68 @@
+namespace hemocortex
+
+// The filter reads a short row of group values. Its slots are private to
+// HAVING, independent of projection labels and ORDER BY positions.
+@derive(Eq)
+priv struct HcHaving {
+    items: Vec<HcItem> = [],
+    predicate: HcExpr = HcExpr {},
+}
+
+priv fn hc_having(mut p: HcParser, params: [sql.Val]) -> HcHaving fails { sql.Error } {
+    let filter = HcHaving {}
+    loop {
+        let slot = filter.items.len()
+        if slot >= 8 { fail .Usage }
+        // Stop scalar parsing before comparisons, IS and logical operators.
+        let item = hc_item(mut p, params, 5)?
+        if item.aggregate.is_empty() &&
+           (item.expr.steps.len() != 1 || !(item.expr.steps[0] is .Field { .. })) { fail .Usage }
+        filter.items.push(move item)
+        filter.predicate.steps.push(.Slot(slot))
+        if hc_take(mut p, "is") {
+            let invert = hc_take(mut p, "not")
+            hc_need(mut p, "null")?
+            filter.predicate.steps.push(.Unary(if invert { "notnull" } else { "isnull" }))
+        } else {
+            let t = p.tokens[p.pos]
+            if t.kind != .Symbol { fail hc_syntax(p) }
+            let op = match t.text {
+                "=" | "!=" | "<>" | "<" | "<=" | ">" | ">=" => t.text.clone(),
+                _ => fail hc_syntax(p),
+            }
+            p.pos += 1
+            filter.predicate.steps.push(.Literal(hc_literal(mut p, params)?))
+            filter.predicate.steps.push(.Binary(move op))
+        }
+        if slot > 0 { filter.predicate.steps.push(.Binary("and")) }
+        if !hc_take(mut p, "and") { break }
+    }
+    filter
+}
+
+priv fn hc_bind_having(db: Catalog, scope: [HcTable], sources: [HcJoin], fields: [HcField], by: [HcExpr],
+    mut having: HcHaving) fails { sql.Error } {
+    let input = Vec.new<CatalogType>()
+    for source in sources {
+        for column in hc_source_tables(db,scope,source.named)[source.table].columns { input.push(catalog_kind(column)) }
+    }
+    let types = Vec.new<CatalogType>()
+    for item in mut having.items {
+        hc_bind(mut item.expr, fields)?
+        hc_check_group(item, by)?
+        types.push(catalog_item_type(item, input)?)
+    }
+    require_catalog_type(expression_type(having.predicate, types)?, .Bool)?
+}
+
+priv fn hc_keep_group(having: HcHaving, rows: [sql.Record], group: HcGroup, limits: ReadLimits,
+    mut comparisons: u64) -> bool fails { sql.Error } {
+    let values = sql.Record { vals: [] }
+    let bytes = 0u64
+    for item in having.items {
+        let value = hc_group_value(item, rows, group, limits, mut comparisons)?
+        read_reserve(mut bytes, read_value_bytes(value)?, limits.workspace_bytes)?
+        values.vals.push(move value)
+    }
+    read_matches(having.predicate, values, limits)?
+}

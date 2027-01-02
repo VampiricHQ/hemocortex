@@ -1,0 +1,207 @@
+namespace hemocortex
+
+priv struct GraphPlan {
+    change: GraphChange
+    digest: str
+}
+
+priv fn graph_identity(db: Database, r: GraphRequest, epoch: i64) fails { sql.Error } {
+    if epoch <= 0 { fail .Usage }
+    require_member(db,AppPrincipal { project: r.project, principal: r.owner, role: r.role, epoch })?
+}
+
+priv fn graph_replacement(t: HcTable, s: GraphSelection, index: u64) -> sql.Record fails { sql.Error } {
+    let src = s.sources[index]
+    let row = src.original.clone()
+    let pick = s.request.rows[index]
+    if pick.key is .Some(key) {
+        for part in key.replacement { row.vals[hc_column(t,part.field)?] = part_value(part)? }
+    } else {
+        row.vals[hc_column(t,"id")?] = .Int(pick.replacement)
+    }
+    row.vals[hc_column(t,"revision")?] = .Int(1)
+    for i in 0u64..src.parents.len() {
+        let target = s.request.rows[src.parents[i]-1]
+        graph_remap(t,mut row,src.layout.links[i],target,pick.key.is_some())?
+    }
+    move row
+}
+
+// The old parent can have newer content, but a move to a different owner,
+// a rewired dependency or a same-revision rewrite needs another selection.
+priv fn kept_revision(t: HcTable, old: GraphSource, current: sql.Record) -> i64 fails { sql.Error } {
+    let revision = related_integer(t,current,"revision")?
+    if revision < old.revision || (revision == old.revision && !related_equal(current,old.original)) {
+        fail .Transaction
+    }
+    for link in old.layout.links {
+        let fields = hc_slots(t,link.local)?
+        if !hc_same_key(current,fields,old.original,fields) { fail .Transaction }
+    }
+    revision
+}
+
+// Reconstruct the same dependency proof before insertion and after reopen.
+// Receipt digests cover typed values, including bytes and floating-point bits.
+// A retained row may have moved on from its source revision before review.
+priv fn graph_plan(db: Catalog, s: GraphSelection, created: bool, keys_created: Option<bool>,
+    written: bool) -> GraphPlan fails { sql.Error } {
+    let r = s.request
+    let change = GraphChange { project: r.project, rows: [], receipt_table_created: created,
+        key_receipt_table_created: keys_created }
+    for table in db.tables {
+        for fk in table.refs {
+            if fk.parent == "hc_recovered_rows" || fk.parent == "hc_recovered_keys" { fail .Usage }
+        }
+    }
+    let bytes = 0u64
+    let digest = std.crypto.Sha256.new()
+    for i in 0u64..r.rows.len() {
+        let pick = r.rows[i]
+        let src = s.sources[i]
+        if graph_table(db,pick,r.role)? != src.layout { fail .Constraint }
+        let table = pick.grant.table
+        let t = db.tables[hc_table(db,table)?]
+        let at = graph_slot(t,r,pick,false)?
+        let revision = 1i64
+        let fields = 0u64
+        if !pick.restoring() {
+            let kept = t.rows[at ?? fail sql.Error.ForeignKeyViolation]
+            // With no independent immutable ID, a newer revision alone
+            // cannot distinguish an edit from reuse of the same slug.
+            if pick.key.is_some() && !related_equal(kept,src.original) { fail .Transaction }
+            revision = kept_revision(t,src,kept)?
+            hc_charge_row(mut bytes,kept.vals)?
+            digest.update(encode_mutation(.Exec,table,kept.vals)?.view_of())
+        } else {
+            if at.is_some() { fail .Constraint }
+            let target = graph_slot(t,r,pick,true)?
+            if written {
+                let row = t.rows[target ?? fail sql.Error.Decode]
+                if !related_equal(row,graph_replacement(t,s,i)?) { fail .Decode }
+            } else if target.is_some() { fail .Constraint }
+            fields = pick.grant.editable.len()
+        }
+        digest.update(encode_mutation(.Exec,table,src.original.vals)?.view_of())
+        change.rows.push(GraphRowChange { table: table.clone(), row: pick.row, source_revision: src.revision,
+            replacement: pick.replacement, revision, fields, parents: src.parents.clone(), key: graph_key_summary(pick) })
+    }
+    let inputs: Vec<str> = ["hc-recovered-graph-1",std.json.encode(r),std.json.encode(change),std.enc.hex_str(digest.finish())]
+    GraphPlan { change, digest: std.enc.hex_32(std.crypto.sha256(std.json.encode(inputs))) }
+}
+
+// Share the single-child receipt's primary and unique keys. A graph uses
+// parent_id zero (never a legal parent ID), the graph digest and format 1.
+priv fn graph_receipt(s: GraphSelection, plan: GraphPlan, i: u64) -> Vec<sql.Val> {
+    let r = s.request
+    let row = plan.change.rows[i]
+    [.Int(r.project),.Int(r.owner),.Text(row.table.clone()),.Int(row.row),.Int(row.source_revision),
+        .Int(row.replacement),.Text(plan.digest.clone()),.Int(0),.Int(1)]
+}
+
+priv fn graph_result_slot(t: HcTable, r: GraphRequest, pick: GraphPick) -> u64 fails { sql.Error } {
+    graph_slot(t,r,pick,pick.restoring())? ?? fail sql.Error.Decode
+}
+
+// The SQL constraint alone only proves that some parent matches. Require
+// the exact selected parent for every edge before commit and on reopen.
+priv fn check_graph_links(db: Catalog, s: GraphSelection) fails { sql.Error } {
+    let r = s.request
+    for i in 0u64..r.rows.len() {
+        let src = s.sources[i]
+        if src.parents.is_empty() { continue }
+        let pick = r.rows[i]
+        let child = db.tables[hc_table(db,pick.grant.table)?]
+        let row = child.rows[graph_result_slot(child,r,pick)?]
+        for j in 0u64..src.parents.len() {
+            let target = r.rows[src.parents[j]-1]
+            let parent = db.tables[hc_table(db,target.grant.table)?]
+            let expected = parent.rows[graph_result_slot(parent,r,target)?]
+            verify_link(child,row,src.layout.links[j],parent,expected)?
+        }
+    }
+}
+
+priv fn check_graph(db: Catalog, s: GraphSelection, change: GraphChange) fails { sql.Error } {
+    let (ids,keys) = graph_ledgers(s.request)
+    if (ids && !receipt_catalog(db)?) || (keys && !key_catalog(db)?) ||
+        (!ids && change.receipt_table_created) || (s.request.version == 2) != change.key_receipt_table_created.is_some() ||
+        (!keys && change.key_receipt_table_created == .Some(true)) { fail .Decode }
+    let plan = graph_plan(db,s,change.receipt_table_created,change.key_receipt_table_created,true)?
+    if change != plan.change { fail .Decode }
+    check_graph_links(db,s)?
+    for i in 0u64..change.rows.len() {
+        if !change.rows[i].restoring() { continue }
+        let keyed = change.rows[i].key.is_some()
+        let name = if keyed { "hc_recovered_keys" } else { "hc_recovered_rows" }
+        let receipts = db.tables[hc_table(db,name)?]
+        let expected = if keyed { graph_key_receipt(s,plan,i)? } else { graph_receipt(s,plan,i) }
+        let found = for receipt in read_rows(receipts) {
+            if receipt.vals == expected { break true }
+        } else { false }
+        if !found { fail .Decode }
+    }
+}
+
+priv fn insert_graph(mut tx: Working, s: GraphSelection) -> GraphChange fails { sql.Error } {
+    let (ids,keys) = graph_ledgers(s.request)
+    let created = ids && !receipt_catalog(tx.snapshot)?
+    let keys_created: Option<bool> = if s.request.version == 2 { .Some(keys && !key_catalog(tx.snapshot)?) } else { .None }
+    let plan = graph_plan(tx.snapshot,s,created,keys_created,false)?
+    for slot in s.order {
+        let pick = s.request.rows[slot-1]
+        if !pick.restoring() { continue }
+        let t = tx.snapshot.tables[hc_table(tx.snapshot,pick.grant.table)?]
+        let row = graph_replacement(t,s,slot-1)?
+        insert_selected_row(mut tx,pick.grant.table,row)?
+    }
+    if created { related_write(mut tx,RELATED_RECEIPTS,[],0)? }
+    if keys_created == .Some(true) { related_write(mut tx,KEY_RECEIPTS,[],0)? }
+    for i in 0u64..s.request.rows.len() {
+        let pick = s.request.rows[i]
+        if !pick.restoring() { continue }
+        if pick.key.is_some() {
+            write_key_receipt(mut tx,graph_key_receipt(s,plan,i)?)?
+        } else {
+            insert_recovery_receipt(mut tx,graph_receipt(s,plan,i))?
+        }
+    }
+    check_graph(tx.snapshot,s,plan.change)?
+    plan.change.clone()
+}
+
+priv fn commit_graph(fd: std.os.Fd, mut db: Database, s: GraphSelection, epoch: i64)
+    -> GraphChange needs { std.sys.Fs } fails { sql.Error } {
+    let id = start_tx(mut db,.Immediate)?
+    let n = db.active.len() - 1
+    errdefer { db.active.truncate(n) }
+    graph_identity(db,s.request,epoch)?
+    let change = insert_graph(mut db.active[n],s)?
+    finish_tx(fd,mut db,id,true)?
+    move change
+}
+
+/// Apply only to the isolated current journal after reconciling access.
+/// All restored rows, their new references and receipts publish together.
+pub fn recover_graph(prepared_path: str, selection: GraphSelection, epoch: i64)
+    -> GraphChange needs { std.sys.Fs } fails { sql.Error } {
+    let store = related_store(prepared_path)?
+    defer Store.close(move store)
+    std.sync.Mutex.with<Database,Result<GraphChange,sql.Error>>(store.state,
+        |mut db: Database| -> Result<GraphChange,sql.Error> { try commit_graph(store.fd,mut db,selection,epoch) })?
+}
+
+priv fn reopened_graph(db: Database, s: GraphSelection, epoch: i64, change: GraphChange) fails { sql.Error } {
+    graph_identity(db,s.request,epoch)?
+    check_graph(db.visible,s,change)?
+}
+
+/// Verify every replacement and every retained dependency against the
+/// approved change and the receipts in a freshly reopened private copy.
+pub fn verify_recovery_graph(prepared_path: str, selection: GraphSelection, epoch: i64, change: GraphChange)
+    needs { std.sys.Fs } fails { sql.Error } {
+    let store = related_store(prepared_path)?
+    defer Store.close(move store)
+    std.sync.Mutex.with<Database,Result<(),sql.Error>>(store.state,
+        |mut db: Database| -> Result<(),sql.Error> { try reopened_graph(db,selection,epoch,change) })?
+}

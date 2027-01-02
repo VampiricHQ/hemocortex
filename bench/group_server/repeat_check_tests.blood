@@ -1,0 +1,131 @@
+namespace hc_group_server
+
+priv fn repeat_fixture_sample(id: str, second: i64, observed: u64, recovered: u64) -> ReplicaSample {
+    ReplicaSample {
+        generation: std.text.repeat(id, 64), sample_utc_ns: second * 1_000_000_000,
+        sample_ns: second.to_u64() * 1_000_000_000, sequence: recovered + 1,
+        acknowledged: observed, recovered, lag_ns: if observed == recovered { 0u64 } else { 1_000_000u64 },
+        restore_ns: 50_000_000
+    }
+}
+
+// Explicit counts exercise both ends of the concurrent retry interval and
+// a partially recovered burst. Each later outage must reproduce that count.
+priv fn repeat_fixture() -> RepeatRun {
+    RepeatRun {
+        waited_for_slots: true, clients: 8, bursts: 77, windows: 8,
+        write_p95_ns: 1000, write_max_ns: 4000, elapsed_ns: 250_000_000_000,
+        largest_pause_ns: 10_000_000_000, replica_files: 5, replica_bytes: 64_000,
+        outages: [
+            RepeatOutage { due: 60, next_run: 120, retry_ns: 10_000_000, retry_in_flight_after_burst: true,
+                outage: repeat_fixture_sample("a", 61, 152, 8), resumed: repeat_fixture_sample("b", 62, 168, 152) },
+            RepeatOutage { due: 120, next_run: 180, retry_ns: 30_000_000, retry_in_flight_after_burst: true,
+                outage: repeat_fixture_sample("b", 121, 312, 152), resumed: repeat_fixture_sample("c", 122, 328, 317) },
+            RepeatOutage { due: 180, next_run: 240, retry_ns: 20_000_000, retry_in_flight_after_burst: false,
+                outage: repeat_fixture_sample("c", 181, 472, 317), resumed: repeat_fixture_sample("d", 182, 488, 480) }
+        ],
+        caught_up: repeat_fixture_sample("e", 241, 616, 616)
+    }
+}
+
+test "K02 three outages allow partial retries and reapproval only relaxes slot continuity" {
+    let r = repeat_fixture()
+    check_repeat(r)?
+    for count in 152u64..161 {
+        r.outages[0].resumed.recovered = count
+        r.outages[0].resumed.sequence = count + 1
+        r.outages[1].outage.recovered = count
+        r.outages[1].outage.sequence = count + 1
+        check_repeat(r)?
+    }
+    r.outages[1].due = 61
+    r.outages[1].next_run = 121
+    assert (try check_repeat(r)) == .Err(.Decode)
+    r.waited_for_slots = false
+    r.windows = 1
+    r.write_max_ns = std.u64.MAX
+    r.largest_pause_ns = std.u64.MAX
+    r.elapsed_ns = std.u64.MAX
+    check_repeat(r)?
+}
+
+test "K02 repeated trials reject invalid totals, latency evidence and malformed slot arithmetic" {
+    let valid = repeat_fixture()
+    for i in 0u64..19 {
+        let r = valid.clone()
+        match i {
+            0 => r.clients = 1,
+            1 => r.bursts = std.u64.MAX,
+            2 => r.windows = 0,
+            3 => r.windows = 9,
+            4 => r.outages.truncate(2),
+            5 => r.outages.push(valid.outages[2].clone()),
+            6 => r.replica_files = 4,
+            7 => r.replica_bytes = 0,
+            8 => r.write_p95_ns = 0,
+            9 => r.write_max_ns = 999,
+            10 => r.write_max_ns = std.u64.MAX,
+            11 => r.elapsed_ns = 0,
+            12 => r.largest_pause_ns = 0,
+            13 => r.largest_pause_ns = std.u64.MAX,
+            14 => r.outages[2].retry_ns = 0,
+            15 => { r.outages[0].due = -1; r.outages[0].next_run = 59 },
+            16 => r.outages[2].next_run = 241,
+            17 => { r.outages[0].due = std.i64.MAX; r.outages[0].next_run = std.i64.MIN },
+            _ => { r.waited_for_slots = false; r.outages[1].next_run = 179 },
+        }
+        assert (try check_repeat(r)) == .Err(.Decode)
+    }
+}
+
+test "K02 each outage must match the preceding replica and retry can only include the concurrent burst" {
+    let valid = repeat_fixture()
+    for i in 0u64..3 {
+        let first = valid.outages[i].outage.acknowledged
+        for fault in 0u64..14 {
+            let r = valid.clone()
+            match fault {
+                0 => r.outages[i].outage.generation = valid.caught_up.generation.clone(),
+                1 => r.outages[i].resumed.generation = valid.outages[0].outage.generation.clone(),
+                2 => r.outages[i].outage.acknowledged += 1,
+                3 => r.outages[i].resumed.acknowledged -= 1,
+                4 => { r.outages[i].outage.recovered += 1; r.outages[i].outage.sequence += 1 },
+                5 => { r.outages[i].resumed.recovered = first - 1; r.outages[i].resumed.sequence = first },
+                6 => { r.outages[i].resumed.recovered = first + 9; r.outages[i].resumed.sequence = first + 10 },
+                7 => r.outages[i].outage.sequence -= 1,
+                8 => r.outages[i].resumed.sequence += 1,
+                9 => r.outages[i].outage.lag_ns = 0,
+                10 => r.outages[i].resumed.lag_ns = 0,
+                11 => r.outages[i].outage.restore_ns = 0,
+                12 => r.outages[i].resumed.restore_ns = 0,
+                _ => r.outages[i].resumed.recovered = std.u64.MAX,
+            }
+            std.r#test.assert_eq("outage $i fault $fault", (try check_repeat(r)) == .Err(.Decode), true)
+        }
+    }
+}
+
+test "K02 repeated trials reject clock regression, reused generations and incomplete final restores" {
+    let valid = repeat_fixture()
+    for i in 0u64..15 {
+        let r = valid.clone()
+        match i {
+            0 => r.outages[0].outage.generation = std.text.repeat("a", 63),
+            1 => r.outages[0].outage.sample_ns = 0,
+            2 => r.outages[0].outage.sample_utc_ns = -1,
+            3 => r.outages[1].outage.sample_ns = valid.outages[0].resumed.sample_ns,
+            4 => r.outages[2].resumed.sample_ns = valid.outages[2].outage.sample_ns - 1,
+            5 => r.outages[2].resumed.sample_utc_ns = valid.outages[2].outage.sample_utc_ns - 1,
+            6 => r.caught_up.sample_ns = valid.outages[2].resumed.sample_ns,
+            7 => r.caught_up.restore_ns = 0,
+            8 => r.caught_up.generation = std.text.repeat("A", 64),
+            9 => r.caught_up.generation = valid.outages[1].resumed.generation.clone(),
+            10 => r.caught_up.lag_ns = 1,
+            11 => r.caught_up.sequence = 616,
+            12 => r.caught_up.acknowledged = 617,
+            13 => r.caught_up = repeat_fixture_sample("e", 241, 616, 615),
+            _ => r.caught_up = repeat_fixture_sample("e", 241, 615, 615),
+        }
+        assert (try check_repeat(r)) == .Err(.Decode)
+    }
+}

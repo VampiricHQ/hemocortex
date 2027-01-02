@@ -1,0 +1,152 @@
+namespace hemocortex
+
+// Both sides call the text component id. The foreign key's order differs
+// from the child's primary key and its integer component has a local name.
+// Two neighbors make either half of a wrong remap a valid SQL reference.
+priv const MIXED_KEY_GRAPH: str = "
+    CREATE TABLE editions(project INT,owner INT,id TEXT,ordinal INT,revision INT NOT NULL,title TEXT,
+        PRIMARY KEY(project,owner,id,ordinal));
+    CREATE TABLE pages(project INT,owner INT,id TEXT,edition INT,lang TEXT,revision INT NOT NULL,body TEXT,
+        PRIMARY KEY(owner,lang,project,edition,id),
+        FOREIGN KEY(project,owner,id,edition) REFERENCES editions(project,owner,id,ordinal));
+    INSERT INTO editions VALUES (7,7,'harbor',1,3,'Earlier'),(7,7,'harbor',2,6,'Other ordinal'),
+        (7,7,'port',1,5,'Other text'),(7,7,'reef',3,8,'Another edition'),
+        (7,8,'harbor',1,2,'Other owner'),(8,7,'port',2,2,'Other project');
+    INSERT INTO pages VALUES (7,7,'harbor',1,'en',4,'Selected'),(7,7,'port',1,'fr',9,'Neighbor'),
+        (7,8,'harbor',1,'en',7,'Private'),(8,7,'port',2,'de',5,'Separate')"
+
+priv const DROP_MIXED_SOURCE: str = "
+    DELETE FROM pages WHERE project=7 AND owner=7 AND id='harbor' AND edition=1;
+    DELETE FROM editions WHERE project=7 AND owner=7 AND id='harbor' AND ordinal=1"
+
+priv fn edition_parts(id: str, ordinal: i64) -> Vec<GraphKeyPart> {
+    [GraphKeyPart { field: "id",text: .Some(id.clone()) },
+        GraphKeyPart { field: "ordinal",integer: .Some(ordinal) }]
+}
+
+priv fn page_parts(lang: str, edition: i64, id: str) -> Vec<GraphKeyPart> {
+    [GraphKeyPart { field: "lang",text: .Some(lang.clone()) },
+        GraphKeyPart { field: "edition",integer: .Some(edition) },
+        GraphKeyPart { field: "id",text: .Some(id.clone()) }]
+}
+
+priv fn edition_request(source: str, old_number: i64, target: str, new_number: i64) -> GraphRequest {
+    GraphRequest { version: 2,project: 7,owner: 7,role: 9,rows: [
+        GraphPick { grant: TableGrant { table: "editions",role: 9,create: true,
+            visible: ["id","ordinal","revision","title"],editable: ["id","ordinal","title"] },
+            key: .Some(GraphKey { source: edition_parts(source,old_number),replacement: edition_parts(target,new_number) }) }
+    ] }
+}
+
+priv fn overlapping_request(id: str, edition: i64) -> GraphRequest {
+    let r = edition_request("harbor",1,"port",2)
+    let parent = r.rows[0].clone()
+    r.rows[0] = GraphPick { grant: TableGrant { table: "pages",role: 9,create: true,
+        visible: ["revision","lang","id","edition","body"],editable: ["lang","id","edition","body"] },
+        key: .Some(GraphKey { source: page_parts("en",1,"harbor"),replacement: page_parts("de",edition,id) }) }
+    r.rows.push(move parent)
+    move r
+}
+
+test "K04 overlapping child keys must agree with both remapped text id and integer ordinal" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = related_fixture(dir.join("overlap")?,MIXED_KEY_GRAPH)?
+        let wrong_text = select_recovery_graph(path,overlapping_request("harbor",2))?
+        let wrong_number = select_recovery_graph(path,overlapping_request("port",1))?
+        let selected = select_recovery_graph(path,overlapping_request("port",2))?
+        provide { Open(path) } { sql.exec_script(DROP_MIXED_SOURCE)? }
+        let before = std.sys.Fs.read(path)?
+        // Parent-first insertion must roll back with the failed child.
+        assert (try recover_graph(path,wrong_text,4)) is .Err(.Constraint)
+        assert std.sys.Fs.read(path)? == before
+        assert (try recover_graph(path,wrong_number,4)) is .Err(.Constraint)
+        assert std.sys.Fs.read(path)? == before
+        let done = recover_graph(path,selected,4)?
+        assert done.rows[0].parents == [2] && done.rows[0].key == .Some(GraphKeySummary { columns: 3,restore: true })
+        assert !done.receipt_table_created && done.key_receipt_table_created == .Some(true)
+        for secret in ["harbor","port","ordinal","Selected"] { assert !std.json.encode(done).contains(secret) }
+        verify_recovery_graph(path,selected,4,done)?
+        provide { Open(path) } {
+            assert sql"SELECT COUNT(*) FROM pages p JOIN editions e ON e.project=p.project AND e.owner=p.owner
+                AND e.id=p.id AND e.ordinal=p.edition WHERE p.project=7 AND p.owner=7 AND p.id='port' AND p.edition=2
+                AND p.lang='de' AND p.revision=1 AND e.revision=1 AND p.body='Selected' AND e.title='Earlier'".scalar<i64>()? == 1
+            assert sql"SELECT COUNT(*) FROM pages WHERE revision>1".scalar<i64>()? == 3
+            assert sql"SELECT COUNT(*) FROM hc_recovered_keys".scalar<i64>()? == 2
+        }
+    }
+}
+
+test "K04 mixed primary keys require typed parts and current read and edit grants" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = related_fixture(dir.join("grants")?,MIXED_KEY_GRAPH)?
+        let before = std.sys.Fs.read(path)?
+        for mode in ["hidden","uneditable","wrong_role","source_type","replacement_type"] {
+            let r = overlapping_request("port",2)
+            let key = r.rows[1].key.clone() ?? fail sql.Error.Decode
+            match mode {
+                "hidden" => {
+                    r.rows[1].grant.visible = ["id","revision","title"]
+                    r.rows[1].grant.editable = ["id","title"]
+                }
+                "uneditable" => r.rows[0].grant.editable = ["id","lang","body"],
+                "wrong_role" => r.rows[1].grant.role = 8,
+                "source_type" => key.source[1] = GraphKeyPart { field: "ordinal",text: .Some("1") },
+                _ => key.replacement[1] = GraphKeyPart { field: "ordinal",text: .Some("2") },
+            }
+            r.rows[1].key = .Some(move key)
+            assert (try select_recovery_graph(path,r)) is .Err(.Usage)
+        }
+        assert std.sys.Fs.read(path)? == before
+        let db = Store.open(path)?
+        defer Store.close(move db)
+        let who = AppPrincipal { project: 7,principal: 7,role: 9,epoch: 4 }
+        let reader = db.key_reader(who,[TableGrant { table: "pages",role: 9,visible: ["id","edition","lang"] }])?
+        defer AppSession.close(move reader)
+        let q = "SELECT lang FROM pages WHERE id=? AND edition=?"
+        let args: Vec<sql.Val> = [.Text("harbor"),.Int(1)]
+        assert db.query_as(reader,q,args)?.items == [.{ vals: [.Text("en")] }]
+        assert (try db.query_as(reader,"SELECT body FROM pages WHERE FALSE",[])) is .Err(.NotFound)
+        assert (try db.change_as(reader,AppChange { table: "pages",operation: .Remove,id: 1,expected: 4 })) is .Err(.Usage)
+        db.exec_script("UPDATE hc_role_members SET epoch=5 WHERE project=7 AND principal=7")?
+        assert (try db.query_as(reader,q,args)) is .Err(.NotFound)
+    }
+}
+
+test "K04 mixed key receipts reserve retired sources but allow the replacement to be restored again" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = related_fixture(dir.join("retire")?,MIXED_KEY_GRAPH)?
+        let first = select_recovery_graph(path,edition_request("harbor",1,"port",2))?
+        provide { Open(path) } { sql.exec_script(DROP_MIXED_SOURCE)? }
+        let initial = recover_graph(path,first,4)?
+        verify_recovery_graph(path,first,4,initial)?
+        let retired = select_recovery_graph(path,edition_request("reef",3,"harbor",1))?
+        let next = select_recovery_graph(path,edition_request("port",2,"inlet",4))?
+        provide { Open(path) } {
+            sql.exec_script("DELETE FROM editions WHERE project=7 AND owner=7 AND id='port' AND ordinal=2")?
+        }
+        let reserved = select_recovery_graph(path,edition_request("reef",3,"port",2))?
+        provide { Open(path) } {
+            sql.exec_script("DELETE FROM editions WHERE project=7 AND owner=7 AND id='reef' AND ordinal=3")?
+        }
+        let before = std.sys.Fs.read(path)?
+        assert (try recover_graph(path,retired,4)) is .Err(.Constraint)
+        assert std.sys.Fs.read(path)? == before
+        assert (try recover_graph(path,reserved,4)) is .Err(.UniqueViolation)
+        assert std.sys.Fs.read(path)? == before
+        let done = recover_graph(path,next,4)?
+        assert done.key_receipt_table_created == .Some(false)
+        verify_recovery_graph(path,next,4,done)?
+        provide { Open(path) } {
+            assert sql"SELECT COUNT(*) FROM hc_recovered_keys".scalar<i64>()? == 2
+            assert sql"SELECT COUNT(*) FROM editions WHERE project=7 AND owner=7 AND id='harbor' AND ordinal=1".scalar<i64>()? == 0
+            assert sql"SELECT title FROM editions WHERE project=7 AND owner=7 AND id='inlet' AND ordinal=4
+                AND revision=1".scalar<str>()? == "Earlier"
+        }
+    }
+}

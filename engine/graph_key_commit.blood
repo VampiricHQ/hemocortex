@@ -1,0 +1,76 @@
+namespace hemocortex
+
+// Natural keys do not fit the integer receipt ledger. Keep both unique
+// reservations under the same scope, with canonical typed digests so a
+// private title or slug is not copied into an additional cleartext field.
+priv const KEY_RECEIPTS: str = "CREATE TABLE hc_recovered_keys(
+    project INTEGER NOT NULL, owner INTEGER NOT NULL, child TEXT NOT NULL,
+    source_key TEXT NOT NULL, source_revision INTEGER NOT NULL, replacement TEXT NOT NULL,
+    selection TEXT NOT NULL, PRIMARY KEY(project,owner,child,source_key),
+    UNIQUE(project,owner,child,replacement))"
+
+priv fn key_catalog(db: Catalog) -> bool fails { sql.Error } {
+    for t in db.tables {
+        if t.name != "hc_recovered_keys" { continue }
+        let .CreateTable { table, .. } = hc_parse(.Exec,KEY_RECEIPTS,[])? else { fail sql.Error.Internal }
+        if !t.refs.is_empty() || t.primary != table.primary || t.keys != table.keys ||
+            related_columns(t)? != related_columns(table)? { fail .Usage }
+        return true
+    }
+    false
+}
+
+priv fn key_identity(parts: Vec<GraphKeyPart>) -> str {
+    std.enc.hex_32(std.crypto.sha256("hc-row-key-1/${std.json.encode(parts)}"))
+}
+
+priv fn graph_key_receipt(s: GraphSelection, plan: GraphPlan, i: u64) -> Vec<sql.Val> fails { sql.Error } {
+    let r = s.request
+    let row = plan.change.rows[i]
+    let key = r.rows[i].key ?? fail sql.Error.Decode
+    [.Int(r.project),.Int(r.owner),.Text(row.table.clone()),.Text(key_identity(key.source)),
+        .Int(row.source_revision),.Text(key_identity(key.replacement)),.Text(plan.digest.clone())]
+}
+
+priv fn write_key_receipt(mut tx: Working, move vals: Vec<sql.Val>) fails { sql.Error } {
+    let t = tx.snapshot.tables[hc_table(tx.snapshot,"hc_recovered_keys")?]
+    let receipt = sql.Record { vals }
+    let replacement = hc_slots(t,["project","owner","child","replacement"])?
+    if hc_has_parent(t,hc_slots(t,t.primary)?,receipt,replacement)? { fail .Constraint }
+    related_write(mut tx,"INSERT INTO hc_recovered_keys VALUES (?,?,?,?,?,?,?)",receipt.vals,1)?
+}
+
+priv fn graph_ledgers(r: GraphRequest) -> (bool,bool) {
+    let ids = false
+    let keys = false
+    for pick in r.rows {
+        if !pick.restoring() { continue }
+        if pick.key.is_some() { keys = true } else { ids = true }
+    }
+    (ids,keys)
+}
+
+priv fn graph_key_summary(pick: GraphPick) -> Option<GraphKeySummary> {
+    let key = pick.key ?? return .None
+    .Some(GraphKeySummary { columns: key.source.len(),restore: pick.restoring() })
+}
+
+// Rewrites are driven only by declared, verified foreign keys. A child
+// key that includes a reference must explicitly agree with the new parent.
+priv fn graph_remap(t: HcTable, mut row: sql.Record, link: RecoveryLink, target: GraphPick,
+    keyed_child: bool) fails { sql.Error } {
+    if !target.restoring() { return }
+    for i in 0u64..link.remote.len() {
+        let name = link.remote[i]
+        if scope_field(name) { continue }
+        let next = if target.key is .Some(key) {
+            for part in key.replacement {
+                if part.field == name { break part_value(part)? }
+            } else { continue }
+        } else if link.remap is .Some(field) && field == link.local[i] { sql.Val.Int(target.replacement) } else { continue }
+        let field = link.local[i]
+        let slot = hc_column(t,field)?
+        if keyed_child && t.primary.contains(field) && row.vals[slot] != next { fail .Constraint }
+        row.vals[slot] = move next
+    }
+}

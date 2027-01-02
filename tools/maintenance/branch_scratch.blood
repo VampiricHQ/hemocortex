@@ -1,0 +1,70 @@
+namespace hc_maintain
+
+// Only the fixed child of a trusted schedule can be reclaimed. The ticket
+// contains no path. Publish it before retrieving any plaintext. A partially
+// created reservation without its ticket needs local operator review.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PreviewTicket {
+    format: i64 = 1
+    lease_id: str
+    schedule: str
+    reservation: str
+    nonce: str
+    identity: str
+}
+
+priv fn preview_path(root: str, id: str) -> str { "$root/hc-preview-$id" }
+
+priv fn reserve_preview(root: str, id: str) -> PreviewTicket
+    needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    if !hex_id(id,64) { fail .Usage }
+    let path = preview_path(root,id)
+    if replica_exists("$path.json")? || replica_exists(path)? { fail .Busy }
+    let nonce = std.enc.hex_str(std.sys.Random.bytes(16) ?? fail sql.Error.Connection)
+    // Atomic mkdir arbitrates simultaneous opens of the same lease.
+    std.sys.Fs.create_dir_mode(path,448) ?? fail .Busy
+    if replica_exists("$path.json")? { fail .Constraint }
+    let data = "$path/$nonce"
+    std.sys.Fs.create_dir_mode(data,448) ?? fail .Connection
+    let ticket = PreviewTicket { lease_id: id.clone(),schedule: fingerprint(root)?,reservation: fingerprint(path)?,
+        nonce,identity: fingerprint(data)? }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path)) ?? fail .Connection
+    std.sys.write_text("$path.json","${std.json.encode(ticket)}\n") ?? fail .Connection
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root)) ?? fail .Connection
+    move ticket
+}
+
+// Called by the job while it still owns the reservation, or by the
+// exclusive release after all jobs have exited. Retain the ticket until
+// directory removal is durable, so a crash at either step is retryable.
+priv fn drain_preview(root: str, id: str, expected: str = "")
+    needs { std.sys.Fs } fails { sql.Error } {
+    if !hex_id(id,64) { fail .Usage }
+    let path = preview_path(root,id)
+    if !replica_exists("$path.json")? {
+        if !expected.is_empty() || replica_exists(path)? { fail .Constraint }
+        return
+    }
+    let raw = read_control("$path.json")?
+    let ticket = std.json.decode<PreviewTicket>(raw) ?? fail sql.Error.Decode
+    if ticket.format != 1 || ticket.lease_id != id || ticket.schedule != fingerprint(root)? ||
+        !hex_id(ticket.nonce,32) || !hex_id(ticket.reservation,64) || !hex_id(ticket.identity,64) ||
+        (!expected.is_empty() && expected != "$path/${ticket.nonce}") || raw != "${std.json.encode(ticket)}\n" { fail .Constraint }
+    if replica_exists(path)? {
+        if private_directory(path)? != path || fingerprint(path)? != ticket.reservation { fail .Constraint }
+        let data = "$path/${ticket.nonce}"
+        let entries = std.sys.Fs.list(path) ?? fail sql.Error.Connection
+        if !entries.is_empty() {
+            if entries.len() != 1 || private_directory(data)? != data ||
+                fingerprint(data)? != ticket.identity { fail .Constraint }
+            std.sys.Fs.remove_tree(data) ?? fail .Connection
+        } else if !expected.is_empty() { fail .Constraint }
+        if !(std.sys.Fs.list(path) ?? fail sql.Error.Connection).is_empty() { fail .Constraint }
+        std.sys.Fs.remove_tree(path) ?? fail .Connection
+    } else if !expected.is_empty() { fail .Constraint }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root)) ?? fail .Connection
+    if read_control("$path.json")? != raw { fail .Constraint }
+    std.sys.Fs.remove("$path.json") ?? fail .Connection
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root)) ?? fail .Connection
+}

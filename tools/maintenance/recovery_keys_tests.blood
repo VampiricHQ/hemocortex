@@ -1,0 +1,73 @@
+namespace hc_maintain
+
+test "K04 an indexed alternate key stays private through discovery, preview, recovery and replay" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let live = "$root/live"
+        recovery_fixture(live)?
+        provide { hemocortex.Open(live) } {
+            sql.exec_script("CREATE UNIQUE INDEX edition ON stories(owner,title,project);
+                CREATE TABLE notes(project INT,owner INT,id INT,revision INT NOT NULL,address TEXT NOT NULL,
+                    PRIMARY KEY(owner,project,id),
+                    FOREIGN KEY(owner,address,project) REFERENCES stories(owner,title,project));
+                INSERT INTO notes VALUES(8,12,21,1,'Private moon')")?
+        }
+        let _ = hemocortex.backup(live,"$root/earlier")?
+        provide { hemocortex.Open(live) } {
+            sql.exec_script("DELETE FROM notes; UPDATE stories SET revision=4 WHERE project=8")?
+        }
+        let _ = hemocortex.backup(live,"$root/current")?
+        std.sys.Fs.remove(live)?
+        let request = graph_picks()
+        request.rows.truncate(2)
+        request.rows[0] = hemocortex.GraphPick { row: 21, replacement: 90,
+            grant: hemocortex.TableGrant { table: "notes", role: 1, visible: ["id","revision","address"],
+                editable: ["address"], create: true } }
+        request.rows[1].replacement = 0
+        let search = hemocortex.OutgoingRequest { version: 1, project: 8, owner: 12, role: 1, row: 21,
+            child: request.rows[0].grant.clone(), parents: [request.rows[1].grant.clone()] }
+        replica_fixture_file("$root/access",DECISIONS)?
+        replica_fixture_file("$root/picks",std.json.encode(request))?
+        replica_fixture_file("$root/search",std.json.encode(search))?
+        let raw = recovery_command(["graph-outgoing","$root/earlier","$root/current","$root/access","$root/search"])?
+        let found = std.json.decode<hemocortex.OutgoingReport>(raw) ?? fail sql.Error.Decode
+        assert found.links == [hemocortex.OutgoingLink { parent: 1, row: 7, revision: 3, current_revision: 4 }]
+        let args: Vec<str> = ["graph-plan","$root/earlier","$root/current","$root/out","$root/access","$root/picks"]
+        let plan = graph_review(args)?
+        assert plan.change.rows[0].parents == [2] && plan.change.rows[1].revision == 4
+        assert !std.sys.Fs.exists("$root/out")?
+        let preview = graph_projection(plan)?
+        for value in ["Private moon","address","title","private_event"] {
+            assert !preview.contains(value) && !raw.contains(value) && !std.json.encode(plan).contains(value)
+        }
+        let planning = args.clone()
+        args[0] = "graph-apply"
+        args.push(plan.approval.clone())
+        let original = std.json.encode(request)
+        request.rows[1].grant.visible = ["id","revision"]
+        request.rows[1].grant.editable = []
+        std.sys.write_text("$root/picks",std.json.encode(request))?
+        assert (try graph_review(args)) is .Err(.Usage) && !std.sys.Fs.exists("$root/out")?
+        std.sys.write_text("$root/picks",original)?
+        // Restoring identical JSON by atomic replacement changes the
+        // selection file identity. Only a fresh plan can approve it.
+        assert (try graph_review(args)) is .Err(.Constraint)
+        let fresh = graph_review(planning)?
+        assert fresh.output == plan.output && fresh.approval != plan.approval
+        args[6] = fresh.approval
+        assert graph_review(args)?.status == "prepared"
+        let output = "$root/out/database.hcx"
+        let before = std.sys.Fs.read(output)?
+        assert graph_review(args)?.status == "replayed" && std.sys.Fs.read(output)? == before
+        assert hemocortex.backup(output,"$root/repaired")? == plan.output
+        assert hemocortex.restore("$root/repaired","$root/restored")? == plan.output
+        provide { hemocortex.Open("$root/restored/database.hcx") } {
+            assert sql"SELECT address FROM notes WHERE id=90".scalar<str>()? == "Private moon"
+            assert sql"SELECT revision FROM stories WHERE project=8 AND id=7".scalar<i64>()? == 4
+            assert sql"SELECT COUNT(*) FROM hc_recovered_rows".scalar<i64>()? == 1
+            assert sql"SELECT COUNT(*) FROM hc_outbox WHERE phase='pending' AND attempts=0".scalar<i64>()? == 1
+        }
+    }
+}

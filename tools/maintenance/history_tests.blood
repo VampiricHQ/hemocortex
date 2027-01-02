@@ -1,0 +1,68 @@
+namespace hc_maintain
+
+priv layer TestHistoryFile(path: str, interrupt: bool): hemocortex.HistoryReporter needs { std.sys.Fs } {
+    fn publish(status: hemocortex.HistoryStatus) fails { sql.Error } {
+        if interrupt && status.points == 2 && status.gap.is_empty() { fail .Connection }
+        std.sys.write_text(path, "${std.json.encode(status)}\n") ?? fail .Connection
+    }
+}
+
+test "K02 maintenance selects a trusted point across a rolled back transaction and a failed batch" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let source = d.join("source")?
+        let root = d.join("history")?
+        let path = d.join("trusted.json")?
+        let dest = d.join("recovered")?
+        provide { TestHistoryFile(path, false), hemocortex.Archived(source, root, 1_048_576, 10_000_000_000) } {
+            sql.exec_script("CREATE TABLE stories(id INTEGER PRIMARY KEY)")?
+            let id = sql.Db.begin(.Immediate)?
+            let _ = sql.Db.run(.In(id), .Exec, "INSERT INTO stories VALUES(2)", [], 0)?
+            sql.Db.rollback(id)?
+            let committed = sql.Db.begin(.Immediate)?
+            let _ = sql.Db.run(.In(committed), .Exec, "INSERT INTO stories VALUES(3)", [], 0)?
+            sql.Db.commit(committed)?
+            let ops: Vec<sql.BatchOp> = [
+                .{ kind: .Exec, sql: "INSERT INTO stories VALUES(4)", params: [] },
+                .{ kind: .Exec, sql: "INSERT INTO stories VALUES(3)", params: [] },
+                .{ kind: .Exec, sql: "INSERT INTO stories VALUES(5)", params: [] },
+            ]
+            assert (try sql.Db.run_batch(.Auto, ops)) is .Err(.UniqueViolation)
+        }
+        std.sys.Fs.remove(source)?
+        let report = history_command(["plan",root.clone(),path.clone(),"latest"])?
+        let plan = std.json.decode<hemocortex.HistoryPlan>(report)?
+        assert plan.sequence == 3 && plan.segments == 3 && plan.selected_ns == 0
+        assert (try history_command(["plan", root.clone(),path.clone(),"1"])) is .Err(.Usage)
+        let args: Vec<str> = ["restore",root.clone(),path.clone(),"0",dest.clone()]
+        let info = std.json.decode<hemocortex.BackupInfo>(history_command(args)?)?
+        assert info.sequence == plan.sequence && info.journal_bytes == plan.journal_bytes
+        assert (try history_command(args)) is .Err(.Usage)
+        provide { hemocortex.Open("$dest/database.hcx") } {
+            assert sql"SELECT COUNT(*) FROM stories".scalar<i64>()? == 2
+            assert sql"SELECT COUNT(*) FROM stories WHERE id=3 OR id=4".scalar<i64>()? == 2
+        }
+    }
+}
+
+test "K02 a failed receipt publication cannot tell the app to replay committed SQL" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let source = d.join("source")?
+        let root = d.join("history")?
+        let path = d.join("trusted.json")?
+        provide { TestHistoryFile(path, true), hemocortex.Archived(source, root, 1_048_576, 10_000_000_000) } {
+            sql.exec_script("CREATE TABLE stories(id INTEGER PRIMARY KEY)")?
+            assert sql"INSERT INTO stories VALUES(2)".exec()? == 1
+            assert sql"SELECT COUNT(*) FROM stories".scalar<i64>()? == 1
+        }
+        let state = std.json.decode<hemocortex.HistoryStatus>(std.sys.Fs.read_text(path)?)?
+        assert state.gap == "receipt_unavailable" && state.receipt.sequence == 1
+        let list = std.json.decode<HistoryList>(history_command(["list",root.clone(),path.clone()])?)?
+        assert list.gap == state.gap && list.choices.len() == 1 && list.choices[0].sequence == 1
+        let plan = history_command(["plan",root.clone(),path.clone(),"latest"])?
+        assert std.json.decode<hemocortex.HistoryPlan>(plan)?.sequence == 1
+    }
+}
