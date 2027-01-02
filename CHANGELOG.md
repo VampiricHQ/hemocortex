@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add bounded live native backups for embedded journal owners. A capture pins a committed prefix and lets ordinary writes proceed while the archive is written. Restore uses the existing native archive format.
+
 ## 0.0.12 · January 2, 2027 · Experimental
 
 [Download the preview](https://github.com/VampiricHQ/hemocortex/releases/tag/v0.0.12) · [Reproduce it](releases/0.0.12/) · [Tested support and limits](spec/support.md)

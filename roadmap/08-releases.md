@@ -30,6 +30,8 @@ The prototype can ship with published limitations. It cannot skip the agreed dur
 
 **Verify** Restore a valid backup into both builds one at a time. Confirm a broken backup cannot replace live state. Report recovery duration, last recovered transaction and remaining capacity. Require zero lost acknowledged writes, duplicate matches, leaked private records or unexplained consistency errors. Verify service resumes after pressure clears.
 
+The embedded journal engine now exposes `LiveStore.backup_live`. The capture keeps one committed prefix while an ordinary write can commit during archive output. The native tests cover legacy and marker journals, competing captures, uncertain publication, byte and time bounds, and interrupted output. The archive uses the existing offline verifier and restore path. Qualify the adapter pin, scheduled encrypted copies, and a production-capacity recovery rehearsal before enabling hosted catalogue backups.
+
 **Stop** No live rollout if recovery requires deleting unexplained data, an untested manual repair or an unavailable source tree.
 
 ## R03 Improve measured bottlenecks without weakening guarantees

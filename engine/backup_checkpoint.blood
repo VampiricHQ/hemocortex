@@ -3,9 +3,10 @@ namespace hemocortex
 // A checkpoint is a witness independent of the WAL framing. Never interpret
 // bytes from a backup as a length, a row ordinal or an executable statement.
 // Recompute every byte from a checked replay and compare in streaming order.
-priv fn checkpoint_piece(file: std.os.Fd, mut offset: u64, piece: [u8], writing: bool)
+priv fn checkpoint_piece(file: std.os.Fd, mut offset: u64, piece: [u8], writing: bool, limit: u64)
     needs { std.sys.Fs } fails { sql.Error } {
     if piece.is_empty() { return }
+    if offset > limit || piece.len() > limit - offset { fail .Usage }
     if writing { write_exact_at(file, offset, piece)? }
     else if read_block(file, offset, piece.len())?.view_of() != piece { fail .Decode }
     offset += piece.len()
@@ -83,7 +84,7 @@ priv fn check_backup_indexes(db: Catalog) fails { sql.Error } {
     }
 }
 
-priv fn journal_checkpoint(wal: std.os.Fd, tip: Position, file: std.os.Fd, writing: bool)
+priv fn journal_checkpoint(wal: std.os.Fd, tip: Position, file: std.os.Fd, writing: bool, limit: u64 = std.u64.MAX)
     -> BackupInfo needs { std.sys.Fs } fails { sql.Error } {
     let ddl = Vec.new<str>()
     let db = backup_replay(wal, tip, mut ddl)?
@@ -93,7 +94,7 @@ priv fn journal_checkpoint(wal: std.os.Fd, tip: Position, file: std.os.Fd, writi
     part.push_u64_le(ddl.len())
     for statement in ddl { put_text(mut part, statement)? }
     part.push_u64_le(db.tables.len())
-    checkpoint_piece(file, mut at, part.view_of(), writing)?
+    checkpoint_piece(file, mut at, part.view_of(), writing, limit)?
     let count = 0u64
     let indexes = 0u64
     for t in db.tables {
@@ -108,7 +109,7 @@ priv fn journal_checkpoint(wal: std.os.Fd, tip: Position, file: std.os.Fd, writi
             for i in 0u64..row.vals.len() {
                 checkpoint_cell(mut part, t.columns[i], row.vals[i])?
                 if part.len() >= 65_536 {
-                    checkpoint_piece(file, mut at, part.view_of(), writing)?
+                    checkpoint_piece(file, mut at, part.view_of(), writing, limit)?
                     part.clear()
                 }
             }
@@ -122,13 +123,13 @@ priv fn journal_checkpoint(wal: std.os.Fd, tip: Position, file: std.os.Fd, writi
             for i in order.rows {
                 part.push_u64_le(i)
                 if part.len() >= 65_536 {
-                    checkpoint_piece(file, mut at, part.view_of(), writing)?
+                    checkpoint_piece(file, mut at, part.view_of(), writing, limit)?
                     part.clear()
                 }
             }
             indexes += 1
         }
-        checkpoint_piece(file, mut at, part.view_of(), writing)?
+        checkpoint_piece(file, mut at, part.view_of(), writing, limit)?
     }
     if (std.sys.Fs.size(file) ?? fail sql.Error.Connection) != at { fail .Decode }
     if writing { std.sys.Fs.sync(file, .Stable) ?? fail .Connection }
