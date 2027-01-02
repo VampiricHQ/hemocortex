@@ -22,7 +22,8 @@ With [Vamp CLI 0.0.19](https://github.com/VampiricHQ/cli/releases/tag/v0.0.19) a
 
 Hemocortex has published experimental pre-releases (all keep SQLite as Vampiric's default):
 
-- **[Try Hemocortex 0.0.11](releases/0.0.11/QUICKSTART.md)** — latest preview: `hc_pgwire` adds SQL `PREPARE` / `EXECUTE` sharing the wire prepared-statement namespace (`DEALLOCATE`/`DISCARD ALL`/`Close` invalidation, non-transactional `PREPARE`, literal-only bound `EXECUTE` arguments), verified differentially against PostgreSQL 18 on both stores ([evidence](releases/0.0.11/)).
+- **[Try Hemocortex 0.0.12](releases/0.0.12/QUICKSTART.md)** — latest preview: `hc_pgwire` adds transactional `timezone` and `intervalstyle` GUCs with `GUC_REPORT` `ParameterStatus` sync and read-only `SHOW` GUCs, verified differentially against PostgreSQL 18 on both stores ([evidence](releases/0.0.12/)).
+- [0.0.11](releases/0.0.11/QUICKSTART.md) — SQL `PREPARE` / `EXECUTE` sharing the wire prepared-statement namespace ([evidence](releases/0.0.11/)).
 - [0.0.10](releases/0.0.10/QUICKSTART.md) — transactional `statement_timeout` with read-query deadline enforcement and startup GUC/`options` overrides ([evidence](releases/0.0.10/)).
 - [0.0.9](releases/0.0.9/QUICKSTART.md) — bounded `pg_catalog.pg_type` projection so `postgres.js` works with default `fetch_types: true` and Ruby `pg` basic type maps initialize ([evidence](releases/0.0.9/)).
 - [0.0.8](releases/0.0.8/QUICKSTART.md) — bounded PostgreSQL `COPY FROM STDIN` and `COPY TO STDOUT` (text and CSV, simple and extended protocol, both stores) ([evidence](releases/0.0.8/)).
