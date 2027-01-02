@@ -1,0 +1,600 @@
+namespace hc_pgwire
+
+// N14 SQL-level PREPARE / EXECUTE with shared prepared-statement namespace,
+// non-transactional persistence and literal-only argument binding via sql.Val.
+
+fn n14q(mut s: PgSession, sql: str) -> Vec<PgtMsg> needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    pgt_s_call(mut s, 'Q', pgt_body_vec(pgt_query(sql), 5))
+}
+
+fn n14err(mut s: PgSession, sql: str) -> str needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    pgt_first_error_code(n14q(mut s, sql))
+}
+
+fn n14_sync_ok(mut s: PgSession) needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    let m = pgt_s_sync(mut s)
+    assert pgt_error_count(m) == 0
+    assert pgt_tag_seq(m) == ['Z']
+}
+
+test "pgwire N14 PREPARE EXECUTE grammar and literal parsing" {
+    try { n14_grammar_body()? } catch { e => { std.r#test.fail_msg("grammar failed code=${e.code} pos=${e.position} msg=${e.message}"); return } }
+}
+
+fn n14_grammar_body() needs { std.test.Asserts } fails { PgError } {
+    let src1 = "PREPARE p_sel AS SELECT id, label FROM t WHERE id = $1"
+    match pg_parse_control(pg_lex_sql(src1)?.view_of(), src1)? {
+        .Prepare(sp) => {
+            assert sp.name == "p_sel" && sp.type_oids.len() == 0
+            assert sp.inner_sql == "SELECT id, label FROM t WHERE id = $1"
+        },
+        _ => { std.r#test.fail_msg("expected Prepare control"); return },
+    }
+    let src_fb = "PREPARE p_q (TEXT) AS SELECT id FROM t WHERE label = 'it''s' AND id = $1"
+    match pg_parse_control(pg_lex_sql(src_fb)?.view_of(), src_fb)? {
+        .Prepare(sp) => {
+            assert sp.type_oids.len() == 1 && sp.type_oids[0] == PG_OID_TEXT
+            assert sp.inner_sql.contains("'it''s'") && sp.inner_sql.contains("$1")
+        },
+        _ => { std.r#test.fail_msg("expected Prepare control for fallback"); return },
+    }
+    let tsrc = "PREPARE p_ty (pg_catalog.int4, character varying(10) , BIGINT) AS SELECT 1"
+    let t_e = try pg_parse_control(pg_lex_sql(tsrc)?.view_of(), tsrc)
+    assert t_e is .Err(_) // typmod (10) not supported in type list -> syntax error
+    let tsrc2 = "PREPARE p_ty (pg_catalog.int4, character varying, double precision, bool, real, bytea, smallint, varchar) AS SELECT $1"
+    match pg_parse_control(pg_lex_sql(tsrc2)?.view_of(), tsrc2)? {
+        .Prepare(sp) => {
+            assert sp.type_oids == [PG_OID_INT4, PG_OID_VARCHAR, PG_OID_FLOAT8, PG_OID_BOOL, PG_OID_FLOAT4, PG_OID_BYTEA, PG_OID_INT2, PG_OID_VARCHAR]
+        },
+        _ => { std.r#test.fail_msg("expected typed Prepare"); return },
+    }
+    let semi_src = "PREPARE p_s AS SELECT 1;"
+    assert (try pg_parse_control(pg_lex_sql(semi_src)?.view_of(), semi_src)) is .Err(_)
+
+    for bad in [
+        "PREPARE p_ext",
+        "PREPARE 123 AS SELECT 1",
+        "PREPARE p_noas (INT) SELECT $1",
+        "PREPARE p_ddl AS CREATE TABLE x (id INT)",
+        "PREPARE p_alter AS ALTER TABLE x ADD COLUMN y INT",
+        "PREPARE p_tx AS BEGIN",
+        "PREPARE p_set AS SET application_name = 'x'",
+        "PREPARE p_nested AS PREPARE q AS SELECT 1",
+        "PREPARE p_show AS SHOW application_name",
+        "PREPARE p_exec AS EXECUTE q",
+        "PREPARE p_ct AS COPY t TO STDOUT",
+        "PREPARE p_empty AS",
+        "PREPARE p_p() AS SELECT 1",
+        "PREPARE p_partial (INT,) AS SELECT $1",
+        "PREPARE p_unclosed (INT AS SELECT $1",
+    ] {
+        match try pg_parse_control(pg_lex_sql(bad)?.view_of(), bad) {
+            .Err(pe) => assert pe.code == "42601",
+            .Ok(_) => { std.r#test.fail_msg("expected 42601 for ${bad}"); assert false },
+        }
+    }
+    for badty in ["PREPARE p_j (JSONB) AS SELECT $1", "PREPARE p_t2 (TIMESTAMPTZ) AS SELECT $1", "PREPARE p_c (CHARACTER) AS SELECT $1"] {
+        match try pg_parse_control(pg_lex_sql(badty)?.view_of(), badty) {
+            .Err(pe) => assert pe.code == "0A000",
+            .Ok(_) => { std.r#test.fail_msg("expected 0A000 for ${badty}"); assert false },
+        }
+    }
+    match try pg_parse_control(pg_lex_sql("PREPARE p_gap AS SELECT $1, $3")?.view_of(), "PREPARE p_gap AS SELECT $1, $3") {
+        .Err(pe) => assert pe.code == "42P18",
+        .Ok(_) => { std.r#test.fail_msg("expected 42P18"); assert false },
+    }
+
+    match pg_parse_control(pg_lex_sql("EXECUTE p_lit('it''s ok', -42, +7, - 9, true, false, NULL, 1.25)")?.view_of())? {
+        .Execute(es) => {
+            assert es.name == "p_lit" && es.args.len() == 8
+            match es.args[0] { .Str(s) => assert s == "it's ok", _ => assert false }
+            match es.args[1] { .Num(s) => assert s == "-42", _ => assert false }
+            match es.args[2] { .Num(s) => assert s == "7", _ => assert false }
+            match es.args[3] { .Num(s) => assert s == "-9", _ => assert false }
+            match es.args[4] { .Bool(b) => assert b, _ => assert false }
+            match es.args[5] { .Bool(b) => assert !b, _ => assert false }
+            match es.args[6] { .Null => {}, _ => assert false }
+            match es.args[7] { .Num(s) => assert s == "1.25", _ => assert false }
+        },
+        _ => { std.r#test.fail_msg("expected Execute control"); return },
+    }
+    match pg_parse_control(pg_lex_sql("EXECUTE p_noparens")?.view_of())? {
+        .Execute(es) => { assert es.name == "p_noparens" && es.args.is_empty() },
+        _ => assert false,
+    }
+    match pg_parse_control(pg_lex_sql("EXECUTE \"MixedCase\"(1)")?.view_of())? {
+        .Execute(es) => assert es.name == "MixedCase",
+        _ => assert false,
+    }
+    let fold_ctl = pg_parse_control(pg_lex_sql("EXECUTE P_FOLD(1)")?.view_of())?
+    match fold_ctl {
+        .Execute(es) => assert es.name == "p_fold", // unquoted EXECUTE name folds to lowercase
+        _ => assert false,
+    }
+
+    for badx in ["EXECUTE", "EXECUTE p()", "EXECUTE p(1,)", "EXECUTE p(1", "EXECUTE p(1 2)", "EXECUTE p(1+2)", "EXECUTE p(- true)", "EXECUTE p(1) extra"] {
+        match try pg_parse_control(pg_lex_sql(badx)?.view_of(), badx) {
+            .Err(pe) => assert pe.code == "42601",
+            .Ok(_) => { std.r#test.fail_msg("expected 42601 for ${badx}"); assert false },
+        }
+    }
+    // $n inside EXECUTE parses (0 outer params); extended Bind with outer params fails
+    // 08P01 and execution with $n unresolved fails 42P02 (verified by N14 differential).
+    match pg_parse_control(pg_lex_sql("EXECUTE p($1)")?.view_of(), "EXECUTE p($1)")? {
+        .Execute(es) => {
+            assert es.args.len() == 1
+            match es.args[0] { .BindRef(n) => assert n == 1u64, _ => assert false }
+        },
+        _ => assert false,
+    }
+    for nonlit in ["EXECUTE p(now())", "EXECUTE p(col_name)", "EXECUTE p(ABS)"] {
+        match try pg_parse_control(pg_lex_sql(nonlit)?.view_of(), nonlit) {
+            .Err(pe) => assert pe.code == "0A000",
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+fn n14_session_contract(mut s: PgSession) needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    assert pgt_error_count(n14q(mut s, "CREATE TABLE n14_items (id INTEGER PRIMARY KEY, label TEXT NOT NULL, flag BOOLEAN, score REAL, raw BYTEA)")) == 0
+    assert pgt_error_count(n14q(mut s, "INSERT INTO n14_items (id, label, flag, score) VALUES (1, 'one', true, 1.5), (2, 'two', false, 2.5)")) == 0
+
+    let pr1 = n14q(mut s, "PREPARE p_sel AS SELECT id, label FROM n14_items WHERE id = $1")
+    assert pgt_error_count(pr1) == 0 && pgt_tag_seq(pr1) == ['C', 'Z'] && pgt_cc_tags(pr1) == ["PREPARE"]
+    assert pgt_z_seq(pr1) == ['I']
+
+    let ex1 = n14q(mut s, "EXECUTE p_sel(2)")
+    assert pgt_error_count(ex1) == 0 && pgt_cc_tags(ex1) == ["SELECT 1"]
+    assert pgt_tag_seq(ex1) == ['T', 'D', 'C', 'Z']
+    assert pgt_rows_strings(ex1) == [[.Some("2"), .Some("two")]]
+    for m in ex1 { if m.tag == 'T' { assert m.oids == [PG_OID_INT8, PG_OID_TEXT] && m.cols == ["id", "label"] } }
+
+    assert pgt_rows_strings(n14q(mut s, "EXECUTE p_sel('1')")) == [[.Some("1"), .Some("one")]]
+    assert pgt_rows_strings(n14q(mut s, "EXECUTE p_sel(+2)")) == [[.Some("2"), .Some("two")]]
+    assert pgt_rows_strings(n14q(mut s, "EXECUTE p_sel(NULL)")) == []
+    let n0 = n14q(mut s, "EXECUTE p_sel(NULL)")
+    assert pgt_cc_tags(n0) == ["SELECT 0"] && pgt_tag_seq(n0) == ['T', 'C', 'Z']
+
+    assert n14err(mut s, "PREPARE p_sel AS SELECT id FROM n14_items") == "42P05"
+    assert pgt_rows_strings(n14q(mut s, "EXECUTE p_sel(1)")) == [[.Some("1"), .Some("one")]]
+    assert pgt_error_count(n14q(mut s, "PREPARE P_FOLD (INTEGER) AS SELECT id FROM n14_items WHERE id = $1")) == 0
+    assert pgt_rows_strings(n14q(mut s, "EXECUTE p_fold(1)")) == [[.Some("1")]]
+    assert pgt_rows_strings(n14q(mut s, "EXECUTE p_fold(1);")) == [[.Some("1")]]
+
+    assert pgt_error_count(n14q(mut s, "PREPARE p_multi (INTEGER, TEXT, BOOLEAN) AS SELECT id, label FROM n14_items WHERE id = $1 AND label <> $2 AND flag = $3")) == 0
+    assert pgt_rows_strings(n14q(mut s, "EXECUTE p_multi(1, 'other', true)")) == [[.Some("1"), .Some("one")]]
+    assert pgt_rows_strings(n14q(mut s, "EXECUTE p_multi('1', 'it''s ok', 't')")) == [[.Some("1"), .Some("one")]]
+    assert pgt_rows_strings(n14q(mut s, "EXECUTE p_multi(NULL, 'x', false)")) == []
+
+    assert pgt_error_count(n14q(mut s, "PREPARE p_zero AS SELECT id FROM n14_items WHERE id = 1")) == 0
+    assert pgt_rows_strings(n14q(mut s, "EXECUTE p_zero")) == [[.Some("1")]]
+    assert n14err(mut s, "EXECUTE p_zero()") == "42601"
+
+    assert n14err(mut s, "EXECUTE missing_n14") == "26000"
+    assert n14err(mut s, "EXECUTE p_sel()") == "42601"
+    assert n14err(mut s, "EXECUTE p_sel(1, 2)") == "42601"
+    assert n14err(mut s, "EXECUTE p_sel('abc')") == "22P02"
+    assert n14err(mut s, "EXECUTE p_sel(99999999999999999999999)") == "22003"
+    assert n14err(mut s, "EXECUTE p_sel($1)") == "42P02"
+    assert n14err(mut s, "EXECUTE p_sel(true)") == "42804"
+    assert pgt_error_count(n14q(mut s, "PREPARE p_bool (BOOLEAN) AS SELECT flag FROM n14_items WHERE flag = $1")) == 0
+    assert n14err(mut s, "EXECUTE p_bool(1)") == "42804"
+    assert pgt_error_count(n14q(mut s, "EXECUTE p_bool(true)")) == 0
+    assert pgt_error_count(n14q(mut s, "EXECUTE p_bool('t')")) == 0
+
+    assert n14err(mut s, "PREPARE p_badcol AS SELECT no_such_col_xyz FROM n14_items") == "42703"
+    assert n14err(mut s, "EXECUTE p_badcol") == "26000"
+    assert n14err(mut s, "PREPARE p_badtbl AS SELECT id FROM missing_n14_tbl") == "42703"
+    assert n14err(mut s, "EXECUTE p_badtbl") == "26000"
+    assert pgt_error_count(n14q(mut s, "PREPARE p_bare AS SELECT $1")) == 0
+    assert pgt_rows_strings(n14q(mut s, "EXECUTE p_bare('hello')")) == [[.Some("hello")]]
+    assert pgt_rows_strings(n14q(mut s, "EXECUTE p_bare(42)")) == [[.Some("42")]]
+    assert pgt_error_count(n14q(mut s, "SELECT id FROM n14_items WHERE id = 1")) == 0
+
+    let n_before = pgt_rows_strings(n14q(mut s, "SELECT COUNT(*) FROM n14_items"))[0][0]
+    assert pgt_error_count(n14q(mut s, "PREPARE p_ins AS INSERT INTO n14_items (id, label, flag) VALUES ($1, $2, $3)")) == 0
+    assert pgt_rows_strings(n14q(mut s, "SELECT COUNT(*) FROM n14_items"))[0][0] == n_before
+
+    let ins_ok = n14q(mut s, "EXECUTE p_ins(10, 'ten', true)")
+    assert pgt_error_count(ins_ok) == 0 && pgt_cc_tags(ins_ok) == ["INSERT 0 1"] && pgt_tag_seq(ins_ok) == ['C', 'Z']
+    assert pgt_rows_strings(n14q(mut s, "SELECT id, label FROM n14_items WHERE id = 10")) == [[.Some("10"), .Some("ten")]]
+
+    assert pgt_error_count(n14q(mut s, "PREPARE p_ret (INTEGER, TEXT) AS INSERT INTO n14_items (id, label) VALUES ($1, $2) RETURNING id, label")) == 0
+    assert pgt_rows_strings(n14q(mut s, "SELECT COUNT(*) FROM n14_items"))[0][0] == .Some("3")
+    let ret_ok = n14q(mut s, "EXECUTE p_ret(11, 'eleven')")
+    assert pgt_error_count(ret_ok) == 0 && pgt_cc_tags(ret_ok) == ["INSERT 0 1"]
+    assert pgt_rows_strings(ret_ok) == [[.Some("11"), .Some("eleven")]]
+
+    assert n14err(mut s, "EXECUTE p_ins(10, 'dup', true)") == "23505"
+    assert pgt_rows_strings(n14q(mut s, "SELECT label FROM n14_items WHERE id = 10")) == [[.Some("ten")]]
+
+    assert pgt_error_count(n14q(mut s, "PREPARE p_upd AS UPDATE n14_items SET label = $1 WHERE id = $2")) == 0
+    let up_ok = n14q(mut s, "EXECUTE p_upd('TEN', 10)")
+    assert pgt_error_count(up_ok) == 0 && pgt_cc_tags(up_ok) == ["UPDATE 1"]
+    assert pgt_rows_strings(n14q(mut s, "SELECT label FROM n14_items WHERE id = 10")) == [[.Some("TEN")]]
+
+    assert pgt_error_count(n14q(mut s, "PREPARE p_del AS DELETE FROM n14_items WHERE id = $1")) == 0
+    let del_ok = n14q(mut s, "EXECUTE p_del(11)")
+    assert pgt_error_count(del_ok) == 0 && pgt_cc_tags(del_ok) == ["DELETE 1"]
+    assert pgt_rows_strings(n14q(mut s, "SELECT COUNT(*) FROM n14_items"))[0][0] == .Some("3")
+
+    assert pgt_error_count(n14q(mut s, "BEGIN")) == 0
+    assert pgt_error_count(n14q(mut s, "PREPARE p_in_rb AS SELECT label FROM n14_items WHERE id = $1")) == 0
+    assert pgt_rows_strings(n14q(mut s, "EXECUTE p_in_rb(1)")) == [[.Some("one")]]
+    assert pgt_error_count(n14q(mut s, "EXECUTE p_ins(30, 'uncommitted', true)")) == 0
+    assert pgt_cc_tags(n14q(mut s, "ROLLBACK")) == ["ROLLBACK"]
+    assert pgt_rows_strings(n14q(mut s, "EXECUTE p_in_rb(1)")) == [[.Some("one")]]
+    assert pgt_rows_strings(n14q(mut s, "SELECT id FROM n14_items WHERE id = 30")) == []
+
+    assert pgt_error_count(n14q(mut s, "BEGIN")) == 0
+    assert pgt_error_count(n14q(mut s, "PREPARE p_in_commit AS SELECT label FROM n14_items WHERE id = $1")) == 0
+    assert pgt_cc_tags(n14q(mut s, "COMMIT")) == ["COMMIT"]
+    assert pgt_rows_strings(n14q(mut s, "EXECUTE p_in_commit(2)")) == [[.Some("two")]]
+
+    assert pgt_error_count(n14q(mut s, "BEGIN")) == 0
+    assert n14err(mut s, "EXECUTE p_ins(1, 'dup', true)") == "23505"
+    assert n14err(mut s, "PREPARE p_in_failed AS SELECT id FROM n14_items") == "25P02"
+    assert n14err(mut s, "EXECUTE p_sel(1)") == "25P02"
+    assert n14err(mut s, "DEALLOCATE p_sel") == "25P02"
+    assert pgt_cc_tags(n14q(mut s, "ROLLBACK")) == ["ROLLBACK"]
+    assert pgt_rows_strings(n14q(mut s, "EXECUTE p_sel(1)")) == [[.Some("1"), .Some("one")]]
+
+    assert pgt_error_count(n14q(mut s, "BEGIN READ ONLY")) == 0
+    assert pgt_error_count(n14q(mut s, "PREPARE p_ro_ins AS INSERT INTO n14_items (id, label) VALUES ($1, 'ro')")) == 0
+    assert pgt_rows_strings(n14q(mut s, "EXECUTE p_sel(1)")) == [[.Some("1"), .Some("one")]]
+    assert n14err(mut s, "EXECUTE p_ro_ins(41)") == "25006"
+    assert pgt_cc_tags(n14q(mut s, "ROLLBACK")) == ["ROLLBACK"]
+    assert pgt_cc_tags(n14q(mut s, "EXECUTE p_ro_ins(41)")) == ["INSERT 0 1"]
+    assert pgt_error_count(n14q(mut s, "DELETE FROM n14_items WHERE id = 41")) == 0
+
+    assert pgt_error_count(n14q(mut s, "BEGIN READ ONLY")) == 0
+    assert pgt_cc_tags(n14q(mut s, "COMMIT")) == ["COMMIT"]
+    assert pgt_rows_strings(n14q(mut s, "EXECUTE p_in_rb(2)")) == [[.Some("two")]]
+
+    assert pgt_tag_seq(pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('S', "p_sel")))) == ['t', 'T']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_body_vec(pgt_bind("wp1", "p_sel", [], [pgt_ptext("2")], []), 5))) == ['2']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('P', "wp1")))) == ['T']
+    let wex = pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("wp1", 0)))
+    assert pgt_tag_seq(wex) == ['D', 'C'] && pgt_cc_tags(wex) == ["SELECT 1"]
+    assert pgt_rows_strings(wex) == [[.Some("2"), .Some("two")]]
+    n14_sync_ok(mut s)
+
+    let dup_p = pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("p_sel", "SELECT 1", [])))
+    assert pgt_first_error_code(dup_p) == "42P05"
+    n14_sync_ok(mut s)
+    assert pgt_rows_strings(n14q(mut s, "EXECUTE p_sel(1)")) == [[.Some("1"), .Some("one")]]
+
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("wire_p", "SELECT id, label FROM n14_items WHERE id = $1", [PG_OID_INT8])))) == ['1']
+    n14_sync_ok(mut s)
+    assert pgt_rows_strings(n14q(mut s, "EXECUTE wire_p(2)")) == [[.Some("2"), .Some("two")]]
+    assert n14err(mut s, "EXECUTE wire_p()") == "42601"
+
+    assert pgt_tag_seq(pgt_s_call(mut s, 'C', pgt_frame_body(pgt_close('S', "wire_p")))) == ['3']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'C', pgt_frame_body(pgt_close('S', "wire_p")))) == ['3']
+    n14_sync_ok(mut s)
+    assert n14err(mut s, "EXECUTE wire_p(2)") == "26000"
+
+    let multi = n14q(mut s, "PREPARE p_ms AS SELECT label FROM n14_items WHERE id = $1; EXECUTE p_ms(2); SELECT id FROM n14_items WHERE id = 1")
+    assert pgt_error_count(multi) == 0
+    assert pgt_cc_tags(multi) == ["PREPARE", "SELECT 1", "SELECT 1"]
+    assert pgt_rows_strings(multi) == [[.Some("two")], [.Some("1")]]
+    assert pgt_z_seq(multi) == ['I']
+
+    let mfail = n14q(mut s, "PREPARE p_imp AS SELECT label FROM n14_items WHERE id = $1; EXECUTE p_ins(60, 'imp', true); INSERT INTO n14_items (id, label) VALUES (1, 'dup')")
+    assert pgt_error_count(mfail) == 1 && pgt_first_error_code(mfail) == "23505"
+    assert pgt_cc_tags(mfail) == ["PREPARE", "INSERT 0 1"]
+    assert pgt_rows_strings(n14q(mut s, "SELECT id FROM n14_items WHERE id = 60")) == []
+    assert pgt_rows_strings(n14q(mut s, "EXECUTE p_imp(1)")) == [[.Some("one")]]
+
+    assert pgt_cc_tags(n14q(mut s, "DEALLOCATE p_ms")) == ["DEALLOCATE"]
+    assert n14err(mut s, "EXECUTE p_ms(1)") == "26000"
+    assert n14err(mut s, "DEALLOCATE p_ms") == "26000"
+    assert pgt_cc_tags(n14q(mut s, "DEALLOCATE PREPARE p_imp")) == ["DEALLOCATE"]
+    assert pgt_cc_tags(n14q(mut s, "DEALLOCATE ALL")) == ["DEALLOCATE ALL"]
+    assert n14err(mut s, "EXECUTE p_sel(1)") == "26000"
+    assert pgt_error_count(n14q(mut s, "PREPARE p_d1 AS SELECT id FROM n14_items")) == 0
+    assert pgt_cc_tags(n14q(mut s, "DISCARD ALL")) == ["DISCARD ALL"]
+    assert n14err(mut s, "EXECUTE p_d1") == "26000"
+
+    assert pgt_error_count(n14q(mut s, "PREPARE p_inj AS SELECT id, label FROM n14_items WHERE label = $1")) == 0
+    assert pgt_rows_strings(n14q(mut s, "EXECUTE p_inj('x''); DELETE FROM n14_items; --')")) == []
+    assert pgt_rows_strings(n14q(mut s, "SELECT COUNT(*) FROM n14_items"))[0][0] == .Some("3")
+}
+
+fn n14_extended_contract(mut s: PgSession) needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    assert pgt_error_count(n14q(mut s, "CREATE TABLE n14e (id INTEGER PRIMARY KEY, label TEXT NOT NULL)")) == 0
+    assert pgt_error_count(n14q(mut s, "INSERT INTO n14e VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma')")) == 0
+
+    let p1 = pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("ep_stmt", "PREPARE p_ext (INTEGER) AS SELECT id, label FROM n14e WHERE id = $1", [])))
+    assert pgt_tag_seq(p1) == ['1']
+    let d1 = pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('S', "ep_stmt")))
+    assert pgt_tag_seq(d1) == ['t', 'n'] && d1[0].oids == []
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_body_vec(pgt_bind("ep_port", "ep_stmt", [], [], []), 5))) == ['2']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('P', "ep_port")))) == ['n']
+    let e1 = pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("ep_port", 0)))
+    assert pgt_cc_tags(e1) == ["PREPARE"] && pgt_tag_seq(e1) == ['C']
+    n14_sync_ok(mut s)
+    assert pgt_rows_strings(n14q(mut s, "EXECUTE p_ext(2)")) == [[.Some("2"), .Some("beta")]]
+
+    let p2 = pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("ex_stmt", "EXECUTE p_ext(1)", [])))
+    assert pgt_tag_seq(p2) == ['1']
+    let ds2 = pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('S', "ex_stmt")))
+    assert pgt_tag_seq(ds2) == ['t', 'T'] && ds2[0].oids == []
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_body_vec(pgt_bind("ex_port", "ex_stmt", [], [], []), 5))) == ['2']
+    let dp2 = pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('P', "ex_port")))
+    assert pgt_tag_seq(dp2) == ['T'] && dp2[0].cols == ["id", "label"]
+    let ex2 = pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("ex_port", 0)))
+    assert pgt_tag_seq(ex2) == ['D', 'C'] && pgt_cc_tags(ex2) == ["SELECT 1"]
+    assert pgt_rows_strings(ex2) == [[.Some("1"), .Some("alpha")]]
+    n14_sync_ok(mut s)
+
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("ex_nd", "EXECUTE p_ext(3)", [])))) == ['1']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_body_vec(pgt_bind("ex_ndp", "ex_nd", [], [], [1]), 5))) == ['2']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('P', "ex_ndp")))) == ['T']
+    let bin_ex = pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("ex_ndp", 0)))
+    assert pgt_tag_seq(bin_ex) == ['D', 'C']
+    match bin_ex[0].row[0] {
+        .Some(b) => assert b.len() == 8 && std.bytes.load_u64_be(b.view_of(), 0) == 3,
+        .None => assert false,
+    }
+    n14_sync_ok(mut s)
+
+    assert pgt_error_count(n14q(mut s, "PREPARE p_two AS SELECT id FROM n14e ORDER BY id")) == 0
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("ex_pg", "EXECUTE p_two", [])))) == ['1']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_body_vec(pgt_bind("ex_pgp", "ex_pg", [], [], []), 5))) == ['2']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('P', "ex_pgp")))) == ['T']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("ex_pgp", 2)))) == ['D', 'D', 's']
+    let lastp = pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("ex_pgp", 2)))
+    assert pgt_tag_seq(lastp) == ['D', 'C'] && pgt_cc_tags(lastp) == ["SELECT 3"]
+    assert pgt_tag_seq(pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("ex_pgp", 2)))) == ['C']
+    n14_sync_ok(mut s)
+
+    assert pgt_error_count(n14q(mut s, "PREPARE p_eins AS INSERT INTO n14e (id, label) VALUES ($1, $2)")) == 0
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("exi_stmt", "EXECUTE p_eins(20, 'ext-ins')", [])))) == ['1']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('S', "exi_stmt")))) == ['t', 'n']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_body_vec(pgt_bind("exip", "exi_stmt", [], [], []), 5))) == ['2']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('P', "exip")))) == ['n']
+    assert pgt_cc_tags(pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("exip", 0)))) == ["INSERT 0 1"]
+    assert pgt_cc_tags(pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("exip", 0)))) == ["INSERT 0 1"]
+    n14_sync_ok(mut s)
+    assert pgt_rows_strings(n14q(mut s, "SELECT label FROM n14e WHERE id = 20")) == [[.Some("ext-ins")]]
+
+    assert pgt_error_count(n14q(mut s, "PREPARE p_eret (INTEGER, TEXT) AS INSERT INTO n14e (id, label) VALUES ($1, $2) RETURNING id, label")) == 0
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("exr_stmt", "EXECUTE p_eret(21, 'ret-ext')", [])))) == ['1']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_body_vec(pgt_bind("exrp", "exr_stmt", [], [], []), 5))) == ['2']
+    let rdesc = pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('P', "exrp")))
+    assert pgt_tag_seq(rdesc) == ['T'] && rdesc[0].cols == ["id", "label"]
+    assert pgt_rows_strings(n14q(mut s, "SELECT id FROM n14e WHERE id = 21")) == []
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_body_vec(pgt_bind("exrp2", "exr_stmt", [], [], []), 5))) == ['2']
+    let rex = pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("exrp2", 0)))
+    assert pgt_tag_seq(rex) == ['D', 'C'] && pgt_cc_tags(rex) == ["INSERT 0 1"]
+    assert pgt_rows_strings(rex) == [[.Some("21"), .Some("ret-ext")]]
+    n14_sync_ok(mut s)
+    assert pgt_rows_strings(n14q(mut s, "SELECT label FROM n14e WHERE id = 21")) == [[.Some("ret-ext")]]
+
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("ex_miss", "EXECUTE missing_target_n14", [])))) == ['1']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('S', "ex_miss")))) == ['t', 'n']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_body_vec(pgt_bind("ex_miss_p", "ex_miss", [], [], []), 5))) == ['2']
+    let em_err = pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("ex_miss_p", 0)))
+    assert pgt_first_error_code(em_err) == "26000"
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("skip_me", "SELECT 1", [])))) == []
+    n14_sync_ok(mut s)
+    assert n14err(mut s, "EXECUTE missing_target_n14") == "26000"
+
+    let mp = pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("mp_bad", "PREPARE p_multi_bad AS SELECT 1; SELECT 2", [])))
+    assert pgt_first_error_code(mp) == "42601"
+    n14_sync_ok(mut s)
+
+    // Extended EXECUTE with $n: Parse succeeds (0 outer params), Bind with 1 param -> 08P01,
+    // Bind with 0 params + Execute -> 42P02 at execution (exact PG phase boundary).
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("ex_bindref", "EXECUTE p_ext($1)", [])))) == ['1']
+    assert pgt_first_error_code(pgt_s_call(mut s, 'B', pgt_body_vec(pgt_bind("brp1", "ex_bindref", [], [pgt_ptext("1")], []), 5))) == "08P01"
+    n14_sync_ok(mut s)
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_body_vec(pgt_bind("brp0", "ex_bindref", [], [], []), 5))) == ['2']
+    assert pgt_first_error_code(pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("brp0", 0)))) == "42P02"
+    n14_sync_ok(mut s)
+    assert pgt_rows_strings(n14q(mut s, "EXECUTE p_ext(1)")) == [[.Some("1"), .Some("alpha")]]
+
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("ex_pipe_ins", "EXECUTE p_eins(30, 'pipe')", [])))) == ['1']
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("ex_pipe_dup", "INSERT INTO n14e (id, label) VALUES ($1, $2)", [])))) == ['1']
+    n14_sync_ok(mut s)
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_body_vec(pgt_bind("pp1", "ex_pipe_ins", [], [], []), 5))) == ['2']
+    assert pgt_cc_tags(pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("pp1", 0)))) == ["INSERT 0 1"]
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_body_vec(pgt_bind("pp2", "ex_pipe_dup", [], [pgt_ptext("1"), pgt_ptext("dup")], []), 5))) == ['2']
+    let perr = pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("pp2", 0)))
+    assert pgt_first_error_code(perr) == "23505"
+    assert pgt_s_raw(mut s, 'Q', pgt_frame_body(pgt_query("SELECT 1"))).bytes.len() == 0
+    let sy_end = pgt_s_sync(mut s)
+    assert pgt_tag_seq(sy_end) == ['Z']
+    assert pgt_rows_strings(n14q(mut s, "SELECT id FROM n14e WHERE id = 30")) == []
+
+    assert pgt_error_count(n14q(mut s, "BEGIN")) == 0
+    assert n14err(mut s, "INSERT INTO n14e (id, label) VALUES (1, 'dup')") == "23505"
+    assert pgt_first_error_code(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("in_ft", "EXECUTE p_ext(1)", [])))) == "25P02"
+    n14_sync_ok(mut s)
+    assert n14err(mut s, "EXECUTE p_ext(1)") == "25P02"
+    assert pgt_cc_tags(n14q(mut s, "ROLLBACK")) == ["ROLLBACK"]
+    assert pgt_error_count(n14q(mut s, "PREPARE p_clean_end AS SELECT id FROM n14e")) == 0
+}
+
+@timeout(ms: 180_000)
+test "pgwire N14 SQL PREPARE EXECUTE session and extended contracts on both stores" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let jp = dir.join("n14j.hcx")?
+        provide { hemocortex.Open(jp) } {
+            let s = PgSession.open("alice", "appdb", "n14", 9601, 901)
+            defer PgSession.dispose(move s)
+            n14_session_contract(mut s)
+            n14_extended_contract(mut s)
+        }
+        let pp = dir.join("n14pages")?
+        provide { hemocortex.Paged(pp, 56, true) } {
+            let s = PgSession.open("alice", "appdb", "n14", 9602, 902)
+            defer PgSession.dispose(move s)
+            n14_session_contract(mut s)
+            n14_extended_contract(mut s)
+        }
+    }
+}
+
+priv fn n14l_spawn(exe: str, args: [str]) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(exe)
+    let owned = Vec.new<str>()
+    for a in args { owned.push(a.clone()) }
+    cmd.args = owned
+    cmd.timeout_ns = 0
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+priv fn n14l_ready(mut child: std.sys.IoChild) -> u16 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 20_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let n = child.read_stdout_within(mut data, deadline - now)?
+        if n == 0 { return 0 }
+        if data.len() > 512 { return 0 }
+        if data.byte(data.len() - 1) == 10 { break }
+    }
+    let line = data.to_str() ?? ""
+    let parts = std.text.split(line.trim(), " ")
+    if parts.len() != 4 || parts[0] != "READY" { return 0 }
+    let ep = std.text.split(parts[1], ":")
+    if ep.len() != 2 || ep[0] != "127.0.0.1" { return 0 }
+    std.num.parse_u16(ep[1]) ?? 0
+}
+
+priv fn n14l_psql_stdin(port: u16, script: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    n14l_psql_stdin_mode(port, script, false)?
+}
+
+priv fn n14l_psql_stdin_mode(port: u16, script: str, on_err_stop: bool) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("psql")
+    let base = Vec.new<str>()
+    for a in ["-X", "-q", "-A", "-t", "-w"] { base.push(a.clone()) }
+    if on_err_stop { base.push("-v"); base.push("ON_ERROR_STOP=1") }
+    for a in ["-h", "127.0.0.1", "-p", "${port}", "-U", "alice", "-d", "appdb"] { base.push(a.clone()) }
+    cmd.args = base
+    cmd.timeout_ns = 40_000_000_000
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let w = try child.write_all(pg_bytes_of(script).view_of())
+    let _ = w
+    match try child.close() {
+        .Ok(o) => o,
+        .Err(e) => { fail std.sys.io(e.kind, "psql close failed") },
+    }
+}
+
+priv fn n14l_psql_c(port: u16, extra: [str]) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("psql")
+    let args = Vec.new<str>()
+    for a in ["-X", "-A", "-t", "-w", "-h", "127.0.0.1", "-p", "${port}", "-U", "alice", "-d", "appdb"] { args.push(a.clone()) }
+    for e in extra { args.push(e.clone()) }
+    cmd.args = args
+    cmd.timeout_ns = 40_000_000_000
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn n14l_lines(out: std.sys.Output) -> Vec<str> {
+    let t = out.stdout.trim()
+    let v = Vec.new<str>()
+    if t.is_empty() { return v }
+    for p in std.text.split(t, "\n") { v.push(p.trim().clone()) }
+    v
+}
+
+priv fn n14l_stop(mut child: std.sys.IoChild) -> bool needs { std.sys.Process } {
+    let _ = try std.sys.Process.kill(child.pid().to_u64(), std.os.SIGTERM)
+    match try child.wait_within(10_000_000_000) {
+        .Ok(w) => w == .Some(.Code(0)),
+        .Err(_) => false,
+    }
+}
+
+priv fn n14l_store_script(port: u16) -> () needs { std.sys.Process } fails { std.sys.IoError } {
+    let r1 = n14l_psql_stdin(port, "CREATE TABLE n14live (id INTEGER PRIMARY KEY, label TEXT NOT NULL);\nINSERT INTO n14live VALUES (1, 'one'), (2, 'two');\n")?
+    assert r1.status == .Code(0) && r1.stderr.trim().is_empty()
+
+    // -q suppresses command tags and prints only result rows.
+    let script = "PREPARE live_sel (INTEGER) AS SELECT id, label FROM n14live WHERE id = $1;\nEXECUTE live_sel(2);\nEXECUTE live_sel('1');\nBEGIN;\nPREPARE live_rb AS SELECT label FROM n14live WHERE id = $1;\nROLLBACK;\nEXECUTE live_rb(2);\nPREPARE live_ins (INTEGER, TEXT) AS INSERT INTO n14live (id, label) VALUES ($1, $2);\nEXECUTE live_ins(3, 'three');\nPREPARE live_ret (INTEGER, TEXT) AS INSERT INTO n14live (id, label) VALUES ($1, $2) RETURNING id;\nEXECUTE live_ret(4, 'four');\n"
+    let r2 = n14l_psql_stdin(port, script)?
+    assert r2.status == .Code(0) && r2.stderr.trim().is_empty()
+    assert n14l_lines(r2) == ["2|two", "1|one", "two", "4"]
+
+    // Non-quiet psql shows exact command tags matching PostgreSQL utility/DML tags.
+    let r3 = n14l_psql_c(port, ["-c", "PREPARE t_tag AS SELECT id FROM n14live WHERE id = $1; EXECUTE t_tag(1)"])?
+    assert r3.status == .Code(0)
+    assert n14l_lines(r3) == ["PREPARE", "1"]
+
+    // Same-session DEALLOCATE and duplicate PREPARE errors with VERBOSITY verbose expose SQLSTATE.
+    let de = n14l_psql_stdin(port, "\\set VERBOSITY verbose\nPREPARE dl_me AS SELECT 1;\nDEALLOCATE dl_me;\nEXECUTE dl_me;\n")?
+    assert de.status == .Code(0) && de.stderr.contains("26000") // psql without ON_ERROR_STOP continues and exits 0
+    let de2 = n14l_psql_stdin_mode(port, "\\set VERBOSITY verbose\nEXECUTE dl_me2;\nPREPARE dl_me2 AS SELECT 1;\n", true)?
+    assert de2.status != .Code(0) && de2.stderr.contains("26000") // ON_ERROR_STOP=1 stops and exits nonzero
+    let dp = n14l_psql_stdin_mode(port, "\\set VERBOSITY verbose\nPREPARE dup_me AS SELECT 1;\nPREPARE dup_me AS SELECT 2;\n", true)?
+    assert dp.status != .Code(0) && dp.stderr.contains("42P05")
+
+    // Cross-connection session isolation of prepared statement names.
+    let other_sess = n14l_psql_stdin(port, "PREPARE sess_local AS SELECT 1;\nEXECUTE sess_local;\n")?
+    assert other_sess.status == .Code(0) && n14l_lines(other_sess) == ["1"]
+    let other_exec = n14l_psql_stdin_mode(port, "\\set VERBOSITY verbose\nEXECUTE sess_local;\n", true)?
+    assert other_exec.status != .Code(0) && other_exec.stderr.contains("26000")
+}
+
+@timeout(ms: 600_000)
+test "pgwire N14 live psql PREPARE EXECUTE journeys on journal and page stores" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let pv = std.sys.command("psql")
+        pv.args = ["--version"]
+        pv.timeout_ns = 15_000_000_000
+        if std.sys.Process.run_status(pv)?.status != .Code(0) {
+            std.r#test.skip("psql client not installed")
+            return
+        }
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let exe = dir.join("hc_pgwire_n14")?
+        let b = std.sys.command("blood")
+        b.args = ["build", "hc_pgwire_cli.main", "--release", "--frozen", "--slot", "pgwire-n14-live", "-o", exe.clone()]
+        b.timeout_ns = 300_000_000_000
+        let bo = std.sys.Process.run_status(b)?
+        assert bo.status == .Code(0)
+
+        let jpath = dir.join("n14j.hcx")?
+        let mut_j1 = n14l_spawn(exe, [jpath.clone(), "0"])?
+        defer mut_j1.abort()
+        let jp = n14l_ready(mut mut_j1)?
+        assert jp != 0
+        n14l_store_script(jp)?
+        assert n14l_stop(mut mut_j1)
+
+        let mut_j2 = n14l_spawn(exe, [jpath.clone(), "0"])?
+        defer mut_j2.abort()
+        let jp2 = n14l_ready(mut mut_j2)?
+        assert jp2 != 0
+        let jr = n14l_psql_c(jp2, ["-c", "SELECT id, label FROM n14live ORDER BY id"])?
+        assert jr.status == .Code(0) && n14l_lines(jr) == ["1|one", "2|two", "3|three", "4|four"]
+        let j_old = n14l_psql_stdin_mode(jp2, "\\set VERBOSITY verbose\nEXECUTE live_ins(9, 'x');\n", true)?
+        assert j_old.status != .Code(0) && j_old.stderr.contains("26000")
+        assert n14l_stop(mut mut_j2)
+
+        let pdir = dir.join("n14p")?
+        let mut_p1 = n14l_spawn(exe, ["--create-pages", pdir.clone(), "71", "0"])?
+        defer mut_p1.abort()
+        let pp = n14l_ready(mut mut_p1)?
+        assert pp != 0
+        n14l_store_script(pp)?
+        assert n14l_stop(mut mut_p1)
+
+        let mut_p2 = n14l_spawn(exe, ["--pages", pdir.clone(), "71", "0"])?
+        defer mut_p2.abort()
+        let pp2 = n14l_ready(mut mut_p2)?
+        assert pp2 != 0
+        let pr = n14l_psql_c(pp2, ["-c", "SELECT id, label FROM n14live ORDER BY id"])?
+        assert pr.status == .Code(0) && n14l_lines(pr) == ["1|one", "2|two", "3|three", "4|four"]
+        assert n14l_stop(mut mut_p2)
+    }
+}

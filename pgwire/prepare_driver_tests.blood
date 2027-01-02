@@ -1,0 +1,64 @@
+namespace hc_pgwire
+
+// N14 Ruby pg (libpq) live driver contract for SQL PREPARE / EXECUTE over real sockets.
+
+priv fn n14rb_fixture() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("fixtures/ruby_pg_prepare_driver.rb")? { return "fixtures/ruby_pg_prepare_driver.rb" }
+    if std.sys.Fs.exists("pgwire/fixtures/ruby_pg_prepare_driver.rb")? { return "pgwire/fixtures/ruby_pg_prepare_driver.rb" }
+    ""
+}
+
+priv fn n14rb_run(port: u16, script_path: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ruby")
+    cmd.args = ["-rpg", script_path.clone(), "${port}"]
+    cmd.timeout_ns = 60_000_000_000
+    std.sys.Process.run_status(cmd)?
+}
+
+@timeout(ms: 600_000)
+test "pgwire N14 Ruby pg live SQL PREPARE EXECUTE driver contract" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let rb = std.sys.command("ruby")
+        rb.args = ["-rpg", "-e", "puts PG.library_version"]
+        rb.timeout_ns = 15_000_000_000
+        let rbo = try std.sys.Process.run_status(rb)
+        match rbo {
+            .Err(_) => { std.r#test.skip("ruby pg gem not installed"); return },
+            .Ok(o) => { if o.status != .Code(0) { std.r#test.skip("ruby pg gem not installed"); return } },
+        }
+        let fixture = n14rb_fixture()?
+        assert fixture != ""
+
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let exe = dir.join("hc_pgwire_n14rb")?
+        let b = std.sys.command("blood")
+        b.args = ["build", "hc_pgwire_cli.main", "--release", "--frozen", "--slot", "pgwire-n14-rb", "-o", exe.clone()]
+        b.timeout_ns = 300_000_000_000
+        let bo = std.sys.Process.run_status(b)?
+        assert bo.status == .Code(0)
+
+        for store in ["journal", "pages"] {
+            let sargs = Vec.new<str>()
+            if store == "journal" {
+                sargs.push(dir.join("rb_n14.hcx")?)
+            } else {
+                sargs.push("--create-pages")
+                sargs.push(dir.join("rb_n14_pages")?)
+                sargs.push("63")
+            }
+            sargs.push("0")
+            let srv = n14l_spawn(exe, sargs)?
+            defer srv.abort()
+            let port = n14l_ready(mut srv)?
+            assert port != 0
+            let out = n14rb_run(port, fixture)?
+            if out.status != .Code(0) {
+                std.r#test.fail_msg("Ruby pg N14 driver failed on ${store} status=${out.status}\nstdout=${out.stdout}\nstderr=${out.stderr}")
+            }
+            assert out.stdout.trim() == "N14_RUBY_PG_OK"
+            assert out.stderr.trim().is_empty()
+            assert n14l_stop(mut srv)
+        }
+    }
+}

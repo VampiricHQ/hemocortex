@@ -308,6 +308,8 @@ pub enum PgControl {
     Deallocate(Option<str>),
     Copy(PgCopySpec),
     CatalogType(u8),
+    Prepare(PgPrepareSpec),
+    Execute(PgExecuteSpec),
     Sql,
 }
 
@@ -346,6 +348,50 @@ fn pg_clone_copy_spec(s: PgCopySpec) -> PgCopySpec {
         escape_byte: s.escape_byte,
         header: s.header,
     }
+}
+
+/// SQL-level `PREPARE name [(types)] AS <query>` specification.
+pub struct PgPrepareSpec {
+    pub name: str,
+    pub type_oids: Vec<u32>,
+    pub inner_sql: str,
+}
+
+/// Literal-only EXECUTE argument subset (never interpolated into SQL text).
+/// `.BindRef` parses cleanly so extended Bind checks outer parameter count
+/// first (08P01 when outer bind params are supplied); at execution time any
+/// unresolved `.BindRef` argument reports 42P02 like PostgreSQL.
+pub enum PgExecArg {
+    Null,
+    Str(str),
+    Num(str),
+    Bool(bool),
+    BindRef(u64),
+}
+
+pub struct PgExecuteSpec {
+    pub name: str,
+    pub args: Vec<PgExecArg>,
+}
+
+fn pg_clone_prepare_spec(sp: PgPrepareSpec) -> PgPrepareSpec {
+    let oids = Vec.new<u32>()
+    for o in sp.type_oids { oids.push(o) }
+    PgPrepareSpec { name: sp.name.clone(), type_oids: oids, inner_sql: sp.inner_sql.clone() }
+}
+
+fn pg_clone_exec_spec(sp: PgExecuteSpec) -> PgExecuteSpec {
+    let args = Vec.new<PgExecArg>()
+    for a in sp.args {
+        match a {
+            .Null => args.push(.Null),
+            .Str(s) => args.push(.Str(s.clone())),
+            .Num(s) => args.push(.Num(s.clone())),
+            .Bool(b) => args.push(.Bool(b)),
+            .BindRef(n) => args.push(.BindRef(n)),
+        }
+    }
+    PgExecuteSpec { name: sp.name.clone(), args: args }
 }
 
 priv fn pc_tx_mode_tail(mut c: PgCursor) -> (bool, bool) fails { PgError } {
@@ -664,6 +710,196 @@ priv fn pc_copy_spec(mut c: PgCursor, source: str) -> PgCopySpec fails { PgError
 }
 
 
+/// Map one PREPARE parameter type name to its PostgreSQL type OID and return
+/// the next token position after the type name (including multi-word aliases).
+priv fn pc_prepare_type(c: PgCursor) -> (u32, u64) fails { PgError } {
+    if pc_at_end(c) {
+        let last_at = if c.tokens.is_empty() { 0u64 } else { c.tokens[c.tokens.len() - 1].at + 1u64 }
+        fail pg_syntax(last_at)
+    }
+    if c.tokens[c.pos].kind != .Word { fail pg_syntax(c.tokens[c.pos].at) }
+    let mut_pos = c.pos
+    if c.tokens[mut_pos].text == "pg_catalog" {
+        if mut_pos + 2u64 < c.tokens.len() && c.tokens[mut_pos + 1u64].kind == .Sym &&
+           c.tokens[mut_pos + 1u64].text == "." && c.tokens[mut_pos + 2u64].kind == .Word {
+            mut_pos += 2u64
+        } else {
+            fail pg_unsupported("PREPARE parameter type is outside the supported pgwire type set")
+        }
+    }
+    let tname = c.tokens[mut_pos].text
+    let after = mut_pos + 1u64
+    match tname {
+        "int" | "integer" | "int4" => (PG_OID_INT4, after),
+        "bigint" | "int8" => (PG_OID_INT8, after),
+        "smallint" | "int2" => (PG_OID_INT2, after),
+        "text" => (PG_OID_TEXT, after),
+        "varchar" => (PG_OID_VARCHAR, after),
+        "bool" | "boolean" => (PG_OID_BOOL, after),
+        "real" | "float4" => (PG_OID_FLOAT4, after),
+        "float8" => (PG_OID_FLOAT8, after),
+        "bytea" => (PG_OID_BYTEA, after),
+        "character" => {
+            if after < c.tokens.len() && pg_tok_word(c.tokens[after], "varying") {
+                (PG_OID_VARCHAR, after + 1u64)
+            } else {
+                fail pg_unsupported("only character varying / varchar types are supported in PREPARE")
+            }
+        },
+        "double" => {
+            if after < c.tokens.len() && pg_tok_word(c.tokens[after], "precision") {
+                (PG_OID_FLOAT8, after + 1u64)
+            } else {
+                fail pg_syntax(c.tokens[mut_pos].at)
+            }
+        },
+        _ => fail pg_unsupported("PREPARE parameter type is outside the supported pgwire type set"),
+    }
+}
+
+/// Lossless SQL serialization of tokens for fallback inner-SQL capture when
+/// raw source text is not supplied.
+priv fn pc_tokens_sql(tokens: [PgTok]) -> str {
+    let out = ""
+    for i in 0u64..tokens.len() {
+        if i > 0 { out.push(" ") }
+        let t = tokens[i]
+        if t.kind == .Str {
+            out.push("'")
+            let parts = std.text.split(t.text, "'")
+            for j in 0u64..parts.len() {
+                if j > 0 { out.push("''") }
+                out.push(parts[j])
+            }
+            out.push("'")
+        } else if t.kind == .Quoted {
+            out.push("\"")
+            let parts = std.text.split(t.text, "\"")
+            for j in 0u64..parts.len() {
+                if j > 0 { out.push("\"\"") }
+                out.push(parts[j])
+            }
+            out.push("\"")
+        } else if t.kind == .Bind {
+            out.push("$$")
+            out.push("${t.slot + 1u64}")
+        } else {
+            out.push(t.text)
+        }
+    }
+    out
+}
+
+priv fn pc_prepare_spec(mut c: PgCursor, source: str) -> PgPrepareSpec fails { PgError } {
+    let name = pc_ident(mut c)?
+    let type_oids = Vec.new<u32>()
+    if pc_take_sym(mut c, "(") {
+        loop {
+            let (oid, next_pos) = pc_prepare_type(c)?
+            c.pos = next_pos
+            type_oids.push(oid)
+            if pc_take_sym(mut c, ",") {
+                continue
+            } else {
+                pc_expect_sym(mut c, ")")?
+                break
+            }
+        }
+    }
+    pc_expect_word(mut c, "as")?
+    if pc_at_end(c) {
+        let at = if c.tokens.is_empty() { 0u64 } else { c.tokens[c.tokens.len() - 1].at + 1u64 }
+        fail pg_syntax(at)
+    }
+    let inner_tokens = c.tokens[c.pos..c.tokens.len()]
+    let first = inner_tokens[0]
+    if first.kind != .Word || !(first.text == "select" || first.text == "insert" ||
+                               first.text == "update" || first.text == "delete") {
+        fail pg_syntax(first.at)
+    }
+    for t in inner_tokens {
+        if t.kind == .Sym && t.text == ";" { fail pg_syntax(t.at) }
+    }
+    // Validates contiguous $1..$n slots and inner statement shape (42P18 / 42601 / 0A000).
+    let _ = pg_stmt_meta(inner_tokens)?
+    let start_at = first.at
+    let lt = inner_tokens[inner_tokens.len() - 1]
+    let inner_end = 0u64
+    if lt.kind == .Str || lt.kind == .Quoted {
+        if lt.at >= source.len() { fail pg_syntax(start_at) }
+        let (nx, _) = pg_scan_quote(source, lt.at)?
+        inner_end = nx
+    } else if lt.kind == .Bind {
+        if lt.at >= source.len() { fail pg_syntax(start_at) }
+        inner_end = pg_skip_digits(source, lt.at + 1u64)
+    } else {
+        inner_end = lt.at + lt.text.len()
+    }
+    let inner_sql = if !source.is_empty() && start_at < source.len() && inner_end >= start_at && inner_end <= source.len() {
+        source[start_at..inner_end].clone()
+    } else {
+        pc_tokens_sql(inner_tokens)
+    }
+    PgPrepareSpec { name: name, type_oids: type_oids, inner_sql: inner_sql }
+}
+
+priv fn pc_exec_arg(mut c: PgCursor) -> PgExecArg fails { PgError } {
+    if pc_at_end(c) {
+        let last_at = if c.tokens.is_empty() { 0u64 } else { c.tokens[c.tokens.len() - 1].at + 1u64 }
+        fail pg_syntax(last_at)
+    }
+    let t = c.tokens[c.pos]
+    match t.kind {
+        .Str => { c.pos += 1; return .Str(t.text.clone()) },
+        .Num => { c.pos += 1; return .Num(t.text.clone()) },
+        .Bind => { c.pos += 1; return .BindRef(t.slot + 1u64) },
+        .Word => {
+            if t.text == "null" { c.pos += 1; return .Null }
+            if t.text == "true" { c.pos += 1; return .Bool(true) }
+            if t.text == "false" { c.pos += 1; return .Bool(false) }
+            fail pg_unsupported("EXECUTE arguments must be literal constants (string, number, boolean or NULL)")
+        },
+        .Sym => {
+            if t.text == "-" || t.text == "+" {
+                c.pos += 1
+                if pc_at_end(c) { fail pg_syntax(t.at) }
+                let n = c.tokens[c.pos]
+                if n.kind != .Num { fail pg_syntax(n.at) }
+                c.pos += 1
+                if t.text == "-" { return .Num("-${n.text}") }
+                return .Num(n.text.clone())
+            }
+            fail pg_syntax(t.at)
+        },
+        .Quoted => fail pg_unsupported("EXECUTE arguments must be literal constants (string, number, boolean or NULL)"),
+    }
+}
+
+priv fn pc_execute_spec(mut c: PgCursor) -> PgExecuteSpec fails { PgError } {
+    let name = pc_ident(mut c)?
+    let args = Vec.new<PgExecArg>()
+    if pc_take_sym(mut c, "(") {
+        if pc_at_end(c) {
+            let last_at = if c.tokens.is_empty() { 0u64 } else { c.tokens[c.tokens.len() - 1].at + 1u64 }
+            fail pg_syntax(last_at)
+        }
+        if c.tokens[c.pos].kind == .Sym && c.tokens[c.pos].text == ")" {
+            fail pg_syntax(c.tokens[c.pos].at)
+        }
+        loop {
+            args.push(pc_exec_arg(mut c)?)
+            if pc_take_sym(mut c, ",") {
+                continue
+            } else {
+                pc_expect_sym(mut c, ")")?
+                break
+            }
+        }
+    }
+    pc_expect_end(c)?
+    PgExecuteSpec { name: name, args: args }
+}
+
 /// Parse transaction and session-control statements strictly, or return
 /// `.Sql` for ordinary data statements executed by Hemocortex.
 fn pg_parse_control(tokens: [PgTok], source: str = "") -> PgControl fails { PgError } {
@@ -792,6 +1028,14 @@ fn pg_parse_control(tokens: [PgTok], source: str = "") -> PgControl fails { PgEr
             let name = pc_ident(mut c)?
             pc_expect_end(c)?
             return .Deallocate(.Some(name))
+        },
+        "prepare" => {
+            c.pos = 1
+            return .Prepare(pc_prepare_spec(mut c, source)?)
+        },
+        "execute" => {
+            c.pos = 1
+            return .Execute(pc_execute_spec(mut c)?)
         },
         "show" => {
             c.pos = 1
