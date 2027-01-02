@@ -43,7 +43,7 @@ The [story schema](../examples/content/schema.json) declares a rich body, a publ
 Review the declaration locally in standalone Studio under **Rich text → Review content schema**. The browser accepts up to 16 KiB and offers canonical JSON. For up to 40 KiB, use the development maintenance tool from the repository root.
 
 ```sh
-blood build --frozen hc_maintain.main -o tmp/hc_maintain
+blood build --frozen hc_maintain_cli.main -o tmp/hc_maintain
 tmp/hc_maintain content review examples/content/schema.json
 tmp/hc_maintain content validate examples/content/schema.json stories body 8 examples/content/body.json
 tmp/hc_maintain content validate examples/content/schema.json stories gallery 8 examples/content/gallery.json

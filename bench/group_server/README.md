@@ -32,7 +32,7 @@ umask 077
 d=$(mktemp -d)
 blood build --frozen --dev --opt 0 hc_group_server.main -o "$d/driver"
 blood build --frozen --dev --opt 0 hc_server.main -o "$d/server"
-blood build --frozen --dev --opt 0 hc_maintain.main -o "$d/operator"
+blood build --frozen --dev --opt 0 hc_maintain_cli.main -o "$d/operator"
 "$d/driver" --replica "$d/server" "$d/operator" "$d/fast" > "$d/fast.json"
 "$d/driver" --replica-timer "$d/server" "$d/operator" "$d/timed" > "$d/timed.json"
 cat "$d/timed.json"

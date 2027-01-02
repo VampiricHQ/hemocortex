@@ -50,7 +50,7 @@ done
 
 git archive bc7a0a4cf82acad02de6f2f0d74998df6f2be4f8 | tar -x -C "$work/engine"
 (cd "$work/engine"
- blood build hc_maintain.main --frozen --release -o "$work/maintain"
+ blood build hc_maintain_cli.main --frozen --release -o "$work/maintain"
  blood build hc_server.main --frozen --release -o "$work/server")
 ```
 

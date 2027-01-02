@@ -6,20 +6,12 @@ priv const LIVE_NS: u64 = 10_000_000_000
 priv fn seed_live(path: str) -> LiveStore needs { std.sys.Fs } fails { sql.Error } {
     let db = Store.open(path)?
     errdefer Store.close(move db)
-    db.exec_script("CREATE TABLE stories (id INT PRIMARY KEY,score INT NOT NULL CHECK(score>=0),prior INT);
-        INSERT INTO stories VALUES(2,9,NULL),(1,5,2)")?
     seed_update(db, true)?
     LiveStore.attach(move db)
 }
 
 priv fn live_updates(store: LiveStore) needs { std.sys.Fs } fails { sql.Error } {
     let sql_text = "UPDATE stories SET score=score+?,prior=score WHERE id=?"
-    let id = store.begin(.Immediate)?
-    errdefer { let _ = try store.rollback(id) }
-    let _ = store.run(.In(id), .Exec, sql_text, [.Int(2), .Int(1)])?
-    let _ = store.run(.In(id), .Exec, sql_text, [.Int(3), .Int(2)])?
-    let _ = store.run(.In(id), .Exec, sql_text, [.Int(8), .Int(1)])?
-    store.commit(id)?
     let ops: Vec<sql.BatchOp> = [
         .{ kind: .Exec, sql: sql_text.clone(), params: [.Int(2), .Int(1)] },
         .{ kind: .Exec, sql: sql_text.clone(), params: [.Int(3), .Int(2)] },
@@ -63,7 +55,6 @@ priv fn restore_scores(archive: str, stamp: BackupInfo, scores: [i64])
     }
 }
 
-test "live backup overlaps a committed transaction and preserves both sides of a later deletion" {
 test "K02 live copy overlaps a whole group and preserves both sides of a later deletion" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
         for version in [JournalVersion.Legacy, JournalVersion.Marker] {
@@ -95,21 +86,12 @@ test "K02 live copy overlaps a whole group and preserves both sides of a later d
                 assert competing is .Err(.Busy) && offline is .Err(.Busy)
                 let before = copy?
                 assert before.sequence == 2 && before.journal_bytes == initial
-                restore_scores(first, before, [5i64, 9])?
                 restore_scores(first, before, [5i64, 6])?
             }
             let pending = store.begin(.Immediate)?
             let _ = store.run(.In(pending), .Exec, "DELETE FROM stories", [])?
             let after = store.backup_live(second, LIVE_BYTES, LIVE_NS)?
             store.rollback(pending)?
-            assert after.sequence == 3
-            restore_scores(second, after, [15i64, 12])?
-            let deletion = store.begin(.Immediate)?
-            store.save(deletion, .Save, 1)?
-            let _ = store.run(.In(deletion), .Exec, "DELETE FROM stories WHERE id=2", [])?
-            store.commit(deletion)?
-            let deleted = store.backup_live(third, LIVE_BYTES, LIVE_NS)?
-            assert deleted.sequence == 4
             assert after.sequence == 5
             restore_scores(second, after, [15i64, 9])?
             let deletion = store.begin(.Immediate)?
@@ -123,21 +105,6 @@ test "K02 live copy overlaps a whole group and preserves both sides of a later d
     }
 }
 
-priv fn lost_live_commit(store: LiveStore, trace: std.sync.Atomic<u64>) needs { std.sys.Fs } fails { sql.Error } {
-    provide { ObserveCommit(trace, 3) } { live_updates(store)? }
-}
-
-priv layer CutLiveCommit: std.sys.Fs needs { std.sys.Fs } {
-    fn write_at(fd: std.os.Fd, offset: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
-        if bytes.len() > 1 {
-            let _ = std.sys.Fs.write_at(fd, offset, bytes[0..bytes.len() / 2])?
-        }
-        fail cut_error()
-    }
-    ..
-}
-
-test "live backup refuses uncertain publication until reopen preserves whole transactions" {
 priv fn lost_group(store: LiveStore, trace: std.sync.Atomic<u64>) needs { std.sys.Fs } fails { sql.Error } {
     provide { ObserveCommit(trace, 3) } { live_updates(store)? }
 }
@@ -156,9 +123,6 @@ test "K02 an uncertain publication requires reopen, never a prefix ending inside
                     defer LiveStore.close(move store)
                     if lost_reply {
                         let trace = std.sync.Atomic.new<u64>(0)
-                        assert (try lost_live_commit(store, trace)) is .Err(.Connection)
-                    } else {
-                        provide { CutLiveCommit } { assert (try live_updates(store)) is .Err(.Connection) }
                         assert (try lost_group(store, trace)) is .Err(.Connection)
                     } else {
                         provide { ShortGroup } { assert (try live_updates(store)) is .Err(.Connection) }
@@ -170,11 +134,6 @@ test "K02 an uncertain publication requires reopen, never a prefix ending inside
                 defer LiveStore.close(move store)
                 let receipt = store.backup_live(archive, LIVE_BYTES, LIVE_NS)?
                 if lost_reply {
-                    assert receipt.sequence == 2
-                    restore_scores(archive, receipt, [15i64, 12])?
-                } else {
-                    assert receipt.sequence == 1
-                    restore_scores(archive, receipt, [5i64, 9])?
                     assert receipt.sequence == 4
                     restore_scores(archive, receipt, [15i64, 9])?
                 } else {
@@ -192,7 +151,6 @@ priv layer PrefixClock: std.sys.Clock needs { std.sys.Clock } {
     ..
 }
 
-test "live backup output and prefix time limits fail closed and allow a fresh attempt" {
 test "K02 output and prefix time limits fail closed and allow a fresh attempt" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.r#test.TempDir.new()?
@@ -254,7 +212,6 @@ priv layer LiveCuts(version: JournalVersion): std.sim.CutSweepTarget needs { std
 }
 
 @timeout(ms: 240_000)
-test "live backup interruptions preserve the prior receipt and never restore a partial copy" {
 test "K02 interrupted live captures preserve the prior receipt and never restore a partial copy" {
     for version in [JournalVersion.Legacy, JournalVersion.Marker] {
         provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, LiveCuts(version) } {

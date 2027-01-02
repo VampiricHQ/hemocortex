@@ -31,7 +31,7 @@ Follow [the release download checks](../../releases/0.0.1/QUICKSTART.md#verify-t
 ```sh
 set -eu
 mkdir -p tmp
-blood build hc_maintain.main --frozen --release -o tmp/hc_maintain
+blood build hc_maintain_cli.main --frozen --release -o tmp/hc_maintain
 maint="$PWD/tmp/hc_maintain"
 cd bench/journeys
 mkdir -p tmp

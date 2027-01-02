@@ -14,7 +14,7 @@ d=$(mktemp -d)
 blood build --frozen --dev --opt 0 hc_storage_host.main -o "$d/host"
 blood build --frozen --dev --opt 0 hc_group_server.main -o "$d/driver"
 blood build --frozen --dev --opt 0 hc_server.main -o "$d/server"
-blood build --frozen --dev --opt 0 hc_maintain.main -o "$d/operator"
+blood build --frozen --dev --opt 0 hc_maintain_cli.main -o "$d/operator"
 "$d/driver" --replica "$d/server" "$d/operator" "$d/trial" > "$d/report.json"
 ```
 
@@ -32,7 +32,7 @@ Both output directories must be new and separate from the trial. You can put `tr
 2. Deliver **`trust` separately** through an authenticated channel under independent custody. It contains two generation manifests and `evidence.json` with the observed insert replies, expected journal hashes and generation IDs. The receiver relies on this evidence. A digest supplied by the storage being tested cannot establish its own authenticity.
 3. Make the 32-byte fixture key from **`trial/key`** available as a separate, private regular file through the site's key recovery process. Never embed it in a command, report or shipment.
 
-A recovery machine can mount the independently stored files read-only. It must have its own trusted builds of `hc_storage_host.main` and `hc_maintain.main`. Disconnect access to the source and its working directories before verification. Keep the original test artifacts offline for diagnosis.
+A recovery machine can mount the independently stored files read-only. It must have its own trusted builds of `hc_storage_host.main` and `hc_maintain_cli.main`. Disconnect access to the source and its working directories before verification. Keep the original test artifacts offline for diagnosis.
 
 ## Retrieve and recover
 

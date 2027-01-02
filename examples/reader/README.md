@@ -128,7 +128,7 @@ For this exercise, run both blocks in [Open the example](#open-the-example) thro
 
 ```sh
 maint="$work/hc_maintain"
-blood build hc_maintain.main --frozen --release -o "$maint"
+blood build hc_maintain_cli.main --frozen --release -o "$maint"
 "$example" "$db" story-export > "$work/portable.json"
 "$example" "$db" story-native > "$work/display.json"
 "$reader" < "$work/display.json" > "$work/before.ansi"

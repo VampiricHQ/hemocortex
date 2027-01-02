@@ -35,7 +35,7 @@ Build the development executables from the workspace root. Use a fresh private d
 ```sh
 mkdir -p tmp
 blood build hc_example.main -o tmp/hc_example
-blood build hc_maintain.main -o tmp/hc_maintain
+blood build hc_maintain_cli.main -o tmp/hc_maintain
 blood build hc_server.main -o tmp/hc_server
 blood build hc_studio.main -o tmp/hc_studio
 tmp/hc_server --version --json

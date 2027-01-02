@@ -23,7 +23,7 @@ work=$(mktemp -d "$PWD/tmp/recovery-XXXXXXXX")
 maint="$work/hc_maintain"
 example="$work/hc_example"
 server="$work/hc_server"
-blood build hc_maintain.main --frozen --release -o "$maint"
+blood build hc_maintain_cli.main --frozen --release -o "$maint"
 blood build hc_example.main --frozen --release -o "$example"
 blood build hc_server_cli.main --frozen --release -o "$server"
 "$example" "$work/live.hcx" init
