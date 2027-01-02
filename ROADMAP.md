@@ -50,7 +50,7 @@ Each row identifies an outcome to review. Use the individual task’s **Requires
 | 5. Run the examples locally | [D01–D06](roadmap/06-live-demos.md), [R02](roadmap/08-releases.md#r02-prove-restore-capacity-and-upgrade-behavior) | A visitor can switch between a private sandbox and shared play, reconnect and reset without affecting someone else’s private state. Restore and rollback have been rehearsed. |
 | 6. Publish the comparison | [B01–B06](roadmap/07-benchmarks.md) | Readers can trace vampiric.dev’s charts to verified public measurements for 54 app, database and hardware combinations, including failed attempts. |
 | 7. Decide on adoption | [R03–R04](roadmap/08-releases.md#r03-improve-measured-bottlenecks-without-weakening-guarantees) | A reviewer can reproduce every comparison with SQLite and PostgreSQL and identify exactly which criteria passed or failed. |
-| 8. Run Studio locally and online | [H01–H06](roadmap/09-studio.md) | Edit records in the running app, promote schema changes to an isolated hosted project and recover a previous commit. |
+| 8. Run Studio locally and online | [H01–H06](roadmap/09-studio.md) | Edit records in the running app, promote schema changes to an isolated hosted project and recover a previous commit. H01 local loopback lifecycle subset verified on development builds (see [H01 status](roadmap/09-studio.md#h01-run-a-local-project-and-open-studio)); full H01–H06 milestone and `V05` prerequisite remain open. |
 
 ## Work that can proceed in parallel
 

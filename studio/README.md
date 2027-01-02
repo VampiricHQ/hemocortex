@@ -20,10 +20,13 @@ Install [Vamp CLI 0.0.19 for Linux x64](https://github.com/VampiricHQ/cli/releas
 | `vamp db studio --database tmp/stories.hcx` | Take exclusive ownership of a closed file. Keep its sibling `.hcx.head` with it. |
 | `vamp db studio --database hc://127.0.0.1:4949` | Attach to a running [Hemocortex server](../server/README.md) that supports [`SHOW COLUMNS`](../spec/sql.md#inspecting-the-live-schema). Substitute its actual port. |
 | `vamp db studio --port 54321 --no-open` | Set the HTTP port and print the private link for manual opening. |
+| `hc_studio --database hc://127.0.0.1:PORT --project NAME --environment NAME --port 0 --no-open` | Direct launcher form: attach Studio to a running server with project label `NAME` and environment label `NAME` (default `development`). `--environment` accepts 1–64 ASCII letters, digits, `-`, `_` or `.` and defaults to `development`; duplicate or invalid values are rejected before opening. |
 
 The default ports are ephemeral, so two projects can run together. The CLI resolves relative paths at the nearest `package.blood` or the current directory outside a project. An existing SQLite or PostgreSQL app keeps its configured provider. Studio only manages Hemocortex.
 
 Keep the terminal running. In the raw editor, use **Connect** to see the file or attached server and copy the native address. Press Ctrl+C to stop Studio and any database it started. An attached server keeps running. Restarting the raw editor rotates both HTTP keys and preserves committed data. The browser's queued edits are temporary.
+
+The raw editor's top header stays visible on **every screen** (Table editor, SQL editor, Data API and Assets) and shows three values from the authenticated session response: the **project** (`--project` or `vamp db studio` label), the **environment** (`--environment`, default `development`) and the **role** (`Owner` for the browser session key). Session JSON is returned only to the owner key (`data` key gets `403`), and its JSON fields include `project`, `environment`, `role`, `address` and `key` (never the owner session key). Static HTML, JavaScript and CSS never embed the project name, environment label, database address or either key. Browser access stays on IPv4 loopback with an exact `Host` match, same-origin `Origin` checks and `Bearer` authorization required on every JSON route; requests that fail framework admission or session checks are rejected (`400`/`401`/`403`) without returning data.
 
 ## Open the local backend
 

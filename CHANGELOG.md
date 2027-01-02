@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Advance H01 local Studio session reporting in `hc_studio` (`studio/main.blood`, `http.blood`, `controllers/studio.blood`, views): add optional `--environment NAME` CLI flag (1–64 ASCII letters/digits/`-`/`_`/`.`, default `development`, duplicate or invalid values rejected), add `environment` and `role` to session JSON (owner-key-only `session` endpoint; `role` `"Owner"`), and bind persistent header badges `#project`, `#environment` (replacing static `#local` badge) and `#role` from session data so **project, environment and role are shown on every raw Studio screen** (Table editor, SQL editor, Data API, Assets) and in document title. Static assets remain free of project/environment/role labels, addresses and keys.
+- Add H01 server/client and browser tests (`studio/h01_tests.blood`): option and session security checks (401 missing key, 400/403 wrong host/origin, 403 data-key session read, no secret embedding); real-process test with two standalone `hc_server` processes on persistent journals seeded with Nightwire's actual `members`/`spaces`/`stories` schema and seed stories, exclusive single-owner lock verification (second `hc_server` on same file exits 1 without READY), Studio attach via `hc://` and row browsing through Studio's HTTP `/api/v1/rows`, stopping and restarting only project 1 while project 2 keeps its PID and unchanged rows, and clean reopen after all close; real headless Chromium WebDriver test (`HC_STUDIO_BROWSER=1`, unskipped on this host) verifying visible `#project`, `#environment` and `#role` values on all four Studio screens and that the attached server stays running after Studio exits.
+
 ## 0.0.12 · January 2, 2027 · Experimental
 
 [Download the preview](https://github.com/VampiricHQ/hemocortex/releases/tag/v0.0.12) · [Reproduce it](releases/0.0.12/) · [Tested support and limits](spec/support.md)
