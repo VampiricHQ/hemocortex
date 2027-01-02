@@ -650,3 +650,74 @@ test "pgwire N06 parameter metadata result OIDs and DDL freshness on both stores
     }
 }
 
+
+
+fn pgt_run_control_portal(mut s: PgSession, tag_name: str, sql: str) -> Vec<PgtMsg> needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    let r1 = pgt_s_raw(mut s, 'P', pgt_frame_body(pgt_parse(tag_name, sql, [])))
+    out.push_bytes(r1.bytes.view_of())
+    let pname = "p_${tag_name}"
+    let r2 = pgt_s_raw(mut s, 'B', pgt_bt_body(pname, tag_name, []))
+    out.push_bytes(r2.bytes.view_of())
+    let r3 = pgt_s_raw(mut s, 'E', pgt_frame_body(pgt_execute(pname, 0)))
+    out.push_bytes(r3.bytes.view_of())
+    let r4 = pgt_s_raw(mut s, 'S', [])
+    out.push_bytes(r4.bytes.view_of())
+    pgt_parse_backend(out)
+}
+
+@timeout(ms: 120_000)
+test "pgwire extended Execute of control portals never traps and matches status" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let jp = dir.join("ctl.hcx")?
+        provide { hemocortex.Open(jp) } {
+            let s = PgSession.open("alice", "appdb", "ctl", 9201, 701)
+            defer PgSession.dispose(move s)
+            // Idle extended ROLLBACK and COMMIT (previously bounds_check crash on s.portals[pi]).
+            let r1 = pgt_run_control_portal(mut s, "crb0", "ROLLBACK")
+            assert pgt_error_count(r1) == 0 && pgt_z_seq(r1) == ['I'] && pgt_cc_tags(r1) == ["ROLLBACK"]
+            let r2 = pgt_run_control_portal(mut s, "cco0", "COMMIT")
+            assert pgt_error_count(r2) == 0 && pgt_z_seq(r2) == ['I'] && pgt_cc_tags(r2) == ["COMMIT"]
+
+            // Extended COMMIT of a real explicit transaction (truncates s.portals inside run).
+            assert pgt_z_seq(pgt_s_q(mut s, "CREATE TABLE ctl_t (id INTEGER PRIMARY KEY)")) == ['I']
+            assert pgt_z_seq(pgt_s_q(mut s, "BEGIN")) == ['T']
+            assert pgt_error_count(pgt_s_q(mut s, "INSERT INTO ctl_t VALUES (1)")) == 0
+            let c1 = pgt_run_control_portal(mut s, "ccom1", "COMMIT")
+            assert pgt_error_count(c1) == 0 && pgt_cc_tags(c1) == ["COMMIT"] && pgt_z_seq(c1) == ['I']
+            assert pgt_s_exec_rows(mut s, "SELECT COUNT(*) FROM ctl_t")[0][0] == .Some("1")
+
+            // Extended ROLLBACK of an explicit transaction.
+            assert pgt_z_seq(pgt_s_q(mut s, "BEGIN")) == ['T']
+            assert pgt_error_count(pgt_s_q(mut s, "INSERT INTO ctl_t VALUES (2)")) == 0
+            let c2 = pgt_run_control_portal(mut s, "crb2", "ROLLBACK")
+            assert pgt_error_count(c2) == 0 && pgt_cc_tags(c2) == ["ROLLBACK"] && pgt_z_seq(c2) == ['I']
+            assert pgt_s_exec_rows(mut s, "SELECT COUNT(*) FROM ctl_t")[0][0] == .Some("1")
+
+            // Failed explicit tx COMMIT via extended Execute -> ROLLBACK tag.
+            assert pgt_z_seq(pgt_s_q(mut s, "BEGIN")) == ['T']
+            assert pgt_first_error_code(pgt_s_q(mut s, "INSERT INTO ctl_t VALUES (1)")) == "23505"
+            let c3 = pgt_run_control_portal(mut s, "ccom3", "COMMIT")
+            assert pgt_error_count(c3) == 0 && pgt_cc_tags(c3) == ["ROLLBACK"] && pgt_z_seq(c3) == ['I']
+
+            // DISCARD ALL via extended Execute truncates s.portals while executing.
+            let d1 = pgt_run_control_portal(mut s, "cdisc", "DISCARD ALL")
+            assert pgt_error_count(d1) == 0 && pgt_cc_tags(d1) == ["DISCARD ALL"] && pgt_z_seq(d1) == ['I']
+
+            // DEALLOCATE of a statement whose wire name matches the target removes current portals.
+            let da = pgt_s_raw(mut s, 'P', pgt_frame_body(pgt_parse("same_name", "SELECT 1", [])))
+            assert pgt_error_count(pgt_parse_backend(da.bytes)) == 0
+            let da2 = pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("dd_stmt", "DEALLOCATE same_name", [])))
+            assert pgt_error_count(da2) == 0
+            assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_bt_body("dd_portal", "dd_stmt", []))) == ['2']
+            let de = pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("dd_portal", 0)))
+            assert pgt_error_count(de) == 0 && pgt_cc_tags(de) == ["DEALLOCATE"]
+            assert pgt_z_seq(pgt_s_sync(mut s)) == ['I']
+
+            // Session and store remain healthy and data committed once.
+            assert pgt_s_exec_rows(mut s, "SELECT COUNT(*) FROM ctl_t")[0][0] == .Some("1")
+        }
+    }
+}

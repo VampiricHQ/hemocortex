@@ -58,6 +58,13 @@ fn pg_clone_control(c: PgControl) -> PgControl {
     }
 }
 
+priv fn pg_control_allows_recovery(c: PgControl) -> bool {
+    match c {
+        .Commit | .Rollback | .RollbackTo(_) => true,
+        _ => false,
+    }
+}
+
 priv fn pg_ctl_tag(c: PgControl) -> str {
     match c {
         .Begin(_) => "BEGIN",
@@ -473,9 +480,6 @@ priv fn pg_count_param_values(tokens: [PgTok]) -> u64 {
 
 priv fn pg_on_parse(mut s: PgSession, body: [u8]) -> std.bytes.Bytes fails { PgError } {
     let msg = pg_decode_parse(body)?
-    if s.explicit_tx && s.failed {
-        fail pg_error("25P02", "current transaction is aborted, commands ignored until end of transaction block")
-    }
     let scan = pg_scan_script(msg.sql)?
     if scan.pieces.len() > 1 {
         fail pg_error("42601", "cannot insert multiple commands into a prepared statement")
@@ -487,6 +491,11 @@ priv fn pg_on_parse(mut s: PgSession, body: [u8]) -> std.bytes.Bytes fails { PgE
     }
     let control = pg_parse_control(piece_tokens)?
     let is_sql = control is .Sql
+    // PostgreSQL permits transaction-exit/recovery statements (ROLLBACK, COMMIT
+    // which rolls back, ROLLBACK TO SAVEPOINT) via extended Parse in a failed tx.
+    if s.explicit_tx && s.failed && (is_sql || !pg_control_allows_recovery(control)) {
+        fail pg_error("25P02", "current transaction is aborted, commands ignored until end of transaction block")
+    }
     let meta: PgStmtMeta = if scan.pieces.is_empty() {
         PgStmtMeta { class: .Query, param_count: 0, words: [] }
     } else if is_sql {
@@ -629,12 +638,12 @@ priv fn pg_resolve_result_oids(mut s: PgSession, rows: sql.Rows) -> Vec<u32> nee
 
 priv fn pg_on_bind(mut s: PgSession, body: [u8]) -> std.bytes.Bytes needs { sql.Db, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     let msg = pg_decode_bind(body)?
-    if s.explicit_tx && s.failed {
-        fail pg_error("25P02", "current transaction is aborted, commands ignored until end of transaction block")
-    }
     let si = match pg_find_stmt(s, msg.stmt) {
         .Some(i) => i,
         .None => fail pg_error("26000", "prepared statement does not exist"),
+    }
+    if s.explicit_tx && s.failed && (s.stmts[si].is_sql || !pg_control_allows_recovery(s.stmts[si].control)) {
+        fail pg_error("25P02", "current transaction is aborted, commands ignored until end of transaction block")
     }
     let param_count = s.stmts[si].meta.param_count
     if !s.stmts[si].is_sql && param_count > 0 {
@@ -876,6 +885,9 @@ priv struct PgControlResult {
 }
 
 priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs { sql.Db } fails { PgError } {
+    if !(c is .Sql) && s.explicit_tx && s.failed && !pg_control_allows_recovery(c) {
+        fail pg_error("25P02", "current transaction is aborted, commands ignored until end of transaction block")
+    }
     let frames = std.bytes.Bytes.new()
     match c {
         .Begin(mode) => {
@@ -945,6 +957,7 @@ priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs 
             }
         },
         .Rollback => {
+            let had_tx = s.session.active() is .Some(_) || s.implicit_tx
             if s.session.active() is .Some(id) {
                 pg_rollback_engine(mut s, id)?
             }
@@ -956,6 +969,9 @@ priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs 
             s.savepoints.truncate(0)
             s.next_save_seq = 1
             s.portals.truncate(0)
+            if !had_tx {
+                frames.push_bytes(pg_notice_frame(pg_error("25P01", "there is no transaction in progress"))?.view_of())
+            }
             return PgControlResult { frames: frames, tag: "ROLLBACK" }
         },
         .RollbackTo(name) => {
@@ -1192,19 +1208,22 @@ priv fn pg_on_execute(mut s: PgSession, body: [u8]) -> std.bytes.Bytes
     if s.portals[pi].stmt_sql.is_empty() && s.portals[pi].is_sql {
         return pg_empty_frame('I') // EmptyQueryResponse
     }
-    pg_ensure_writable(s, s.portals[pi].is_sql, s.portals[pi].meta.class)?
     if !s.portals[pi].is_sql {
         if s.portals[pi].done {
             return pg_command_complete(s.portals[pi].tag)?
         }
+        // Mark done before running: pg_run_control (COMMIT, ROLLBACK, DISCARD ALL,
+        // DEALLOCATE) can truncate or remove entries from s.portals, including
+        // this portal itself. Never index s.portals[pi] after pg_run_control.
+        s.portals[pi].tag = pg_ctl_tag(s.portals[pi].control)
+        s.portals[pi].done = true
         let control = pg_clone_control(s.portals[pi].control)
         let res = pg_run_control(mut s, control)?
         let out = res.frames
         pg_append_command_complete(mut out, res.tag)?
-        s.portals[pi].tag = res.tag.clone()
-        s.portals[pi].done = true
         return out
     }
+    pg_ensure_writable(s, true, s.portals[pi].meta.class)?
     let class = s.portals[pi].meta.class
     let sql_text = s.portals[pi].stmt_sql.clone()
     let params = s.portals[pi].params.clone()
