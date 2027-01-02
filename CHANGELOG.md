@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.0.3 · January 2, 2027 · Experimental
+
+[Download the preview](https://github.com/VampiricHQ/hemocortex/releases/tag/v0.0.3) · [Reproduce it](releases/0.0.3/) · [Tested support and limits](spec/support.md)
+
 - Fix `hc_pgwire` cancellation safety to match PostgreSQL: idle `CancelRequest`s are now ignored and can never cancel a later simple or extended statement (found with real libpq `PQcancel` and Ruby `pg` `c.cancel`, where an idle cancel previously failed the next innocent query with `57014`), and cancels arriving while a frame is queued but not yet executing still cancel that statement. Writes, commits and syncs remain uninterruptible.
 - Make `hc_pgwire` `ParameterDescription` (`Describe('S')`) report the exact effective non-zero OIDs `Bind` uses to decode parameters, resolve `RowDescription` OIDs for empty and all-NULL columns (including `BYTEA` `17`) from fresh `SHOW COLUMNS` catalog types before `TEXT` fallback, and pick up cross-session `CREATE`/`ALTER TABLE` immediately. Report `server_version` ParameterStatus `"16.0"` for libpq feature negotiation (`PQserverVersion` 160000); actual engine identity stays in `hemocortex_engine`/`hemocortex_version` ParameterStatus and `--version`.
 - Qualify `hc_pgwire` in automated tests against real C libpq (`libpq-fe.h`, system libpq 18.7, including binary `PQexecParams` and `PQgetCancel`/`PQcancel`), Ruby `pg` 1.7.1 (bundled libpq 19.0, savepoints, `PG::UniqueViolation`, live `c.cancel` and idle cancel) and Bun 1.5 `Bun.SQL` (non-libpq driver). Document driver limits: `PG::BasicTypeMap*`, Rails ActiveRecord and `pg_catalog` introspection are not supported.

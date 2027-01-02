@@ -284,7 +284,7 @@ Verified in the workspace tests (`pgwire/`):
 
 Not verified / out of scope:
 
-- **PostgreSQL server differential testing:** these tests run `psql`, libpq C API, Ruby `pg` and Bun.SQL against `hc_pgwire`; no PostgreSQL server runs on this machine. Passing real clients is not PostgreSQL server equivalence. Driver coverage is loopback-only and does not qualify Node `pg` (not installed), Rails ActiveRecord, `PG::BasicTypeMap*`, pooling or remote endpoints.
+- **PostgreSQL server differential testing:** these tests run `psql`, libpq C API, Ruby `pg` and Bun.SQL against `hc_pgwire`; no side-by-side PostgreSQL server comparison was run (tests connect only to disposable `hc_pgwire` instances on ephemeral loopback ports). Passing real clients is not PostgreSQL server equivalence. Driver coverage is loopback-only and does not qualify Node `pg` (not installed), Rails ActiveRecord, `PG::BasicTypeMap*`, pooling or remote endpoints.
 - **No TLS, SCRAM/password auth, or non-loopback listeners.** No `pg_hba.conf`.
 - **No `COPY`**, no replication protocol, no PostgreSQL system catalogs (`pg_catalog` tables such as `pg_class` are not populated; ORM introspection queries against `pg_catalog` or `information_schema` beyond Hemocortex `SHOW COLUMNS` will fail). Generic ORMs and migration frameworks that require PostgreSQL catalogs are not supported; tools issuing plain SQL or explicit extended-protocol statements work within [spec/sql.md](../spec/sql.md).
 - Concurrency between sessions is serialized on one database-owner task for engine calls; statement execution does not run in parallel across sessions inside `T_db`. Read snapshots and engine conflict rules still apply.
