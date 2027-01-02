@@ -1176,27 +1176,38 @@ priv fn pg_run_control(mut s: PgSession, c: PgControl) -> PgControlResult needs 
             return PgControlResult { frames: frames, tag: "SHOW" }
         },
         .DiscardAll => {
-            if s.session.active() is .Some(_) { fail pg_error("2D000", "DISCARD ALL cannot run inside a transaction block") }
+            // PostgreSQL: 25001 inside a (non-failed) transaction block; 25P02 in a
+            // failed transaction block (handled by the guard above). Outside tx
+            // DISCARD ALL also runs RESET ALL and clears protocol statements/portals.
+            if s.explicit_tx || s.session.active() is .Some(_) { fail pg_error("25001", "DISCARD ALL cannot run inside a transaction block") }
             s.stmts.truncate(0)
             s.portals.truncate(0)
+            s.default_read_only = false
+            s.tx_idle_timeout_ms = 0
+            if s.application_name != "" {
+                s.application_name = ""
+                frames.push_bytes(pg_parameter_status("application_name", "")?.view_of())
+            }
             return PgControlResult { frames: frames, tag: "DISCARD ALL" }
         },
         .Deallocate(target) => {
+            let target_is_all = target is .None
             match target {
                 .None => {
                     s.stmts.truncate(0)
                     s.portals.truncate(0)
                 },
                 .Some(name) => {
+                    if name.is_empty() { fail pg_error("26000", "use named statements with DEALLOCATE") }
                     let idx = match pg_find_stmt(s, name) {
                         .Some(i) => i,
                         .None => fail pg_error("26000", "prepared statement does not exist"),
                     }
-                    if name.is_empty() { fail pg_error("26000", "use named statements with DEALLOCATE") }
                     pg_remove_stmt_at(mut s, idx)?
                 },
             }
-            return PgControlResult { frames: frames, tag: "DEALLOCATE" }
+            let dtag = if target_is_all { "DEALLOCATE ALL" } else { "DEALLOCATE" }
+            return PgControlResult { frames: frames, tag: dtag }
         },
         .Sql => fail pg_error("XX000", "internal control dispatch mismatch"),
     }
@@ -1415,14 +1426,15 @@ priv fn pg_on_execute(mut s: PgSession, body: [u8]) -> std.bytes.Bytes
 priv fn pg_on_close(mut s: PgSession, body: [u8]) -> std.bytes.Bytes fails { PgError } {
     let target = pg_decode_target(body, "Close")?
     if target.kind == 'S' {
+        // PostgreSQL wire Close is idempotent: missing handles still get CloseComplete.
         match pg_find_stmt(s, target.name) {
             .Some(i) => pg_remove_stmt_at(mut s, i)?,
-            .None => fail pg_error("26000", "prepared statement does not exist"),
+            .None => {},
         }
     } else {
         match pg_find_portal(s, target.name) {
             .Some(i) => pg_remove_portal_at(mut s, i)?,
-            .None => fail pg_error("34000", "portal does not exist"),
+            .None => {},
         }
     }
     pg_empty_frame('3')
