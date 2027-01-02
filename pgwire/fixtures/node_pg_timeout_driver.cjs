@@ -19,7 +19,7 @@ async function main() {
     ssl: false,
     connectionTimeoutMillis: 10000,
     query_timeout: 0,
-    statement_timeout: 60,
+    statement_timeout: 10,
     idle_in_transaction_session_timeout: 8000,
     application_name: 'node_pg_timeout_n13',
   }
@@ -30,14 +30,14 @@ async function main() {
   try {
     const show = await client.query('SHOW statement_timeout')
     const st = show.rows[0].statement_timeout
-    if (st !== '60ms') throw new Error('expected statement_timeout startup 60ms, got ' + JSON.stringify(st))
+    if (st !== '10ms') throw new Error('expected statement_timeout startup 10ms, got ' + JSON.stringify(st))
 
     const showIdle = await client.query('SHOW idle_in_transaction_session_timeout')
     if (showIdle.rows[0].idle_in_transaction_session_timeout !== '8s') {
       throw new Error('unexpected startup idle_in_transaction_session_timeout: ' + JSON.stringify(showIdle.rows[0]))
     }
 
-    // statement_timeout = 60 from startup option -> slow statement must fail 57014 with PG's exact timeout message.
+    // statement_timeout = 10 from startup option -> slow statement must fail 57014 with PG's exact timeout message.
     let code = '', msg = ''
     try {
       await client.query(slowSql)
@@ -48,6 +48,9 @@ async function main() {
     if (code !== '57014' || msg !== 'canceling statement due to statement timeout') {
       throw new Error('expected 57014 statement timeout, got code=' + code + ' msg=' + JSON.stringify(msg))
     }
+    const showAfter = await client.query('SHOW statement_timeout')
+    if (showAfter.rows[0].statement_timeout !== '10ms') throw new Error('statement_timeout not retained after timeout')
+    await client.query('SET statement_timeout = 0')
     const after = await client.query('SELECT 1')
     if (!after || after.rows.length !== 1) throw new Error('session unusable after timeout')
 
@@ -59,7 +62,7 @@ async function main() {
     // Explicit BEGIN timeout inside transaction aborts tx ('E') until ROLLBACK (57014 on both)
     await client.query('SET statement_timeout = 0')
     await client.query('BEGIN')
-    await client.query('SET statement_timeout = 60')
+    await client.query('SET statement_timeout = 10')
     let txCode = ''
     try {
       await client.query(slowSql)
@@ -74,7 +77,7 @@ async function main() {
     }
 
     await client.end()
-    console.log('NODE_PG_TIMEOUT_DRIVER_OK startup_60ms=true timeout_57014_msg_exact=true tx_abort_and_recovery=true')
+    console.log('NODE_PG_TIMEOUT_DRIVER_OK startup_10ms=true timeout_57014_msg_exact=true tx_abort_and_recovery=true')
   } catch (e) {
     try { await client.end() } catch (_) {}
     throw e

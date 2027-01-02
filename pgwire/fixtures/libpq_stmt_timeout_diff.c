@@ -222,7 +222,7 @@ int main(int argc, char **argv) {
     cmp_sql_step("set 500 before DISCARD ALL", pg, hc, "SET statement_timeout = 500", NULL);
     cmp_sql_step("DISCARD ALL resets statement_timeout", pg, hc, "DISCARD ALL", "SHOW statement_timeout");
 
-    /* Seed slow-read table via autocommit single-row INSERTs (600 rows on each server).
+    /* Seed slow-read table via autocommit single-row INSERTs (900 rows on each server).
      * Autocommit single-row commits avoid pre-existing engine bulk-split-in-one-tx limits on page store. */
     if (!exec_ok(pg, "CREATE TABLE d_big_to (id BIGINT PRIMARY KEY, v TEXT)") ||
         !exec_ok(hc, "CREATE TABLE d_big_to (id BIGINT PRIMARY KEY, v TEXT)")) {
@@ -231,7 +231,7 @@ int main(int argc, char **argv) {
     PGconn *seed_conns[2] = { pg, hc };
     for (int si = 0; si < 2; si++) {
         PGconn *sc = seed_conns[si];
-        for (int i = 1; i <= 600; i++) {
+        for (int i = 1; i <= 900; i++) {
             char sql_buf[128];
             snprintf(sql_buf, sizeof(sql_buf), "INSERT INTO d_big_to VALUES (%d,'abcdefghij')", i);
             if (!exec_ok(sc, sql_buf)) { fprintf(stderr, "single row seed failed at %d on conn %d\n", i, si); return 1; }
@@ -239,9 +239,9 @@ int main(int argc, char **argv) {
     }
     PGresult *ca = PQexec(pg, "SELECT COUNT(*) FROM d_big_to"), *cb = PQexec(hc, "SELECT COUNT(*) FROM d_big_to");
     int seed_ok = PQresultStatus(ca) == PGRES_TUPLES_OK && PQresultStatus(cb) == PGRES_TUPLES_OK &&
-                  strcmp(PQgetvalue(ca, 0, 0), "600") == 0 && strcmp(PQgetvalue(cb, 0, 0), "600") == 0;
+                  strcmp(PQgetvalue(ca, 0, 0), "900") == 0 && strcmp(PQgetvalue(cb, 0, 0), "900") == 0;
     PQclear(ca); PQclear(cb);
-    if (!seed_ok) { fprintf(stderr, "slow table row count not 600 on both\n"); return 1; }
+    if (!seed_ok) { fprintf(stderr, "slow table row count not 900 on both\n"); return 1; }
 
     /* Each server runs its own guaranteed-slow statement (pg_sleep is not in HC SQL subset and
      * a cross join slow enough for PG's 60 ms timeout exceeds HC's scan budget). All libpq
@@ -249,23 +249,27 @@ int main(int argc, char **argv) {
     const char *pg_slow_q = "SELECT pg_sleep(2)";
     const char *hc_slow_q = "SELECT COUNT(*) FROM d_big_to a JOIN d_big_to b ON length(a.v) > 1000000";
 
-    /* Live statement_timeout = 60ms slow read outside explicit tx -> 57014 with exact message */
+    /* Live statement_timeout = 10ms slow read outside explicit tx -> 57014 with exact message */
     {
-        set_and_expect_show("set 60 before slow read", pg, hc, "SET statement_timeout = 60", "60ms");
-        // Use 60ms on both if HC 600-row join exceeds 60ms; measured below via strict 57014 assertion.
+        set_and_expect_show("set 10 before slow read", pg, hc, "SET statement_timeout = 10", "10ms");
         PGresult *a = PQexec(pg, pg_slow_q), *b = PQexec(hc, hc_slow_q);
+        char emsg_a[256] = {0}, emsg_b[256] = {0};
         const char *ma = PQresultErrorField(a, PG_DIAG_MESSAGE_PRIMARY);
         const char *mb = PQresultErrorField(b, PG_DIAG_MESSAGE_PRIMARY);
+        if (ma) snprintf(emsg_a, sizeof(emsg_a), "%s", ma);
+        if (mb) snprintf(emsg_b, sizeof(emsg_b), "%s", mb);
         int ok = PQresultStatus(a) == PGRES_FATAL_ERROR && PQresultStatus(b) == PGRES_FATAL_ERROR &&
                  sqlstate_57014(a) && sqlstate_57014(b) &&
-                 ma && mb && strcmp(ma, mb) == 0 && strcmp(mb, "canceling statement due to statement timeout") == 0 &&
+                 strcmp(emsg_a, emsg_b) == 0 && strcmp(emsg_b, "canceling statement due to statement timeout") == 0 &&
                  PQtransactionStatus(pg) == PQTRANS_IDLE && PQtransactionStatus(hc) == PQTRANS_IDLE;
         PQclear(a); PQclear(b);
-        if (!ok) printf("DIFF live slow timeout outside tx PG(M='%s') HC(M='%s')\n", ma ? ma : "", mb ? mb : "");
-        int ok_pg1 = exec_ok(pg, "SELECT 1");
-        int ok_hc1 = exec_ok(hc, "SELECT 1");
-        if (!ok_pg1 || !ok_hc1) printf("DIFF recovery SELECT 1 failed ok_pg1=%d ok_hc1=%d pgerr=%s hcerr=%s\n", ok_pg1, ok_hc1, PQerrorMessage(pg), PQerrorMessage(hc));
-        if (!ok_pg1 || !ok_hc1) ok = 0;
+        char sva[64], svb[64];
+        show_val(pg, "SHOW statement_timeout", sva, sizeof(sva));
+        show_val(hc, "SHOW statement_timeout", svb, sizeof(svb));
+        if (strcmp(sva, "10ms") != 0 || strcmp(svb, "10ms") != 0) { printf("DIFF SHOW after outside timeout PG=%s HC=%s\n", sva, svb); ok = 0; }
+        if (!ok) printf("DIFF live slow timeout outside tx PG(M='%s') HC(M='%s')\n", emsg_a, emsg_b);
+        if (!exec_ok(pg, "SET statement_timeout = 0") || !exec_ok(hc, "SET statement_timeout = 0")) ok = 0;
+        if (!exec_ok(pg, "SELECT 1") || !exec_ok(hc, "SELECT 1")) { printf("DIFF recovery SELECT 1 failed\n"); ok = 0; }
         strict_cases++; if (!ok) failures++;
     }
 
@@ -273,7 +277,7 @@ int main(int argc, char **argv) {
     {
         exec_ok(pg, "SET statement_timeout = 0"); exec_ok(hc, "SET statement_timeout = 0");
         exec_ok(pg, "BEGIN"); exec_ok(hc, "BEGIN");
-        exec_ok(pg, "SET statement_timeout = 60"); exec_ok(hc, "SET statement_timeout = 60");
+        exec_ok(pg, "SET statement_timeout = 10"); exec_ok(hc, "SET statement_timeout = 10");
         PGresult *a = PQexec(pg, pg_slow_q), *b = PQexec(hc, hc_slow_q);
         const char *ma = PQresultErrorField(a, PG_DIAG_MESSAGE_PRIMARY);
         const char *mb = PQresultErrorField(b, PG_DIAG_MESSAGE_PRIMARY);
