@@ -1,0 +1,190 @@
+namespace hc_pgwire
+
+priv fn pgd_run_l(label: str, cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError } {
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => o,
+        .Err(e) => {
+            std.r#test.fail_msg("${label} run error kind=${e.kind} path=${e.path}")
+            fail std.sys.io(e.kind, e.path)
+        },
+    }
+}
+
+priv fn pgd_probe(cmd_prog: str, args: [str]) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(cmd_prog)
+    let owned = Vec.new<str>()
+    for a in args { owned.push(a.clone()) }
+    cmd.args = owned
+    cmd.timeout_ns = 20_000_000_000
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => o.status == .Code(0),
+        .Err(_) => false,
+    }
+}
+
+priv fn pgd_locate_fixture(name: str) -> str needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    let pkg_rel = "fixtures/${name}"
+    if std.sys.Fs.exists(pkg_rel)? { return pkg_rel }
+    let root_rel = "pgwire/fixtures/${name}"
+    if std.sys.Fs.exists(root_rel)? { return root_rel }
+    std.r#test.fail_msg("driver fixture ${name} not found in package or workspace paths")
+    ""
+}
+
+priv fn pgd_build_server(dir: str, slot: str) -> str needs { std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError } {
+    let out = "${dir}/hc_pgwire"
+    let cmd = std.sys.command("blood")
+    cmd.args = ["build", "hc_pgwire_cli.main", "--release", "--frozen", "--slot", slot.clone(), "-o", out.clone()]
+    cmd.timeout_ns = 300_000_000_000
+    let o = pgd_run_l("build hc_pgwire", cmd)?
+    if o.status != .Code(0) {
+        std.r#test.fail_msg("hc_pgwire release build failed: ${o.stderr}")
+    }
+    out
+}
+
+priv fn pgd_spawn_server(exe: str, db: str, label: str) -> std.sys.IoChild needs { std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError } {
+    let cmd = std.sys.command(exe)
+    cmd.args = [db.clone(), "0"]
+    cmd.timeout_ns = 0
+    match try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) {
+        .Ok(c) => c,
+        .Err(e) => {
+            std.r#test.fail_msg("${label} spawn failed kind=${e.kind} path=${e.path}")
+            fail std.sys.io(e.kind, e.path)
+        },
+    }
+}
+
+priv fn pgd_read_ready(label: str, mut child: std.sys.IoChild) -> u16 needs { std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 20_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        match try child.read_stdout_within(mut data, deadline - now) {
+            .Ok(0) => {
+                std.r#test.fail_msg("${label} closed stdout before READY")
+                fail std.sys.io(.Invalid, label)
+            },
+            .Ok(_) => {
+                if data.len() > 512 { break }
+                if data.byte(data.len() - 1) == 10 { break }
+            },
+            .Err(e) => {
+                std.r#test.fail_msg("${label} ready read error kind=${e.kind}")
+                fail std.sys.io(e.kind, e.path)
+            },
+        }
+    }
+    let line = data.to_str() ?? ""
+    let parts = std.text.split(line.trim(), " ")
+    if parts.len() != 4 || parts[0] != "READY" { std.r#test.fail_msg("${label} bad READY line [${line}]") }
+    let ep = std.text.split(parts[1], ":")
+    if ep.len() != 2 || ep[0] != "127.0.0.1" { std.r#test.fail_msg("${label} bad endpoint [${line}]") }
+    let p = std.num.parse_u16(ep[1]) ?? 0
+    if p == 0 { std.r#test.fail_msg("${label} zero port [${line}]") }
+    p
+}
+
+priv fn pgd_terminate_and_wait(label: str, mut child: std.sys.IoChild) -> () needs { std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError } {
+    if child.wait_within(100_000_000)? is .None {
+        let _ = try std.sys.Process.kill(child.pid().to_u64(), std.os.SIGTERM)
+        let w = child.wait_within(10_000_000_000)?
+        let err = std.bytes.Bytes.new()
+        let _ = try child.read_stderr_within(mut err, 500_000_000)
+        let es = err.to_str() ?? "none"
+        if w != .Some(.Code(0)) {
+            std.r#test.fail_msg("${label} expected exit 0 on SIGTERM, got ${w} stderr=${es}")
+        }
+    }
+}
+
+@timeout(ms: 300_000)
+test "pgwire libpq C driver extended binary transaction and PQcancel journeys" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let h1 = std.sys.Fs.exists("/usr/include/libpq-fe.h")?
+        let h2 = std.sys.Fs.exists("/usr/include/postgresql/libpq-fe.h")?
+        if !pgd_probe("cc", ["--version"]) || !(h1 || h2) {
+            std.r#test.skip("C compiler and libpq-fe.h development headers not installed")
+            return
+        }
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let exe = pgd_build_server(dir.join("srv")?, "pgwire-drv-libpq")?
+        let fixture = pgd_locate_fixture("libpq_driver.c")?
+        let bin = dir.join("libpq_driver")?
+        let cc = std.sys.command("cc")
+        cc.args = ["-O2", "-Wall", "-Wextra", "-I/usr/include", "-I/usr/include/postgresql", "-o", bin.clone(), fixture, "-lpq", "-lpthread"]
+        cc.timeout_ns = 60_000_000_000
+        let compiled = pgd_run_l("compile libpq fixture", cc)?
+        if compiled.status != .Code(0) {
+            std.r#test.fail_msg("libpq C fixture compile failed: ${compiled.stderr}")
+        }
+
+        let db = dir.join("libpq.hcx")?
+        let srv = pgd_spawn_server(exe, db, "libpq server")?
+        defer srv.abort()
+        let port = pgd_read_ready("libpq server", mut srv)?
+        let run = std.sys.command(bin)
+        run.args = ["${port}"]
+        run.timeout_ns = 60_000_000_000
+        let out = pgd_run_l("libpq driver", run)?
+        pgd_terminate_and_wait("libpq server", mut srv)?
+        if out.status != .Code(0) || !out.stdout.contains("LIBPQ_DRIVER_OK") {
+            std.r#test.fail_msg("libpq C driver failed status=${out.status}\nstdout=${out.stdout}\nstderr=${out.stderr}")
+        }
+    }
+}
+
+@timeout(ms: 300_000)
+test "pgwire Ruby pg driver transactions savepoints and live cancel journeys" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        if !pgd_probe("ruby", ["-rpg", "-e", "exit(0)"]) {
+            std.r#test.skip("ruby pg gem not installed")
+            return
+        }
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let exe = pgd_build_server(dir.join("srv")?, "pgwire-drv-ruby")?
+        let fixture = pgd_locate_fixture("ruby_pg_driver.rb")?
+        let db = dir.join("ruby.hcx")?
+        let srv = pgd_spawn_server(exe, db, "ruby server")?
+        defer srv.abort()
+        let port = pgd_read_ready("ruby server", mut srv)?
+        let run = std.sys.command("ruby")
+        run.args = ["-rpg", fixture, "${port}"]
+        run.timeout_ns = 90_000_000_000
+        let out = pgd_run_l("ruby pg driver", run)?
+        pgd_terminate_and_wait("ruby server", mut srv)?
+        if out.status != .Code(0) || !out.stdout.contains("RUBY_PG_DRIVER_OK") {
+            std.r#test.fail_msg("Ruby pg driver failed status=${out.status}\nstdout=${out.stdout}\nstderr=${out.stderr}")
+        }
+    }
+}
+
+@timeout(ms: 300_000)
+test "pgwire Bun.SQL non-libpq driver parameterized and transaction journeys" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        if !pgd_probe("bun", ["-e", "process.exit(typeof Bun.SQL === 'function' ? 0 : 1)"]) {
+            std.r#test.skip("bun with Bun.SQL not installed")
+            return
+        }
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let exe = pgd_build_server(dir.join("srv")?, "pgwire-drv-bun")?
+        let fixture = pgd_locate_fixture("bun_driver.js")?
+        let db = dir.join("bun.hcx")?
+        let srv = pgd_spawn_server(exe, db, "bun server")?
+        defer srv.abort()
+        let port = pgd_read_ready("bun server", mut srv)?
+        let run = std.sys.command("bun")
+        run.args = ["run", fixture, "${port}"]
+        run.timeout_ns = 60_000_000_000
+        let out = pgd_run_l("bun driver", run)?
+        pgd_terminate_and_wait("bun server", mut srv)?
+        if out.status != .Code(0) || !out.stdout.contains("BUN_SQL_DRIVER_OK") {
+            std.r#test.fail_msg("Bun.SQL driver failed status=${out.status}\nstdout=${out.stdout}\nstderr=${out.stderr}")
+        }
+    }
+}

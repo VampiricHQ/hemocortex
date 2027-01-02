@@ -82,7 +82,6 @@ priv fn pg_flag_write(s: std.sync.Shared<std.sync.Atomic<bool>>, value: bool) {
 
 priv fn pg_flag_write_place(a: std.sync.Atomic<bool>, value: bool) { a.store(value, .SeqCst) }
 
-priv fn pg_cancel_bump_place(a: std.sync.Atomic<u64>) { let _ = a.fetch_add(1, .SeqCst) }
 
 priv fn pg_drop_cancel_entries(move entries: Vec<PgCancelEntry>) {
     for e in move entries {
@@ -135,6 +134,17 @@ priv fn pg_pid_used(reg: view std.sync.Shared<std.sync.Mutex<Vec<PgCancelEntry>>
             if entries[i].pid == pid { return true }
         }
         false
+    })
+}
+
+priv fn pg_set_client_queued(reg: view std.sync.Shared<std.sync.Mutex<Vec<PgCancelEntry>>>,
+    client_id: u64, on: bool) -> () {
+    reg.with_mutex(|mut entries: Vec<PgCancelEntry>| -> () {
+        for i in 0u64..entries.len() {
+            if entries[i].client_id == client_id {
+                entries[i].flag.with(|a| { let _ = pg_cancel_queue_place(a, on) })
+            }
+        }
     })
 }
 
@@ -355,7 +365,7 @@ priv fn pg_worker_body(client_id: u64, fd: std.os.Fd, req_tx: std.sync.Sink<PgDb
                     let flag = pg_cancel_lookup(reg, pair.0, pair.1)
                     match flag {
                         .Some(f) => {
-                            f.with(|a| pg_cancel_bump_place(a))
+                            f.with(|a| pg_cancel_request_place(a))
                             f.release_atomic()
                         },
                         .None => {},
@@ -422,7 +432,13 @@ priv fn pg_worker_body(client_id: u64, fd: std.os.Fd, req_tx: std.sync.Sink<PgDb
                         body: body_vec,
                         reply: move fsink,
                     }
-                    if !pg_send_db_req(req_tx, move freq) { return }
+                    // Mark this session's frame queued before T_db can see it. T_db
+                    // clears QUEUED atomically when it completes this request.
+                    pg_set_client_queued(reg, client_id, true)
+                    if !pg_send_db_req(req_tx, move freq) {
+                        pg_set_client_queued(reg, client_id, false)
+                        return
+                    }
                     let f_reply = pg_recv_reply(reply_ch, seq, std.sys.Clock.now() + 600_000_000_000, stop)
                     seq += 1
                     match f_reply {
@@ -607,6 +623,9 @@ priv fn pg_handle_db_req(move req: PgDbReq, mut slots: Vec<PgClientSlot>,
                         let _ = e
                         close_conn = true
                     },
+                }
+                if !close_conn {
+                    PgSession.end_queued(mut slots[idx].session)
                 }
                 if close_conn || tag == 'X' {
                     pg_dispose_slot_at(mut slots, idx, reg)

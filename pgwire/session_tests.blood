@@ -51,8 +51,12 @@ fn pgt_session_contract(mut s: PgSession) needs { sql.Db, std.tasks.Tasks, std.s
     let has_engine = false
     for m in st {
         if m.tag == 'S' && m.text == "server_version" {
-            assert m.val == hemocortex.version()
+            assert m.val == "16.0"
             has_ver = true
+        }
+        if m.tag == 'S' && m.text == "hemocortex_version" {
+            assert m.val == hemocortex.version()
+            has_engine = true
         }
         if m.tag == 'S' && m.text == "standard_conforming_strings" { assert m.val == "on" }
         if m.tag == 'S' && m.text == "client_encoding" { assert m.val == "UTF8" }
@@ -183,7 +187,8 @@ fn pgt_extended_contract(mut s: PgSession) needs { sql.Db, std.tasks.Tasks, std.
 
     assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("ins1", "INSERT INTO feed (id, author) VALUES ($1, $2)", [0, PG_OID_TEXT])))) == ['1']
     let ds_ins = pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('S', "ins1")))
-    assert pgt_tag_seq(ds_ins) == ['t', 'n'] && ds_ins[0].oids == [PG_OID_TEXT, PG_OID_TEXT]
+    // ParameterDescription now reports effective Bind OIDs: $1 resolves to INTEGER id (INT8).
+    assert pgt_tag_seq(ds_ins) == ['t', 'n'] && ds_ins[0].oids == [PG_OID_INT8, PG_OID_TEXT]
     let ds_q = pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('S', "q1")))
     assert pgt_tag_seq(ds_q) == ['t', 'T'] && ds_q[0].oids == [PG_OID_INT8]
 
@@ -467,7 +472,6 @@ priv fn pgt_shared_flag_write(flag: view std.sync.Shared<std.sync.Atomic<bool>>,
 
 priv fn pgt_atomic_store_place(a: std.sync.Atomic<bool>, v: bool) { a.store(v, .SeqCst) }
 
-priv fn pgt_atomic_add_place(a: std.sync.Atomic<u64>) { let _ = a.fetch_add(1, .SeqCst) }
 
 priv fn pg_cancel_flag_after(done: std.sync.Shared<std.sync.Atomic<bool>>, cancel: std.sync.Shared<std.sync.Atomic<u64>>, delay_ms: u64) -> u64
     needs { std.sys.Clock } {
@@ -477,7 +481,7 @@ priv fn pg_cancel_flag_after(done: std.sync.Shared<std.sync.Atomic<bool>>, cance
         std.sys.Clock.sleep(std.time.millis(1))
         step += 1
     }
-    cancel.with(|a| pgt_atomic_add_place(a))
+    cancel.with(|a| pg_cancel_request_place(a))
     1u64
 }
 
@@ -520,10 +524,12 @@ test "pgwire native CancelRequest flag cancels slow read and keeps session usabl
                 assert pgt_error_count(pgt_s_q(mut s, q)) == 0
                 base += 50
             }
-            // A cancel request recorded before a statement is consumed once by the next statement.
+            // Idle cancel requests (no statement executing) are ignored per PostgreSQL
+            // and never leak into a subsequent simple Query or extended statement.
             PgSession.cancel_in_flight(s)
-            let idle_cancel = pgt_s_q(mut s, "SELECT COUNT(*) FROM big")
-            assert pgt_first_error_code(idle_cancel) == "57014"
+            PgSession.cancel_in_flight(s)
+            let idle_ok = pgt_s_q(mut s, "SELECT COUNT(*) FROM big")
+            assert pgt_error_count(idle_ok) == 0
             assert pgt_s_exec_rows(mut s, "SELECT COUNT(*) FROM big")[0][0] == .Some("1600")
 
             // Autocommit slow read cancellation -> 57014 and idle ReadyForQuery.
@@ -546,3 +552,101 @@ test "pgwire native CancelRequest flag cancels slow read and keeps session usabl
         }
     }
 }
+
+priv fn pgt_n06_session_contract(mut s: PgSession, pid: u32) needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    assert pgt_error_count(pgt_s_q(mut s, "CREATE TABLE n06_items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price REAL, ok BOOLEAN, data BYTEA)")) == 0
+
+    // ParameterDescription for OID 0 INSERT matches column types and Bind decodes them identically.
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("n06_ins", "INSERT INTO n06_items (id, name, price, ok, data) VALUES ($1, $2, $3, $4, $5)", [0, 0, 0, 0, 0])))) == ['1']
+    let di = pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('S', "n06_ins")))
+    assert pgt_tag_seq(di) == ['t', 'n']
+    assert di[0].oids == [PG_OID_INT8, PG_OID_TEXT, PG_OID_FLOAT8, PG_OID_BOOL, PG_OID_BYTEA]
+
+    // Build binary Bind params strictly from the ParameterDescription OIDs above.
+    let fmts = [1u16, 1, 1, 1, 1]
+    let p_id = std.bytes.Bytes.new()
+    p_id.push_u64_be(1u64)
+    let p_name = pg_bytes_of("bytes-one")
+    let p_price = std.bytes.Bytes.new()
+    p_price.push_u64_be((2.5f64).to_bits())
+    let p_ok = std.bytes.Bytes.new()
+    p_ok.push_byte(1u8)
+    let p_data = std.bytes.Bytes.new()
+    p_data.push_byte(1u8); p_data.push_byte(2u8); p_data.push_byte(255u8)
+    let bin_vals: Vec<Option<std.bytes.Bytes>> = [.Some(p_id), .Some(p_name), .Some(p_price), .Some(p_ok), .Some(p_data)]
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_body_vec(pgt_bind("n06_bp", "n06_ins", fmts, bin_vals, []), 5))) == ['2']
+    assert pgt_error_count(pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("n06_bp", 0)))) == 0
+    assert pgt_error_count(pgt_s_sync(mut s)) == 0
+
+    // Second row with NULL bytea via simple SQL.
+    assert pgt_error_count(pgt_s_q(mut s, "INSERT INTO n06_items (id, name, price, ok) VALUES (2, 'plain', 3.75, false)")) == 0
+
+    // Non-null BYTEA row: observed value types win.
+    let ft = pgt_s_call(mut s, 'Q', pgt_body_vec(pgt_query("SELECT id, name, price, ok, data FROM n06_items ORDER BY id"), 5))
+    assert ft[0].tag == 'T' && ft[0].oids == [PG_OID_INT8, PG_OID_TEXT, PG_OID_FLOAT8, PG_OID_BOOL, PG_OID_BYTEA]
+    assert pgt_rows_strings(ft)[0][4] == .Some("\\x0102ff")
+
+    // All-NULL BYTEA column and empty result use catalog OIDs, never mislabeling types as TEXT.
+    let only_null_data = pgt_s_call(mut s, 'Q', pgt_body_vec(pgt_query("SELECT data FROM n06_items WHERE id = 2"), 5))
+    assert only_null_data[0].tag == 'T' && only_null_data[0].oids == [PG_OID_BYTEA]
+    let empty_m = pgt_s_call(mut s, 'Q', pgt_body_vec(pgt_query("SELECT id, name, price, ok, data FROM n06_items WHERE id = 999"), 5))
+    assert empty_m[0].tag == 'T' && empty_m[0].oids == [PG_OID_INT8, PG_OID_TEXT, PG_OID_FLOAT8, PG_OID_BOOL, PG_OID_BYTEA]
+    assert pgt_error_count(empty_m) == 0
+
+    // Describe('S') on a parameterized SELECT reports inferred ParameterDescription OIDs
+    // and catalog-backed RowDescription OIDs even though null-probe rows are empty.
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("n06_sel", "SELECT id, name, price FROM n06_items WHERE id = $1", [0])))) == ['1']
+    let ds = pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('S', "n06_sel")))
+    assert pgt_tag_seq(ds) == ['t', 'T']
+    assert ds[0].oids == [PG_OID_INT8]
+    assert ds[1].oids == [PG_OID_INT8, PG_OID_TEXT, PG_OID_FLOAT8]
+    assert ds[1].cols == ["id", "name", "price"]
+
+    // Idle cancels before extended Bind/Execute are ignored too.
+    PgSession.cancel_in_flight(s)
+    PgSession.cancel_in_flight(s)
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_bt_body("n06_sb", "n06_sel", ["1"]))) == ['2']
+    let ext_idle_ok = pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("n06_sb", 0)))
+    assert pgt_error_count(ext_idle_ok) == 0
+    assert pgt_rows_strings(ext_idle_ok)[0][1] == .Some("bytes-one")
+    assert pgt_error_count(pgt_s_sync(mut s)) == 0
+
+    // Cross-session DDL on another PgSession handle is visible without stale catalog caches.
+    let other = PgSession.open("alice", "appdb", "ddl", pid + 1000, pid + 77)
+    defer PgSession.dispose(move other)
+    assert pgt_error_count(pgt_s_q(mut other, "CREATE TABLE n06_late (id INTEGER PRIMARY KEY, amount REAL)")) == 0
+    assert pgt_error_count(pgt_s_q(mut other, "INSERT INTO n06_late VALUES (1, 1.5)")) == 0
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("n06_l1", "SELECT amount FROM n06_late WHERE id = $1", [0])))) == ['1']
+    let dl = pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('S', "n06_l1")))
+    assert dl[0].oids == [PG_OID_INT8] && dl[1].oids == [PG_OID_FLOAT8]
+
+    assert pgt_error_count(pgt_s_q(mut other, "ALTER TABLE n06_late ADD COLUMN extra INTEGER")) == 0
+    assert pgt_error_count(pgt_s_q(mut other, "INSERT INTO n06_late VALUES (2, 2.5, 42)")) == 0
+    assert pgt_tag_seq(pgt_s_call(mut s, 'P', pgt_frame_body(pgt_parse("n06_l2", "SELECT extra FROM n06_late WHERE extra = $1", [0])))) == ['1']
+    let dl2 = pgt_s_call(mut s, 'D', pgt_frame_body(pgt_describe('S', "n06_l2")))
+    assert dl2[0].oids == [PG_OID_INT8] && dl2[1].oids == [PG_OID_INT8]
+    assert pgt_tag_seq(pgt_s_call(mut s, 'B', pgt_bt_body("n06_lp2", "n06_l2", ["42"]))) == ['2']
+    assert pgt_rows_strings(pgt_s_call(mut s, 'E', pgt_frame_body(pgt_execute("n06_lp2", 0)))) == [[.Some("42")]]
+    assert pgt_error_count(pgt_s_sync(mut s)) == 0
+}
+
+@timeout(ms: 180_000)
+test "pgwire N06 parameter metadata result OIDs and DDL freshness on both stores" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let jp = dir.join("n06j.hcx")?
+        provide { hemocortex.Open(jp) } {
+            let s = PgSession.open("alice", "appdb", "test", 9101, 811)
+            defer PgSession.dispose(move s)
+            pgt_n06_session_contract(mut s, 9101)
+        }
+        let pp = dir.join("n06pages")?
+        provide { hemocortex.Paged(pp, 44, true) } {
+            let s = PgSession.open("alice", "appdb", "test", 9102, 812)
+            defer PgSession.dispose(move s)
+            pgt_n06_session_contract(mut s, 9102)
+        }
+    }
+}
+

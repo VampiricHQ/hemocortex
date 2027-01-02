@@ -378,7 +378,17 @@ fn pgt_tcp_body_2(port: u16) -> () needs { std.sys.Net, std.sys.Clock, std.tasks
             assert k.expect_clean_close(5_000)
         }
 
-        // Correct pid and secret cancels the query even when cancel overtakes execution start.
+        // Idle cancel with correct pid and secret must NOT cancel subsequent queries.
+        scope {
+            let k = pgt_tcp_connect_open(port)?
+            defer pgt_tcp_close(move k)
+            assert k.send_frame(pgt_cancel_frame(bpid, bsecret))
+            assert k.expect_clean_close(5_000)
+        }
+        assert pgt_col1(a.query("SELECT COUNT(*) FROM big")) == ["1600"]
+
+        // Cancel overtaking socket handoff before server dequeues query may either
+        // cancel (57014) or be ignored per PostgreSQL's documented PQcancel race rules.
         assert a.send_frame(pgt_query(slow_sql))
         scope {
             let k = pgt_tcp_connect_open(port)?
@@ -386,12 +396,28 @@ fn pgt_tcp_body_2(port: u16) -> () needs { std.sys.Net, std.sys.Clock, std.tasks
             assert k.send_frame(pgt_cancel_frame(bpid, bsecret))
             assert k.expect_clean_close(5_000)
         }
-        let rm = pgt_parse_backend(a.until_z(30_000))
-        if std.perf.steps() == 0 {
-            assert pgt_first_error_code(rm) == "57014"
-            assert pgt_z_seq(rm) == ['I']
+        let rm_race = pgt_parse_backend(a.until_z(30_000))
+        assert pgt_z_seq(rm_race) == ['I']
+        if std.perf.steps() == 0 && pgt_error_count(rm_race) > 0 {
+            assert pgt_first_error_code(rm_race) == "57014"
         }
         assert pgt_col1(a.query("SELECT COUNT(*) FROM big")) == ["1600"]
+
+        // Deterministic cancel after execution has started (let worker dequeue first).
+        if std.perf.steps() == 0 {
+            assert a.send_frame(pgt_query(slow_sql))
+            std.sys.Clock.sleep(std.time.millis(60))
+            scope {
+                let k = pgt_tcp_connect_open(port)?
+                defer pgt_tcp_close(move k)
+                assert k.send_frame(pgt_cancel_frame(bpid, bsecret))
+                assert k.expect_clean_close(5_000)
+            }
+            let rm = pgt_parse_backend(a.until_z(30_000))
+            assert pgt_first_error_code(rm) == "57014"
+            assert pgt_z_seq(rm) == ['I']
+            assert pgt_col1(a.query("SELECT COUNT(*) FROM big")) == ["1600"]
+        }
     }
 }
 fn pgt_tcp_body_3(port: u16) -> () needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
