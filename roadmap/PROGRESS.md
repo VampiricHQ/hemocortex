@@ -1,6 +1,6 @@
 # Hemocortex feature progress
 
-**46 of 80 tasks verified.** The [verified checklist](../ROADMAP.md#verified-work) records each completed milestone once. The chapter checklists also track tested parts of open milestones. A local test does not qualify a hosted service or change the [published preview](../spec/support.md).
+**58 of 91 tasks verified.** The [verified checklist](../ROADMAP.md#verified-work) records each completed milestone once. The chapter checklists also track tested parts of open milestones. A local test does not qualify a hosted service or change the [published preview](../spec/support.md).
 
 ## Verified in development builds
 
@@ -8,6 +8,7 @@
 | --- | --- | --- |
 | K01 | Review and apply a Daily policy. Encrypt offline backups, schedule checks and rehearse recovery. [Forecast each copy's expiry](../docs/operations.md#see-when-each-daily-copy-could-expire) under the [minimum count and age rules](../docs/operations.md#choose-when-daily-copies-expire). [Copy projected dates from Vamp](#copy-an-expiry-forecast-to-studio) and [review them in Studio](../studio/backend/README.md#review-daily-expiry). | [Operator guide](../docs/operations.md#schedule-encrypted-offline-backups) and [backup results](../ROADMAP.md#backup-and-recovery-checkpoints) |
 | P01 | Review a bounded PostgreSQL schema and parameterized reads in Studio or CI. Require a fresh report when the input or capability list changes. | [Compatibility guide](../docs/postgresql-preflight.md) and [review results](../ROADMAP.md#compatibility-and-asset-checkpoints) |
+| H01 | Run concurrent local loopback projects with `vamp db start`/`health`/`logs`/`stop`, open `vamp db studio` against a running service with project, environment (`--environment`) and role badges on every raw screen, and rebuild a stopped development journal with confirmed `vamp db reset-development` replaying migrations and seeds. | [H01 card](09-studio.md#h01-run-a-local-project-and-open-studio), [`studio/h01_tests.blood`](../studio/h01_tests.blood), [Vamp CLI PR #10](https://github.com/VampiricHQ/cli/pull/10), [web PR #327](https://github.com/VampiricHQ/web/pull/327) and [support limits](../spec/support.md). Loopback development scope only. |
 
 ## Working examples and remaining work
 
@@ -637,3 +638,9 @@ Earlier runs exposed a page sequence assumption, a missing Studio route during i
 ## Keeping the checklist current
 
 When a complete milestone passes its acceptance checks, record the evidence in [Verified work](../ROADMAP.md#verified-work), mark the brief verified and update both introductory totals. Record partial results in the chapter and the relevant checkpoint log. Run the [roadmap checks](../ROADMAP.md#how-to-run-the-plan) from the repository root.
+
+## January 2, 2027 H01 and merge-repair checkpoint
+
+- Completed H01 local loopback development scope and marked it verified in the checklist and card brief. `Requires N04 V05` were already verified; H01's `Verify` scenario (two Nightwire projects, browse stories in Studio, restart one and confirm its rows return while the other stays online and unchanged) passes with real processes and Chromium WebDriver unskipped on both engines. Cross-repo Vamp CLI reset/start/stop/attach journey and framework/adapter contract checks are linked in [H01](09-studio.md#h01-run-a-local-project-and-open-studio). Hosted Studio roles, hosted reset and tenant isolation remain unverified and open.
+- Fixed Chromium `Chrome instance exited` failures in `HC_STUDIO_BROWSER` tests: Chrome's `SingletonSocket` Unix socket under a deep worker `TempDir` `TMPDIR` exceeded the 108-byte `sun_path` limit (observed 109-byte paths). Both Studio raw browser tests and the shared C01/C04 field browser helper now pass a short private `/var/tmp/hcbr-*` `TMPDIR` and explicit `--user-data-dir`; `tls.Disabled` and `tls` `test_deps` for C01/C04 tests are on `main` via `8a52b7e` and verified together with this `TMPDIR` fix.
+- Restored `result.project.is_empty()` validation in `studio/main.blood`'s non-sandbox options check on top of upstream `8a52b7e` merge repairs (which fixed `workspace.blood` `members`, offline `package.lock` `image` pin, `live_backup_tests`/`live_backup` shadowed checkpoint line, `serve_history` export, `studio` duplicate `let config` usage and C01/C04 `tls` wiring and split `hc_maintain` binary entry into `tools/maintain_cli`). Also fixed Chromium `SingletonSocket` `sun_path` failures via short private `TMPDIR`/`--user-data-dir` in all ChromeDriver test helpers. Official `roadmap main.blood --check` passes (`58 of 91` verified with H01 checked and H02 ready).
