@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.0.4 · January 2, 2027 · Experimental
+
+[Download the preview](https://github.com/VampiricHQ/hemocortex/releases/tag/v0.0.4) · [Reproduce it](releases/0.0.4/) · [Tested support and limits](spec/support.md)
+
 - Fix `hc_pgwire` process-wide crash on extended-protocol `Execute` of `COMMIT`, `ROLLBACK`, `DISCARD ALL` or `DEALLOCATE` when `pg_run_control` truncated or removed entries in `s.portals` while `pg_on_execute` indexed the executing portal afterward (`bounds_check` trap exited the whole server with code 101). Portals are now marked before dispatch and never indexed after `pg_run_control`; tests cover all these control portal paths.
 - Fix extended-protocol transaction recovery in failed transactions: `ROLLBACK`, `ROLLBACK TO SAVEPOINT` and `COMMIT` (which rolls back with `ROLLBACK` tag) are now allowed through `Parse`/`Bind`/`Execute` as PostgreSQL 18 does, while other statements remain `25P02`. Emit `NoticeResponse` `25P01` on idle `ROLLBACK` to match idle `COMMIT` and PostgreSQL.
 - Add [N07 differential wire-protocol conformance test](docs/pgwire.md#what-is-verified-and-what-is-not) comparing release `hc_pgwire` against a fresh disposable `postgres:18` container (`--pull=never`, loopback ephemeral port, tmpfs, random password, durability settings verified on, owned ID cleanup verified) over libpq 18.7: **73 strict scenarios match and 4 documented divergences are explicitly asserted**. Includes `pg_isready` checks on both endpoints. Workspace suites pass 375/376 on both default and native engines with `pgwire` 27/27 and 0 skips on the qualification host.
