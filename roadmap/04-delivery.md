@@ -89,6 +89,20 @@ Use the same commit path for the embedded library and server. The server owns lo
 
 **Stop** No TLS/passwords/non-loopback binding. Do not implement partial `pg_catalog` or claim Rails/ActiveRecord/`PG::BasicTypeMap*`/Node `pg` support from libpq and Bun tests. Cancel racing a socket still has PostgreSQL's documented `PQcancel` race (`57014` or normal completion before server dequeue); clients must handle both. Writes/commits stay uninterruptible. Durability settings, SQLite default and R01/R04 unchanged.
 
+## N07 Differentially qualify pgwire behavior against disposable PostgreSQL 18
+
+**Requires** N06
+
+**Files** In `hemocortex`, `pgwire/{session,server}.blood`, `pgwire/pg18_diff_tests.blood`, `pgwire/session_tests.blood`, `pgwire/fixtures/libpq_pg18_diff.c`, `pgwire/package.blood` (`test_caps` gains `.Random`), `docs/pgwire.md` and `CHANGELOG.md`.
+
+1. Run differential tests only against a fresh disposable `postgres:18` container created and removed by the test itself: `docker --host unix:///var/run/docker.sock`, `--pull=never`, `--rm`, loopback-only ephemeral `--publish 127.0.0.1::5432`, tmpfs data directory, fictional `hc_n07_ref` user/database, random 24-byte password per run, and verified unchanged `fsync`, `synchronous_commit` and `full_page_writes` all `on`. Assert the published endpoint is `127.0.0.1` and remove only that exact 64-character container ID, verifying removal after both pass and failure paths. Never connect to or modify pre-existing local PostgreSQL services.
+2. Compare side-by-side with a release `hc_pgwire` process from a compiled C libpq client (`libpq-fe.h`, `-lpq`, libpq 18.7) with `PQsetNoticeReceiver`: 73 strict scenarios covering result statuses, SQLSTATEs, command tags, OIDs/formats, parameter OIDs, text/binary cell bytes, `PQtransactionStatus`, `NoticeResponse` codes/messages, multi-statement atomic rollback, failed-transaction extended recovery, pipeline-mode `PGRES_PIPELINE_ABORTED`/`PGRES_PIPELINE_SYNC` vectors, single-row and chunked modes, and idle/active `PQcancel` in autocommit and explicit transactions. Explicitly assert 4 documented divergences (grammar `IS NOT DISTINCT FROM`, missing `pg_catalog`, `INTEGER` OID `20` vs `23`, and error `DETAIL` redaction vs PG's value detail).
+3. Fix protocol bugs exposed by differential and adversarial extended testing without weakening assertions: the process-crashing out-of-bounds portal index in `pg_on_execute` after `pg_run_control` truncated/removed portals, the `25P02` rejection of extended `ROLLBACK`/`ROLLBACK TO SAVEPOINT`/`COMMIT` recovery in failed transactions, and the missing idle `ROLLBACK` `25P01` notice. Also verify `pg_isready` exits `0` on both servers.
+
+**Verify** On the Linux x86-64 qualification host with cached `postgres:18` and Docker running, the N07 differential test runs with `skipped=0` and reports `PG18_DIFF_OK strict_cases=73 expected_divergences=4 failures=0` (real PostgreSQL server `server_version_num` `180006`, libpq client 18.7). `pgwire` suites pass **27/27 with 0 skips** on both default and native engines. Full workspace suites pass **375 passed, 1 opt-in `HC_STUDIO_BROWSER` skip, 0 failed** (`376` picked) on both default and native. N07 differential suite passes 5 consecutive native runs and leaves zero labeled containers behind (`docker ps -a --filter label=hc.owner=pg18-diff-n07` empty). Blood unit test `pgwire extended Execute of control portals never traps and matches status` covers idle/committed/rolled-back/failed-commit `COMMIT`/`ROLLBACK`, `DISCARD ALL` and `DEALLOCATE` of a statement matching the executing wire statement name on a real journal.
+
+**Stop** Differential match on 73 wire scenarios is **not** general PostgreSQL equivalence or PostgreSQL SQL dialect equivalence. Explicit divergences stay documented and asserted. No TLS/passwords/non-loopback endpoint, `pg_catalog`, `COPY` or Rails/ORM introspection support. Reference PostgreSQL durability settings must remain on; never lower `hc_pgwire` durability either. SQLite default and R01/R04 gates unchanged.
+
 ## V01 Map Blood’s SQL interface to Hemocortex
 
 **Requires** F02 N03
