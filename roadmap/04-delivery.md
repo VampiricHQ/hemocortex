@@ -70,6 +70,9 @@ Use the same commit path for the embedded library and server. The server owns lo
 
 ## N05 Serve a bounded PostgreSQL v3 loopback subset
 
+
+
+**Verified work.** [pgwire guide and qualification evidence](../docs/pgwire.md) and [release checklist](../ROADMAP.md#verified-work) (loopback subset with documented divergences in [support limits](../spec/support.md)).
 **Requires** N03
 
 **Files** In `hemocortex`, `pgwire/{package,error,wire,types,sqltext,session,server}.blood`, `pgwire/{wire,session,server,process_pgwire}_tests.blood`, `pgwire_cli/{package,main}.blood`, `engine/{read_limits,sql_reads}.blood`, `workspace.blood` and `docs/pgwire.md`.
@@ -85,6 +88,9 @@ Use the same commit path for the embedded library and server. The server owns lo
 
 ## N06 Harden pgwire cancellation, type OIDs and multi-driver journeys
 
+
+
+**Verified work.** [pgwire guide and qualification evidence](../docs/pgwire.md) and [release checklist](../ROADMAP.md#verified-work) (loopback subset with documented divergences in [support limits](../spec/support.md)).
 **Requires** N05
 
 **Files** In `hemocortex`, `pgwire/{session,server}.blood`, `pgwire/{session_tests,server_tests,driver_tests}.blood`, `pgwire/fixtures/{libpq_driver.c,ruby_pg_driver.rb,bun_driver.js}`, `docs/pgwire.md`, `spec/support.md` and `CHANGELOG.md`.
@@ -99,6 +105,9 @@ Use the same commit path for the embedded library and server. The server owns lo
 
 ## N07 Differentially qualify pgwire behavior against disposable PostgreSQL 18
 
+
+
+**Verified work.** [pgwire guide and qualification evidence](../docs/pgwire.md) and [release checklist](../ROADMAP.md#verified-work) (loopback subset with documented divergences in [support limits](../spec/support.md)).
 **Requires** N06
 
 **Files** In `hemocortex`, `pgwire/{session,server}.blood`, `pgwire/pg18_diff_tests.blood`, `pgwire/session_tests.blood`, `pgwire/fixtures/libpq_pg18_diff.c`, `pgwire/package.blood` (`test_caps` gains `.Random`), `docs/pgwire.md` and `CHANGELOG.md`.
@@ -113,6 +122,9 @@ Use the same commit path for the embedded library and server. The server owns lo
 
 ## N08 Session GUC and transaction characteristics with idle-in-transaction timeout
 
+
+
+**Verified work.** [pgwire guide and qualification evidence](../docs/pgwire.md) and [release checklist](../ROADMAP.md#verified-work) (loopback subset with documented divergences in [support limits](../spec/support.md)).
 **Requires** N07
 
 **Files** In `hemocortex`, `pgwire/{sqltext,session,server}.blood`, `pgwire/{wire_tests,session_tests,pg18_diff_tests}.blood`, `pgwire/fixtures/libpq_n08_diff.c`, `docs/pgwire.md` and `CHANGELOG.md`.
@@ -127,6 +139,9 @@ Use the same commit path for the embedded library and server. The server owns lo
 
 ## N09 Connection pooling reuse, reset/close fidelity and churn hardening
 
+
+
+**Verified work.** [pgwire guide and qualification evidence](../docs/pgwire.md) and [release checklist](../ROADMAP.md#verified-work) (loopback subset with documented divergences in [support limits](../spec/support.md)).
 **Requires** N08
 
 **Files** In `hemocortex`, `pgwire/session.blood`, `pgwire/session_tests.blood`, `pgwire/pool_tests.blood`, `pgwire/pg18_diff_tests.blood`, `pgwire/fixtures/libpq_pool_diff.c`, `docs/pgwire.md` and `CHANGELOG.md`.
@@ -141,6 +156,9 @@ Use the same commit path for the embedded library and server. The server owns lo
 
 ## N10 Transactional GUC semantics, failed-tx SHOW state and broader driver qualification
 
+
+
+**Verified work.** [pgwire guide and qualification evidence](../docs/pgwire.md) and [release checklist](../ROADMAP.md#verified-work) (loopback subset with documented divergences in [support limits](../spec/support.md)).
 **Requires** N09
 
 **Files** In `hemocortex`, `pgwire/{sqltext,session}.blood`, `pgwire/{guc_tx_tests,cached_drivers_tests}.blood`, `pgwire/wire_tests.blood`, `pgwire/pg18_diff_tests.blood`, `pgwire/fixtures/{libpq_guc_tx_diff.c,node_pg_driver.cjs,postgresjs_driver.mjs,psycopg_driver.py}`, `docs/pgwire.md`, `spec/support.md` and `CHANGELOG.md`.
@@ -156,6 +174,9 @@ Use the same commit path for the embedded library and server. The server owns lo
 
 ## N11 COPY FROM STDIN and COPY TO STDOUT (text and CSV)
 
+
+
+**Verified work.** [pgwire guide and qualification evidence](../docs/pgwire.md) and [release checklist](../ROADMAP.md#verified-work) (loopback subset with documented divergences in [support limits](../spec/support.md)).
 **Requires** N10
 
 **Files** In `hemocortex`, `pgwire/{sqltext,session}.blood`, `pgwire/{copy_tests,copy_driver_tests,copy_diff_tests}.blood`, `pgwire/fixtures/{libpq_copy_diff.c,ruby_pg_copy.rb,psycopg_copy.py}`, `docs/pgwire.md`, `spec/support.md`, `ROADMAP.md` and `CHANGELOG.md`.
@@ -171,6 +192,9 @@ Use the same commit path for the embedded library and server. The server owns lo
 
 ## N12 Bounded pg_catalog.pg_type introspection projection for default driver type loading
 
+
+
+**Verified work.** [pgwire guide and qualification evidence](../docs/pgwire.md) and [release checklist](../ROADMAP.md#verified-work) (loopback subset with documented divergences in [support limits](../spec/support.md)).
 **Requires** N11
 
 **Files** In `hemocortex`, `pgwire/{catalog,session,sqltext}.blood`, `pgwire/{catalog_tests,catalog_diff_tests}.blood`, `pgwire/fixtures/{libpq_catalog_diff.c,postgresjs_default_driver.mjs,ruby_pg_typemap.rb}`, `docs/pgwire.md`, `spec/support.md`, `ROADMAP.md` and `CHANGELOG.md`.
@@ -186,6 +210,9 @@ Use the same commit path for the embedded library and server. The server owns lo
 
 ## N13 Statement timeout GUC enforcement and startup GUC/options overrides
 
+
+
+**Verified work.** [pgwire guide and qualification evidence](../docs/pgwire.md) and [release checklist](../ROADMAP.md#verified-work) (loopback subset with documented divergences in [support limits](../spec/support.md)).
 **Requires** N12
 
 **Files** In `hemocortex`, `pgwire/{wire,sqltext,session,server}.blood`, `pgwire/{timeout_tests,timeout_diff_tests}.blood`, `pgwire/{wire_tests,session_tests}.blood` (expectation updates for new supported `statement_timeout` GUC and `options` startup key), `pgwire/fixtures/{libpq_stmt_timeout_diff.c,node_pg_timeout_driver.cjs}`, `docs/pgwire.md`, `spec/support.md`, `ROADMAP.md` and `CHANGELOG.md`.
@@ -200,6 +227,9 @@ Use the same commit path for the embedded library and server. The server owns lo
 
 ## N14 SQL PREPARE and EXECUTE with shared statement namespace
 
+
+
+**Verified work.** [pgwire guide and qualification evidence](../docs/pgwire.md) and [release checklist](../ROADMAP.md#verified-work) (loopback subset with documented divergences in [support limits](../spec/support.md)).
 **Requires** N13
 
 **Files** In `hemocortex`, `pgwire/{sqltext,session}.blood`, `pgwire/{prepare_tests,prepare_diff_tests,prepare_driver_tests}.blood`, `pgwire/fixtures/{libpq_prepare_diff.c,ruby_pg_prepare_driver.rb}`, `docs/pgwire.md`, `spec/support.md`, `ROADMAP.md` and `CHANGELOG.md`. Engine (`engine/`) and durability settings are untouched.
@@ -214,6 +244,9 @@ Use the same commit path for the embedded library and server. The server owns lo
 
 ## N15 TimeZone, IntervalStyle and read-only SHOW GUCs
 
+
+
+**Verified work.** [pgwire guide and qualification evidence](../docs/pgwire.md) and [release checklist](../ROADMAP.md#verified-work) (loopback subset with documented divergences in [support limits](../spec/support.md)).
 **Requires** N14
 
 **Files** In `hemocortex`, `pgwire/{sqltext,session}.blood`, `pgwire/{guc_ext_tests,guc_ext_diff_tests}.blood`, `pgwire/fixtures/{libpq_guc_ext_diff.c,ruby_pg_guc_driver.rb}`, `docs/pgwire.md`, `spec/support.md`, `ROADMAP.md` and `CHANGELOG.md`. Engine (`engine/`) and durability settings are untouched.
